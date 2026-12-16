@@ -1,0 +1,88 @@
+// ghosthunt.look: the light of a floor (R32, the cool/warm split). Outside
+// the lantern's warm pool everything belongs to the moon: a cold key from
+// high left and behind the player (it rakes what you look at, not only the
+// side walls), a weak fill from the other side, near-black fog with only a
+// hue so the far room falls into darkness, bloom held back for the flames
+// and the flash, exposure lifted. Each floor's palette tints it; the
+// Vigil's moods and the pressure lean on it.
+//
+//     lk = look.look(e)
+//     look.floor(lk, e, f, curse_fog, curse_amb)
+//     look.frame(lk, e, pressure_fog, bloom_kick, red_pulse)
+
+import ae3d.core
+import ae3d.engine
+import ghosthunt.floors
+import ghosthunt.parts
+
+exports (Look, look, floor, frame, mood)
+
+struct Look {
+    moon: ptr               // *Light, the key
+    fill: ptr               // *Light, a fill from the other side
+    under: ptr              // *Light, the boards' bounce, from below
+    fog_end: float          // where the fog is whole, metres
+    fog_rgb: Vec3
+    moon_base: float
+    fill_base: float
+    exposure: float
+}
+
+rgb(hex: int) -> Vec3 { return core.vec3(parts.linear_r(hex), parts.linear_g(hex), parts.linear_b(hex)) }
+
+look(e: *Engine) -> *Look {
+    lk = heap.new(Look)
+    moon = core.light_directional(core.vec3(0.0 - 0.66, 0.70, 0.70), core.vec3(0.62, 0.77, 1.0), 0.5)
+    engine.engine_set_light(e, moon)
+    fill = core.light_directional(core.vec3(0.7, 0.45, 0.0 - 0.6), core.vec3(0.5, 0.56, 0.82), 0.08)
+    engine.engine_add_light(e, fill)
+    under = core.light_directional(core.vec3(0.0, 0.0 - 1.0, 0.0), core.vec3(0.5, 0.36, 0.3), 0.04)
+    engine.engine_add_light(e, under)
+    lk.moon = moon as ptr
+    lk.fill = fill as ptr
+    lk.under = under as ptr
+    lk.exposure = core.env_float("GHOSTHUNT_EXPOSURE", 0.0)
+    engine.engine_set_exposure(e, lk.exposure)
+    engine.engine_set_post(e, true, true, core.env_float("GHOSTHUNT_BLOOM_AT", 1.35), 0.42)
+    engine.engine_set_ssao(e, core.env_int("GHOSTHUNT_SSAO", 1) != 0, 0.6, 1.4)
+    engine.engine_set_lamp_shadow_limit(e, 2)
+    engine.engine_set_shadow_distance(e, 40.0)
+    return lk
+}
+
+// A floor's palette and its curse's darkness: `fog_k` thickens the fog,
+// `amb_k` dims the moon and the fill (smothered lamps).
+floor(lk: *Look, e: *Engine, f: *Floor, fog_k: float, amb_k: float) {
+    density = f.fog * 0.78 * fog_k
+    // FogExp2 at density d is half gone at 0.83 / d; a linear fog from the
+    // eye whole at twice that is half gone at the same place
+    lk.fog_end = 1.66 / density
+    lk.fog_rgb = rgb(f.fogc)
+    engine.engine_set_clear_color(e, lk.fog_rgb.x, lk.fog_rgb.y, lk.fog_rgb.z)
+    engine.engine_set_fog(e, core.fog_distance(0.5, lk.fog_end, lk.fog_rgb, 1.0))
+    moon = lk.moon as *Light
+    moon.color = rgb(f.moon)
+    lk.moon_base = core.env_float("GHOSTHUNT_MOON", 0.42) * amb_k
+    moon.intensity = lk.moon_base
+    fill = lk.fill as *Light
+    fill.color = core.v3_lerp(rgb(f.amb), core.vec3(0.13, 0.2, 0.4), 0.58)
+    lk.fill_base = core.env_float("GHOSTHUNT_FILL", 0.16) * amb_k
+    fill.intensity = lk.fill_base
+    under = lk.under as *Light
+    under.color = rgb(f.key)
+    under.intensity = 0.015
+}
+
+// A Vigil mood's shares of fog and ambient.
+mood(lk: *Look, e: *Engine, fog_k: float, amb_k: float) {
+    engine.engine_set_fog(e, core.fog_distance(0.5, lk.fog_end / fog_k, lk.fog_rgb, 1.0))
+    (lk.moon as *Light).intensity = lk.moon_base * amb_k
+    (lk.fill as *Light).intensity = lk.fill_base * amb_k
+}
+
+// A frame: the pressure closes the fog in, a kick of bloom after a catch
+// or a scream.
+frame(lk: *Look, e: *Engine, fog_k: float, bloom_kick: float) {
+    engine.engine_set_post(e, true, true, core.env_float("GHOSTHUNT_BLOOM_AT", 1.35), 0.42 + bloom_kick * 0.5)
+    _f = fog_k
+}

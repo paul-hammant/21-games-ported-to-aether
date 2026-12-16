@@ -1,0 +1,262 @@
+// ghosthunt.game: the frame. The floor being played (its hunt, its haunt,
+// its mansion), the player and the lantern, the wisps and the light of
+// what happens, the HUD, the screens and the sound, joined; and what the
+// keys, the mouse or a demo asked for.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.layout
+import ghosthunt.haunt
+import ghosthunt.mansion
+import ghosthunt.look
+import ghosthunt.player
+import ghosthunt.lantern
+import ghosthunt.figures
+import ghosthunt.fx
+import ghosthunt.debug
+import ghosthunt.demos
+import ghosthunt.controls
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+exports (Game, game_new, setup, start, frame, finish, begin_floor, view_of, S_PLAY, S_TITLE, S_FLOORS, S_WIN, S_LOSE, S_PAUSE)
+
+const S_TITLE = 0
+const S_FLOORS = 1
+const S_PLAY = 2
+const S_WIN = 3
+const S_LOSE = 4
+const S_PAUSE = 5
+
+struct Game {
+    engine: ptr
+    screen: int
+    level: int
+    endless: bool
+    ability: int
+    hunt: ptr               // *Hunt
+    lay: ptr                // *Layout
+    haunt: ptr              // *Haunt
+    mansion: ptr            // *Mansion
+    look: ptr               // *Look
+    player: ptr             // *Player
+    lantern: ptr            // *Lantern
+    figures: ptr            // *Figures
+    fx: ptr                 // *Fx
+    plan: ptr               // *DemoPlan
+    time: float             // the game's clock (slowed by hit-stop)
+    real: float             // since the floor began, real seconds
+    locked: bool            // the mouse held by the game
+    scripted: bool
+    snaps: int
+    last_lock: ptr          // the lock's target last frame
+}
+
+game_new() -> *Game {
+    g = heap.new(Game)
+    g.level = debug.level()
+    g.endless = debug.vigil()
+    g.ability = debug.ability()
+    g.scripted = core.env_int("AE3D_FRAMES", 0) > 0
+    g.plan = demos.plan(debug.demo()) as ptr
+    return g
+}
+
+setup(g: *Game, e: *Engine) {
+    g.engine = e as ptr
+    engine.engine_set_camera_input(e, false)
+    engine.engine_set_fixed_step(e, 1.0 / 120.0)
+    g.look = look.look(e) as ptr
+    controls.bind(engine.engine_input(e))
+}
+
+start(g: *Game, e: *Engine) {
+    mansion.paint_common()
+    g.lantern = lantern.lantern(e) as ptr
+    g.figures = figures.figures(e) as ptr
+    g.fx = fx.fx(e) as ptr
+    p = demos.plan_of(g.plan)
+    if p.number > 0 {
+        g.level = demos.start_level(p, g.level)
+        if p.vigil { g.endless = true }
+        if p.reload >= 0 { g.ability = p.reload }
+        println("ghosthunt: demo ${p.number}: ${p.words}")
+    }
+    begin_floor(g, e, g.level, g.endless)
+}
+
+// Floor n (or the Vigil on floor n's room), from its first second.
+begin_floor(g: *Game, e: *Engine, n: int, endless: bool) {
+    if g.mansion != null { mansion.remove(g.mansion as *Mansion, e) }
+    g.level = n
+    g.endless = endless
+    f = floors.at(n)
+    lay = layout.layout(n)
+    g.lay = lay as ptr
+    h = rules.hunt(n, endless, g.ability)
+    g.hunt = h as ptr
+    c = h.curse as *Curse
+    look.floor(g.look as *Look, e, f, c.fog, c.amb)
+    g.mansion = mansion.build(e, lay, n) as ptr
+    hn = haunt.haunt(h, lay, n * 31 + 7)
+    g.haunt = hn as ptr
+    pl = player.player(lay.spawn_x, lay.spawn_z)
+    g.player = pl as ptr
+    debug.place(pl)
+    hn.px = pl.x
+    hn.pz = pl.z
+    haunt.spawn_floor(hn)
+    debug.stock(h, hn, pl)
+    demos.stock(demos.plan_of(g.plan), h, hn, pl)
+    g.real = 0.0
+    g.screen = S_PLAY
+}
+
+view_of(pl: *Player) -> View {
+    return View { px: pl.x, pz: pl.z, yaw: pl.yaw, cx: player.eye_x(pl), cy: player.eye_y(pl), cz: player.eye_z(pl),
+                  lx: player.look_x(pl), ly: player.look_y(pl), lz: player.look_z(pl) }
+}
+
+// What the keys and the mouse (or the demo) asked for this frame.
+struct Asked {
+    snap: bool
+    sense: bool
+    storm: bool
+    salt: bool
+    seance: bool
+    pause: bool
+}
+
+frame(g: *Game, e: *Engine, delta: float) {
+    h = g.hunt as *Hunt
+    hn = g.haunt as *Haunt
+    pl = g.player as *Player
+    lay = g.lay as *Layout
+    keys = engine.engine_input(e)
+    rdt = delta
+    if rdt > 0.05 { rdt = 0.05 }
+    dt = rdt
+    if h.freeze > 0.0 {
+        h.freeze = h.freeze - rdt
+        dt = rdt * 0.1
+    } else if h.slowmo > 0.0 {
+        h.slowmo = h.slowmo - rdt
+        dt = dt * 0.4
+    }
+    gdt = dt
+    if h.storm_t > 0.0 { gdt = dt * 0.55 }
+    g.time = g.time + dt
+    g.real = g.real + rdt
+    plan = demos.plan_of(g.plan)
+
+    // what was asked
+    it = player.intent_none()
+    asked = Asked { snap: false, sense: false, storm: false, salt: false, seance: false, pause: false }
+    if !g.scripted {
+        if !g.locked && input.pressed(keys, "snap") { lock(g, e, true) } else if input.pressed(keys, "snap") || input.pressed(keys, "snap_key") { asked.snap = true }
+        if g.locked && input.pressed(keys, "pause") { lock(g, e, false) }
+        it.ahead = input.axis(keys, "walk")
+        it.side = input.axis(keys, "sidestep")
+        it.turn = input.axis(keys, "turn")
+        it.tilt = input.axis(keys, "tilt")
+        it.sprint = input.held(keys, "dash")
+        if g.locked {
+            it.look_dx = input.mouse_dx(keys)
+            it.look_dy = input.mouse_dy(keys)
+        }
+        asked.sense = input.pressed(keys, "sense")
+        asked.storm = input.pressed(keys, "storm")
+        asked.salt = input.pressed(keys, "salt")
+        asked.seance = input.pressed(keys, "seance")
+    }
+    it = demos.intent(plan, g.real, it)
+    demos.aim(plan, g.real, rdt, hn, pl)
+
+    if h.state == rules.PLAY {
+        player.step(pl, lay, it, dt, rdt, h.shake, h.recoil)
+        v = view_of(pl)
+        if asked.snap || demos.snapping(plan, g.real, rdt, hn, v) {
+            got = haunt.snap(hn, v)
+            if got >= 0 {
+                g.snaps = g.snaps + 1
+                lantern.snap(g.lantern as *Lantern, hn.beam_reach)
+            }
+        }
+        if asked.sense || demos.at(plan.sense_at, g.real, rdt) { _s = rules.use_sense(h) }
+        if asked.storm || demos.at(plan.storm_at, g.real, rdt) {
+            if demos.at(plan.storm_at, g.real, rdt) { h.frenzy = 1.0 }
+            if rules.start_storm(h) { haunt.start_storm_lit(hn, v) }
+        }
+        if asked.salt || demos.at(plan.salt_at, g.real, rdt) { _t = haunt.throw_salt(hn, v) }
+        if asked.seance || demos.at(plan.seance_at, g.real, rdt) { _u = haunt.try_seance(hn, v) }
+        haunt.step(hn, v, gdt, rdt, g.time)
+        rules.step(h, rdt, dt)
+        if h.endless && h.captured == 0 && haunt.real_alive(hn) == 0 && h.state == rules.PLAY && h.win_delay <= 0.0 {
+            // the next Vigil wave
+            haunt.kill_all(hn)
+            haunt.spawn_floor(hn)
+        }
+    } else {
+        haunt.step(hn, view_of(pl), dt * 0.35, rdt, g.time)
+        rules.step(h, rdt, dt)
+    }
+    events(g, h)
+    // the camera, the lantern, the house
+    v2 = view_of(pl)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, player.fov(pl))
+    core.camera_set_position(cam, core.vec3(v2.cx, v2.cy, v2.cz))
+    core.camera_look_at(cam, core.vec3(v2.cx + v2.lx, v2.cy + v2.ly, v2.cz + v2.lz))
+    core.camera_set_roll(cam, pl.ar)
+    dim = 1.0
+    if hn.latched != null { dim = 0.45 }
+    lantern.place(g.lantern as *Lantern, v2.cx, v2.cy, v2.cz, v2.lx, v2.ly, v2.lz, pl.yaw, h.cd <= 0.0 && hn.latched == null, dim, rdt)
+    figures.draw(g.figures as *Figures, hn, v2.cx, v2.cy, v2.cz, g.time)
+    fx.step(g.fx as *Fx, rdt, v2.cx, v2.cy, v2.cz)
+    fx.draw_salts(g.fx as *Fx, hn, g.time)
+    fx.draw_polts(g.fx as *Fx, hn, v2.cx, v2.cy, v2.cz)
+    mansion.flicker(g.mansion as *Mansion, g.time)
+    look.frame(g.look as *Look, e, rules.pres_fog(h.pres), h.bloom_kick)
+    rules.drain_events(h)
+}
+
+// The hunt's events, as light (the words and the sound come with the HUD
+// and the sound).
+events(g: *Game, h: *Hunt) {
+    f = g.fx as *Fx
+    ln = g.lantern as *Lantern
+    k = 0
+    while k < list.size(h.events) {
+        ev = list.get_raw(h.events, k) as *Event
+        match ev.code {
+            rules.EV_BURST -> { fx.burst(f, ev.x, ev.y, ev.z, ev.colour, ev.n) }
+            rules.EV_RING -> { fx.ring(f, ev.x, ev.y, ev.z, ev.colour, ev.n == 1) }
+            rules.EV_LIGHT -> {
+                lantern.light_at(ln, ev.x, ev.y, ev.z, ((ev.colour >> 16) & 255) as float / 255.0, ((ev.colour >> 8) & 255) as float / 255.0, (ev.colour & 255) as float / 255.0)
+            }
+            rules.EV_TEXT -> { if debug.log() { println("  ${ev.words}") } }
+            _ -> { }
+        }
+        k = k + 1
+    }
+}
+
+lock(g: *Game, e: *Engine, on: bool) {
+    if g.scripted { return }
+    g.locked = on
+    mode = platform.CURSOR_NORMAL
+    if on { mode = platform.CURSOR_DISABLED }
+    platform.window_set_cursor_mode(engine.engine_window(e), mode)
+}
+
+finish(g: *Game, e: *Engine) {
+    h = g.hunt as *Hunt
+    if h != null && debug.log() { println("ghosthunt: floor ${g.level + 1} score ${h.score} caught ${h.captured}/${h.ghost_total} hearts ${h.hearts} snaps ${g.snaps}") }
+    _e = e
+}

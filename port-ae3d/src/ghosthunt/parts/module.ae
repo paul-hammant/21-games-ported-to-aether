@@ -1,0 +1,315 @@
+// ghosthunt.parts: a set of props made of primitive parts, the original's
+// THREE.Group of boxes, cylinders and tori with shared materials. Each
+// (look, shape) pair becomes one instanced model, so the whole mansion is a
+// few dozen draws however many chairs and candles it holds.
+//
+//     set = parts.set(e, "Mansion") {
+//         look(WOOD, "", 0.0, 0.88, 0.0)                // texture (or ""), metres a repeat, roughness, metal
+//         look(PLASTER, "ghosthunt://wall0", 2.2, 0.94, 0.0)
+//         glowing(WAX, 1.0, 0.85, 0.6, 0.4)             // its own light: colour and strength
+//         box(WOOD, x, y, z, w, h, d, ry, 0x6a4a32)     // standing on y, turned ry about up
+//         box_tilt(WOOD, x, y, z, w, h, d, rx, ry, rz, colour)   // centred, any turn
+//         cyl(STONE, x, y, z, top, bottom, h, colour)   // upright, standing on y
+//         ball(GOLD, x, y, z, r, colour)
+//         ring(GOLD, x, y, z, r, tube, colour)          // a torus lying flat
+//         quad(RUG, x, y, z, w, d, ry, colour)          // a flat face up, its texture whole
+//     }
+//     parts.remove(set, e)                              // taken out of the engine
+//
+// A look with a texture and metres maps it triplanar from the world (a
+// wall's paper, the boards) so no part stretches it; metres 0 uses the
+// shape's own UVs (a rug, a portrait). Colours are sRGB hex, made linear.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+
+extern pow(x: float, y: float) -> float
+
+exports (PartSet, Look, set, look, glowing, blended, cutout, shadowless, box, box_tilt, cyl, cyl_tilt, ball, ring, quad, cone,
+         remove, model_count, lin, linear_r, linear_g, linear_b, S_CUBE, S_CYL, S_BALL, S_RING, S_QUAD, S_CONE, LOOKS)
+
+const S_CUBE = 0
+const S_CYL = 1
+const S_BALL = 2
+const S_RING = 3
+const S_QUAD = 4
+const S_CONE = 5
+const SHAPES = 6
+const LOOKS = 24
+
+struct Look {
+    used: bool
+    texture: string
+    metres: float
+    rough: float
+    metal: float
+    er: float
+    eg: float
+    eb: float
+    glow: float
+    blend: int
+    cut: float
+    shadow: bool
+    alpha: float
+}
+
+struct Part {
+    look: int
+    shape: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    q: Quat
+    r: float
+    g: float
+    b: float
+}
+
+struct Building {
+    looks: ptr              // Look[LOOKS] (heap structs in a list)
+    parts: ptr              // list of *Part
+    taper: float            // the last cylinder's top / bottom (for the shared frustum)
+}
+
+struct PartSet {
+    models: ptr             // list of *Model added to the engine
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+linear_r(hex: int) -> float { return lin(hex, 16) }
+linear_g(hex: int) -> float { return lin(hex, 8) }
+linear_b(hex: int) -> float { return lin(hex, 0) }
+
+building_new() -> ptr {
+    b = heap.new(Building)
+    b.looks = list.new()
+    k = 0
+    while k < LOOKS {
+        l = heap.new(Look)
+        l.texture = ""
+        l.rough = 0.9
+        l.shadow = true
+        l.alpha = 1.0
+        list.add_raw(b.looks, l as ptr)
+        k = k + 1
+    }
+    b.parts = list.new()
+    return b as ptr
+}
+
+look_at(b: *Building, id: int) -> *Look { return list.get_raw(b.looks, id) as *Look }
+
+// ── In the block ───────────────────────────────────────────────────────
+
+look(_ctx: ptr, id: int, texture: string, metres: float, rough: float, metal: float) {
+    l = look_at(_ctx as *Building, id)
+    l.used = true
+    l.texture = texture
+    l.metres = metres
+    l.rough = rough
+    l.metal = metal
+}
+
+// Its own light: a candle's wax, a flame, a lit pane.
+glowing(_ctx: ptr, id: int, r: float, g: float, b: float, strength: float) {
+    l = look_at(_ctx as *Building, id)
+    l.er = r
+    l.eg = g
+    l.eb = b
+    l.glow = strength
+}
+
+// Added over what is behind it (core.BLEND_ADD) or mixed by `alpha`.
+blended(_ctx: ptr, id: int, mode: int, alpha: float) {
+    l = look_at(_ctx as *Building, id)
+    l.blend = mode
+    l.alpha = alpha
+}
+
+cutout(_ctx: ptr, id: int, threshold: float) { look_at(_ctx as *Building, id).cut = threshold }
+shadowless(_ctx: ptr, id: int) { look_at(_ctx as *Building, id).shadow = false }
+
+add(b: *Building, look: int, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    p = heap.new(Part)
+    p.look = look
+    p.shape = shape
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.q = q
+    p.r = lin(hex, 16)
+    p.g = lin(hex, 8)
+    p.b = lin(hex, 0)
+    list.add_raw(b.parts, p as ptr)
+}
+
+turn_y(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+turn_xyz(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qy, core.quat_mul(qx, qz))
+}
+
+// A box standing on y, w by d, h tall, turned ry about up.
+box(_ctx: ptr, look: int, x: float, y: float, z: float, w: float, h: float, d: float, ry: float, hex: int) {
+    add(_ctx as *Building, look, S_CUBE, x, y + h * 0.5, z, w, h, d, turn_y(ry), hex)
+}
+
+// A box centred on (x, y, z), turned about x, y and z.
+box_tilt(_ctx: ptr, look: int, x: float, y: float, z: float, w: float, h: float, d: float, rx: float, ry: float, rz: float, hex: int) {
+    add(_ctx as *Building, look, S_CUBE, x, y, z, w, h, d, turn_xyz(rx, ry, rz), hex)
+}
+
+// An upright cylinder standing on y: `r` round (the shared mesh tapers
+// nothing; a taper is a cone below), `h` tall.
+cyl(_ctx: ptr, look: int, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    add(_ctx as *Building, look, S_CYL, x, y, z, r, h, r, turn_y(0.0), hex)
+}
+
+// A cylinder centred on (x, y, z) turned any way: a rail, a leg leaning.
+cyl_tilt(_ctx: ptr, look: int, x: float, y: float, z: float, r: float, h: float, rx: float, ry: float, rz: float, hex: int) {
+    add(_ctx as *Building, look, S_CYL, x, y - h * 0.5, z, r, h, r, turn_xyz(rx, ry, rz), hex)
+}
+
+// A cone standing on y, pointing up: a flame, a spike, a spire.
+cone(_ctx: ptr, look: int, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    add(_ctx as *Building, look, S_CONE, x, y, z, r, h, r, turn_y(0.0), hex)
+}
+
+ball(_ctx: ptr, look: int, x: float, y: float, z: float, r: float, hex: int) {
+    add(_ctx as *Building, look, S_BALL, x, y, z, r, r, r, turn_y(0.0), hex)
+}
+
+// A torus lying flat, `r` round, its tube `tube` thick (made from a unit
+// ring scaled; the tube thickens with the ring, which is near enough for
+// trim and chandelier rings).
+ring(_ctx: ptr, look: int, x: float, y: float, z: float, r: float, tube: float, hex: int) {
+    add(_ctx as *Building, look, S_RING, x, y, z, r, tube / 0.06, r, turn_y(0.0), hex)
+}
+
+// A flat face up (or turned rx, ry): a rug, a pool of light, a portrait.
+quad(_ctx: ptr, look: int, x: float, y: float, z: float, w: float, d: float, rx: float, ry: float, hex: int) {
+    add(_ctx as *Building, look, S_QUAD, x, y, z, w, 1.0, d, turn_xyz(rx, ry, 0.0), hex)
+}
+
+// ── Building it ────────────────────────────────────────────────────────
+
+mesh_of(shape: int) -> *Model {
+    match shape {
+        S_CYL -> { return shapes.frustum(1.0, 1.0, 1.0, 12) }
+        S_BALL -> { return loader.sphere(1.0, 12, 8) }
+        S_RING -> { return shapes.torus(1.0, 0.06, 20, 6) }
+        S_QUAD -> { return loader.quad(1.0, 1.0) }
+        S_CONE -> { return shapes.cone(1.0, 1.0, 10) }
+        _ -> { return loader.cube(1.0) }
+    }
+}
+
+// The y offset a shape's mesh needs to stand on its base (frustum and cone
+// are centred, so they are lifted half their height).
+lift(shape: int) -> float {
+    if shape == S_CYL || shape == S_CONE { return 0.5 }
+    return 0.0
+}
+
+build_one(e: *Engine, b: *Building, look: int, shape: int, name: string, out: ptr) {
+    n = 0
+    k = 0
+    while k < list.size(b.parts) {
+        p = list.get_raw(b.parts, k) as *Part
+        if p.look == look && p.shape == shape { n = n + 1 }
+        k = k + 1
+    }
+    if n == 0 { return }
+    l = look_at(b, look)
+    m = mesh_of(shape)
+    core.model_set_name(m, "${name} ${look}.${shape}")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_pbr(m, l.metal, l.rough)
+    if l.texture != "" {
+        core.model_set_texture(m, l.texture)
+        if l.metres > 0.0 { core.model_set_triplanar(m, l.metres) }
+    }
+    if l.glow > 0.0 { core.model_set_emissive(m, l.er, l.eg, l.eb, l.glow) }
+    if l.blend != 0 {
+        core.model_set_blend(m, l.blend)
+        core.model_set_alpha(m, l.alpha)
+    }
+    if l.cut > 0.0 { core.model_set_cutout(m, l.cut) }
+    if shape == S_QUAD { core.model_set_double_sided(m, true) }
+    if !l.shadow { core.model_set_casts_shadow(m, false) }
+    _ok = core.model_enable_instancing(m, n)
+    _c = core.model_enable_instance_colors(m)
+    up = lift(shape)
+    i = 0
+    k = 0
+    while k < list.size(b.parts) {
+        p = list.get_raw(b.parts, k) as *Part
+        if p.look == look && p.shape == shape {
+            at = core.vec3(p.x, p.y, p.z)
+            if up > 0.0 { at = core.v3_add(at, core.quat_apply(p.q, core.vec3(0.0, p.sy * up, 0.0))) }
+            core.model_set_instance_transform(m, i, at, core.vec3(p.sx, p.sy, p.sz), p.q)
+            core.model_set_instance_color(m, i, p.r, p.g, p.b)
+            i = i + 1
+        }
+        k = k + 1
+    }
+    engine.engine_add_model(e, m)
+    list.add_raw(out, m as ptr)
+}
+
+// The parts the block laid, one instanced model a look and shape.
+builder set(e: *Engine, name: string) with building_new -> *PartSet {
+    out = heap.new(PartSet)
+    out.models = list.new()
+    if _builder == null { return out }
+    b = _builder as *Building
+    look = 0
+    while look < LOOKS {
+        shape = 0
+        while shape < SHAPES {
+            build_one(e, b, look, shape, name, out.models)
+            shape = shape + 1
+        }
+        look = look + 1
+    }
+    k = 0
+    while k < list.size(b.parts) {
+        heap.free(list.get_raw(b.parts, k) as *Part)
+        k = k + 1
+    }
+    list.free(b.parts)
+    k = 0
+    while k < LOOKS {
+        heap.free(look_at(b, k))
+        k = k + 1
+    }
+    list.free(b.looks)
+    heap.free(b)
+    return out
+}
+
+model_count(s: *PartSet) -> int { return list.size(s.models) }
+
+// Taken out of the engine and freed.
+remove(s: *PartSet, e: *Engine) {
+    k = 0
+    while k < list.size(s.models) {
+        m = list.get_raw(s.models, k) as *Model
+        engine.engine_remove_model(e, m)
+        k = k + 1
+    }
+    list.free(s.models)
+    heap.free(s)
+}

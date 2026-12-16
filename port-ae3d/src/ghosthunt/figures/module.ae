@@ -1,0 +1,473 @@
+// ghosthunt.figures: the wisps drawn. A hooded robed figure (R12-R26: a
+// narrow hem that dissolves, a waist, a chest, a hard shoulder step under a
+// cloak, a blunt dome cowl leaning back, a lightless face with two slanted
+// burning slits), its cloth lit by the house but glowing from inside in its
+// rim colour, a presence halo that carries it at 20 m, a dark blob under it
+// on the boards (an echo has none: the mirror's tell), and what makes each
+// species legible: the warden's iron crown, the ember's wick and fuse ring,
+// the splitter's orbiting shards, the thief's coins and beacon, the hound's
+// spinning shield rings (shut hide), the leech's maw, the brood's swelling
+// sac, the mender's gold orb and thread, the matriarch's flaring crown, the
+// sworn pair's chain of light, the spirit sense's blazing auras.
+//
+// Every part is one instanced model shared by every wisp on the floor, its
+// copies coloured per species; glowing parts are drawn unlit (an exposure
+// over 10: ae3d's own glow path) so a colour is a colour in the dark.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import ghosthunt.bestiary
+import ghosthunt.haunt
+import ghosthunt.parts
+import ghosthunt.rules
+import ghosthunt.lathe
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+exports (Figures, figures, draw, CAP)
+
+const CAP = 48
+const GLOWS = 160
+
+struct Batch {
+    m: ptr                  // *Model
+    n: int                  // copies placed this frame
+    cap: int
+}
+
+struct Figures {
+    robe: ptr               // *Batch each
+    mantle: ptr
+    hood: ptr
+    haze: ptr
+    face: ptr
+    eyes: ptr
+    blob: ptr
+    iron: ptr               // the warden's crown spikes, the matriarch's
+    ring_lit: ptr           // tori lit: iron collars
+    glow_ring: ptr          // tori glowing: fuse rings, hound shields, leech maw, scorch
+    gem: ptr                // glowing octahedra: splitter shards, brood eggs
+    coin: ptr               // lit gold discs
+    flame: ptr              // glowing cones: the ember's wick
+    chain: ptr              // glowing thin cylinders: sworn chains, the mender's thread
+    orb: ptr                // glowing balls: the mender's orb, the matriarch's core, the brood's sac
+    halos: ptr              // point billboards: presence halos, auras, beacons
+}
+
+batch(e: *Engine, m: *Model, cap: int, name: string) -> ptr {
+    b = heap.new(Batch)
+    core.model_set_name(m, name)
+    core.model_set_casts_shadow(m, false)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(e, m)
+    core.model_set_instance_draw_count(m, 0)
+    b.m = m as ptr
+    b.cap = cap
+    return b as ptr
+}
+
+// Drawn unlit at `bright` times its copies' colours, added or mixed.
+glowing(m: *Model, bright: float, add: bool) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    if add { core.model_set_blend(m, core.BLEND_ADD) } else { core.model_set_blend(m, core.BLEND_ALPHA) }
+    core.model_set_alpha(m, 1.0)
+    return m
+}
+
+cloth(m: *Model, two_sided: bool) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_pbr(m, 0.0, 0.62)
+    core.model_set_blend(m, core.BLEND_ALPHA)
+    core.model_set_alpha(m, 1.0)
+    core.model_set_double_sided(m, two_sided)
+    return m
+}
+
+figures(e: *Engine) -> *Figures {
+    f = heap.new(Figures)
+    // the robe (R22's profile): hem, waist, chest, the shoulder step, the neck
+    body = lathe.smooth(28) {
+        at(0.230, 0.00)  at(0.276, 0.09)  at(0.300, 0.20)  at(0.286, 0.34)  at(0.256, 0.50)  at(0.226, 0.66)
+        at(0.206, 0.82)  at(0.198, 0.96)  at(0.208, 1.10)  at(0.250, 1.24)  at(0.352, 1.36)  at(0.446, 1.44)
+        at(0.452, 1.50)  at(0.372, 1.56)  at(0.262, 1.62)  at(0.176, 1.68)  at(0.114, 1.75)  at(0.060, 1.82)  at(0.0, 1.86)
+    }
+    f.robe = batch(e, cloth(body, false), CAP, "wisp robes")
+    haze = lathe.smooth(20) {
+        at(0.230, 0.00)  at(0.300, 0.20)  at(0.256, 0.50)  at(0.206, 0.82)  at(0.208, 1.10)  at(0.352, 1.36)
+        at(0.452, 1.50)  at(0.262, 1.62)  at(0.114, 1.75)  at(0.0, 1.86)
+    }
+    f.haze = batch(e, glowing(haze, 1.0, true), CAP, "wisp haze")
+    mantle = lathe.smooth(24) {
+        at(0.276, 0.98)  at(0.300, 1.03)  at(0.344, 1.10)  at(0.392, 1.18)  at(0.424, 1.26)  at(0.430, 1.34)
+        at(0.404, 1.42)  at(0.348, 1.505)  at(0.276, 1.59)  at(0.196, 1.664)  at(0.130, 1.72)
+    }
+    f.mantle = batch(e, cloth(mantle, true), CAP, "wisp mantles")
+    // the cowl: a blunt dome leaning back (R24), flaring over the shoulders
+    hood = lathe.smooth(22) {
+        at(0.446, 0.0 - 0.400)  at(0.452, 0.0 - 0.330)  at(0.440, 0.0 - 0.200)  at(0.404, 0.0 - 0.060)  at(0.360, 0.085)
+        at(0.316, 0.215)  at(0.276, 0.330)  at(0.228, 0.420)  at(0.170, 0.480)  at(0.100, 0.512)  at(0.0, 0.520)
+    }
+    f.hood = batch(e, cloth(hood, true), CAP, "wisp hoods")
+    face = loader.sphere(1.0, 12, 10)
+    core.model_matte(face, 0.0, 0.0, 0.0)
+    core.model_set_pbr(face, 0.0, 1.0)
+    core.model_set_blend(face, core.BLEND_ALPHA)
+    f.face = batch(e, face, CAP, "wisp faces")
+    f.eyes = batch(e, glowing(loader.sphere(1.0, 10, 8), 3.0, true), CAP * 2, "wisp eyes")
+    blob = loader.quad(1.0, 1.0)
+    core.model_set_texture(blob, "ghosthunt://glow")
+    glowing(blob, 1.0, false)
+    f.blob = batch(e, blob, CAP, "wisp shadows")
+    iron = shapes.cone(1.0, 1.0, 6)
+    core.model_matte(iron, 0.29, 0.27, 0.31)
+    core.model_set_pbr(iron, 0.9, 0.38)
+    f.iron = batch(e, iron, CAP * 8, "iron spikes")
+    ring_lit = shapes.torus(1.0, 0.12, 20, 6)
+    core.model_matte(ring_lit, 0.29, 0.27, 0.31)
+    core.model_set_pbr(ring_lit, 0.9, 0.38)
+    f.ring_lit = batch(e, ring_lit, CAP * 2, "iron rings")
+    f.glow_ring = batch(e, glowing(shapes.torus(1.0, 0.04, 28, 5), 2.0, true), CAP * 3, "glow rings")
+    f.gem = batch(e, glowing(shapes.octahedron(1.0), 2.0, true), CAP * 4, "glow gems")
+    coin = shapes.frustum(1.0, 1.0, 0.18, 10)
+    core.model_matte(coin, 0.69, 0.46, 0.12)
+    core.model_set_pbr(coin, 0.95, 0.28)
+    core.model_set_emissive(coin, 0.42, 0.29, 0.06, 0.8)
+    f.coin = batch(e, coin, CAP * 5, "thief coins")
+    f.flame = batch(e, glowing(shapes.cone(1.0, 1.0, 8), 3.0, true), CAP, "ember wicks")
+    f.chain = batch(e, glowing(shapes.frustum(1.0, 1.0, 1.0, 6), 2.0, true), CAP, "chains")
+    f.orb = batch(e, glowing(loader.sphere(1.0, 12, 8), 1.6, true), CAP * 2, "glow orbs")
+    halo = loader.quad(1.0, 1.0)
+    core.model_set_texture(halo, "ghosthunt://glow")
+    glowing(halo, 1.5, true)
+    hb = batch(e, halo, GLOWS, "wisp halos")
+    f.halos = hb
+    return f
+}
+
+// ── Placing copies ─────────────────────────────────────────────────────
+
+begin(b: ptr) { (b as *Batch).n = 0 }
+
+finish(b: ptr) {
+    bt = b as *Batch
+    core.model_set_instance_draw_count(bt.m as *Model, bt.n)
+}
+
+copy(b: ptr, at: Vec3, s: Vec3, q: Quat, hex: int, k: float, alpha: float) {
+    bt = b as *Batch
+    if bt.n >= bt.cap { return }
+    m = bt.m as *Model
+    core.model_set_instance_transform(m, bt.n, at, s, q)
+    core.model_set_instance_color(m, bt.n, parts.linear_r(hex) * k, parts.linear_g(hex) * k, parts.linear_b(hex) * k)
+    _a = core.model_set_instance_alpha(m, bt.n, clamp01(alpha))
+    bt.n = bt.n + 1
+}
+
+clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// A point in the figure's own frame (x right, y up, z toward the player),
+// scaled and turned, in the world.
+local(g: *Ghost, q: Quat, s: float, x: float, y: float, z: float) -> Vec3 {
+    p = core.quat_apply(q, core.vec3(x * s, y * s, z * s))
+    return core.vec3(g.x + p.x, g.y + p.y, g.z + p.z)
+}
+
+// A billboarded glow: a square `size` across, facing the eye at (ex, ey, ez).
+halo(f: *Figures, at: Vec3, size: float, hex: int, alpha: float, ex: float, ey: float, ez: float) {
+    dx = ex - at.x
+    dy = ey - at.y
+    dz = ez - at.z
+    q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.v3_normalize(core.vec3(dx, dy, dz)))
+    copy(f.halos, at, core.vec3(size, 1.0, size), q, hex, 1.0, alpha)
+}
+
+mixhex(a: int, b: int, t: float) -> int {
+    r = (((a >> 16) & 255) as float) * (1.0 - t) + (((b >> 16) & 255) as float) * t
+    g = (((a >> 8) & 255) as float) * (1.0 - t) + (((b >> 8) & 255) as float) * t
+    bl = ((a & 255) as float) * (1.0 - t) + ((b & 255) as float) * t
+    return ((r as int) << 16) | ((g as int) << 8) | (bl as int)
+}
+
+// Every wisp of the haunt drawn for the eye at (ex, ey, ez).
+draw(f: *Figures, hn: *Haunt, ex: float, ey: float, ez: float, t: float) {
+    begin(f.robe)
+    begin(f.mantle)
+    begin(f.hood)
+    begin(f.haze)
+    begin(f.face)
+    begin(f.eyes)
+    begin(f.blob)
+    begin(f.iron)
+    begin(f.ring_lit)
+    begin(f.glow_ring)
+    begin(f.gem)
+    begin(f.coin)
+    begin(f.flame)
+    begin(f.chain)
+    begin(f.orb)
+    begin(f.halos)
+    h = hn.hunt as *Hunt
+    k = 0
+    while k < haunt.ghost_count(hn) {
+        g = haunt.ghost_at(hn, k)
+        if g.alive { one(f, hn, h, g, ex, ey, ez, t) }
+        k = k + 1
+    }
+    finish(f.robe)
+    finish(f.mantle)
+    finish(f.hood)
+    finish(f.haze)
+    finish(f.face)
+    finish(f.eyes)
+    finish(f.blob)
+    finish(f.iron)
+    finish(f.ring_lit)
+    finish(f.glow_ring)
+    finish(f.gem)
+    finish(f.coin)
+    finish(f.flame)
+    finish(f.chain)
+    finish(f.orb)
+    finish(f.halos)
+}
+
+one(f: *Figures, hn: *Haunt, h: *Hunt, g: *Ghost, ex: float, ey: float, ez: float, t: float) {
+    s = g.spec as *Species
+    yaw = atan2(ex - g.x, ez - g.z)
+    q = core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0))
+    sc = g.scale
+    vo = g.vis
+    // a catch swells as it goes
+    if g.state == haunt.CAUGHT { sc = sc * (1.0 + minf(1.0, g.cap_t / 0.45) * 1.5) }
+    if g.latched { sc = sc * 0.6 }
+    sq = g.squash
+    wide = 1.0 / sqrt(maxf(0.4, sq))
+    at = core.vec3(g.x, g.y, g.z)
+    body = s.body
+    rim = s.rim
+    eye = s.eye
+    if g.echo {
+        // the copy is drained of colour: violet becomes grey ash
+        body = mixhex(body, 0x8c8ea0, 0.62)
+        rim = mixhex(rim, 0xdcdce6, 0.45)
+        eye = 0x3a4270
+    }
+    if g.rage && !g.echo { eye = 0xff3a18 }
+    if s.stealth && g.lit < 0.5 { eye = 0x223040 }
+    if g.eye_white { eye = 0xffffff }
+    if g.chained && !g.echo { eye = 0xfff2c0 }
+    dist = g.dist
+    near = clampf((dist - 4.0) / 3.0, 0.0, 1.0)
+    dim = 0.46 + 0.54 * near
+    // the cloth: R32's .86 value with an inner light of its rim
+    size = core.vec3(sc * wide, sc * sq, sc * wide)
+    copy(f.robe, at, size, q, body, 0.86 * dim, vo * 0.92)
+    copy(f.mantle, at, core.vec3(sc * wide * 1.02, sc * sq, sc * wide * 1.02), q, body, 0.70 * dim, vo * 0.95)
+    hood_at = local(g, q, sc, 0.0, 1.70 * sq, 0.0 - 0.10)
+    hood_col = mixhex(body, s.hood, 0.55)
+    copy(f.hood, hood_at, core.vec3(sc * 0.90, sc * 0.92 * sq, sc * 0.96), q, hood_col, 0.9 * dim, vo * 0.99)
+    copy(f.haze, local(g, q, sc, 0.0, 0.0 - 0.02, 0.0), core.vec3(sc * wide * 1.06, sc * sq * 1.03, sc * wide * 1.06), q, rim, 0.07 + 0.2 * g.flash, vo * 0.5)
+    eface = clampf((dist - 1.55) / 1.5, 0.0, 1.0)
+    body_on = vo > 0.06
+    if body_on {
+        copy(f.face, local(g, q, sc, 0.0, 1.83 * sq, 0.09), core.vec3(0.17 * 0.40 * sc * 2.0, 0.17 * 0.34 * sc * 2.0, 0.17 * 0.22 * sc * 2.0), q, 0x000000, 1.0, 0.97 * vo * eface)
+        es = 1.0 + g.charge * 0.5
+        e1 = local(g, q, sc, 0.0 - 0.082, 1.845 * sq, 0.126)
+        e2 = local(g, q, sc, 0.082, 1.845 * sq, 0.126)
+        qe1 = core.quat_mul(q, core.quat_rotate(0.18, core.vec3(0.0, 0.0, 1.0)))
+        qe2 = core.quat_mul(q, core.quat_rotate(0.0 - 0.18, core.vec3(0.0, 0.0, 1.0)))
+        er = 0.062 * sc
+        ea = eface
+        if !body_on { ea = 0.0 }
+        copy(f.eyes, e1, core.vec3(er * 0.92 * es, er * 0.24 * (1.0 + g.charge * 0.35), er * 0.30), qe1, eye, 1.0, ea)
+        copy(f.eyes, e2, core.vec3(er * 0.92 * es, er * 0.24 * (1.0 + g.charge * 0.35), er * 0.30), qe2, eye, 1.0, ea)
+    }
+    // the blob shadow: not under an echo, not under an unlit lurker
+    if !g.echo && (!s.stealth || g.lit > 0.4) && near > 0.2 && g.state != haunt.CAUGHT && !g.latched {
+        copy(f.blob, core.vec3(g.x, 0.02, g.z), core.vec3(1.5 * sc, 1.0, 1.5 * sc), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), 0x000000, 1.0, 0.55)
+    }
+    // the presence halo: a whisper past 15 m (R16), more in a rage; the
+    // sense or the storm's aura blazes
+    hp = 0.72 + 0.28 * sin(t * 2.4 + g.phase * 2.0)
+    lurk = 1.0
+    if s.stealth { lurk = 0.10 + 0.9 * g.lit }
+    echo_k = 1.0
+    if g.echo { echo_k = 0.22 }
+    rage_k = 1.0
+    if g.rage { rage_k = 1.5 }
+    ha = (0.11 + 0.13 * vo) * hp * lurk * echo_k * clampf((dist - 2.0) / 3.0, 0.0, 1.0) * rage_k
+    hs = (1.5 + g.charge * 0.9 + clampf(dist / 16.0, 0.0, 1.3)) * (1.0 + 0.06 * sin(t * 3.1 + g.phase))
+    halo(f, local(g, q, sc, 0.0, 1.05, 0.0), hs * sc, s.aura, ha, ex, ey, ez)
+    if g.aura > 0.0 {
+        halo(f, local(g, q, sc, 0.0, 0.9, 0.0), 3.0 * sc, s.aura, g.aura, ex, ey, ez)
+    }
+    extras(f, hn, h, g, s, q, sc, ex, ey, ez, t, vo)
+}
+
+extras(f: *Figures, hn: *Haunt, h: *Hunt, g: *Ghost, s: *Species, q: Quat, sc: float, ex: float, ey: float, ez: float, t: float, vo: float) {
+    flat = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+    // the warden's iron crown and collar, gone once it is staggered
+    if s.armoured && g.hp >= g.maxhp {
+        copy(f.ring_lit, local(g, q, sc, 0.0, 1.40, 0.0), core.vec3(0.40 * sc, 0.40 * sc, 0.40 * sc), q, 0xffffff, 1.0, 1.0)
+        k = 0
+        while k < 7 {
+            a = (k as float) / 7.0 * 6.283
+            copy(f.iron, local(g, q, sc, cos(a) * 0.20, 2.10, sin(a) * 0.20), core.vec3(0.05 * sc, 0.2 * sc, 0.05 * sc), q, 0xffffff, 1.0, 1.0)
+            k = k + 1
+        }
+    }
+    // the ember's wick and its fuse ring closing in
+    if s.fuse > 0.0 && g.fuse > 0.0 && g.state != haunt.CAUGHT {
+        kf = clampf(g.fuse / maxf(0.01, g.fuse_max), 0.0, 1.0)
+        pan = 1.0 + (1.0 - kf) * 2.2
+        col = 0xffa030
+        if kf <= 0.45 { col = 0xff3a20 }
+        copy(f.flame, local(g, q, sc, 0.0, 2.18, 0.0), core.vec3(0.05 * pan * sc, (0.2 - kf * 0.1 + sin(t * 26.0) * 0.02) * sc, 0.05 * pan * sc), q, 0xffe9a0, 1.0, 1.0)
+        halo(f, local(g, q, sc, 0.0, 2.3, 0.0), (0.34 + pan * 0.18) * sc, col, 0.9, ex, ey, ez)
+        copy(f.glow_ring, core.vec3(g.x, 0.06, g.z), core.vec3((0.5 + kf * 1.1) * 1.6, 1.0, (0.5 + kf * 1.1) * 1.6), flat, col, 1.0, 0.35 + 0.5 * (1.0 - kf))
+    }
+    // the splitter's three shards orbiting the hood
+    if s.splits {
+        k = 0
+        while k < 3 {
+            a = t * (1.6 + g.charge * 3.0) + (k as float) * 2.094
+            copy(f.gem, local(g, q, sc, cos(a) * 0.42, 1.76 + sin(a * 1.7) * 0.12, sin(a) * 0.42), core.vec3(0.075 * sc, 0.075 * sc, 0.075 * sc), core.quat_rotate(a, core.vec3(0.3, 1.0, 0.2)), s.rim, 1.0, 0.75)
+            k = k + 1
+        }
+    }
+    // the thief's coins wheeling and its gold beacon (it flares near a blink)
+    if s.thief {
+        k = 0
+        while k < 5 {
+            a = t * 2.4 + (k as float) * 1.257
+            copy(f.coin, local(g, q, sc, cos(a) * 0.38, 1.86 + sin(a * 1.6) * 0.1, sin(a) * 0.38), core.vec3(0.075 * sc, 0.014 / 0.18 * sc, 0.075 * sc), core.quat_rotate(a * 2.0, core.vec3(1.0, 0.0, 0.3)), 0xffffff, 1.0, 1.0)
+            k = k + 1
+        }
+        near = clampf(1.0 - (g.dist - 4.0) / 5.0, 0.0, 1.0)
+        fright = near * near
+        halo(f, local(g, q, sc, 0.0, 1.95, 0.0), (1.2 + fright * 1.2) * sc, 0xffd27a, 0.35 + 0.3 * absf(sin(t * (3.0 + fright * 14.0))), ex, ey, ez)
+    }
+    // the hound's shield: rings spinning while the hide is shut
+    if s.guard && !s.boss && g.state != haunt.CAUGHT {
+        open = g.dash <= 0.0 && g.stun <= 0.0 && !g.burned
+        if open {
+            spin = core.quat_rotate(t * 1.4 + g.phase, core.vec3(0.0, 1.0, 0.0))
+            a = 0.17 + 0.07 * sin(t * 7.0 + g.phase)
+            copy(f.glow_ring, local(g, q, sc, 0.0, 1.0, 0.0), core.vec3(0.62 * sc, 0.62 * sc, 0.62 * sc), core.quat_mul(spin, core.quat_rotate(1.2, core.vec3(1.0, 0.0, 0.0))), s.rim, 1.0, a * 2.5)
+            copy(f.glow_ring, local(g, q, sc, 0.0, 1.4, 0.0), core.vec3(0.55 * sc, 0.55 * sc, 0.55 * sc), core.quat_mul(spin, core.quat_rotate(0.0 - 1.1, core.vec3(0.0, 0.0, 1.0))), s.rim, 1.0, a * 2.5)
+        }
+    }
+    // a charging sprinter or hound: a scorch on the boards
+    if g.charge > 0.02 && s.screech <= 0.0 {
+        copy(f.glow_ring, core.vec3(g.x, 0.05, g.z), core.vec3(0.8 + g.charge * 0.3, 1.0, 0.8 + g.charge * 0.3), flat, 0xff3020, 1.0, g.charge * (0.20 + 0.14 * sin(t * 22.0)))
+    }
+    // the screech's ring growing at its hem and its throat lighting
+    if s.screech > 0.0 && g.charge > 0.02 {
+        r = 1.4 + (1.0 - g.charge) * 3.0
+        copy(f.glow_ring, core.vec3(g.x, 0.1, g.z), core.vec3(r, 1.0, r), flat, 0xffc070, 1.0, g.charge * 0.5)
+        copy(f.orb, local(g, q, sc, 0.0, 1.44, 0.28), core.vec3(0.1 * sc * (1.0 + g.charge), 0.15 * sc * (1.0 + g.charge), 0.05 * sc), q, 0xff7a3a, 1.0, 0.3 + g.charge * 0.65)
+    }
+    // the leech's maw: a ring of pale teeth round its hood
+    if s.latch {
+        copy(f.glow_ring, local(g, q, sc, 0.0, 1.60, 0.2), core.vec3(0.22 * sc, 0.22 * sc, 0.22 * sc), core.quat_mul(q, core.quat_rotate(t * 2.4, core.vec3(0.0, 0.0, 1.0))), s.rim, 1.0, 0.6)
+    }
+    // the brood's sac and the eggs lighting toward a birth
+    if s.brood > 0.0 && g.state != haunt.CAUGHT {
+        kb = 0.0
+        if g.brood_t > 0.0 - 99.0 { kb = clampf(1.0 - g.brood_t / 3.4, 0.0, 1.0) }
+        sw = 1.0 + kb * 0.2 + sin(g.t * 3.2) * 0.03
+        copy(f.orb, local(g, q, sc, 0.0, 0.86, 0.20), core.vec3(0.33 * 1.05 * sw * sc, 0.33 * 0.88 * sw * sc, 0.33 * 0.92 * sw * sc), q, s.aura, 0.5, 0.35)
+        k = 0
+        while k < 3 {
+            a = (k as float) * 2.094
+            on = kb > ((k as float) + 0.5) / 3.0
+            ea = 0.14
+            es = 0.13
+            if on {
+                ea = 0.5 + absf(sin(g.t * 8.0 + (k as float))) * 0.4
+                es = 0.20
+            }
+            copy(f.gem, local(g, q, sc, cos(a) * 0.15, 0.86 + sin(a * 2.0) * 0.09, 0.30 + sin(a) * 0.13), core.vec3(es * 0.4 * sc, es * 0.5 * sc, es * 0.4 * sc), q, s.eye, 1.0, ea)
+            k = k + 1
+        }
+    }
+    // the mender's orb, and its thread to what it works on
+    if s.mend > 0.0 {
+        copy(f.orb, local(g, q, sc, 0.0, 1.15, 0.22), core.vec3(0.15 * sc, 0.15 * sc, 0.15 * sc), q, 0xffe08a, 1.0, 0.32 + 0.26 * absf(sin(t * 3.0 + g.phase)))
+        if g.mend_to != null && g.mend_t < 1.4 {
+            tg = g.mend_to as *Ghost
+            thread(f, g.x, g.y + 1.15 * g.scale, g.z, tg.x, tg.y + 1.15 * tg.scale, tg.z, 0xffe08a, 0.35 + 0.3 * absf(sin(t * 8.0)))
+        }
+    }
+    // the matriarch: a crown of spikes that flares open, a core that burns
+    if s.boss && g.state != haunt.CAUGHT {
+        kc = g.crown_k
+        k = 0
+        while k < 10 {
+            if k < g.hp {
+                a = (k as float) / 10.0 * 6.283
+                r = 0.34 + kc * 0.34
+                tilt = core.quat_rotate(0.06 + kc * 0.85, core.vec3(sin(a), 0.0, 0.0 - cos(a)))
+                copy(f.iron, local(g, q, sc, cos(a) * r, 2.26 + kc * 0.34, sin(a) * r), core.vec3(0.05 * sc, 0.32 * sc, 0.05 * sc), core.quat_mul(q, tilt), 0xffffff, 1.0, 1.0)
+            }
+            k = k + 1
+        }
+        copy(f.orb, local(g, q, sc, 0.0, 2.3 + kc * 0.3, 0.0), core.vec3((0.22 + kc * 0.15) * sc, (0.22 + kc * 0.15) * sc, (0.22 + kc * 0.15) * sc), q, 0xffd060, 1.0, 0.08 + kc * (0.55 + 0.18 * sin(t * 9.0)))
+        if kc > 0.3 { halo(f, local(g, q, sc, 0.0, 2.4, 0.0), 2.2 * sc, 0xffd060, kc * 0.5, ex, ey, ez) }
+    }
+    // a sworn pair's chain of light (drawn from the first of the two)
+    if g.chained && g.twin != null {
+        tw = g.twin as *Ghost
+        if tw.alive && tw.state != haunt.CAUGHT && g.phase < tw.phase {
+            a = 0.55 + 0.3 * sin(t * 6.0)
+            if h.sense_t > 0.0 { a = a * 1.4 }
+            thread(f, g.x, g.y + 1.15 * g.scale, g.z, tw.x, tw.y + 1.15 * tw.scale, tw.z, 0xffd27a, a)
+        }
+    }
+    _v = vo
+    _hn = hn
+}
+
+// A glowing thread between two points (a chain, the mender's).
+thread(f: *Figures, ax: float, ay: float, az: float, bx: float, by: float, bz: float, hex: int, alpha: float) {
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    len = sqrt(dx * dx + dy * dy + dz * dz)
+    if len < 0.01 { return }
+    q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.vec3(dx / len, dy / len, dz / len))
+    copy(f.chain, core.vec3((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5), core.vec3(0.055, len, 0.055), q, hex, 1.0, alpha)
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}

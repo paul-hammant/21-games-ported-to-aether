@@ -1,0 +1,104 @@
+// ghosthunt.debug: the debug start, the original's URL hashes (#all,
+// #dbg, #sei) and window.__ hooks as environment variables:
+//
+//     GHOSTHUNT_LEVEL=5          start on floor 5 (1 is the foyer, 14 the reliquary)
+//     GHOSTHUNT_VIGIL=1          the endless Vigil instead (on the floor's room)
+//     GHOSTHUNT_ALL=1            every floor open (#all)
+//     GHOSTHUNT_ABILITY=0        wear a reload: 0 steady hand, 1 deep flash, 2 third eye
+//     GHOSTHUNT_DEMO=n           a scripted demo (ghosthunt.demos)
+//     GHOSTHUNT_POS=x,z,yaw      where the hunter starts
+//     GHOSTHUNT_SPAWN=hound      a wisp of that kind 9 m ahead (a mirror with its echoes)
+//     GHOSTHUNT_CLEAR=1          the floor's own wisps taken away (with _SPAWN: one alone)
+//     GHOSTHUNT_GRACE=0          no grace: the house hunts from the first second
+//     GHOSTHUNT_STORM=1          the storm meter full
+//     GHOSTHUNT_SCORE=n, _HEARTS=n, _PRESSURE=n
+//     GHOSTHUNT_SCREEN=title     a screen up at the start: title, floors, win, lose, pause
+//     GHOSTHUNT_LOG=1            what happens, printed
+
+import std.os
+import std.string
+import ae3d.core
+import ghosthunt.bestiary
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.haunt
+import ghosthunt.player
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+exports (level, vigil, all_open, ability, demo, log, screen, place, stock, env_vec3)
+
+level() -> int {
+    n = core.env_int("GHOSTHUNT_LEVEL", 1) - 1
+    if n < 0 { n = 0 }
+    if n >= floors.COUNT { n = floors.COUNT - 1 }
+    return n
+}
+
+vigil() -> bool { return core.env_int("GHOSTHUNT_VIGIL", 0) != 0 }
+all_open() -> bool { return core.env_int("GHOSTHUNT_ALL", 0) != 0 }
+ability() -> int { return core.env_int("GHOSTHUNT_ABILITY", 0 - 1) }
+demo() -> int { return core.env_int("GHOSTHUNT_DEMO", 0) }
+log() -> bool { return core.env_int("GHOSTHUNT_LOG", 0) != 0 }
+
+screen() -> string {
+    s = os.getenv("GHOSTHUNT_SCREEN")
+    if s == null { return "" }
+    return s
+}
+
+// "a,b,c" from the environment, or the fallback.
+env_vec3(name: string, fx: float, fy: float, fz: float) -> Vec3 {
+    text = os.getenv(name)
+    if text == null { return core.vec3(fx, fy, fz) }
+    parts = string.split(text, ",")
+    if string.array_size(parts) != 3 {
+        string.array_free(parts)
+        return core.vec3(fx, fy, fz)
+    }
+    x, ex = string.to_float(string.array_get(parts, 0))
+    y, ey = string.to_float(string.array_get(parts, 1))
+    z, ez = string.to_float(string.array_get(parts, 2))
+    string.array_free(parts)
+    if ex != "" || ey != "" || ez != "" { return core.vec3(fx, fy, fz) }
+    return core.vec3(x, y, z)
+}
+
+// Where the hunter starts, when the environment says.
+place(p: *Player) {
+    v = env_vec3("GHOSTHUNT_POS", p.x, p.z, p.yaw)
+    player.place(p, v.x, v.y, v.z, p.pitch)
+}
+
+// The floor as the environment wants it at its start.
+stock(h: *Hunt, hn: *Haunt, p: *Player) {
+    clear = core.env_int("GHOSTHUNT_CLEAR", 0) != 0
+    if clear {
+        haunt.kill_all(hn)
+        h.ghost_total = 99
+    }
+    kind_name = os.getenv("GHOSTHUNT_SPAWN")
+    if kind_name != null {
+        kind = bestiary.kind_of(kind_name)
+        if kind >= 0 {
+            fx = 0.0 - sin(p.yaw)
+            fz = 0.0 - cos(p.yaw)
+            _g = haunt.spawn_kind(hn, kind, p.x + fx * 9.0, p.z + fz * 9.0, false, false)
+            if bestiary.spec(kind).echoes {
+                _a = haunt.spawn_kind(hn, kind, p.x + fx * 9.5 - fz * 3.4, p.z + fz * 9.5 + fx * 3.4, true, true)
+                _b = haunt.spawn_kind(hn, kind, p.x + fx * 9.5 + fz * 3.4, p.z + fz * 9.5 - fx * 3.4, true, true)
+            }
+            if clear { h.ghost_total = 1 }
+        }
+    }
+    if core.env_int("GHOSTHUNT_GRACE", 1) == 0 {
+        h.grace = 0.0
+        h.invuln = 0.0
+    }
+    if core.env_int("GHOSTHUNT_STORM", 0) != 0 { h.frenzy = 1.0 }
+    h.score = core.env_int("GHOSTHUNT_SCORE", h.score)
+    h.hearts = core.env_int("GHOSTHUNT_HEARTS", h.hearts)
+    pres = core.env_int("GHOSTHUNT_PRESSURE", 0)
+    if pres > 0 { _p = rules.set_pressure(h, pres) }
+}

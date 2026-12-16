@@ -1,0 +1,488 @@
+// ghosthunt.mansion: a floor of the house drawn and lit, from its layout
+// (ghosthunt.layout) and its palette (ghosthunt.floors). The boards, the
+// papered walls with their walnut wainscot, skirting and picture rail, the
+// coffered ceiling and its near-black beams, the pillars with their gold
+// trim, the partitions, tables set with candles, bookshelves, the
+// fireplace, chairs (some knocked over), crates, chandeliers, sconces,
+// arched leaded windows with their drapes and moon shafts, portraits,
+// rugs, the seance table. Every part is a ghosthunt.parts instance; the
+// lamps are the engine's: chandeliers, the lit sconces, the windows' moon,
+// the table candles, the hearth.
+//
+//     m = mansion.build(e, lay, n)     // floor n
+//     mansion.flicker(m, t)            // candles breathe
+//     mansion.remove(m, e)             // before the next floor
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ghosthunt.floors
+import ghosthunt.layout
+import ghosthunt.parts
+import ghosthunt.paint
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+exports (Mansion, Lamp, build, paint_common, flicker, remove, seance_glow, WALL_H, BOARDS, PLASTER, WAIN, CEIL, DARK, WOOD, GOLD,
+         STONE, WAX, FLAME, RUG, WINDOW, PORTRAIT, BOOK, CRYSTAL, SHAFT, POOL, HEARTH, BOARD, DRAPE, FELT, theme_rgb)
+
+const WALL_H = 5.8
+
+const BOARDS = 0
+const PLASTER = 1
+const WAIN = 2
+const CEIL = 3
+const DARK = 4
+const WOOD = 5
+const GOLD = 6
+const STONE = 7
+const WAX = 8
+const FLAME = 9
+const RUG = 10
+const WINDOW = 11
+const PORTRAIT = 12
+const BOOK = 13
+const CRYSTAL = 14
+const SHAFT = 15
+const POOL = 16
+const HEARTH = 17
+const BOARD = 18
+const DRAPE = 19
+const FELT = 20
+const WALL = 21
+const WAIN_WALL = 22
+const BEAM = 23
+
+struct Lamp {
+    light: ptr               // *Light
+    base: float
+    seed: float
+    slow: bool
+}
+
+struct Mansion {
+    number: int
+    set: ptr                 // *PartSet
+    lamps: ptr               // list of *Lamp
+    seance_light: ptr        // *Light, or null
+    painted: bool
+}
+
+var g_painted: int = 0 - 1
+var g_common: bool = false
+
+theme_rgb(hex: int) -> Vec3 { return core.vec3(parts.linear_r(hex), parts.linear_g(hex), parts.linear_b(hex)) }
+
+// The floor's pictures, painted once per floor (registered names are
+// replaced when painted again).
+paint_floor(f: *Floor) {
+    paint.planks("ghosthunt://boards${f.number}", desat(f.floor_col, 0.25), f.number * 7 + 3)
+    paint.damask("ghosthunt://paper${f.number}", mix_hex(f.wall, 0x6f7d9c, 0.3))
+    paint.wainscot("ghosthunt://wainscot${f.number}", f.floor_col)
+    paint.coffers("ghosthunt://ceiling${f.number}", mix_hex(f.ceil, 0x30405f, 0.45))
+    // R17/R32: a dusty madder with the pile worn off, a half-stop under the boards
+    paint.rug("ghosthunt://rug${f.number}", scale_hex(mix_hex(desat(f.rug, 0.45), f.floor_col, 0.18), 0.62))
+    g_painted = f.number
+}
+
+// The pictures every floor shares, painted once at the start.
+paint_common() {
+    if g_common { return }
+    g_common = true
+    if true {
+        paint.stone("ghosthunt://stone", 0x9aa0b0)
+        paint.window("ghosthunt://window")
+        paint.glow("ghosthunt://glow")
+        paint.ring("ghosthunt://salt")
+        paint.grain("ghosthunt://grain")
+        paint.paper("ghosthunt://paper-sheet")
+        k = 0
+        while k < 4 {
+            paint.portrait("ghosthunt://portrait${k}", k * 13 + 5)
+            k = k + 1
+        }
+    }
+}
+
+// Pulled toward its own grey by `t`.
+desat(a: int, t: float) -> int {
+    r = ((a >> 16) & 255) as float
+    g = ((a >> 8) & 255) as float
+    b = (a & 255) as float
+    y = (r * 0.299 + g * 0.587 + b * 0.114) as int
+    return mix_hex(a, (y << 16) | (y << 8) | y, t)
+}
+
+mix_hex(a: int, b: int, t: float) -> int {
+    r = (((a >> 16) & 255) as float) * (1.0 - t) + (((b >> 16) & 255) as float) * t
+    g = (((a >> 8) & 255) as float) * (1.0 - t) + (((b >> 8) & 255) as float) * t
+    bl = ((a & 255) as float) * (1.0 - t) + ((b & 255) as float) * t
+    return ((r as int) << 16) | ((g as int) << 8) | (bl as int)
+}
+
+scale_hex(a: int, k: float) -> int {
+    r = (((a >> 16) & 255) as float) * k
+    g = (((a >> 8) & 255) as float) * k
+    b = ((a & 255) as float) * k
+    if r > 255.0 { r = 255.0 }
+    if g > 255.0 { g = 255.0 }
+    if b > 255.0 { b = 255.0 }
+    return ((r as int) << 16) | ((g as int) << 8) | (b as int)
+}
+
+lamp(e: *Engine, m: *Mansion, x: float, y: float, z: float, colour: int, strength: float, range: float, slow: bool, seed: float) {
+    l = core.light_point(core.vec3(x, y, z), theme_rgb(colour), strength, range)
+    core.light_set_shadows(l, false)
+    core.light_set_reach(l, range)
+    engine.engine_add_light(e, l)
+    lp = heap.new(Lamp)
+    lp.light = l as ptr
+    lp.base = strength
+    lp.seed = seed
+    lp.slow = slow
+    list.add_raw(m.lamps, lp as ptr)
+}
+
+// Floor n, drawn and lit.
+build(e: *Engine, lay: *Layout, n: int) -> *Mansion {
+    f = floors.at(n)
+    m = heap.new(Mansion)
+    m.number = n
+    m.lamps = list.new()
+    paint_floor(f)
+    s = lay.size
+    h = s * 0.5
+    wh = WALL_H
+    key = f.key
+    dark = mix_hex(f.gnd, 0x6a4a32, 0.48)
+    wood = mix_hex(0xffffff, f.floor_col, 0.40)
+    wood = scale_hex(wood, 0.42)
+    beam = mix_hex(f.gnd, 0x2a1e18, 0.45)
+    gold = 0x7a5a22
+    stone = scale_hex(mix_hex(0x9aa0b0, f.wall, 0.48), 0.80)
+    m.set = parts.set(e, "Floor ${n}") {
+        look(BOARDS, "ghosthunt://boards${f.number}", 3.2, 0.88, 0.02)
+        look(PLASTER, "ghosthunt://paper${f.number}", 2.2, 0.94, 0.0)
+        look(WALL, "ghosthunt://paper${f.number}", 2.2, 0.94, 0.0)
+        shadowless(WALL)
+        look(WAIN_WALL, "ghosthunt://wainscot${f.number}", 1.35, 0.78, 0.03)
+        shadowless(WAIN_WALL)
+        look(BEAM, "ghosthunt://grain", 0.8, 0.95, 0.0)
+        shadowless(BEAM)
+        look(WAIN, "ghosthunt://wainscot${f.number}", 1.35, 0.78, 0.03)
+        look(CEIL, "ghosthunt://ceiling${f.number}", 5.0, 1.0, 0.0)
+        shadowless(CEIL)
+        look(DARK, "ghosthunt://grain", 0.8, 0.92, 0.0)
+        look(WOOD, "ghosthunt://grain", 0.6, 0.85, 0.0)
+        look(GOLD, "", 0.0, 0.55, 0.6)
+        look(STONE, "ghosthunt://stone", 1.6, 0.96, 0.0)
+        look(WAX, "", 0.0, 0.7, 0.0)
+        glowing(WAX, 1.0, 0.80, 0.55, 0.25)
+        look(FLAME, "", 0.0, 1.0, 0.0)
+        glowing(FLAME, 1.0, 0.62, 0.22, 6.0)
+        blended(FLAME, core.BLEND_ADD, 0.8)
+        shadowless(FLAME)
+        look(RUG, "ghosthunt://rug${f.number}", 0.0, 0.99, 0.0)
+        look(WINDOW, "ghosthunt://window", 0.0, 0.3, 0.0)
+        cutout(WINDOW, 0.35)
+        glowing(WINDOW, 0.3, 0.4, 0.62, 0.25)
+        look(PORTRAIT, "ghosthunt://portrait0", 0.0, 0.85, 0.0)
+        look(BOOK, "ghosthunt://grain", 0.3, 0.9, 0.0)
+        look(CRYSTAL, "", 0.0, 0.08, 0.2)
+        glowing(CRYSTAL, 0.25, 0.42, 0.6, 0.6)
+        look(SHAFT, "ghosthunt://glow", 0.0, 1.0, 0.0)
+        glowing(SHAFT, 0.55, 0.7, 1.0, 0.5)
+        blended(SHAFT, core.BLEND_ADD, 0.18)
+        shadowless(SHAFT)
+        look(POOL, "ghosthunt://glow", 0.0, 1.0, 0.0)
+        glowing(POOL, 0.5, 0.68, 1.0, 0.25)
+        blended(POOL, core.BLEND_ADD, 0.5)
+        shadowless(POOL)
+        look(HEARTH, "", 0.0, 1.0, 0.0)
+        glowing(HEARTH, 1.0, 0.35, 0.08, 0.6)
+        look(BOARD, "", 0.0, 0.95, 0.0)
+        look(DRAPE, "", 0.0, 1.0, 0.0)
+        look(FELT, "ghosthunt://grain", 0.4, 1.0, 0.0)
+
+        // the boards, the ceiling and its beams
+        box(BOARDS, 0.0, 0.0 - 0.2, 0.0, s + 2.0, 0.2, s + 2.0, 0.0, 0x8c8478)
+        box(CEIL, 0.0, wh, 0.0, s + 2.0, 0.2, s + 2.0, 0.0, 0x6c7084)
+        k = 0
+        while k < 5 {
+            box(BEAM, 0.0, wh - 0.34, 0.0 - h + ((k as float) + 0.5) * s / 5.0, s, 0.34, 0.5, 0.0, beam)
+            k = k + 1
+        }
+        // four walls, wainscot, skirting, picture rail
+        wall_run(0.0, 0.0 - h, s, 0.0, dark, gold)
+        wall_run(0.0, h, s, 3.1415927, dark, gold)
+        wall_run(0.0 - h, 0.0, s, 1.5707963, dark, gold)
+        wall_run(h, 0.0, s, 0.0 - 1.5707963, dark, gold)
+        // what the layout put in the room
+        k = 0
+        while k < layout.prop_count(lay) {
+            prop(layout.prop_at(lay, k), h, dark, wood, gold, stone, f)
+            k = k + 1
+        }
+    } as ptr
+    // the lamps
+    k = 0
+    while k < layout.prop_count(lay) {
+        p = layout.prop_at(lay, k)
+        seed = (k as float) * 1.37
+        match p.kind {
+            layout.P_CHANDELIER -> { lamp(e, m, p.x, p.h + 0.2, p.z, key, 6.0, 16.0, false, seed) }
+            layout.P_SCONCE -> {
+                if p.n == 1 {
+                    lamp(e, m, p.x - sin(p.rot) * 0.4, p.h + 0.4, p.z - cos(p.rot) * 0.4, key, 4.5, 11.0, false, seed)
+                }
+            }
+            layout.P_WINDOW -> { lamp(e, m, p.x, 3.2, p.z + 1.1, f.moon, 5.0, 14.0, true, seed) }
+            layout.P_TABLE -> { lamp(e, m, p.x, 1.5, p.z, key, 4.0, 8.0, false, seed) }
+            layout.P_FIRE -> { lamp(e, m, p.x - sin(p.rot) * 0.9, 0.8, p.z - cos(p.rot) * 0.9, 0xff8a3a, 5.0, 9.0, false, seed) }
+            layout.P_SEANCE -> {
+                lamp(e, m, p.x, 1.2, p.z, 0x9ff0d0, 2.0, 7.0, true, seed)
+                m.seance_light = (list.get_raw(m.lamps, list.size(m.lamps) - 1) as *Lamp).light
+            }
+            _ -> { }
+        }
+        k = k + 1
+    }
+    return m
+}
+
+// One wall of the room, along x (turned ry about up), centred at (x, z):
+// the papered plaster, a walnut wainscot, a skirting and a picture rail.
+wall_run(_ctx: ptr, x: float, z: float, s: float, ry: float, dark: int, gold: int) {
+    wh = WALL_H
+    // the wall's middle is pushed out by its own thickness
+    ox = 0.0 - sin(ry) * 0.0
+    nx = sin(ry)
+    nz = cos(ry)
+    // the plaster: a slab .8 thick, its face on the line
+    parts.box(_ctx, WALL, x - nx * 0.4, 0.0, z - nz * 0.4, s + 1.6, wh, 0.8, ry, 0x9aa0b4)
+    parts.box(_ctx, WAIN_WALL, x + nx * 0.06, 0.0, z + nz * 0.06, s, 1.35, 0.12, ry, 0xffffff)
+    parts.box(_ctx, BEAM, x + nx * 0.1, 0.0, z + nz * 0.1, s, 0.26, 0.2, ry, dark)
+    parts.box(_ctx, BEAM, x + nx * 0.1, 1.33, z + nz * 0.1, s, 0.08, 0.2, ry, dark)
+    parts.box(_ctx, GOLD, x + nx * 0.05, wh - 0.6, z + nz * 0.05, s, 0.1, 0.12, ry, gold)
+    parts.box(_ctx, BEAM, x + nx * 0.08, wh - 0.45, z + nz * 0.08, s, 0.2, 0.18, ry, dark)
+    _o = ox
+}
+
+// A prop of the layout, as parts.
+prop(_ctx: ptr, p: *Prop, h: float, dark: int, wood: int, gold: int, stone: int, f: *Floor) {
+    cr = cos(p.rot)
+    sr = sin(p.rot)
+    match p.kind {
+        layout.P_RUG -> {
+            parts.quad(_ctx, RUG, p.x, 0.012 + (p.n as float) * 0.002, p.z, p.w, p.d, 0.0, p.rot, 0xffffff)
+        }
+        layout.P_PORTRAIT -> {
+            side = p.n / 1000
+            off = h - 0.12
+            x = p.x
+            z = 0.0 - off
+            ry = 0.0
+            if side == 1 {
+                z = off
+                ry = 3.1415927
+            } else if side == 2 {
+                x = 0.0 - off
+                z = p.x
+                ry = 1.5707963
+            } else if side == 3 {
+                x = off
+                z = p.x
+                ry = 0.0 - 1.5707963
+            }
+            nx = sin(ry)
+            nz = cos(ry)
+            parts.box(_ctx, GOLD, x, 1.85, z, 1.8, 2.3, 0.1, ry, gold)
+            parts.quad(_ctx, PORTRAIT, x + nx * 0.06, 3.0, z + nz * 0.06, 1.5, 2.0, 1.5707963, ry, 0xc0b0a0)
+        }
+        layout.P_WINDOW -> {
+            parts.box(_ctx, STONE, p.x, 1.43, p.z + 0.05, 2.5, 3.84, 0.3, 0.0, 0x404048)
+            parts.quad(_ctx, WINDOW, p.x, 3.3, p.z + 0.22, 2.0, 3.4, 1.5707963, 0.0, 0xffffff)
+            parts.box(_ctx, DRAPE, p.x - 1.25, 1.05, p.z + 0.35, 0.5, 4.1, 0.14, 0.16, 0x1c0d12)
+            parts.box(_ctx, DRAPE, p.x + 1.25, 1.05, p.z + 0.35, 0.5, 4.1, 0.14, 0.0 - 0.16, 0x1c0d12)
+            parts.box(_ctx, GOLD, p.x, 5.15, p.z + 0.4, 3.4, 0.06, 0.06, 0.0, gold)
+            parts.quad(_ctx, SHAFT, p.x, 2.1, p.z + 2.3, 2.2, 9.0, 1.5707963 - 0.44, 0.0, 0x86b4ff)
+            parts.quad(_ctx, POOL, p.x, 0.02, p.z + 4.6, 4.4, 7.0, 0.0, 0.0, 0x86b4ff)
+        }
+        layout.P_TABLE -> {
+            parts.box(_ctx, WOOD, p.x, 0.92, p.z, 4.6, 0.16, 1.7, p.rot, wood)
+            leg(_ctx, p, 0.0 - 2.0, 0.0 - 0.65, 0.95, dark)
+            leg(_ctx, p, 2.0, 0.0 - 0.65, 0.95, dark)
+            leg(_ctx, p, 0.0 - 2.0, 0.65, 0.95, dark)
+            leg(_ctx, p, 2.0, 0.65, 0.95, dark)
+            c = 0
+            while c < 3 {
+                lx = 0.0 - 1.2 + (c as float) * 1.2
+                lz = 0.3
+                if c % 2 == 0 { lz = 0.0 - 0.3 }
+                candle(_ctx, p.x + lx * cr + lz * sr, 1.08, p.z - lx * sr + lz * cr, 0.34, 1.0)
+                c = c + 1
+            }
+        }
+        layout.P_SHELF -> {
+            parts.box(_ctx, DARK, p.x, 0.0, p.z, 2.6, 3.2, 0.55, p.rot, dark)
+            r = 0
+            while r < 4 {
+                b = 0
+                while b < 7 {
+                    bx = 0.0 - 1.0 + (b as float) * 0.3
+                    bh = 0.34 + 0.18 * paint.hash(b, r, p.n)
+                    tone = 0x5a3020
+                    if (b + r) % 3 == 1 { tone = 0x30402a }
+                    if (b + r) % 3 == 2 { tone = 0x4a2a3a }
+                    parts.box(_ctx, BOOK, p.x + bx * cr + 0.3 * sr, 0.5 + (r as float) * 0.75, p.z - bx * sr + 0.3 * cr,
+                              0.16 + 0.08 * paint.hash(b, r, 7), bh, 0.3, p.rot, tone)
+                    b = b + 1
+                }
+                r = r + 1
+            }
+        }
+        layout.P_FIRE -> {
+            parts.box(_ctx, STONE, p.x, 0.0, p.z, 3.2, 2.6, 0.8, p.rot, stone)
+            fx = p.x + sr * 0.0 - sr * 0.3
+            fz = p.z + cr * 0.0 - cr * 0.3
+            parts.box(_ctx, HEARTH, p.x - sr * 0.12, 0.05, p.z - cr * 0.12, 1.5, 1.1, 0.7, p.rot, 0x24120c)
+            parts.box(_ctx, WOOD, p.x, 2.6, p.z, 3.5, 0.18, 1.0, p.rot, wood)
+            c = 0
+            while c < 4 {
+                lx = 0.0 - 0.36 + (c as float) * 0.24
+                parts.cone(_ctx, FLAME, p.x + lx * cr - sr * 0.45, 0.2, p.z - lx * sr - cr * 0.45, 0.09, 0.32 + 0.1 * (c % 2) as float, 0xffa040)
+                c = c + 1
+            }
+            _f = fx + fz
+        }
+        layout.P_CHAIR -> { chair(_ctx, p.x, p.z, p.rot, wood, dark, false) }
+        layout.P_FALLEN -> { chair(_ctx, p.x, p.z, p.rot, wood, dark, true) }
+        layout.P_PILLAR -> {
+            parts.box(_ctx, STONE, p.x, 0.0, p.z, 1.6, 0.3, 1.6, 0.0, stone)
+            parts.cyl(_ctx, STONE, p.x, 0.3, p.z, 0.57, p.h, stone)
+            parts.ring(_ctx, GOLD, p.x, 1.5, p.z, 0.62, 0.05, gold)
+            parts.box(_ctx, STONE, p.x, WALL_H - 0.73, p.z, 1.7, 0.22, 1.7, 0.0, stone)
+            parts.box(_ctx, STONE, p.x, WALL_H - 0.53, p.z, 1.35, 0.3, 1.35, 0.0, stone)
+        }
+        layout.P_PARTITION -> {
+            parts.box(_ctx, PLASTER, p.x, 0.0, p.z, p.w, p.h, p.d, 0.0, 0xa8a8b4)
+            parts.box(_ctx, DARK, p.x, 0.0, p.z, p.w + 0.07, 1.15, p.d + 0.07, 0.0, dark)
+            parts.box(_ctx, WOOD, p.x, 1.15, p.z, p.w + 0.12, 0.07, p.d + 0.12, 0.0, wood)
+            parts.box(_ctx, GOLD, p.x, p.h - 0.6, p.z, p.w + 0.1, 0.1, p.d + 0.14, 0.0, gold)
+            parts.box(_ctx, DARK, p.x, p.h, p.z, p.w + 0.22, 0.18, p.d + 0.22, 0.0, dark)
+        }
+        layout.P_CRATE -> {
+            parts.box(_ctx, DARK, p.x, 0.0, p.z, p.w, p.h, p.d, 0.0, dark)
+            parts.box(_ctx, WOOD, p.x, p.h - 0.08, p.z, p.w + 0.04, 0.08, p.d + 0.04, 0.0, wood)
+        }
+        layout.P_CHANDELIER -> {
+            y = p.h
+            parts.ring(_ctx, GOLD, p.x, y, p.z, 0.95, 0.07, gold)
+            parts.ring(_ctx, GOLD, p.x, y + 0.34, p.z, 0.5, 0.05, gold)
+            parts.cyl(_ctx, GOLD, p.x, y, p.z, 0.035, WALL_H - y, gold)
+            parts.ball(_ctx, GOLD, p.x, y - 0.12, p.z, 0.28, gold)
+            c = 0
+            while c < 6 {
+                a = (c as float) / 6.0 * 6.2831853
+                ex = p.x + cos(a) * 0.95
+                ez = p.z + sin(a) * 0.95
+                candle(_ctx, ex, y + 0.04, ez, 0.16, 0.8)
+                parts.ball(_ctx, CRYSTAL, p.x + cos(a + 0.5) * 0.8, y - 0.22, p.z + sin(a + 0.5) * 0.8, 0.07, 0xbfe6ff)
+                parts.ball(_ctx, CRYSTAL, p.x + cos(a + 0.5) * 0.5, y - 0.42, p.z + sin(a + 0.5) * 0.5, 0.1, 0xbfe6ff)
+                c = c + 1
+            }
+        }
+        layout.P_SCONCE -> {
+            nx = sin(p.rot)
+            nz = cos(p.rot)
+            parts.box_tilt(_ctx, GOLD, p.x, p.h, p.z, 0.1, 0.8, 0.1, 0.5 * nz, 0.0, 0.0 - 0.5 * nx, gold)
+            parts.ball(_ctx, GOLD, p.x + nx * 0.2, p.h + 0.3, p.z + nz * 0.2, 0.15, gold)
+            candle(_ctx, p.x + nx * 0.2, p.h + 0.32, p.z + nz * 0.2, 0.14, 0.9)
+            if p.n == 1 { parts.quad(_ctx, POOL, p.x + nx * 0.08, p.h - 0.9, p.z + nz * 0.08, 3.4, 4.4, 1.5707963, p.rot, scale_hex(f.key, 0.5)) }
+        }
+        layout.P_SEANCE -> {
+            parts.cyl(_ctx, WOOD, p.x, 0.74, p.z, 1.05, 0.09, wood)
+            parts.ring(_ctx, GOLD, p.x, 0.82, p.z, 1.05, 0.045, gold)
+            parts.cyl(_ctx, DARK, p.x, 0.0, p.z, 0.17, 0.78, dark)
+            parts.cyl(_ctx, DARK, p.x, 0.0, p.z, 0.5, 0.09, dark)
+            parts.cyl(_ctx, BOARD, p.x, 0.83, p.z, 0.52, 0.02, 0x2a1c2c)
+            parts.box(_ctx, GOLD, p.x + 0.1, 0.85, p.z - 0.05, 0.2, 0.03, 0.14, 0.5, gold)
+            c = 0
+            while c < 4 {
+                a = (c as float) / 4.0 * 6.283 + 0.4
+                candle(_ctx, p.x + cos(a) * 0.82, 0.83, p.z + sin(a) * 0.82, 0.2, 0.85)
+                c = c + 1
+            }
+            parts.quad(_ctx, POOL, p.x, 0.03, p.z, 3.4, 3.4, 0.0, 0.0, 0x4fa080)
+        }
+        _ -> { }
+    }
+}
+
+leg(_ctx: ptr, p: *Prop, lx: float, lz: float, h: float, dark: int) {
+    cr = cos(p.rot)
+    sr = sin(p.rot)
+    parts.cyl(_ctx, DARK, p.x + lx * cr + lz * sr, 0.0, p.z - lx * sr + lz * cr, 0.1, h, dark)
+}
+
+// A candle standing on y: wax `tall`, a flame `size` of the usual.
+candle(_ctx: ptr, x: float, y: float, z: float, tall: float, size: float) {
+    parts.cyl(_ctx, WAX, x, y, z, 0.045, tall, 0xeee0c8)
+    parts.cone(_ctx, FLAME, x, y + tall, z, 0.05 * size, 0.2 * size, 0xffb050)
+}
+
+chair(_ctx: ptr, x: float, z: float, rot: float, wood: int, dark: int, fallen: bool) {
+    cr = cos(rot)
+    sr = sin(rot)
+    if fallen {
+        // knocked on its side
+        parts.box_tilt(_ctx, WOOD, x, 0.35, z, 0.7, 0.1, 0.7, 0.0, rot, 1.5707963, wood)
+        parts.box_tilt(_ctx, WOOD, x - sr * 0.3, 0.6, z - cr * 0.3, 0.7, 0.95, 0.09, 0.0, rot, 1.5707963, wood)
+        return
+    }
+    parts.box(_ctx, WOOD, x, 0.47, z, 0.7, 0.1, 0.7, rot, wood)
+    parts.box(_ctx, WOOD, x - sr * 0.3, 0.52, z - cr * 0.3, 0.7, 0.95, 0.09, rot, wood)
+    k = 0
+    while k < 4 {
+        lx = 0.28
+        lz = 0.28
+        if k % 2 == 0 { lx = 0.0 - 0.28 }
+        if k < 2 { lz = 0.0 - 0.28 }
+        parts.cyl(_ctx, DARK, x + lx * cr + lz * sr, 0.0, z - lx * sr + lz * cr, 0.04, 0.48, dark)
+        k = k + 1
+    }
+}
+
+// Candles breathe: every lamp's strength flickers about its base (the
+// windows' moon slowly).
+flicker(m: *Mansion, t: float) {
+    k = 0
+    while k < list.size(m.lamps) {
+        lp = list.get_raw(m.lamps, k) as *Lamp
+        l = lp.light as *Light
+        f = 0.86 + 0.11 * sin(t * 11.0 + lp.seed * 9.0) + 0.04 * sin(t * 29.0 + lp.seed)
+        if lp.slow { f = 0.94 + 0.06 * sin(t * 1.7 + lp.seed) }
+        l.intensity = lp.base * f
+        k = k + 1
+    }
+}
+
+// The seance table's light: brighter when near, blazing once opened.
+seance_glow(m: *Mansion, strength: float) {
+    if m.seance_light == null { return }
+    (m.seance_light as *Light).intensity = strength
+}
+
+remove(m: *Mansion, e: *Engine) {
+    parts.remove(m.set as *PartSet, e)
+    k = 0
+    while k < list.size(m.lamps) {
+        lp = list.get_raw(m.lamps, k) as *Lamp
+        engine.engine_remove_light(e, lp.light as *Light)
+        heap.free(lp)
+        k = k + 1
+    }
+    list.free(m.lamps)
+    heap.free(m)
+}

@@ -1,0 +1,258 @@
+// ghosthunt.lantern: the spirit lantern in your hand (R16, R25, R26) and
+// the light it throws. Held low at the right of the frame on the engine's
+// view-model (ae3d.viewmodel, its own lens, lagging your turns, walking
+// with your steps, kicked by the flash): a brass base, a cage of four bars
+// round a glowing glass, a cap and a ring, a gloved hand and the warm brown
+// coat's sleeve. Its glass and its lens go dark while the flash recharges:
+// the lamp you hold is the flash meter.
+//
+// The light: a warm spot along the eye (R32: a pool you hunt inside, 33
+// degrees, with its own shadows), a warm bounce at the boots, a cool fill
+// from the lamp's other side; the flash itself is a white light ahead and
+// a cone of light down the barrel that stops on what it hit (R31).
+
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.viewmodel
+import kit.shapes
+import ghosthunt.parts
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+exports (Lantern, lantern, place, snap, set_visible, set_colour, light_at)
+
+struct Lantern {
+    vm: ptr                 // *ViewModel
+    glass: ptr              // *Model, glowing
+    lens: ptr               // *Model, the flash's eye
+    flame: ptr
+    spot: ptr               // *Light
+    bounce: ptr
+    cool: ptr
+    flash_light: ptr        // *Light: the flash, and the bursts' light
+    beam: ptr               // *Model: the cone down the barrel
+    beam_t: float
+    beam_reach: float
+    flash_t: float
+    flash_at_eye: bool
+    t: float
+    spot_strength: float
+    spot_rgb: Vec3
+    angle: float            // the spot's outer angle, degrees
+}
+
+part(w: float, h: float, d: float, hex: int, metal: float, rough: float) -> *Model {
+    m = loader.cube(1.0)
+    core.model_set_scale(m, w, h, d)
+    colour(m, hex, metal, rough)
+    return m
+}
+
+colour(m: *Model, hex: int, metal: float, rough: float) {
+    core.model_matte(m, parts.linear_r(hex), parts.linear_g(hex), parts.linear_b(hex))
+    core.model_set_pbr(m, metal, rough)
+}
+
+at(m: *Model, x: float, y: float, z: float) {
+    core.model_set_position(m, x, y, z)
+}
+
+// One of the cage's four bars.
+bar(x: float, y: float, z: float, k: int, brass: int) -> *Model {
+    a = (k as float) * 1.5707963 + 0.785
+    b = part(0.005, 0.09, 0.005, brass, 0.9, 0.35)
+    at(b, x + cos(a) * 0.037, y, z + sin(a) * 0.037)
+    return b
+}
+
+lantern(e: *Engine) -> *Lantern {
+    ln = heap.new(Lantern)
+    brass = 0x9a7428
+    x = 0.25
+    y = 0.0 - 0.215
+    z = 0.0 - 0.62
+    base = shapes.frustum(0.040, 0.050, 0.03, 12)
+    colour(base, brass, 0.9, 0.35)
+    at(base, x, y - 0.06, z)
+    glass = shapes.frustum(0.034, 0.034, 0.085, 12)
+    core.model_matte(glass, 1.0, 0.85, 0.55)
+    core.model_set_emissive(glass, 1.0, 0.72, 0.36, 3.0)
+    at(glass, x, y, z)
+    flame = shapes.cone(0.012, 0.045, 8)
+    core.model_matte(flame, 1.0, 0.9, 0.6)
+    core.model_set_emissive(flame, 1.0, 0.8, 0.45, 8.0)
+    at(flame, x, y - 0.01, z)
+    cap = shapes.cone(0.046, 0.05, 12)
+    colour(cap, brass, 0.9, 0.35)
+    at(cap, x, y + 0.065, z)
+    ring = shapes.torus(0.022, 0.004, 14, 6)
+    colour(ring, brass, 0.9, 0.3)
+    core.model_set_rotation(ring, core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+    at(ring, x, y + 0.11, z)
+    eyeglass = loader.sphere(0.016, 10, 8)
+    core.model_matte(eyeglass, 1.0, 1.0, 1.0)
+    core.model_set_emissive(eyeglass, 1.0, 0.95, 0.85, 5.0)
+    at(eyeglass, x - 0.01, y, z - 0.035)
+    // a gloved hand round the ring, and the coat's sleeve running down out of frame
+    hand = loader.sphere(0.022, 10, 8)
+    colour(hand, 0x2a1c14, 0.0, 0.8)
+    core.model_set_scale(hand, 1.3, 0.8, 1.2)
+    at(hand, x + 0.005, y + 0.13, z + 0.005)
+    sleeve = shapes.frustum(0.034, 0.05, 0.30, 12)
+    colour(sleeve, 0x4a3020, 0.0, 0.95)
+    core.model_set_rotation(sleeve, core.quat_from_euler(0.0 - 1.25, 0.0, 0.0 - 0.95))
+    at(sleeve, x + 0.13, y - 0.02, z + 0.12)
+    b0 = bar(x, y, z, 0, brass)
+    b1 = bar(x, y, z, 1, brass)
+    b2 = bar(x, y, z, 2, brass)
+    b3 = bar(x, y, z, 3, brass)
+    vm = viewmodel.viewmodel(e) {
+        hold(b0)
+        hold(b1)
+        hold(b2)
+        hold(b3)
+        lens(62.0, 0.02)
+        hold(base)
+        hold(glass)
+        hold(flame)
+        hold(cap)
+        hold(ring)
+        hold(eyeglass)
+        hold(hand)
+        hold(sleeve)
+        sway(1.0, 6.0)
+        follow(10.0)
+        bob(0.011, 0.75)
+        drift(0.02, 0.04)
+        pose("low", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        pose("raised", 0.0 - 0.05, 0.06, 0.06, 6.0, 4.0, 0.0)
+    }
+    ln.vm = vm as ptr
+    ln.glass = glass as ptr
+    ln.lens = eyeglass as ptr
+    ln.flame = flame as ptr
+    ln.spot_rgb = core.vec3(1.0, 0.78, 0.5)
+    ln.spot_strength = core.env_float("GHOSTHUNT_LAMP", 26.0)
+    ln.angle = 30.0
+    spot = core.light_spot(core.vec3(0.0, 1.6, 0.0), core.vec3(0.0, 0.0, 0.0 - 1.0), ln.spot_rgb, ln.spot_strength, 26.0, 6.0, ln.angle)
+    core.light_set_shadows(spot, core.env_int("GHOSTHUNT_LAMP_SHADOWS", 1) != 0)
+    engine.engine_add_light(e, spot)
+    ln.spot = spot as ptr
+    bounce = core.light_point(core.vec3(0.0, 0.5, 0.0), core.vec3(1.0, 0.72, 0.48), 0.7, 5.0)
+    core.light_set_shadows(bounce, false)
+    core.light_set_reach(bounce, 5.0)
+    engine.engine_add_light(e, bounce)
+    ln.bounce = bounce as ptr
+    cool = core.light_point(core.vec3(0.0, 1.9, 0.0), core.vec3(0.43, 0.58, 0.85), 1.2, 12.0)
+    core.light_set_shadows(cool, false)
+    core.light_set_reach(cool, 12.0)
+    engine.engine_add_light(e, cool)
+    ln.cool = cool as ptr
+    fl = core.light_point(core.vec3(0.0, 1.6, 0.0), core.vec3(0.87, 0.94, 1.0), 0.0, 13.0)
+    core.light_set_shadows(fl, false)
+    core.light_set_reach(fl, 13.0)
+    engine.engine_add_light(e, fl)
+    ln.flash_light = fl as ptr
+    beam = shapes.frustum_open(0.03, 0.6, 1.0, 20)
+    core.model_matte(beam, 0.0, 0.0, 0.0)
+    core.model_set_emissive(beam, 1.0, 0.92, 0.75, 2.0)
+    core.model_set_blend(beam, core.BLEND_ADD)
+    core.model_set_alpha(beam, 0.0)
+    core.model_set_casts_shadow(beam, false)
+    core.model_set_double_sided(beam, true)
+    core.model_set_scale(beam, 0.0, 0.0, 0.0)
+    engine.engine_add_model(e, beam)
+    ln.beam = beam as ptr
+    ln.beam_reach = 9.0
+    return ln
+}
+
+// The reload's colour on the beam (STEADY HAND brass, DEEP FLASH cold, THIRD
+// EYE spectral) and its cone (the steady hand's is wider).
+set_colour(ln: *Lantern, r: float, g: float, b: float, angle: float) {
+    ln.spot_rgb = core.vec3(r, g, b)
+    ln.angle = angle
+    sp = ln.spot as *Light
+    sp.color = ln.spot_rgb
+    core.light_set_cone(sp, 6.0, angle)
+}
+
+// The shutter: the light ahead and the cone down the barrel, `reach` metres.
+snap(ln: *Lantern, reach: float) {
+    ln.beam_t = 1.0
+    ln.beam_reach = reach
+    ln.flash_t = 0.2
+    ln.flash_at_eye = true
+    (ln.flash_light as *Light).color = core.vec3(0.87, 0.94, 1.0)
+    viewmodel.viewmodel_kick(ln.vm as *ViewModel, 0.03, 6.0)
+}
+
+set_visible(ln: *Lantern, on: bool) { viewmodel.viewmodel_set_visible(ln.vm as *ViewModel, on) }
+
+// A frame: the lamps where the eye is (ex, ey, ez) looking along (lx, ly,
+// lz) on heading yaw; `lit` the flash ready, `dim` a share of the spot
+// left (a leech drinks it), `dt` real seconds.
+place(ln: *Lantern, ex: float, ey: float, ez: float, lx: float, ly: float, lz: float, yaw: float, lit: bool, dim: float, dt: float) {
+    ln.t = ln.t + dt
+    sp = ln.spot as *Light
+    s = sin(yaw)
+    c = cos(yaw)
+    // the spot rides the lantern, a hand's width right and below the eye
+    sp.position = core.vec3(ex + c * 0.14, ey - 0.08, ez - s * 0.14)
+    sp.direction = core.vec3(lx, ly, lz)
+    sp.intensity = ln.spot_strength * dim
+    b = ln.bounce as *Light
+    b.position = core.vec3(ex - s * 0.5, ey - 1.1, ez - c * 0.5)
+    b.intensity = 0.7 + sin(ln.t * 3.1) * 0.05
+    cl = ln.cool as *Light
+    cl.position = core.vec3(ex - c * 0.4, ey + 0.3, ez + s * 0.4)
+    cl.intensity = 1.2 + sin(ln.t * 3.3) * 0.08
+    // the glass gutters while the flash recharges
+    gl = ln.glass as *Model
+    if lit { core.model_set_emissive(gl, 1.0, 0.72, 0.36, 3.0 + sin(ln.t * 13.0) * 0.3) } else { core.model_set_emissive(gl, 0.6, 0.4, 0.2, 0.5) }
+    lens = ln.lens as *Model
+    if lit { core.model_set_emissive(lens, 1.0, 0.95, 0.85, 5.0) } else { core.model_set_emissive(lens, 0.35, 0.29, 0.21, 0.4) }
+    // the flash
+    fl = ln.flash_light as *Light
+    if ln.flash_t > 0.0 {
+        ln.flash_t = ln.flash_t - dt
+        if ln.flash_at_eye { fl.position = core.vec3(ex + lx * 1.1, ey - 0.1, ez + lz * 1.1) }
+        fl.intensity = 24.0 * clampf(ln.flash_t / 0.3, 0.0, 1.0)
+    } else {
+        fl.intensity = 0.0
+    }
+    beam = ln.beam as *Model
+    if ln.beam_t > 0.0 {
+        ln.beam_t = ln.beam_t - dt * 7.5
+        if ln.beam_t < 0.0 { ln.beam_t = 0.0 }
+        reach = clampf(ln.beam_reach, 1.6, 38.0)
+        k = ln.beam_t
+        wide = 1.0 + (1.0 - k) * 0.5
+        // the cone's narrow end at the lantern, along the look
+        q = core.quat_from_to(core.vec3(0.0, 0.0 - 1.0, 0.0), core.vec3(lx, ly, lz))
+        mid = reach * 0.5 + 0.3
+        core.model_set_rotation(beam, q)
+        core.model_set_scale(beam, wide, reach, wide)
+        core.model_set_position(beam, ex + c * 0.14 + lx * mid, ey - 0.12 + ly * mid, ez - s * 0.14 + lz * mid)
+        core.model_set_alpha(beam, k * k * 0.40)
+    } else {
+        core.model_set_scale(beam, 0.0, 0.0, 0.0)
+    }
+}
+
+// A light flash at (x, y, z) in a colour: a capture, a blast, a birth.
+light_at(ln: *Lantern, x: float, y: float, z: float, r: float, g: float, b: float) {
+    fl = ln.flash_light as *Light
+    fl.position = core.vec3(x, y, z)
+    fl.color = core.vec3(r, g, b)
+    ln.flash_t = 0.3
+    ln.flash_at_eye = false
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}

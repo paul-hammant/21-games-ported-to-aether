@@ -1,0 +1,329 @@
+// ghosthunt.fx: the light of things happening. Sparks (the original's
+// pooled particles: a capture's burst, a blast, a trail) from a handful of
+// the engine's emitters (ae3d.particles), each emitter one colour, the
+// least recently used taking the next colour asked for; expanding rings of
+// light in the air or flat on the boards; the salt circles (a ring of
+// grains on the boards and a pale wall of light); and the furniture the
+// house throws (a chair, a mirror, a candelabrum), each wrapped in its
+// warm halo, red while it winds up.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.particles
+import ae3d.particles (Emitter)
+import kit.shapes
+import ghosthunt.haunt
+import ghosthunt.parts
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+exports (Fx, fx, burst, ring, step, draw_salts, draw_polts, sparks_alive)
+
+const EMITTERS = 10
+const RINGS = 40
+
+struct Pool {
+    em: ptr                 // *Emitter
+    colour: int
+    used: float             // when it was last asked for
+}
+
+struct Ring {
+    alive: bool
+    x: float
+    y: float
+    z: float
+    colour: int
+    flat: bool
+    t: float
+}
+
+struct Fx {
+    engine: ptr
+    pools: ptr              // list of *Pool
+    rings: ptr              // list of *Ring
+    ring_model: ptr         // *Model: glowing tori
+    salt_disc: ptr          // *Model: the circle on the boards
+    salt_wall: ptr          // *Model: its pale wall
+    polt_wood: ptr          // *Model: boxes of the thrown furniture
+    polt_brass: ptr         // *Model
+    polt_halo: ptr          // *Model: their halos
+    t: float
+}
+
+glow_model(m: *Model, bright: float) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, core.BLEND_ADD)
+    core.model_set_casts_shadow(m, false)
+    return m
+}
+
+instanced(e: *Engine, m: *Model, cap: int, name: string) -> ptr {
+    core.model_set_name(m, name)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(e, m)
+    core.model_set_instance_draw_count(m, 0)
+    return m as ptr
+}
+
+fx(e: *Engine) -> *Fx {
+    f = heap.new(Fx)
+    f.engine = e as ptr
+    f.pools = list.new()
+    k = 0
+    while k < EMITTERS {
+        p = heap.new(Pool)
+        p.em = particles.emitter(e, 160) {
+            rate(0.0)
+            speed(1.0, 3.0)
+            direction(0.0, 1.0, 0.0, 180.0)
+            life(0.45, 1.1)
+            gravity(0.0, 0.0 - 1.2, 0.0)
+            drag(2.6)
+            size(0.12, 0.0)
+            blend(core.BLEND_ADD)
+            glow(2.5)
+            seed(k * 17 + 3)
+            ground(0.02)
+        } as ptr
+        p.colour = 0 - 1
+        p.used = 0.0 - 1.0
+        list.add_raw(f.pools, p as ptr)
+        k = k + 1
+    }
+    f.rings = list.new()
+    k = 0
+    while k < RINGS {
+        list.add_raw(f.rings, heap.new(Ring) as ptr)
+        k = k + 1
+    }
+    f.ring_model = instanced(e, glow_model(shapes.torus(1.0, 0.07, 32, 5), 2.0), RINGS, "rings")
+    disc = loader.quad(1.0, 1.0)
+    core.model_set_texture(disc, "ghosthunt://salt")
+    f.salt_disc = instanced(e, glow_model(disc, 1.6), 8, "salt circles")
+    f.salt_wall = instanced(e, glow_model(shapes.frustum_open(1.0, 1.0, 1.0, 26), 0.6), 8, "salt walls")
+    core.model_set_double_sided(f.salt_wall as *Model, true)
+    wood = loader.cube(1.0)
+    core.model_matte(wood, 0.18, 0.12, 0.07)
+    core.model_set_pbr(wood, 0.0, 0.95)
+    core.model_set_emissive(wood, 0.05, 0.03, 0.02, 0.4)
+    core.model_set_casts_shadow(wood, false)
+    f.polt_wood = instanced(e, wood, 6 * 8, "thrown wood")
+    brass = shapes.torus(1.0, 0.15, 16, 6)
+    core.model_matte(brass, 0.54, 0.42, 0.14)
+    core.model_set_pbr(brass, 0.9, 0.42)
+    core.model_set_emissive(brass, 0.1, 0.06, 0.02, 0.5)
+    core.model_set_casts_shadow(brass, false)
+    f.polt_brass = instanced(e, brass, 6 * 4, "thrown brass")
+    halo = loader.quad(1.0, 1.0)
+    core.model_set_texture(halo, "ghosthunt://glow")
+    f.polt_halo = instanced(e, glow_model(halo, 1.2), 6, "thrown halos")
+    return f
+}
+
+pool_for(f: *Fx, colour: int) -> *Pool {
+    best = null as *Pool
+    k = 0
+    while k < list.size(f.pools) {
+        p = list.get_raw(f.pools, k) as *Pool
+        if p.colour == colour { return p }
+        if best == null || p.used < best.used { best = p }
+        k = k + 1
+    }
+    best.colour = colour
+    em = best.em as *Emitter
+    particles.set_color(em, parts.linear_r(colour) * 1.6, parts.linear_g(colour) * 1.6, parts.linear_b(colour) * 1.6)
+    return best
+}
+
+// `count` sparks of a colour at (x, y, z).
+burst(f: *Fx, x: float, y: float, z: float, colour: int, count: int) {
+    p = pool_for(f, colour)
+    p.used = f.t
+    em = p.em as *Emitter
+    particles.set_position(em, core.vec3(x, y, z))
+    n = count
+    if n > 60 { n = 60 }
+    particles.burst(em, n)
+}
+
+sparks_alive(f: *Fx) -> int {
+    n = 0
+    k = 0
+    while k < list.size(f.pools) {
+        n = n + particles.alive((list.get_raw(f.pools, k) as *Pool).em as *Emitter)
+        k = k + 1
+    }
+    return n
+}
+
+// A ring of light at (x, y, z), flat on the boards or upright to the eye,
+// growing and fading over half a second.
+ring(f: *Fx, x: float, y: float, z: float, colour: int, flat: bool) {
+    oldest = null as *Ring
+    k = 0
+    while k < list.size(f.rings) {
+        r = list.get_raw(f.rings, k) as *Ring
+        if !r.alive {
+            oldest = r
+            break
+        }
+        if oldest == null || r.t > oldest.t { oldest = r }
+        k = k + 1
+    }
+    oldest.alive = true
+    oldest.x = x
+    oldest.y = y
+    oldest.z = z
+    oldest.colour = colour
+    oldest.flat = flat
+    oldest.t = 0.0
+}
+
+// A frame of the rings, seen from (ex, ey, ez).
+step(f: *Fx, dt: float, ex: float, ey: float, ez: float) {
+    f.t = f.t + dt
+    m = f.ring_model as *Model
+    n = 0
+    k = 0
+    while k < list.size(f.rings) {
+        r = list.get_raw(f.rings, k) as *Ring
+        k = k + 1
+        if !r.alive { continue }
+        r.t = r.t + dt
+        life = 0.55
+        if r.flat { life = 0.75 }
+        if r.t >= life {
+            r.alive = false
+            continue
+        }
+        u = r.t / life
+        size = 0.4 + u * 2.6
+        q = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+        if !r.flat {
+            dx = ex - r.x
+            dy = ey - r.y
+            dz = ez - r.z
+            l = sqrt(dx * dx + dy * dy + dz * dz)
+            if l > 0.001 { q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.vec3(dx / l, dy / l, dz / l)) }
+        }
+        core.model_set_instance_transform(m, n, core.vec3(r.x, r.y, r.z), core.vec3(size, size, size), q)
+        core.model_set_instance_color(m, n, parts.linear_r(r.colour), parts.linear_g(r.colour), parts.linear_b(r.colour))
+        _a = core.model_set_instance_alpha(m, n, (1.0 - u) * 0.9)
+        n = n + 1
+    }
+    core.model_set_instance_draw_count(m, n)
+}
+
+// The salt circles: a ring of grains and a pale wall, breathing, fading
+// over their last 2.2 s.
+draw_salts(f: *Fx, hn: *Haunt, t: float) {
+    disc = f.salt_disc as *Model
+    wall = f.salt_wall as *Model
+    n = 0
+    k = 0
+    while k < haunt.salt_count(hn) && n < 8 {
+        s = haunt.salt_at(hn, k)
+        fade = clampf(s.life / 2.2, 0.0, 1.0)
+        pulse = 0.82 + 0.18 * sin(t * 6.0 + (k as float))
+        flat = core.quat_rotate(s.t * 0.12, core.vec3(0.0, 1.0, 0.0))
+        core.model_set_instance_transform(disc, n, core.vec3(s.x, 0.035, s.z), core.vec3(s.r * 2.15, 1.0, s.r * 2.15), flat)
+        core.model_set_instance_color(disc, n, 0.75, 0.88, 1.0)
+        _a = core.model_set_instance_alpha(disc, n, s.k * fade * 0.6 * pulse)
+        hy = 1.15 + sin(t * 3.0 + (k as float)) * 0.06
+        core.model_set_instance_transform(wall, n, core.vec3(s.x, hy * 0.5, s.z), core.vec3(s.r, hy, s.r), flat)
+        core.model_set_instance_color(wall, n, 0.6, 0.8, 1.0)
+        _b = core.model_set_instance_alpha(wall, n, s.k * fade * 0.22 * pulse)
+        n = n + 1
+        k = k + 1
+    }
+    core.model_set_instance_draw_count(disc, n)
+    core.model_set_instance_draw_count(wall, n)
+}
+
+// The thrown furniture: a chair (seat, back, four legs), a mirror (a
+// brass frame round a dark pane), a candelabrum (a stem, a foot, three
+// arms); each in its halo, red while the house winds up.
+draw_polts(f: *Fx, hn: *Haunt, ex: float, ey: float, ez: float) {
+    wood = f.polt_wood as *Model
+    brass = f.polt_brass as *Model
+    halo = f.polt_halo as *Model
+    nw = 0
+    nb = 0
+    nh = 0
+    k = 0
+    while k < haunt.polt_count(hn) {
+        p = haunt.polt_at(hn, k)
+        k = k + 1
+        if !p.alive { continue }
+        s = 1.05
+        if p.armed > 0.0 { s = 1.05 * (1.0 + (1.0 - p.armed / p.armed_max) * 0.3) }
+        q = core.quat_mul(core.quat_rotate(p.ry, core.vec3(0.0, 1.0, 0.0)), core.quat_mul(core.quat_rotate(p.rx, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(p.rz, core.vec3(0.0, 0.0, 1.0))))
+        if p.kind == 0 {
+            nw = piece(wood, nw, p, q, s, 0.0, 0.20, 0.0, 0.42, 0.05, 0.40)
+            nw = piece(wood, nw, p, q, s, 0.0, 0.43, 0.0 - 0.18, 0.42, 0.46, 0.045)
+            nw = piece(wood, nw, p, q, s, 0.17, 0.0, 0.16, 0.05, 0.40, 0.05)
+            nw = piece(wood, nw, p, q, s, 0.0 - 0.17, 0.0, 0.16, 0.05, 0.40, 0.05)
+            nw = piece(wood, nw, p, q, s, 0.17, 0.0, 0.0 - 0.16, 0.05, 0.40, 0.05)
+            nw = piece(wood, nw, p, q, s, 0.0 - 0.17, 0.0, 0.0 - 0.16, 0.05, 0.40, 0.05)
+        } else if p.kind == 1 {
+            upright = core.quat_mul(q, core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+            core.model_set_instance_transform(brass, nb, core.vec3(p.x, p.y, p.z), core.vec3(0.24 * s, 0.24 * s, 0.24 * s), upright)
+            core.model_set_instance_color(brass, nb, 1.0, 1.0, 1.0)
+            nb = nb + 1
+            nw = piece(wood, nw, p, q, s, 0.0, 0.0, 0.0, 0.40, 0.40, 0.02)
+        } else {
+            nw = piece(wood, nw, p, q, s, 0.0, 0.04, 0.0, 0.05, 0.44, 0.05)
+            j = 0
+            while j < 3 {
+                a = (j as float) / 3.0 * 6.283
+                core.model_set_instance_transform(brass, nb, add_q(p, q, s, cos(a) * 0.12, 0.24, sin(a) * 0.12), core.vec3(0.13 * s, 0.13 * s, 0.13 * s), q)
+                core.model_set_instance_color(brass, nb, 1.0, 1.0, 1.0)
+                nb = nb + 1
+                j = j + 1
+            }
+        }
+        hx = ex - p.x
+        hy = ey - p.y
+        hz = ez - p.z
+        hl = sqrt(hx * hx + hy * hy + hz * hz)
+        hq = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+        if hl > 0.001 { hq = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.vec3(hx / hl, hy / hl, hz / hl)) }
+        hs = 1.15
+        if p.armed > 0.0 {
+            hs = 1.0 + (1.0 - p.armed / p.armed_max) * 1.6
+            core.model_set_instance_color(halo, nh, 1.0, 0.07, 0.02)
+        } else {
+            core.model_set_instance_color(halo, nh, 1.0, 0.42, 0.11)
+        }
+        core.model_set_instance_transform(halo, nh, core.vec3(p.x, p.y, p.z), core.vec3(hs, 1.0, hs), hq)
+        _a = core.model_set_instance_alpha(halo, nh, 0.42)
+        nh = nh + 1
+    }
+    core.model_set_instance_draw_count(wood, nw)
+    core.model_set_instance_draw_count(brass, nb)
+    core.model_set_instance_draw_count(halo, nh)
+}
+
+add_q(p: *Polt, q: Quat, s: float, x: float, y: float, z: float) -> Vec3 {
+    o = core.quat_apply(q, core.vec3(x * s, y * s, z * s))
+    return core.vec3(p.x + o.x, p.y + o.y, p.z + o.z)
+}
+
+piece(m: *Model, n: int, p: *Polt, q: Quat, s: float, x: float, y: float, z: float, w: float, h: float, d: float) -> int {
+    core.model_set_instance_transform(m, n, add_q(p, q, s, x, y, z), core.vec3(w * s, h * s, d * s), q)
+    core.model_set_instance_color(m, n, 1.0, 1.0, 1.0)
+    return n + 1
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}

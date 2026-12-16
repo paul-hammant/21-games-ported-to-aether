@@ -1,0 +1,182 @@
+// ghosthunt.player: the hunter on foot, first person. The original's
+// numbers: the eye at 1.60 m (R13: lower, so the lens opens on the room and
+// not the boards), 5.6 m/s and half again sprinting, accelerating at 20 a
+// second and stopping at 15 (a tap of W moves you the same frame), a body
+// 0.55 m round pushed out of every box, arrows turning 2.3 rad/s. The
+// camera's walk: a bob and a sway with the stride, a bank into a strafe, a
+// shake that is the square of its own strength, the flash's recoil kicking
+// the lens up for 180 ms, and the lens widening 7 degrees at a sprint.
+//
+// No window here: the frame hands in what the keys and the mouse said
+// (`Intent`), this answers where the eye is (`eye`, `aim`).
+
+import ghosthunt.rules
+import ghosthunt.layout
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+exports (Player, Intent, player, intent_none, step, eye_x, eye_y, eye_z, look_x, look_y, look_z, fov, place, speed,
+         RADIUS, LOOK_RATE, TURN_RATE)
+
+const RADIUS = 0.55
+const LOOK_RATE = 0.0022
+const TURN_RATE = 2.3
+
+// What the hunter asked for this frame.
+struct Intent {
+    ahead: float            // -1 .. 1 (W is 1)
+    side: float             // -1 .. 1 (D is 1)
+    turn: float             // arrows: + left
+    tilt: float             // arrows: + up
+    sprint: bool
+    look_dx: float          // the mouse, pixels
+    look_dy: float
+}
+
+struct Player {
+    x: float
+    z: float
+    yaw: float              // 0 looks down -z, growing to the left
+    pitch: float
+    vx: float
+    vz: float
+    roll: float
+    running: bool
+    step_ph: float
+    steps: int              // footfalls so far
+    stepped: bool           // a footfall this frame
+    t: float
+    shake_ph: float
+    fov: float
+    sensitivity: float
+    // the eye this frame
+    ex: float
+    ey: float
+    ez: float
+    ax: float               // its turn with the shake: yaw and pitch, roll
+    ay: float
+    ar: float
+}
+
+intent_none() -> Intent {
+    return Intent { ahead: 0.0, side: 0.0, turn: 0.0, tilt: 0.0, sprint: false, look_dx: 0.0, look_dy: 0.0 }
+}
+
+player(x: float, z: float) -> *Player {
+    p = heap.new(Player)
+    place(p, x, z, 0.0, 0.035)
+    p.fov = 96.0            // a dolly-in on every floor start
+    p.sensitivity = 1.0
+    return p
+}
+
+place(p: *Player, x: float, z: float, yaw: float, pitch: float) {
+    p.x = x
+    p.z = z
+    p.yaw = yaw
+    p.pitch = pitch
+    p.vx = 0.0
+    p.vz = 0.0
+    p.roll = 0.0
+    p.ex = x
+    p.ey = rules.EYE
+    p.ez = z
+    p.ax = yaw
+    p.ay = pitch
+}
+
+speed(p: *Player) -> float { return sqrt(p.vx * p.vx + p.vz * p.vz) }
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// A frame: `dt` game seconds, `rdt` real; `shake` and `recoil` the
+// hunt's juice (0 .. 1).
+step(p: *Player, lay: *Layout, it: Intent, dt: float, rdt: float, shake: float, recoil: float) {
+    p.t = p.t + dt
+    p.yaw = p.yaw - it.look_dx * LOOK_RATE * p.sensitivity + it.turn * TURN_RATE * dt
+    p.pitch = p.pitch - it.look_dy * LOOK_RATE * p.sensitivity + it.tilt * 1.7 * dt
+    if p.pitch > 1.25 { p.pitch = 1.25 }
+    if p.pitch < 0.0 - 1.25 { p.pitch = 0.0 - 1.25 }
+    ix = it.side
+    iz = 0.0 - it.ahead
+    il = sqrt(ix * ix + iz * iz)
+    if il > 0.0 {
+        ix = ix / il
+        iz = iz / il
+    }
+    p.running = it.sprint && il > 0.0
+    s = sin(p.yaw)
+    c = cos(p.yaw)
+    wx = ix * c + iz * s
+    wz = 0.0 - ix * s + iz * c
+    target = rules.PSPD
+    if p.running { target = rules.PSPD * rules.SPRINT }
+    rate = 15.0
+    if il > 0.0 { rate = 20.0 }
+    acc = minf(1.0, rate * dt)
+    want_x = 0.0
+    want_z = 0.0
+    if il > 0.0 {
+        want_x = wx * target
+        want_z = wz * target
+    }
+    p.vx = p.vx + (want_x - p.vx) * acc
+    p.vz = p.vz + (want_z - p.vz) * acc
+    out = [0.0, 0.0]
+    layout.collide(lay, p.x + p.vx * dt, p.z + p.vz * dt, RADIUS, out)
+    p.x = out[0]
+    p.z = out[1]
+    // footfalls
+    sp = speed(p)
+    p.stepped = false
+    if sp > 0.8 {
+        rate2 = 8.6
+        if p.running { rate2 = 11.4 }
+        p.step_ph = p.step_ph + dt * rate2 * minf(1.0, sp / rules.PSPD + 0.35)
+        if p.step_ph >= 1.0 {
+            p.step_ph = p.step_ph - 1.0
+            p.steps = p.steps + 1
+            p.stepped = true
+        }
+    } else {
+        p.step_ph = 0.0
+    }
+    // the eye: bob, sway, bank, shake, recoil
+    walk = minf(1.0, sp / rules.PSPD)
+    bob_rate = 9.0
+    bob_amp = 0.042
+    if p.running {
+        bob_rate = 12.0
+        bob_amp = 0.06
+    }
+    bob = sin(p.t * bob_rate) * bob_amp * walk
+    sway = cos(p.t * 4.5) * 0.02 * walk
+    p.shake_ph = p.shake_ph + dt * 44.0
+    sh = shake * shake
+    sx = sin(p.shake_ph * 1.7) * sh * 0.07 + sin(p.shake_ph * 0.6) * sh * 0.04
+    sy = cos(p.shake_ph * 1.3) * sh * 0.07 + cos(p.shake_ph * 0.8) * sh * 0.04
+    p.roll = p.roll + ((0.0 - ix * 0.022 + sin(p.t * 4.5) * 0.004 * walk) - p.roll) * minf(1.0, 8.0 * dt)
+    kick = recoil * recoil * 0.055
+    p.ex = p.x + sway * c
+    p.ey = rules.EYE + bob - kick * 0.6
+    p.ez = p.z - sway * s
+    p.ax = p.yaw + sx
+    p.ay = p.pitch + sy + kick
+    p.ar = p.roll + sin(p.shake_ph) * sh * 0.05
+    want_fov = 76.0 + shake * 6.0
+    if p.running { want_fov = want_fov + 7.0 }
+    p.fov = p.fov + (want_fov - p.fov) * minf(1.0, 7.0 * rdt)
+}
+
+eye_x(p: *Player) -> float { return p.ex }
+eye_y(p: *Player) -> float { return p.ey }
+eye_z(p: *Player) -> float { return p.ez }
+look_x(p: *Player) -> float { return 0.0 - sin(p.ax) * cos(p.ay) }
+look_y(p: *Player) -> float { return sin(p.ay) }
+look_z(p: *Player) -> float { return 0.0 - cos(p.ax) * cos(p.ay) }
+fov(p: *Player) -> float { return p.fov }

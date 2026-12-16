@@ -1,0 +1,530 @@
+// ghosthunt.paint: the mansion's pictures, painted in Aether and registered
+// with ae3d.picture under "ghosthunt://..." names (the original drew them on
+// 2D canvases: woodTex, wallTex, ceilTex, rugTex, portraitTex, the window,
+// the glow sprite, the salt ring). Each is a tile a texture repeats, for
+// the triplanar surfaces a metre count each:
+//
+//     paint.planks("ghosthunt://floor3", 0x86605a, 3)     // waxed parquet
+//     paint.damask("ghosthunt://wall3", 0x50324a)         // the wallpaper
+//     paint.glow("ghosthunt://glow")                      // a soft white disc
+//
+// Rows are stored bottom first, as picture.register_rgba wants.
+
+import ae3d.picture
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+exports (Canvas, canvas, done, put, blend, fill, rect, hash, noise, r_of, g_of, b_of,
+         planks, damask, wainscot, coffers, rug, stone, window, portrait, glow, ring, paper, grain)
+
+struct Canvas {
+    w: int
+    h: int
+    px: ptr               // RGBA bytes
+}
+
+canvas(w: int, h: int) -> *Canvas {
+    c = heap.new(Canvas)
+    c.w = w
+    c.h = h
+    c.px = calloc(w * h, 4)
+    return c
+}
+
+// Registered under `name` and freed.
+done(c: *Canvas, name: string) {
+    _r = picture.register_rgba(name, c.px, c.w, c.h)
+    free(c.px)
+    heap.free(c)
+}
+
+to_byte(v: float) -> int {
+    i = (v * 255.0 + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+r_of(hex: int) -> float { return ((hex >> 16) & 255) as float / 255.0 }
+g_of(hex: int) -> float { return ((hex >> 8) & 255) as float / 255.0 }
+b_of(hex: int) -> float { return (hex & 255) as float / 255.0 }
+
+put(c: *Canvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    o = (y * c.w + x) * 4
+    p = c.px as byte[]
+    p[o] = to_byte(r)
+    p[o + 1] = to_byte(g)
+    p[o + 2] = to_byte(b)
+    p[o + 3] = to_byte(a)
+}
+
+// Mixed over what is there by `a`.
+blend(c: *Canvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    xx = ((x % c.w) + c.w) % c.w
+    yy = ((y % c.h) + c.h) % c.h
+    o = (yy * c.w + xx) * 4
+    p = c.px as byte[]
+    k = clamp1(a)
+    p[o] = to_byte((p[o] as float) / 255.0 * (1.0 - k) + r * k)
+    p[o + 1] = to_byte((p[o + 1] as float) / 255.0 * (1.0 - k) + g * k)
+    p[o + 2] = to_byte((p[o + 2] as float) / 255.0 * (1.0 - k) + b * k)
+}
+
+fill(c: *Canvas, r: float, g: float, b: float, a: float) {
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            put(c, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+rect(c: *Canvas, x0: int, y0: int, w: int, h: int, r: float, g: float, b: float, a: float) {
+    y = y0
+    while y < y0 + h {
+        x = x0
+        while x < x0 + w {
+            blend(c, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+clamp1(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// A hash of two whole numbers and a seed: 0 .. 1.
+hash(x: int, y: int, seed: int) -> float {
+    m = 0xFFFFFFFF as uint64
+    h = (((x as uint64) * 374761393) + ((y as uint64) * 668265263) + ((seed as uint64) * 2246822519)) & m
+    h = ((h ^ (h >> 13)) * 1274126177) & m
+    h = h ^ (h >> 16)
+    return ((h & 0xffffff) as float) / 16777216.0
+}
+
+// Value noise on a grid `cell` texels across, wrapping every `wrap` cells.
+noise(x: float, y: float, cell: float, wrap: int, seed: int) -> float {
+    fx = x / cell
+    fy = y / cell
+    ix = floor(fx) as int
+    iy = floor(fy) as int
+    tx = fx - (ix as float)
+    ty = fy - (iy as float)
+    tx = tx * tx * (3.0 - 2.0 * tx)
+    ty = ty * ty * (3.0 - 2.0 * ty)
+    a = hash(((ix % wrap) + wrap) % wrap, ((iy % wrap) + wrap) % wrap, seed)
+    b = hash((((ix + 1) % wrap) + wrap) % wrap, ((iy % wrap) + wrap) % wrap, seed)
+    c = hash(((ix % wrap) + wrap) % wrap, (((iy + 1) % wrap) + wrap) % wrap, seed)
+    d = hash((((ix + 1) % wrap) + wrap) % wrap, (((iy + 1) % wrap) + wrap) % wrap, seed)
+    return (a * (1.0 - tx) + b * tx) * (1.0 - ty) + (c * (1.0 - tx) + d * tx) * ty
+}
+
+// ── The pictures ───────────────────────────────────────────────────────
+
+// Waxed parquet: 16 rows of boards across the tile (3.2 m: 20 cm boards),
+// each row cut at its own places, a board's value from .34 to .82 of the
+// floor's colour (R32), hard dark seams, fine grain along it.
+planks(name: string, base: int, seed: int) {
+    n = 256
+    c = canvas(n, n)
+    br = r_of(base)
+    bg = g_of(base)
+    bb = b_of(base)
+    rows = 16
+    rh = n / rows
+    y = 0
+    while y < n {
+        row = y / rh
+        within = y - row * rh
+        cut = 40 + (hash(row, 7, seed) * 90.0) as int
+        x = 0
+        while x < n {
+            shifted = (x + (hash(row, 3, seed) * 256.0) as int) % n
+            board = shifted / cut
+            value = 0.34 + 0.48 * hash(row, board, seed)
+            g1 = noise(x as float, (y as float) * 6.0, 9.0, 1000, seed + row) * 0.18
+            g2 = sin((x as float) * 0.21 + hash(row, board + 50, seed) * 20.0 + noise(x as float, y as float, 13.0, 1000, seed) * 6.0) * 0.05
+            k = value + g1 + g2
+            if within == 0 || within == rh - 1 { k = k * 0.35 }
+            if shifted % cut == 0 { k = k * 0.4 }
+            put(c, x, y, br * k * 1.1, bg * k * 1.1, bb * k * 1.1, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// Damask wallpaper: the wall's colour with a lighter diamond lattice and a
+// medallion in each diamond, worn by noise (2.2 m a tile).
+damask(name: string, base: int) {
+    n = 256
+    c = canvas(n, n)
+    br = r_of(base)
+    bg = g_of(base)
+    bb = b_of(base)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            // two diamond lattices
+            u = ((x as float) / 64.0)
+            v = ((y as float) / 64.0)
+            du = u - floor(u) - 0.5
+            dv = v - floor(v) - 0.5
+            dd = absf(du) + absf(dv)
+            line = 0.0
+            if absf(dd - 0.5) < 0.035 { line = 1.0 }
+            // a medallion: petals round the diamond's middle
+            a = atan2f(dv, du)
+            r = sqrt(du * du + dv * dv)
+            petal = 0.0
+            if r < 0.16 + 0.06 * cos(a * 4.0) { petal = 0.7 }
+            if r < 0.05 { petal = 1.0 }
+            wear = noise(x as float, y as float, 23.0, 1000, 11) * 0.22 + noise(x as float, y as float, 5.0, 1000, 12) * 0.08
+            stripe = 0.0
+            if (x % 32) < 2 { stripe = 0.3 }
+            k = 0.78 + 0.22 * (line + petal + stripe) * 0.6 - wear * 0.5
+            put(c, x, y, br * k * 1.3, bg * k * 1.3, bb * k * 1.3, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// Raised-and-fielded walnut panels (R27), 1.35 m a tile: a dark recessed
+// field, a lit top-left lip, a shadowed bottom edge, stiles and a cap.
+wainscot(name: string, base: int) {
+    n = 128
+    c = canvas(n, n)
+    br = r_of(base) * 0.32
+    bg = g_of(base) * 0.32
+    bb = b_of(base) * 0.32
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            k = 0.85 + noise(x as float, (y as float) * 8.0, 6.0, 1000, 3) * 0.2
+            if x > 12 && x < n - 12 && y > 12 && y < n - 20 { k = k * 0.72 }
+            if (x == 12 || y == n - 20) && y >= 12 && x >= 12 { k = k * 0.35 }
+            if (x == n - 12 || y == 12) && y <= n - 20 && x <= n - 12 { k = k * 1.6 }
+            if x < 8 || x >= n - 8 { k = k * 1.12 }
+            if y > n - 8 { k = k * 1.4 }
+            put(c, x, y, br * k * 2.2, bg * k * 2.2, bb * k * 2.2, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A coffered plaster ceiling: recessed squares in a grid of ribs.
+coffers(name: string, base: int) {
+    n = 128
+    c = canvas(n, n)
+    br = r_of(base)
+    bg = g_of(base)
+    bb = b_of(base)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            mx = x % 64
+            my = y % 64
+            k = 0.9 + noise(x as float, y as float, 7.0, 1000, 21) * 0.12
+            if mx < 6 || my < 6 { k = 1.15 }
+            if (mx == 6 || my == 6) { k = 0.55 }
+            if mx > 14 && mx < 56 && my > 14 && my < 56 { k = k * 0.8 }
+            put(c, x, y, br * k * 1.4, bg * k * 1.4, bb * k * 1.4, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A worn rug: a dusty field, a darker border with a faint gold guilloche
+// (R32: a worn border, not a watermark), a medallion in the middle, the
+// pile rubbed thin in patches.
+rug(name: string, base: int) {
+    n = 256
+    c = canvas(n, n)
+    br = r_of(base)
+    bg = g_of(base)
+    bb = b_of(base)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            u = ((x as float) / (n as float)) - 0.5
+            v = ((y as float) / (n as float)) - 0.5
+            edge = minf(0.5 - absf(u), 0.5 - absf(v))
+            k = 0.9
+            if edge < 0.10 { k = 0.62 }
+            if edge < 0.10 && edge > 0.07 && sin((u + v) * 90.0) > 0.6 { k = 0.95 }
+            if edge < 0.02 { k = 0.45 }
+            r = sqrt(u * u * 1.6 + v * v)
+            if r < 0.18 { k = 0.7 }
+            if r < 0.15 && sin(atan2f(v, u) * 8.0) > 0.2 { k = 0.95 }
+            wear = noise(x as float, y as float, 31.0, 1000, 41)
+            k = k * (0.8 + 0.3 * wear) + (hash(x, y, 5) - 0.5) * 0.06
+            gold = 0.0
+            if edge < 0.09 && edge > 0.075 { gold = 0.2 }
+            put(c, x, y, br * k * 1.3 + gold * 0.5, bg * k * 1.3 + gold * 0.38, bb * k * 1.3 + gold * 0.15, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// Pale stone, cool grey, flecked.
+stone(name: string, base: int) {
+    n = 128
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            k = 0.7 + noise(x as float, y as float, 16.0, 8, 51) * 0.25 + noise(x as float, y as float, 4.0, 32, 52) * 0.1
+            put(c, x, y, r_of(base) * k, g_of(base) * k, b_of(base) * k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// The arched leaded window (R27): a night sky with a moon and cloud banks,
+// a diamond lattice of lead, stone mullions, a warm smear at the sill;
+// alpha 0 outside the arch (drawn as a cutout).
+window(name: string) {
+    w = 128
+    h = 224
+    c = canvas(w, h)
+    ar = (w as float) * 0.5
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            // y counts from the bottom: the arch is at the top
+            fy = (h - 1 - y) as float
+            fx = x as float
+            inside = true
+            if fy < ar {
+                dx = fx - ar
+                dy = fy - ar
+                if dx * dx + dy * dy > ar * ar { inside = false }
+            }
+            if !inside {
+                put(c, x, y, 0.0, 0.0, 0.0, 0.0)
+                x = x + 1
+                continue
+            }
+            t = fy / (h as float)
+            r = 0.13 + 0.04 * (1.0 - t)
+            g = 0.19 + 0.05 * (1.0 - t)
+            b = 0.31 + 0.02 * (1.0 - t)
+            // the moon, high right
+            mx = fx - (w as float) * 0.68
+            my = fy - (h as float) * 0.22
+            md = sqrt(mx * mx + my * my)
+            if md < 9.0 {
+                r = 0.92
+                g = 0.95
+                b = 1.0
+            } else if md < 46.0 {
+                k = (1.0 - md / 46.0) * (1.0 - md / 46.0) * 0.5
+                r = r + k * 0.7
+                g = g + k * 0.8
+                b = b + k
+            }
+            // cloud
+            cl = noise(fx, fy * 3.0, 18.0, 1000, 77)
+            if cl > 0.6 {
+                r = r + (cl - 0.6) * 0.3
+                g = g + (cl - 0.6) * 0.35
+                b = b + (cl - 0.6) * 0.45
+            }
+            // a black house along the sill
+            if t > 0.82 {
+                r = 0.03
+                g = 0.04
+                b = 0.07
+            }
+            // lead lattice and mullions
+            d1 = ((x + y) % 20)
+            d2 = ((x - y + 400) % 20)
+            if d1 < 1 || d2 < 1 {
+                r = r * 0.15
+                g = g * 0.15
+                b = b * 0.18
+            }
+            if absf(fx - ar) < 3.0 || absf(fy - (h as float) * 0.40) < 2.5 || absf(fy - (h as float) * 0.70) < 2.5 {
+                r = 0.05
+                g = 0.06
+                b = 0.09
+            }
+            // a warm smear from the room at the sill
+            if t > 0.55 {
+                k = (t - 0.55) * 0.35
+                r = r + k
+                g = g + k * 0.6
+                b = b + k * 0.25
+            }
+            put(c, x, y, r, g, b, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// An old oil portrait in sepia and soot: a dark ground, a head and
+// shoulders lit from one side, craquelure.
+portrait(name: string, seed: int) {
+    w = 64
+    h = 80
+    c = canvas(w, h)
+    hue = hash(seed, 1, 9)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            fy = (h - 1 - y) as float
+            fx = x as float
+            r = 0.10 + 0.05 * hue
+            g = 0.08
+            b = 0.06 + 0.04 * (1.0 - hue)
+            // head
+            hx = fx - 32.0
+            hy = fy - 30.0
+            if hx * hx / 120.0 + hy * hy / 200.0 < 1.0 {
+                k = 0.55 + (fx - 26.0) * 0.015
+                r = 0.62 * k
+                g = 0.48 * k
+                b = 0.34 * k
+            }
+            // shoulders
+            sx = fx - 32.0
+            sy = fy - 80.0
+            if sx * sx / 700.0 + sy * sy / 900.0 < 1.0 && fy > 48.0 {
+                r = 0.16 + 0.1 * hue
+                g = 0.12
+                b = 0.10 + 0.08 * (1.0 - hue)
+            }
+            k2 = 0.85 + noise(fx, fy, 3.0, 1000, seed) * 0.3
+            put(c, x, y, r * k2, g * k2, b * k2, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A soft white disc, alpha falling to nothing at its rim: halos, auras,
+// the presence glow, pools of light on the boards.
+glow(name: string) {
+    n = 64
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = clamp1(1.0 - d)
+            a = a * a * (3.0 - 2.0 * a)
+            put(c, x, y, 1.0, 1.0, 1.0, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A ring of grains (the salt circle, R28): a hard white band at .74-.9 of
+// the radius with a soft scatter, white on transparent.
+ring(name: string) {
+    n = 128
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if d > 0.62 && d < 1.0 {
+                k = 1.0 - absf(d - 0.83) / 0.2
+                a = clamp1(k)
+            }
+            if hash(x, y, 31) > 0.86 && d > 0.6 && d < 0.95 { a = clamp1(a + 0.5) }
+            if hash(x, y, 32) > 0.97 && d < 0.6 { a = 0.3 }
+            put(c, x, y, 1.0, 1.0, 1.0, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A sheet of old paper (litter on the boards).
+paper(name: string) {
+    n = 32
+    c = canvas(n, n)
+    fill(c, 0.43, 0.39, 0.31, 1.0)
+    y = 4
+    while y < n - 4 {
+        rect(c, 4, y, n - 8 - (hash(y, 2, 3) * 8.0) as int, 1, 0.24, 0.18, 0.12, 0.3)
+        y = y + 4
+    }
+    done(c, name)
+}
+
+// A plain white tile with a little grain: what an instance colour tints.
+grain(name: string) {
+    n = 64
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            k = 0.85 + noise(x as float, (y as float) * 5.0, 5.0, 64, 61) * 0.25
+            put(c, x, y, k, k, k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+extern atan2(y: float, x: float) -> float
+
+atan2f(y: float, x: float) -> float { return atan2(y, x) }
