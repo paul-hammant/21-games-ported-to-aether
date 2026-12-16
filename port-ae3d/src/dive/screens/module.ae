@@ -1,0 +1,598 @@
+// dive.screens: the title, the drops to choose from, the pause, the settings,
+// how to play, the suits and the result card, as the engine's menus
+// (ae3d.menu): a cream card on the world, coral for what you can press. The
+// drops are a list whose rows the game draws: its name, what is new in it,
+// its stars, its best and its medal, a lock over what is not open yet.
+// A frame's clicks come back as `want_*` fields.
+
+import std.string
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import dive.rules
+import dive.rules (Level, Objective)
+import dive.save
+import dive.save (Save)
+import dive.sim
+import dive.sim (Run)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(block: ptr)
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+
+struct Screens {
+    save: ptr                  // *Save
+    everything: bool           // DIVE_ALL
+    title: ptr
+    title_play: int
+    title_drops: int
+    title_suits: int
+    title_how: int
+    title_quit: int
+    select: ptr
+    select_list: ptr
+    select_stars: int
+    select_back: int
+    how: ptr
+    how_back: int
+    pause: ptr
+    pause_resume: int
+    pause_restart: int
+    pause_drops: int
+    pause_settings: int
+    pause_how: int
+    pause_quit: int
+    settings: ptr
+    set_volume: int
+    set_music: int
+    set_fps: int
+    set_back: int
+    suits: ptr
+    suit_list: ptr
+    suit_back: int
+    end: ptr
+    end_title: int
+    end_list: ptr
+    end_lines: ptr             // int[5]: label ids
+    end_objs: ptr              // int[3]
+    end_tip: int
+    end_retry: int
+    end_next: int
+    end_drops: int
+    end_won: bool
+    end_best: bool
+    end_medal: int
+    end_stars: int
+    end_rank: string
+    // what the frame's clicks asked for
+    want_play: int             // a drop chosen, or -1
+    want_restart: bool
+    want_next: bool
+    want_drops: bool
+    want_title: bool
+    want_quit: bool
+    want_suit: int             // a suit chosen, or -1
+    settings_changed: bool
+    resumed: bool
+}
+
+theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.04, 0.08, 0.14, 0.38),
+        panel: hud.rgba(0.99, 0.96, 0.91, 0.97),
+        panel_line: hud.rgba(0.91, 0.36, 0.28, 1.0),
+        face: hud.rgba(0.96, 0.89, 0.80, 1.0),
+        face_hover: hud.rgba(1.0, 0.82, 0.70, 1.0),
+        face_down: hud.rgba(0.93, 0.70, 0.58, 1.0),
+        text: hud.rgba(0.11, 0.16, 0.24, 1.0),
+        text_dim: hud.rgba(0.43, 0.50, 0.57, 1.0),
+        accent: hud.rgba(0.95, 0.36, 0.28, 1.0),
+        field: hud.rgba(0.88, 0.92, 0.94, 1.0)
+    }
+}
+
+ink() -> Vec4 { return hud.rgba(0.11, 0.16, 0.24, 1.0) }
+soft() -> Vec4 { return hud.rgba(0.43, 0.50, 0.57, 1.0) }
+coral() -> Vec4 { return hud.rgba(0.95, 0.36, 0.28, 1.0) }
+teal() -> Vec4 { return hud.rgba(0.10, 0.65, 0.58, 1.0) }
+amber() -> Vec4 { return hud.rgba(1.0, 0.71, 0.13, 1.0) }
+pale() -> Vec4 { return hud.rgba(0.74, 0.83, 0.87, 1.0) }
+
+// A five-pointed star filled at (cx, cy), `r` out to its points.
+star(o: *Hud, cx: float, cy: float, r: float, c: Vec4) {
+    pts = calloc(20, 4)
+    f = pts as float[]
+    k = 0
+    while k < 10 {
+        a = 0.0 - 1.5708 + (k as float) * 0.6283185
+        rr = r
+        if k % 2 == 1 { rr = r * 0.42 }
+        f[k * 2] = cx + cos(a) * rr
+        f[k * 2 + 1] = cy + sin(a) * rr
+        k = k + 1
+    }
+    hud.polygon(o, pts, 10, c)
+    free(pts)
+}
+
+row_face(o: *Hud, x: float, y: float, w: float, h: float, state: int, s: float, locked: bool) {
+    face = hud.rgba(0.96, 0.90, 0.82, 1.0)
+    if locked { face = hud.rgba(0.88, 0.90, 0.91, 1.0) }
+    if (state & menu.ROW_HOVERED) != 0 && !locked { face = hud.rgba(1.0, 0.84, 0.72, 1.0) }
+    if (state & menu.ROW_PRESSED) != 0 && !locked { face = hud.rgba(0.93, 0.72, 0.60, 1.0) }
+    hud.round_rect(o, x, y, w, h, 10.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 {
+        hud.rect_outline(o, x, y, w, h, 2.0 * s, coral())
+    }
+}
+
+// ── The drops ──────────────────────────────────────────────────────────
+
+draw_drop_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    sv = sc.save as *Save
+    s = hud.px(o, 1.0)
+    l = rules.level(row)
+    open = save.unlocked(sv, row, sc.everything)
+    row_face(o, x, y, w, h, state, s, !open)
+    stars = save.stars_of(sv, row)
+    tint = ink()
+    if !open { tint = pale() }
+    // the number, or the mode's mark
+    badge = "${row + 1}"
+    if l.endless { badge = "SR" }
+    if l.chain { badge = "CH" }
+    hud.circle(o, x + 28.0 * s, y + h * 0.5, 17.0 * s, hud.style(hud.rgba(0.95, 0.36, 0.28, 1.0)))
+    if !open { hud.circle(o, x + 28.0 * s, y + h * 0.5, 17.0 * s, hud.style(pale())) }
+    _n = hud.text_box(o, x + 11.0 * s, y + h * 0.5 - 9.0 * s, 34.0 * s, 18.0 * s, badge, hud.rgba(1.0, 1.0, 1.0, 1.0), hud.ALIGN_CENTRE)
+    _a = hud.text(o, x + 56.0 * s, y + 7.0 * s, 17.0 * s, l.name, tint)
+    tag = l.tag
+    if !open { tag = "Locked - a star on the drop before" }
+    if !open && (l.endless || l.chain) {
+        need = 12
+        if l.chain { need = 20 }
+        tag = "Locked - ${need} stars in all"
+    }
+    _b = hud.text(o, x + 56.0 * s, y + 30.0 * s, 12.5 * s, tag, soft())
+    // the stars, and the best
+    k = 0
+    while k < 3 {
+        c = pale()
+        if k < stars { c = amber() }
+        star(o, x + w - 88.0 * s + (k as float) * 24.0 * s, y + 19.0 * s, 9.0 * s, c)
+        k = k + 1
+    }
+    best = save.best_of(sv, row)
+    if best > 0 {
+        words = "best ${best}%"
+        if rules.stream(l) { words = "best ${rules.fmt(best)}" }
+        _c = hud.text_box(o, x, y + 33.0 * s, w - 14.0 * s, 13.0 * s, words, soft(), hud.ALIGN_RIGHT)
+    }
+    // the medal against gold, as the card reads it
+    m = menu_medal(sv, row, l)
+    if m >= 0 {
+        mc = amber()
+        if m == 1 { mc = hud.rgba(0.80, 0.85, 0.89, 1.0) }
+        if m == 2 { mc = hud.rgba(0.80, 0.54, 0.31, 1.0) }
+        hud.circle(o, x + w - 112.0 * s, y + h * 0.5, 6.0 * s, hud.style(mc))
+    }
+}
+
+// The medal a drop's best score earns, as the level cards judge it: gold
+// at par, silver from 82% of it, bronze from 66%.
+menu_medal(sv: *Save, row: int, l: *Level) -> int {
+    sc = save.score_of(sv, row)
+    if l.rings <= 0 || sc <= 0 { return 0 - 1 }
+    par = (l.rings * 2200) as float
+    if (sc as float) >= par { return 0 }
+    if (sc as float) >= par * 0.82 { return 1 }
+    if (sc as float) >= par * 0.66 { return 2 }
+    return 0 - 1
+}
+
+draw_suit_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    sv = sc.save as *Save
+    s = hud.px(o, 1.0)
+    su = rules.suit(row)
+    open = save.suit_open(sv, row) || sc.everything
+    row_face(o, x, y, w, h, state, s, !open)
+    hud.circle(o, x + 30.0 * s, y + h * 0.5, 16.0 * s, hud.style(hex_colour(su.suit)))
+    hud.circle(o, x + 30.0 * s, y + h * 0.5 + 2.0 * s, 6.0 * s, hud.style(hex_colour(su.flame)))
+    c = ink()
+    if !open { c = pale() }
+    _a = hud.text(o, x + 60.0 * s, y + 9.0 * s, 17.0 * s, su.name, c)
+    words = "Worn on the next drop"
+    if row == sv.skin { words = "Worn now" }
+    if !open { words = "${su.need} stars in all (you have ${save.total_stars(sv)})" }
+    _b = hud.text(o, x + 60.0 * s, y + 32.0 * s, 12.5 * s, words, soft())
+}
+
+hex_colour(h: int) -> Vec4 {
+    return hud.rgba(((h >> 16) & 255) as float / 255.0, ((h >> 8) & 255) as float / 255.0, (h & 255) as float / 255.0, 1.0)
+}
+
+// The result card's one big row: the stars, the rank, the medal, "new best".
+draw_end_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    s = hud.px(o, 1.0)
+    cx = x + w * 0.5
+    if sc.end_won {
+        k = 0
+        while k < 3 {
+            c = pale()
+            if k < sc.end_stars { c = amber() }
+            star(o, cx - 82.0 * s + (k as float) * 56.0 * s, y + 36.0 * s, 24.0 * s, c)
+            k = k + 1
+        }
+        rc = teal()
+        if sc.end_rank == "S" { rc = amber() }
+        if sc.end_rank == "B" { rc = hud.rgba(0.29, 0.56, 0.85, 1.0) }
+        if sc.end_rank == "C" { rc = pale() }
+        hud.circle(o, x + w - 52.0 * s, y + 38.0 * s, 28.0 * s, hud.style(rc))
+        _r = hud.text_box(o, x + w - 80.0 * s, y + 18.0 * s, 56.0 * s, 40.0 * s, sc.end_rank, hud.rgba(1.0, 1.0, 1.0, 1.0), hud.ALIGN_CENTRE)
+        if sc.end_medal >= 0 {
+            mc = amber()
+            if sc.end_medal == 1 { mc = hud.rgba(0.80, 0.85, 0.89, 1.0) }
+            if sc.end_medal == 2 { mc = hud.rgba(0.80, 0.54, 0.31, 1.0) }
+            hud.circle(o, x + 42.0 * s, y + 38.0 * s, 17.0 * s, hud.style(mc))
+            _m = hud.text(o, x + 66.0 * s, y + 28.0 * s, 13.0 * s, rules.medal_name(sc.end_medal), soft())
+        }
+        if sc.end_best { _b = hud.text(o, x + 8.0 * s, y + 80.0 * s, 14.0 * s, "NEW BEST", teal()) }
+    } else {
+        hud.circle(o, cx, y + 38.0 * s, 28.0 * s, hud.style(hud.rgba(1.0, 0.33, 0.44, 1.0)))
+        _x = hud.text_box(o, cx - 28.0 * s, y + 16.0 * s, 56.0 * s, 44.0 * s, "X", hud.rgba(1.0, 1.0, 1.0, 1.0), hud.ALIGN_CENTRE)
+    }
+}
+
+// ── Building them ──────────────────────────────────────────────────────
+
+screens(e: *Engine, sv: *Save, everything: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.save = sv as ptr
+    sc.everything = everything
+    sc.want_play = 0 - 1
+    sc.want_suit = 0 - 1
+    sc.end_rank = ""
+    sc.end_lines = calloc(6, 4)
+    sc.end_objs = calloc(4, 4)
+    menu.set_theme(engine.engine_menus(e), theme())
+
+    t = menu.menu_new("title")
+    menu.set_closable(t, false)
+    menu.set_panel(t, hud.CENTRE, 0.0, 30.0, 520.0, 400.0)
+    _t1 = menu.label(t, "DIVE", hud.CENTRE, 0.0, 0.0 - 138.0, 480.0, 56.0)
+    _t2 = menu.label(t, "Rocket-kid freefall: thread every ring, dodge crows and storms,", hud.CENTRE, 0.0, 0.0 - 82.0, 480.0, 22.0)
+    _t3 = menu.label(t, "pop the chute and stick the landing on the beacon pad.", hud.CENTRE, 0.0, 0.0 - 58.0, 480.0, 22.0)
+    sc.title_play = menu.button(t, "PLAY", hud.CENTRE, 0.0, 0.0 - 8.0, 280.0, 44.0)
+    sc.title_drops = menu.button(t, "Choose a drop", hud.CENTRE, 0.0, 44.0, 280.0, 38.0)
+    sc.title_suits = menu.button(t, "Suits", hud.CENTRE, 0.0, 88.0, 280.0, 38.0)
+    sc.title_how = menu.button(t, "How to play", hud.CENTRE, 0.0, 132.0, 280.0, 38.0)
+    sc.title_quit = menu.button(t, "Quit", hud.CENTRE, 0.0, 176.0, 280.0, 38.0)
+    sc.title = t as ptr
+
+    sel = menu.menu_new("drops")
+    menu.set_panel(sel, hud.CENTRE, 0.0, 0.0, 640.0, 600.0)
+    _s1 = menu.label(sel, "CHOOSE A DROP", hud.CENTRE, 0.0, 0.0 - 270.0, 600.0, 30.0)
+    sc.select_stars = menu.label(sel, "", hud.CENTRE, 0.0, 0.0 - 242.0, 600.0, 22.0)
+    sc.select_list = menu.scroll_list(sel, hud.CENTRE, 0.0, 0.0 - 6.0, 600.0, 460.0) {
+        rows(rules.count(), 56.0)
+        gap(4.0)
+        draw_rows(draw_drop_row, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+        start_row(0)
+    } as ptr
+    sc.select_back = menu.button(sel, "Back", hud.CENTRE, 0.0, 268.0, 200.0, 36.0)
+    sc.select = sel as ptr
+
+    how = menu.menu_new("how to play")
+    menu.set_panel(how, hud.CENTRE, 0.0, 0.0, 640.0, 470.0)
+    y = 0.0 - 196.0
+    _h0 = menu.label(how, "HOW TO PLAY", hud.CENTRE, 0.0, y, 600.0, 30.0)
+    y = y + 40.0
+    k = 0
+    while k < 8 {
+        _h = menu.label(how, how_line(k), hud.CENTRE, 0.0, y, 600.0, 26.0)
+        y = y + 34.0
+        k = k + 1
+    }
+    sc.how_back = menu.button(how, "Back", hud.CENTRE, 0.0, 200.0, 200.0, 36.0)
+    sc.how = how as ptr
+
+    pause = menu.menu_new("pause")
+    menu.set_panel(pause, hud.CENTRE, 0.0, 0.0, 340.0, 380.0)
+    _p = menu.label(pause, "PAUSED", hud.CENTRE, 0.0, 0.0 - 156.0, 300.0, 30.0)
+    sc.pause_resume = menu.button(pause, "Resume", hud.CENTRE, 0.0, 0.0 - 104.0, 240.0, 38.0)
+    sc.pause_restart = menu.button(pause, "Restart the drop (R)", hud.CENTRE, 0.0, 0.0 - 58.0, 240.0, 38.0)
+    sc.pause_drops = menu.button(pause, "Choose a drop", hud.CENTRE, 0.0, 0.0 - 12.0, 240.0, 38.0)
+    sc.pause_settings = menu.button(pause, "Settings", hud.CENTRE, 0.0, 34.0, 240.0, 38.0)
+    sc.pause_how = menu.button(pause, "How to play", hud.CENTRE, 0.0, 80.0, 240.0, 38.0)
+    sc.pause_quit = menu.button(pause, "Title", hud.CENTRE, 0.0, 126.0, 240.0, 38.0)
+    sc.pause = pause as ptr
+
+    st = menu.menu_new("settings")
+    menu.set_panel(st, hud.CENTRE, 0.0, 0.0, 440.0, 300.0)
+    _s = menu.label(st, "SETTINGS", hud.CENTRE, 0.0, 0.0 - 110.0, 400.0, 30.0)
+    sc.set_volume = menu.slider(st, "Volume", hud.CENTRE, 0.0, 0.0 - 62.0, 380.0, 34.0, 0.0, 1.0, 1.0, 0.1)
+    sc.set_music = menu.toggle(st, "Music (M)", hud.CENTRE, 0.0, 0.0 - 18.0, 380.0, 34.0, true)
+    sc.set_fps = menu.toggle(st, "Frame rate (F)", hud.CENTRE, 0.0, 26.0, 380.0, 34.0, false)
+    sc.set_back = menu.button(st, "Back", hud.CENTRE, 0.0, 96.0, 200.0, 36.0)
+    sc.settings = st as ptr
+
+    su = menu.menu_new("suits")
+    menu.set_panel(su, hud.CENTRE, 0.0, 0.0, 520.0, 420.0)
+    _u = menu.label(su, "SUITS", hud.CENTRE, 0.0, 0.0 - 176.0, 480.0, 30.0)
+    _u2 = menu.label(su, "Stars unlock them", hud.CENTRE, 0.0, 0.0 - 148.0, 480.0, 22.0)
+    sc.suit_list = menu.scroll_list(su, hud.CENTRE, 0.0, 0.0 - 10.0, 480.0, 250.0) {
+        rows(4, 62.0)
+        gap(4.0)
+        draw_rows(draw_suit_row, sc as ptr)
+        smooth(14.0)
+        start_row(sv.skin)
+    } as ptr
+    sc.suit_back = menu.button(su, "Back", hud.CENTRE, 0.0, 166.0, 200.0, 36.0)
+    sc.suits = su as ptr
+
+    en = menu.menu_new("result")
+    menu.set_closable(en, false)
+    menu.set_panel(en, hud.CENTRE, 0.0, 0.0, 560.0, 560.0)
+    sc.end_title = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 244.0, 520.0, 34.0)
+    sc.end_list = menu.scroll_list(en, hud.CENTRE, 0.0, 0.0 - 168.0, 520.0, 96.0) {
+        rows(1, 96.0)
+        draw_rows(draw_end_row, sc as ptr)
+    } as ptr
+    ly = 0.0 - 96.0
+    li = 0
+    while li < 4 {
+        (sc.end_lines as int[])[li] = menu.label(en, "", hud.CENTRE, 0.0, ly, 520.0, 24.0)
+        ly = ly + 28.0
+        li = li + 1
+    }
+    ly = ly + 6.0
+    oi = 0
+    while oi < 3 {
+        (sc.end_objs as int[])[oi] = menu.label(en, "", hud.CENTRE, 0.0, ly, 520.0, 22.0)
+        ly = ly + 24.0
+        oi = oi + 1
+    }
+    sc.end_tip = menu.label(en, "", hud.CENTRE, 0.0, ly + 8.0, 520.0, 24.0)
+    sc.end_retry = menu.button(en, "Retry", hud.CENTRE, 0.0 - 170.0, 230.0, 150.0, 38.0)
+    sc.end_next = menu.button(en, "Next drop", hud.CENTRE, 0.0, 230.0, 160.0, 38.0)
+    sc.end_drops = menu.button(en, "Drops", hud.CENTRE, 170.0, 230.0, 150.0, 38.0)
+    sc.end = en as ptr
+    return sc
+}
+
+how_line(k: int) -> string {
+    match k {
+        0 -> { return "MOVE THE MOUSE to point where you want to fly: aim at the ring" }
+        1 -> { return "Dead centre is PERFECT (2x), the dot is a BULLSEYE (3x)" }
+        2 -> { return "HOLD CLICK or SPACE to burn the jet: twice the points, drains the tank" }
+        3 -> { return "SHIFT flares: slow down and turn hard, also under the canopy" }
+        4 -> { return "5 PERFECT gates in a row fire a free OVERDRIVE; coins refill the jet" }
+        5 -> { return "Crows, storms, whirlwinds, drones, lasers and mines cost a heart" }
+        6 -> { return "Under 76 m the chute pops: steer the ring onto the beacon pad" }
+        _ -> { return "WASD also steers - P or Esc pauses - R restarts - M music - F frame rate" }
+    }
+}
+
+// ── Opening them ───────────────────────────────────────────────────────
+
+open(e: *Engine, m: *Menu, focus: int) {
+    menus = engine.engine_menus(e)
+    menu.push(menus, m)
+    if focus >= 0 { menu.set_focus(m, focus) }
+}
+
+open_title(sc: *Screens, e: *Engine) { open(e, sc.title as *Menu, sc.title_play) }
+
+open_drops(sc: *Screens, e: *Engine) {
+    sv = sc.save as *Save
+    menu.set_label(sc.select as *Menu, sc.select_stars, "${save.total_stars(sv)} of ${rules.count() * 3} stars collected")
+    menus = engine.engine_menus(e)
+    menu.push(menus, sc.select as *Menu)
+    menu.set_focus(sc.select as *Menu, menu.list_widget(sc.select_list as *Scroll))
+}
+
+open_pause(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    if menu.is_open(menus) { return }
+    open(e, sc.pause as *Menu, sc.pause_resume)
+}
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+
+// Every menu put away.
+close_all(e: *Engine) {
+    menus = engine.engine_menus(e)
+    while menu.is_open(menus) { _p = menu.pop(menus) }
+}
+
+// The result card for a finished run.
+open_end(sc: *Screens, e: *Engine, run: *Run, was_best: bool) {
+    l = rules.level(run.idx)
+    m = sc.end as *Menu
+    st = rules.stream(l)
+    sc.end_won = run.won
+    sc.end_best = was_best && run.won
+    sc.end_stars = run.stars
+    sc.end_rank = run.rank
+    sc.end_medal = 0 - 1
+    if run.won && !st { sc.end_medal = rules.medal(run.score, run.par) }
+    title = "Drop ${run.idx + 1} complete!"
+    if run.won {
+        if l.chain { title = "Chain run over!" } else if l.endless { title = "Sky Run over!" }
+    } else {
+        title = "You crashed!"
+        if run.why == "miss" { title = "You missed too many gates!" }
+        if run.why == "pad" { title = "You missed the landing pad!" }
+        if run.why == "chain" { title = "The chain clock ran out!" }
+    }
+    menu.set_label(m, sc.end_title, title)
+    line1 = ""
+    if st {
+        line1 = "Gates ${run.got}  -  Coins ${run.coins_got}  -  Best combo x${run.best_combo}"
+    } else {
+        line1 = "Gates ${run.got}/${l.rings} (${run.pct}%)  -  Best combo x${run.best_combo}"
+    }
+    gold_words = ""
+    if run.par > 0 { gold_words = "  /  gold ${rules.fmt(run.par)}" }
+    line2 = "Score ${rules.fmt(run.score)}${gold_words}"
+    line3 = "Bullseye ${run.bull}  -  Perfect ${run.perfect}  -  Coins ${run.coins_got}  -  Time ${run.time as int}s"
+    line4 = ""
+    if run.won && !st { line4 = "Landing +${run.landed}   Time bonus +${run.time_bonus}" }
+    if run.obj_bonus > 0 { line4 = "${line4}   Objectives +${rules.fmt(run.obj_bonus)}" }
+    ids = sc.end_lines as int[]
+    menu.set_label(m, ids[0], line1)
+    menu.set_label(m, ids[1], line2)
+    menu.set_label(m, ids[2], line3)
+    menu.set_label(m, ids[3], line4)
+    oi = 0
+    while oi < 3 {
+        words = ""
+        if oi < list_len(run.objs) {
+            o = obj_at(run.objs, oi)
+            mark = "o"
+            if o.done { mark = "OK" }
+            words = "${mark}  ${o.text}"
+        }
+        menu.set_label(m, (sc.end_objs as int[])[oi], words)
+        oi = oi + 1
+    }
+    tip = "one clean line and you had it"
+    if run.won && !st {
+        need3 = ((l.rings as float) * 0.95 + 0.9999) as int - run.got
+        need2 = ((l.rings as float) * 0.70 + 0.9999) as int - run.got
+        if need3 > 0 {
+            tip = "${need3} more gate${plural(need3)} for 3 stars"
+        } else if run.hurt_count > 0 {
+            tip = "no damage next time = S rank"
+        } else {
+            tip = "a flawless run"
+        }
+        if need3 > 0 && need2 > 0 { tip = "${need2} more gate${plural(need2)} for 2 stars" }
+    } else if run.won {
+        tip = "the board keeps your best three"
+    } else if run.why == "miss" {
+        tip = "thread the gates - they are the level"
+    }
+    menu.set_label(m, sc.end_tip, tip)
+    open(e, m, sc.end_retry)
+}
+
+plural(n: int) -> string {
+    if n == 1 { return "" }
+    return "s"
+}
+
+list_len(l: ptr) -> int { return list.size(l) }
+obj_at(l: ptr, k: int) -> *Objective { return list.get_raw(l, k) as *Objective }
+
+// ── Reading them ───────────────────────────────────────────────────────
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+altered(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.changed(m, id) }
+picked_in(menus: *MenuStack, m: *Menu, list: *Scroll) -> int {
+    if menu.top(menus) != m { return 0 - 1 }
+    return menu.picked(list)
+}
+
+update(sc: *Screens, e: *Engine) {
+    sv = sc.save as *Save
+    menus = engine.engine_menus(e)
+    sc.want_play = 0 - 1
+    sc.want_restart = false
+    sc.want_next = false
+    sc.want_drops = false
+    sc.want_title = false
+    sc.want_quit = false
+    sc.want_suit = 0 - 1
+    sc.settings_changed = false
+    sc.resumed = false
+    t = sc.title as *Menu
+    if clicked(menus, t, sc.title_play) {
+        _a = menu.pop(menus)
+        // play the first drop that still wants a star, or the first
+        sc.want_play = first_open(sv, sc.everything)
+    }
+    if clicked(menus, t, sc.title_drops) { open_drops(sc, e) }
+    if clicked(menus, t, sc.title_suits) { open(e, sc.suits as *Menu, menu.list_widget(sc.suit_list as *Scroll)) }
+    if clicked(menus, t, sc.title_how) { open(e, sc.how as *Menu, sc.how_back) }
+    if clicked(menus, t, sc.title_quit) { sc.want_quit = true }
+    sel = sc.select as *Menu
+    pick = picked_in(menus, sel, sc.select_list as *Scroll)
+    if pick >= 0 && save.unlocked(sv, pick, sc.everything) {
+        close_all(e)
+        sc.want_play = pick
+    }
+    if clicked(menus, sel, sc.select_back) { _b = menu.pop(menus) }
+    if clicked(menus, sc.how as *Menu, sc.how_back) { _h = menu.pop(menus) }
+    pm = sc.pause as *Menu
+    if clicked(menus, pm, sc.pause_resume) {
+        _r = menu.pop(menus)
+        sc.resumed = true
+    }
+    if clicked(menus, pm, sc.pause_restart) {
+        close_all(e)
+        sc.want_restart = true
+    }
+    if clicked(menus, pm, sc.pause_drops) {
+        _d = menu.pop(menus)
+        sc.want_drops = true
+    }
+    if clicked(menus, pm, sc.pause_settings) { open(e, sc.settings as *Menu, sc.set_volume) }
+    if clicked(menus, pm, sc.pause_how) { open(e, sc.how as *Menu, sc.how_back) }
+    if clicked(menus, pm, sc.pause_quit) {
+        close_all(e)
+        sc.want_title = true
+    }
+    st = sc.settings as *Menu
+    if altered(menus, st, sc.set_volume) || altered(menus, st, sc.set_music) || altered(menus, st, sc.set_fps) { sc.settings_changed = true }
+    if clicked(menus, st, sc.set_back) { _s = menu.pop(menus) }
+    su = sc.suits as *Menu
+    sp = picked_in(menus, su, sc.suit_list as *Scroll)
+    if sp >= 0 && (save.suit_open(sv, sp) || sc.everything) { sc.want_suit = sp }
+    if clicked(menus, su, sc.suit_back) { _u = menu.pop(menus) }
+    en = sc.end as *Menu
+    if clicked(menus, en, sc.end_retry) {
+        close_all(e)
+        sc.want_restart = true
+    }
+    if clicked(menus, en, sc.end_next) && menu.label_of(en, sc.end_next) != "-" {
+        close_all(e)
+        sc.want_next = true
+    }
+    if clicked(menus, en, sc.end_drops) {
+        _e2 = menu.pop(menus)
+        sc.want_drops = true
+    }
+    menu.set_label(sc.select as *Menu, sc.select_stars, "${save.total_stars(sv)} of ${rules.count() * 3} stars collected")
+}
+
+// The first drop with fewer than three stars that is open; drop 1 for a new player.
+first_open(sv: *Save, everything: bool) -> int {
+    k = 0
+    while k < rules.count() {
+        if save.unlocked(sv, k, everything) && save.stars_of(sv, k) < 3 { return k }
+        k = k + 1
+    }
+    return 0
+}
+
+volume(sc: *Screens) -> float { return menu.value(sc.settings as *Menu, sc.set_volume) }
+music_on(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_music) }
+set_music_on(sc: *Screens, on: bool) { menu.set_on(sc.settings as *Menu, sc.set_music, on) }
+show_fps(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_fps) }
+set_show_fps(sc: *Screens, on: bool) { menu.set_on(sc.settings as *Menu, sc.set_fps, on) }
+
+// The Next button reads "-" when there is no next drop (a loss, a timed mode).
+tune_end(sc: *Screens, run: *Run) {
+    l = rules.level(run.idx)
+    has_next = run.won && !rules.stream(l) && run.idx < rules.count() - 1
+    if has_next { menu.set_label(sc.end as *Menu, sc.end_next, "Next drop") } else { menu.set_label(sc.end as *Menu, sc.end_next, "-") }
+}

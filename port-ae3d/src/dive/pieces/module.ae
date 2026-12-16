@@ -1,0 +1,362 @@
+// dive.pieces: every solid thing in the sky, drawn from pools of instances.
+// A frame says what it wants where (`put`), once a piece, and the pools are
+// laid out and the unused instances folded away at the end of it. One model
+// a kind of piece, one draw each, on Vulkan and OpenGL alike: a gate is a
+// torus, a membrane and a halo; a crow is boxes, a ball and a cone; the
+// frame never builds a mesh.
+//
+//     pieces.begin(p)
+//     pieces.put(p, pieces.GLOW_TORUS, at, core.vec3(r, r, r), turn, 1.0, 0.5, 0.3, 1.0)
+//     pieces.end(p)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.picture
+import kit.shapes
+
+extern calloc(count: int, size: int) -> ptr
+extern free(block: ptr)
+extern sqrt(x: float) -> float
+
+// Matte, lit solids.
+const BOX = 0
+const SPHERE = 1
+const CONE = 2
+const CYL = 3              // upright, closed, one metre across and tall
+const ICO = 4              // flat-shaded, 1 m radius
+const TORUS = 5            // lying flat; radius 1, tube 0.2
+const DISC = 6
+// Glowing solids (emissive, lit a little).
+const GLOW_TORUS = 7       // radius 1, tube 0.075 (the gate's hoop)
+const GLOW_SPHERE = 8
+const GLOW_BOX = 9
+const GLOW_CONE = 10
+const GLOW_ICO = 11
+const GLOW_DISC = 12
+// See-through, blended over what is behind.
+const GHOST_DISC = 13      // a membrane
+const GHOST_TORUS = 14     // radius 1, tube 0.06
+const GHOST_SPHERE = 15
+const GHOST_TUBE = 16      // open, radius 1, 1 m tall, seen from both sides
+// Added to what is behind: light.
+const ADD_QUAD = 17        // a soft disc facing the eye
+const ADD_TUBE = 18
+const ADD_BOX = 19
+const ADD_TORUS = 20
+const ADD_DISC = 21        // flat, soft
+const ADD_SPHERE = 22
+const ADD_CONE = 23
+const CANOPY = 24           // the parachute's dome, painted in gores
+const KINDS = 25
+
+struct Pool {
+    model: ptr
+    cap: int
+    used: int
+    high: int                  // the most laid last frame, to fold away
+    alpha: bool                // carries per-instance opacity
+}
+
+struct Pieces {
+    e: ptr
+    pools: ptr                 // list of *Pool, by kind
+    face: Quat                 // what a quad turns to face the eye
+    laid: int
+    dropped: int
+}
+
+capacity(kind: int) -> int {
+    match kind {
+        0 -> { return 700 }
+        1 -> { return 160 }
+        2 -> { return 120 }
+        3 -> { return 80 }
+        4 -> { return 120 }
+        5 -> { return 80 }
+        6 -> { return 40 }
+        7 -> { return 16 }
+        8 -> { return 200 }
+        9 -> { return 120 }
+        10 -> { return 60 }
+        11 -> { return 80 }
+        12 -> { return 30 }
+        13 -> { return 16 }
+        14 -> { return 160 }
+        15 -> { return 120 }
+        16 -> { return 80 }
+        17 -> { return 260 }
+        18 -> { return 60 }
+        19 -> { return 120 }
+        20 -> { return 40 }
+        21 -> { return 40 }
+        22 -> { return 30 }
+        _ -> { return 40 }
+    }
+}
+
+// The glow's soft disc: a texture painted once, white fading to nothing.
+const SOFT = "dive://soft"
+
+paint_soft() {
+    n = 64
+    px = calloc(n * n, 4)
+    out = px as byte[]
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = 1.0 - d
+            if a < 0.0 { a = 0.0 }
+            a = a * a * (3.0 - 2.0 * a)
+            v = (a * 255.0 + 0.5) as int
+            o = (y * n + x) * 4
+            out[o] = 255
+            out[o + 1] = 255
+            out[o + 2] = 255
+            out[o + 3] = v
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(SOFT, px, n, n)
+    free(px)
+}
+
+// A unit quad facing +z, textured with the soft disc.
+quad() -> *Model {
+    m = core.model_new()
+    facing = core.vec3(0.0, 0.0, 1.0)
+    core.mesh_reserve(m.mesh, 4, 6)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 0.5, 0.0 - 0.5, 0.0), 0.0, 1.0, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.5, 0.0 - 0.5, 0.0), 1.0, 1.0, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.5, 0.5, 0.0), 1.0, 0.0, facing)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0 - 0.5, 0.5, 0.0), 0.0, 0.0, facing)
+    core.mesh_push_triangle(m.mesh, 0, 1, 2)
+    core.mesh_push_triangle(m.mesh, 0, 2, 3)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The canopy: a flattened dome, its gores painted alternately cream and coral
+// with a seam, brighter at the crown, shaded at the skirt.
+const GORES = "dive://gores"
+
+paint_gores() {
+    w = 256
+    h = 64
+    px = calloc(w * h, 4)
+    out = px as byte[]
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            gi = (x * 10) / w
+            cream = gi % 2 == 1
+            r = 255.0
+            g = 95.0
+            b = 71.0
+            if cream {
+                r = 255.0
+                g = 250.0
+                b = 240.0
+            }
+            edge = (x * 10) % w
+            if edge < 20 {
+                r = r * 0.78
+                g = g * 0.74
+                b = b * 0.74
+            }
+            t = (y as float) / (h as float)
+            if t < 0.55 {
+                k = 0.55 * (1.0 - t / 0.55)
+                r = r + (255.0 - r) * k
+                g = g + (255.0 - g) * k
+                b = b + (255.0 - b) * k
+            } else {
+                k = 0.30 * (t - 0.55) / 0.45
+                r = r * (1.0 - k)
+                g = g * (1.0 - k)
+                b = b * (1.0 - k)
+            }
+            o = (y * w + x) * 4
+            out[o] = (r + 0.5) as int
+            out[o + 1] = (g + 0.5) as int
+            out[o + 2] = (b + 0.5) as int
+            out[o + 3] = 255
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(GORES, px, w, h)
+    free(px)
+}
+
+dome() -> *Model {
+    m = shapes.lathe(24) {
+        at(1.0, 0.0)
+        at(0.98, 0.26)
+        at(0.90, 0.50)
+        at(0.74, 0.70)
+        at(0.52, 0.86)
+        at(0.28, 0.96)
+        at(0.0, 1.0)
+    }
+    return m
+}
+
+shape_for(kind: int) -> *Model {
+    match kind {
+        0 -> { return loader.cube(1.0) }
+        1 -> { return loader.sphere(0.5, 14, 10) }
+        2 -> { return shapes.cone(0.5, 1.0, 12) }
+        3 -> { return shapes.frustum(0.5, 0.5, 1.0, 14) }
+        4 -> { return shapes.icosahedron(1.0) }
+        5 -> { return shapes.torus(1.0, 0.2, 32, 8) }
+        6 -> { return shapes.disc(1.0, 28) }
+        7 -> { return shapes.torus(1.0, 0.075, 48, 8) }
+        8 -> { return loader.sphere(0.5, 14, 10) }
+        9 -> { return loader.cube(1.0) }
+        10 -> { return shapes.cone(0.5, 1.0, 12) }
+        11 -> { return shapes.icosahedron(1.0) }
+        12 -> { return shapes.disc(1.0, 28) }
+        13 -> { return shapes.disc(1.0, 40) }
+        14 -> { return shapes.torus(1.0, 0.06, 40, 6) }
+        15 -> { return loader.sphere(0.5, 16, 12) }
+        16 -> { return shapes.frustum_open(1.0, 1.0, 1.0, 20) }
+        17 -> { return quad() }
+        18 -> { return shapes.frustum_open(1.0, 1.0, 1.0, 16) }
+        19 -> { return loader.cube(1.0) }
+        20 -> { return shapes.torus(1.0, 0.06, 40, 6) }
+        21 -> { return shapes.disc(1.0, 28) }
+        22 -> { return loader.sphere(0.5, 14, 10) }
+        23 -> { return shapes.cone(0.5, 1.0, 14) }
+        _ -> { return dome() }
+    }
+}
+
+make_pool(e: *Engine, kind: int) -> *Pool {
+    m = shape_for(kind)
+    n = capacity(kind)
+    core.model_set_name(m, "dive piece ${kind}")
+    core.model_set_casts_shadow(m, kind <= 6)
+    pool = heap.new(Pool)
+    pool.cap = n
+    pool.alpha = kind >= GHOST_DISC && kind != CANOPY
+    if kind <= BOX + 6 {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+    } else if kind <= GLOW_DISC {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_exposure(m, 11.0)
+    } else if kind == CANOPY {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+    } else if kind <= GHOST_TUBE {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_alpha(m, 0.5)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.model_set_double_sided(m, true)
+        core.model_set_exposure(m, 10.5)
+    } else {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_blend(m, core.BLEND_ADD)
+        core.model_set_double_sided(m, true)
+        core.model_set_exposure(m, 10.5)
+        core.model_set_alpha(m, 1.0)
+        if kind == ADD_QUAD { core.model_set_texture(m, SOFT) }
+    }
+    if kind == CANOPY {
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_texture(m, GORES)
+        core.model_set_double_sided(m, true)
+    }
+    _ok = core.model_enable_instancing(m, n)
+    _c = core.model_enable_instance_colors(m)
+    pool.model = m as ptr
+    k = 0
+    while k < n {
+        core.model_set_instance_transform(m, k, core.vec3(0.0, 0.0 - 9000.0, 0.0), core.vec3(0.0, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+        k = k + 1
+    }
+    if pool.alpha { _a = core.model_set_instance_alpha(m, 0, 1.0) }
+    engine.engine_add_model(e, m)
+    return pool
+}
+
+pieces(e: *Engine) -> *Pieces {
+    paint_soft()
+    paint_gores()
+    p = heap.new(Pieces)
+    p.e = e as ptr
+    p.pools = list.new()
+    p.face = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+    k = 0
+    while k < KINDS {
+        list.add_raw(p.pools, make_pool(e, k) as ptr)
+        k = k + 1
+    }
+    return p
+}
+
+pool_of(p: *Pieces, kind: int) -> *Pool { return list.get_raw(p.pools, kind) as *Pool }
+
+model_of(p: *Pieces, kind: int) -> *Model { return pool_of(p, kind).model as *Model }
+
+// A frame's start: nothing laid yet. `face` is the turn that points a quad at
+// the eye.
+begin(p: *Pieces, face: Quat) {
+    p.face = face
+    p.laid = 0
+    p.dropped = 0
+    k = 0
+    while k < KINDS {
+        pool_of(p, k).used = 0
+        k = k + 1
+    }
+}
+
+// One piece: `kind`, where, how big in each direction, turned, its colour
+// (linear) and its opacity (for the see-through kinds).
+put(p: *Pieces, kind: int, at: Vec3, size: Vec3, turn: Quat, r: float, g: float, b: float, alpha: float) {
+    pool = pool_of(p, kind)
+    i = pool.used
+    if i >= pool.cap {
+        p.dropped = p.dropped + 1
+        return
+    }
+    m = pool.model as *Model
+    q = turn
+    if kind == ADD_QUAD { q = p.face }
+    core.model_set_instance_transform(m, i, at, size, q)
+    if kind >= ADD_QUAD && kind <= ADD_CONE {
+        core.model_set_instance_color(m, i, r * alpha, g * alpha, b * alpha)
+    } else {
+        core.model_set_instance_color(m, i, r, g, b)
+        if pool.alpha { _a = core.model_set_instance_alpha(m, i, alpha) }
+    }
+    pool.used = i + 1
+    p.laid = p.laid + 1
+}
+
+// A frame's end: what a pool laid last frame and not now is folded to nothing.
+end(p: *Pieces) {
+    k = 0
+    while k < KINDS {
+        pool = pool_of(p, k)
+        m = pool.model as *Model
+        i = pool.used
+        while i < pool.high {
+            core.model_set_instance_transform(m, i, core.vec3(0.0, 0.0 - 9000.0, 0.0), core.vec3(0.0, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+            i = i + 1
+        }
+        pool.high = pool.used
+        k = k + 1
+    }
+}
+
+// How many pieces the last frame laid.
+laid(p: *Pieces) -> int { return p.laid }

@@ -1,0 +1,231 @@
+// dive.rig: the camera, as a function of the run. A chase rig 36 m behind and
+// 12.5 m above the falling kid looking 25 degrees down the column (so the
+// next three gates read as a line receding away), pulled back and opened up
+// with speed, leaning with the sideways drift; under the canopy a flatter rig
+// whose pitch is SOLVED every frame to hold the pad at 44% of the way from
+// the middle to the bottom of the frame; and after the end a slow three-quarter
+// shot from in front of him. Also the pointer's ray onto the plane the kid
+// is aiming on. No engine: tests/dive/test_rig.ae holds it.
+
+import ae3d.core
+import dive.rules
+import dive.sim
+import dive.sim (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern atan(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+
+const FOV_BASE = 74.0
+const PI = 3.141592654
+
+struct Rig {
+    x: float                   // the eye
+    y: float
+    z: float
+    lx: float                  // what it looks at
+    ly: float
+    lz: float
+    fov: float
+    roll: float
+    cx: float                  // the end shot's own smoothing
+    cy: float
+    cz: float
+    sway: float                // the end shot's slow swing
+    still: bool                // the end shot has begun
+    // the screen the pointer is read against
+    aspect: float
+}
+
+rig(run: *Run) -> *Rig {
+    r = heap.new(Rig)
+    r.fov = FOV_BASE + 10.0
+    r.aspect = 16.0 / 9.0
+    r.roll = 0.0
+    r.x = run.x
+    r.y = run.y + 40.0
+    r.z = run.z - 66.0
+    r.lx = run.x
+    r.ly = run.y - 11.0
+    r.lz = run.z + 14.0
+    return r
+}
+
+clampf(x: float, lo: float, hi: float) -> float { return rules.clampf(x, lo, hi) }
+
+// Where the camera sits and looks for a frame of play. `shake` is a random
+// number in [-0.5, 0.5] a call from the caller, three of them in `sx, sy, sz`
+// already scaled by the trauma.
+play(r: *Rig, run: *Run, dt: float, sx: float, sy: float, sz: float) {
+    l = rules.level(run.idx)
+    spd = sqrt(run.vx * run.vx + run.vz * run.vz)
+    fall = run.fall
+    on_jet = run.boost && (run.jet > 0.0 || run.over > 0.0) && !run.chute
+    back = 36.0
+    if run.chute { back = 31.0 }
+    if on_jet { back = back + 2.5 }
+    back = back - rules.minf(spd * 0.04, 2.5) + clampf((fall - 15.0) * 0.16, 0.0, 5.5)
+    up = 12.5
+    if !run.chute { up = 12.5 + clampf((fall - 15.0) * 0.05, 0.0, 1.6) }
+    look_y = 0.0 - 11.0
+    look_z = 14.0
+    if run.chute {
+        look_y = 0.0 - 6.0
+        look_z = 12.0
+    }
+    aim_x = run.x
+    aim_z = run.z
+    if run.chute && !rules.stream(l) {
+        aim_x = aim_x + (run.pad_x - run.x) * 0.72
+        aim_z = aim_z + (run.pad_z - run.z) * 0.72
+    }
+    // the chute's pitch is solved: the pad rides at 44% of the way down the lower half
+    if run.chute && !rules.stream(l) && !run.ended && run.y > 3.0 {
+        cy = run.y + up
+        hdx = run.pad_x - aim_x
+        hdz = run.pad_z - (aim_z - back)
+        hd = rules.maxf(6.0, sqrt(hdx * hdx + hdz * hdz))
+        pad_ang = atan2(cy - 1.2, hd)
+        half_v = tan(r.fov * 0.5 * PI / 180.0)
+        a = pad_ang - atan(0.44 * half_v)
+        solved_y = cy - (back + look_z) * tan(a)
+        look_y = clampf(solved_y - run.y, 0.0 - 40.0, 0.0 - 3.0)
+    }
+    ik = 0.0
+    if run.intro > 0.0 { ik = run.intro / 1.1 }
+    want_x = aim_x - run.vx * 0.2
+    want_y = run.y + up + ik * 22.0
+    want_z = aim_z - back - ik * 24.0
+    rate = 8.0
+    if run.intro > 0.0 { rate = 3.0 }
+    k = 1.0 - exp(0.0 - dt * rate)
+    r.x = r.x + (want_x - r.x) * k
+    r.y = r.y + (want_y - r.y) * k
+    r.z = r.z + (want_z - r.z) * k
+    r.x = r.x + sx
+    r.y = r.y + sy
+    r.z = r.z + sz
+    r.lx = aim_x + run.vx * 0.06
+    r.ly = run.y + look_y
+    r.lz = aim_z + look_z + run.vz * 0.06
+    // lean with the drift
+    r.roll = r.roll + (clampf(0.0 - run.vx * 0.006, 0.0 - 0.12, 0.12) - r.roll) * rules.minf(1.0, dt * 4.0)
+    tf = FOV_BASE
+    if on_jet { tf = tf + 8.0 }
+    if run.chute { tf = tf - 7.0 }
+    tf = tf + rules.minf(spd * 0.09, 4.0) + ik * 10.0
+    if run.over > 0.0 { tf = tf + 5.0 }
+    if run.dash > 0.0 { tf = tf + 9.0 }
+    if !run.chute { tf = tf + clampf((fall - 15.0) * 0.42, 0.0, 9.0) }
+    r.fov = r.fov + (tf - r.fov) * rules.minf(1.0, dt * 5.0)
+    r.still = false
+}
+
+// The shot after the end: in front of him, swaying, eye level; the subject
+// slid to the right of the frame so the result card on the left never covers
+// the landing.
+ending(r: *Run, rg: *Rig, t: float, dt: float, hero_y: float) {
+    a = sin(t * 0.20) * 0.7
+    h = 9.5
+    if r.won { h = 10.5 }
+    radius = 27.0
+    wx = r.x + sin(a) * radius
+    wy = rules.maxf(hero_y + h, 15.0)
+    wz = r.z + cos(a) * radius
+    lam = 4.5
+    if hero_y > 2.0 { lam = 16.0 }
+    rg.x = rg.x + (wx - rg.x) * (1.0 - exp(0.0 - dt * 18.0))
+    rg.y = rg.y + (wy - rg.y) * (1.0 - exp(0.0 - dt * lam))
+    rg.z = rg.z + (wz - rg.z) * (1.0 - exp(0.0 - dt * 18.0))
+    ly = hero_y + 1.8
+    if r.won { ly = hero_y + 2.2 }
+    // look at him, then slide the look 7.5 m along the camera's right
+    fx = r.x - rg.x
+    fz = r.z - rg.z
+    fl = rules.maxf(sqrt(fx * fx + fz * fz), 0.001)
+    // the camera's right on the ground: (fz, -fx) / |f|
+    rx = fz / fl
+    rz = 0.0 - fx / fl
+    rg.lx = r.x - rx * 7.5
+    rg.ly = ly
+    rg.lz = r.z - rz * 7.5
+    rg.fov = rg.fov + (56.0 - rg.fov) * rules.minf(1.0, dt * 3.0)
+    rg.roll = rg.roll * (1.0 - rules.minf(1.0, dt * 4.0))
+    rg.still = true
+}
+
+// ── The pointer ────────────────────────────────────────────────────────
+
+// Where the pointer (mx, my in -1..1, up positive) points on the horizontal
+// plane at `plane_y`, as an offset from the player (px, pz): along the ray
+// from the eye through that point of the screen; where the ray never reaches
+// the plane (the strip above the horizon), 60 m along its heading. The
+// result is (dx, dz).
+pointer(rg: *Rig, mx: float, my: float, plane_y: float, px: float, pz: float) -> (float, float) {
+    fx = rg.lx - rg.x
+    fy = rg.ly - rg.y
+    fz = rg.lz - rg.z
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    // right = forward x up(0,1,0), normalised
+    rx = fy * 0.0 - fz * 1.0
+    rz = fx * 1.0 - fy * 0.0
+    ry = fz * 0.0 - fx * 0.0
+    rl = sqrt(rx * rx + ry * ry + rz * rz)
+    rx = rx / rl
+    ry = ry / rl
+    rz = rz / rl
+    // up' = right x forward
+    ux = ry * fz - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy - ry * fx
+    half_v = tan(rg.fov * 0.5 * PI / 180.0)
+    half_h = half_v * rg.aspect
+    dx = fx + rx * mx * half_h + ux * my * half_v
+    dy = fy + ry * mx * half_h + uy * my * half_v
+    dz = fz + rz * mx * half_h + uz * my * half_v
+    // the roll turns the screen about the view axis; it is small, and the aim assist forgives it
+    if dy < 0.0 - 0.04 {
+        t = (plane_y - rg.y) / dy
+        return (rg.x + dx * t - px, rg.z + dz * t - pz)
+    }
+    hl = rules.maxf(sqrt(dx * dx + dz * dz), 0.0001)
+    return (dx / hl * 60.0, dz / hl * 60.0)
+}
+
+// Where a world point lands on the screen: (x, y) as shares of the frame, 0..1
+// from the top left, and whether it is behind the eye.
+project(rg: *Rig, x: float, y: float, z: float) -> (float, float, bool) {
+    fx = rg.lx - rg.x
+    fy = rg.ly - rg.y
+    fz = rg.lz - rg.z
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    rx = 0.0 - fz
+    rz = fx
+    rl = rules.maxf(sqrt(rx * rx + rz * rz), 0.0001)
+    rx = rx / rl
+    rz = rz / rl
+    ux = (0.0 - rz * fy)
+    uy = rz * fx - rx * fz
+    uz = rx * fy
+    px = x - rg.x
+    py = y - rg.y
+    pz = z - rg.z
+    depth = px * fx + py * fy + pz * fz
+    if depth < 0.5 { return (0.5, 0.5, true) }
+    sx = px * rx + pz * rz
+    sy = px * ux + py * uy + pz * uz
+    half_v = tan(rg.fov * 0.5 * PI / 180.0)
+    nx = sx / (depth * half_v * rg.aspect)
+    ny = sy / (depth * half_v)
+    return (nx * 0.5 + 0.5, 0.5 - ny * 0.5, false)
+}

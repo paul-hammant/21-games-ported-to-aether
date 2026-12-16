@@ -1,0 +1,154 @@
+// dive.figures: a thing made of parts, drawn each frame from the pools of
+// dive.pieces, as a trailing block: where it stands, how it is turned and
+// how big, then its parts in its own frame.
+//
+//     figures.model(p, at, turn, 0.42) {
+//         ball(0.0, 0.0, 0.0, 1.0, 0.8, 1.6, 0x2b2f3e)             // x, y, z, size x, y, z, colour
+//         cone(0.0, 0.5, 2.5, 0.5, 1.9, 0.5, 0xffa53e, turned(0.0, 0.0, 0.0))
+//         glow_ball(0.0, 0.0, 0.0, 12.0, 12.0, 12.0, 0xff2a3a, 0.5)
+//     }
+
+import ae3d.core
+import dive.pieces
+import dive.pieces (Pieces)
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Frame {
+    p: ptr                     // *Pieces
+    at: Vec3
+    q: Quat
+    s: float                   // the whole thing's size
+}
+
+// An sRGB hex colour's channel as linear light.
+channel(hex: int, shift: int) -> float {
+    return pow(((hex >> shift) & 255) as float / 255.0, 2.2)
+}
+
+turned(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qz, core.quat_mul(qy, qx))
+}
+
+// A frame for a block: at `at`, turned by `turn`, `scale` times its own size.
+model(p: *Pieces, at: Vec3, turn: Quat, scale: float) -> *Frame {
+    f = heap.new(Frame)
+    f.p = p as ptr
+    f.at = at
+    f.q = turn
+    f.s = scale
+    return f
+}
+
+// A part: its kind, where in the frame, how big, turned in the frame, its
+// colour and opacity.
+lay(_ctx: ptr, kind: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, alpha: float, local: Quat) {
+    f = _ctx as *Frame
+    here = core.v3_add(f.at, core.quat_apply(f.q, core.vec3(x * f.s, y * f.s, z * f.s)))
+    pieces.put(f.p as *Pieces, kind, here, core.vec3(sx * f.s, sy * f.s, sz * f.s), core.quat_mul(f.q, local),
+               channel(hex, 16), channel(hex, 8), channel(hex, 0), alpha)
+}
+
+upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+box(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    lay(_ctx, pieces.BOX, x, y, z, sx, sy, sz, hex, 1.0, upright())
+}
+box_turned(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.BOX, x, y, z, sx, sy, sz, hex, 1.0, local)
+}
+ball(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    lay(_ctx, pieces.SPHERE, x, y, z, sx, sy, sz, hex, 1.0, upright())
+}
+cone(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.CONE, x, y, z, sx, sy, sz, hex, 1.0, local)
+}
+post(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.CYL, x, y, z, sx, sy, sz, hex, 1.0, local)
+}
+rock(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.ICO, x, y, z, r, r, r, hex, 1.0, local)
+}
+hoop(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.TORUS, x, y, z, r, r, r, hex, 1.0, local)
+}
+
+glow_hoop(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.GLOW_TORUS, x, y, z, r, r, r, hex, 1.0, local)
+}
+glow_ball(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    lay(_ctx, pieces.GLOW_SPHERE, x, y, z, sx, sy, sz, hex, 1.0, upright())
+}
+glow_box(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.GLOW_BOX, x, y, z, sx, sy, sz, hex, 1.0, local)
+}
+glow_cone(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.GLOW_CONE, x, y, z, sx, sy, sz, hex, 1.0, local)
+}
+glow_rock(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.GLOW_ICO, x, y, z, r, r, r, hex, 1.0, local)
+}
+glow_disc(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, local: Quat) {
+    lay(_ctx, pieces.GLOW_DISC, x, y, z, r, r, r, hex, 1.0, local)
+}
+
+// See-through parts: opacity in 0..1.
+ghost_disc(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.GHOST_DISC, x, y, z, r, r, r, hex, alpha, local)
+}
+ghost_hoop(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.GHOST_TORUS, x, y, z, r, r, r, hex, alpha, local)
+}
+ghost_ball(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, alpha: float) {
+    lay(_ctx, pieces.GHOST_SPHERE, x, y, z, sx, sy, sz, hex, alpha, upright())
+}
+ghost_tube(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.GHOST_TUBE, x, y, z, r, h, r, hex, alpha, local)
+}
+
+// Light, added to what is behind.
+halo(_ctx: ptr, x: float, y: float, z: float, size: float, hex: int, alpha: float) {
+    lay(_ctx, pieces.ADD_QUAD, x, y, z, size, size, size, hex, alpha, upright())
+}
+beam(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.ADD_TUBE, x, y, z, r, h, r, hex, alpha, local)
+}
+streak(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.ADD_BOX, x, y, z, sx, sy, sz, hex, alpha, local)
+}
+ring_light(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.ADD_TORUS, x, y, z, r, r, r, hex, alpha, local)
+}
+disc_light(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.ADD_DISC, x, y, z, r, r, r, hex, alpha, local)
+}
+sphere_light(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, alpha: float) {
+    lay(_ctx, pieces.ADD_SPHERE, x, y, z, sx, sy, sz, hex, alpha, upright())
+}
+cone_light(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, alpha: float, local: Quat) {
+    lay(_ctx, pieces.ADD_CONE, x, y, z, sx, sy, sz, hex, alpha, local)
+}
+
+// A capsule: a round-ended post of radius `r` and straight length `h`, its
+// axis along the part's own y.
+capsule(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, local: Quat) {
+    half = core.quat_apply(local, core.vec3(0.0, h * 0.5, 0.0))
+    lay(_ctx, pieces.CYL, x, y, z, r * 2.0, h, r * 2.0, hex, 1.0, local)
+    lay(_ctx, pieces.SPHERE, x + half.x, y + half.y, z + half.z, r * 2.0, r * 2.0, r * 2.0, hex, 1.0, local)
+    lay(_ctx, pieces.SPHERE, x - half.x, y - half.y, z - half.z, r * 2.0, r * 2.0, r * 2.0, hex, 1.0, local)
+}
+
+// The turn that takes a part's y axis to the direction `d`.
+along(d: Vec3) -> Quat {
+    return core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.v3_normalize(d))
+}
+
+// The dome of the canopy, painted in gores.
+canopy(_ctx: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, local: Quat) {
+    lay(_ctx, pieces.CANOPY, x, y, z, sx, sy, sz, 0xffffff, 1.0, local)
+}

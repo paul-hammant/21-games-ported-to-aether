@@ -1,0 +1,502 @@
+// dive.chrome: what is over the picture while a drop is played (ae3d.hudvg,
+// docs/hud-vector.md), as the original's DOM HUD: the drop's chip, the gates
+// threaded and how far to the stars, the bonus objectives ticking, the score
+// with its gold line and the combo chip (BURN, OVERDRIVE, AIR DASH, the
+// perfect pips), hearts, coins, misses left or the clock, the jet, the
+// altitude with a tick a gate, the banner, floating points (two at most, kept
+// off the hero), the aim cross, the landing chip, the flash of a hit.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import dive.rules
+import dive.rules (Level, Objective)
+import dive.sim
+import dive.sim (Run)
+import dive.column
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Floating {
+    text: string
+    x: float                   // a share of the frame's width
+    y: float
+    r: float
+    g: float
+    b: float
+    size: float
+    age: float
+}
+
+struct Chrome {
+    floats: ptr                // list of *Floating
+    banner_title: string
+    banner_sub: string
+    banner_age: float
+    banner_life: float
+    flash_r: float
+    flash_g: float
+    flash_b: float
+    flash_a: float
+    flash_rate: float
+    clock: float
+    shown_score: float
+    warn: float
+    objective_pop: int         // the objective that just landed, for a flash
+    objective_age: float
+    last_clock: int
+    hearts_shown: int
+    heart_hit: float
+    width: float               // in points, set each frame
+    height: float
+    show: bool
+}
+
+chrome() -> *Chrome {
+    c = heap.new(Chrome)
+    c.floats = list.new()
+    c.banner_title = ""
+    c.banner_sub = ""
+    c.banner_age = 99.0
+    c.banner_life = 1.0
+    c.flash_a = 0.0
+    c.show = true
+    c.objective_pop = 0 - 1
+    c.objective_age = 99.0
+    return c
+}
+
+// A banner across the top third for `seconds`.
+banner(c: *Chrome, title: string, sub: string, seconds: float) {
+    c.banner_title = string.copy(title)
+    c.banner_sub = string.copy(sub)
+    c.banner_age = 0.0
+    c.banner_life = seconds
+}
+
+// A flash of colour over the whole frame, `a` strong, gone in `seconds`.
+flash(c: *Chrome, r: float, g: float, b: float, a: float, seconds: float) {
+    c.flash_r = r
+    c.flash_g = g
+    c.flash_b = b
+    c.flash_a = a
+    c.flash_rate = a / rules.maxf(seconds, 0.01)
+}
+
+// Floating points. Two live at most, the oldest dropped when a third comes;
+// kept out of the middle band (where the hero and the next gates are), and
+// not on top of each other.
+float_text(c: *Chrome, text: string, x: float, y: float, r: float, g: float, b: float, size: float) {
+    while list.size(c.floats) >= 2 {
+        old = list.get_raw(c.floats, 0) as *Floating
+        list.remove(c.floats, 0)
+        heap.free(old)
+    }
+    px = x
+    py = y
+    // out of the middle, to the sides over the empty sky
+    if px > 0.22 && px < 0.78 && py > 0.14 && py < 0.86 {
+        if px < 0.5 { px = 0.20 } else { px = 0.685 }
+        py = rules.clampf(py, 0.17, 0.5)
+        k = 0
+        while k < list.size(c.floats) {
+            o = list.get_raw(c.floats, k) as *Floating
+            if rules.absf(o.y - py) < 0.064 && rules.absf(o.x - px) < 0.2 { py = py + 0.064 }
+            k = k + 1
+        }
+        py = rules.clampf(py, 0.17, 0.62)
+    }
+    f = heap.new(Floating)
+    f.text = string.copy(text)
+    f.x = rules.clampf(px, 0.12, 0.78)
+    f.y = rules.clampf(py, 0.15, 0.80)
+    f.r = r
+    f.g = g
+    f.b = b
+    f.size = size
+    f.age = 0.0
+    list.add_raw(c.floats, f as ptr)
+}
+
+// A frame's clocks.
+tick(c: *Chrome, dt: float) {
+    c.banner_age = c.banner_age + dt
+    c.objective_age = c.objective_age + dt
+    if c.flash_a > 0.0 { c.flash_a = rules.maxf(0.0, c.flash_a - dt * c.flash_rate) }
+    k = list.size(c.floats) - 1
+    while k >= 0 {
+        f = list.get_raw(c.floats, k) as *Floating
+        f.age = f.age + dt
+        if f.age > 0.98 {
+            list.remove(c.floats, k)
+            heap.free(f)
+        }
+        k = k - 1
+    }
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+glass() -> Vec4 { return hud.rgba(0.07, 0.12, 0.17, 0.55) }
+rim() -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, 0.20) }
+cream() -> Vec4 { return hud.rgba(1.0, 0.98, 0.94, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.78, 0.88, 0.92, 0.85) }
+coral() -> Vec4 { return hud.rgba(1.0, 0.42, 0.34, 1.0) }
+mint() -> Vec4 { return hud.rgba(0.45, 0.95, 0.80, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.76, 0.24, 1.0) }
+
+// The HUD of a drop in play. `aim_x`, `aim_y` the pointer in points (-1 for
+// none), `aim_on` whether it is over the gate being aimed at, `hint` the
+// drop's words (shown at first), `suit_name` for the pause card later.
+draw(c: *Chrome, e: *Engine, run: *Run, hint: string, mx: float, my: float, pointing: bool, on_gate: bool, fps_text: string) {
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    win = engine.engine_window(e)
+    sw = (platform.window_fb_width(win) as float) / k
+    sh = (platform.window_fb_height(win) as float) / k
+    c.width = sw
+    c.height = sh
+    l = rules.level(run.idx)
+    timed = rules.stream(l)
+    st = run.score
+    // the score counts up quickly to what it is
+    gap = (st as float) - c.shown_score
+    if gap < 0.5 { c.shown_score = st as float } else { c.shown_score = c.shown_score + gap * 0.25 + 0.5 }
+    if c.shown_score > (st as float) { c.shown_score = st as float }
+    shown = rules.fmt(c.shown_score as int)
+    burn = (run.boost && run.jet > 0.0 && !run.chute) || run.over > 0.0
+    gates_text = "${run.got}"
+    total_text = "/${l.rings}"
+    gates_share = 0.0
+    target = 0
+    if timed {
+        target = rules.END_TARGET
+        if l.chain { target = rules.CHAIN_T3 }
+        gates_text = rules.fmt(run.score)
+        total_text = "/${rules.fmt(target)}"
+        gates_share = rules.clampf((run.score as float) / (target as float), 0.0, 1.0)
+    } else if l.rings > 0 {
+        gates_share = (run.got as float) / (l.rings as float)
+    }
+    label_gates = "GATES THREADED"
+    if timed { label_gates = "SCORE TARGET" }
+    tick2 = 0.7
+    tick3 = 0.95
+    if timed {
+        tick2 = 0.66
+        tick3 = 1.0
+        if l.chain { tick2 = (rules.CHAIN_T2 as float) / (rules.CHAIN_T3 as float) }
+    }
+    title = "DROP ${run.idx + 1} - ${l.name}"
+    if l.chain { title = "CHAIN - gates buy time" } else if l.endless { title = "SKY RUN - endless drop" }
+    b = biome_label(l.biome)
+    title = "${title}   ${b}"
+    misses_left = rules.maxi(0, run.miss_max - run.missed)
+    hearts = run.hearts
+    // the combo chip
+    combo_word = "COMBO"
+    combo_big = "x${run.combo}"
+    combo_col = cream()
+    combo_on = run.combo > 1 || burn || run.ochg > 0 || run.dash > 0.0
+    if run.over > 0.0 {
+        combo_word = "OVERDRIVE"
+        combo_big = "x2  ${seconds_text(run.over)}"
+        combo_col = gold()
+    } else if run.dash > 0.0 && !burn {
+        combo_word = "AIR DASH"
+        if run.combo > 1 { combo_word = "AIR DASH  x${run.combo}" }
+        combo_big = "x2  ${seconds_text(run.dash)}"
+        combo_col = hud.rgba(0.33, 0.91, 1.0, 1.0)
+    } else if burn {
+        combo_word = "BURN"
+        if run.combo > 1 { combo_word = "BURN  COMBO x${run.combo}" }
+        combo_big = "x2"
+        combo_col = hud.rgba(1.0, 0.62, 0.24, 1.0)
+    }
+    pips = run.ochg
+    jet_share = run.jet
+    jet_low = run.jet < 0.25
+    alt_share = 0.0
+    if l.height > 0 { alt_share = rules.clampf(run.y / (l.height as float), 0.0, 1.0) }
+    gold_line = ""
+    if run.par > 0 {
+        if run.score >= run.par { gold_line = "GOLD ${rules.fmt(run.par)}  reached" } else { gold_line = "GOLD ${rules.fmt(run.par)}" }
+    }
+    // the banner
+    show_banner = c.banner_age < c.banner_life
+    banner_a = 1.0
+    if c.banner_age < 0.12 { banner_a = c.banner_age / 0.12 }
+    if c.banner_age > c.banner_life - 0.25 { banner_a = rules.maxf(0.0, (c.banner_life - c.banner_age) / 0.25) }
+    banner_scale = 1.0
+    if c.banner_age < 0.3 { banner_scale = 1.0 + (0.3 - c.banner_age) * 0.5 }
+    hint_a = 0.0
+    if run.hint_t > 0.0 { hint_a = rules.minf(1.0, run.hint_t) }
+    clock_text = "${(run.clock + 0.9999) as int}"
+    clock_low = run.clock <= 15.0
+    n_obj = list.size(run.objs)
+    ended = run.ended
+    chute_chip = run.chute && !timed && !ended
+    land_words = ""
+    land_col = coral()
+    if chute_chip {
+        if run.land_good {
+            land_words = "BULLSEYE LINE"
+            land_col = mint()
+        } else if run.land_on {
+            land_words = "ON THE PAD - HOLD IT"
+            if run.flare { land_words = "FLARING - SLOWING DOWN" }
+            land_col = gold()
+        } else {
+            land_words = "OFF THE PAD - SHIFT FLARES"
+            if run.flare { land_words = "FLARE - STEERING HARD" }
+        }
+    }
+    land_dist = "${(run.land_secs * 10.0) as int / 10}.${(run.land_secs * 10.0) as int % 10}s  ${run.land_dist as int} m"
+    fl_a = c.flash_a
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            if !ended {
+                // the flash of a hit or a triumph, over everything
+                // the drop's chip, top left
+                panel(16.0, 14.0, 332.0, 30.0) {
+                    radius(15.0)
+                    fill(glass())
+                    stroke(1.0, rim())
+                    text(16.0, 8.0, 14.0, title) { colour(cream()) }
+                }
+                // the gates, with the stars' ticks
+                panel(16.0, 50.0, 232.0, 52.0) {
+                    radius(12.0)
+                    fill(glass())
+                    stroke(1.0, rim())
+                    text(14.0, 7.0, 10.0, label_gates) { colour(dim()) }
+                    text(14.0, 18.0, 22.0, gates_text) { colour(cream()) }
+                    text(14.0 + 14.0 * (gates_text_len(gates_text) as float), 25.0, 13.0, total_text) { colour(dim()) }
+                    panel(14.0, 43.0, 204.0, 5.0) {
+                        radius(2.5)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.15))
+                    }
+                    panel(14.0, 43.0, 204.0 * gates_share, 5.0) {
+                        radius(2.5)
+                        fill(mint())
+                    }
+                    panel(14.0 + 204.0 * tick2 - 1.0, 41.0, 2.0, 9.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.6)) }
+                    panel(14.0 + 204.0 * tick3 - 1.0, 41.0, 2.0, 9.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.6)) }
+                }
+                // the score, top middle, and the gold line
+                text(sw * 0.5, 16.0, 36.0, shown) { centre() colour(cream()) outline(2.0, hud.rgba(0.05, 0.1, 0.18, 0.55)) }
+                if gold_line != "" {
+                    text(sw * 0.5, 54.0, 13.0, gold_line) { centre() colour(gold()) }
+                }
+                // the combo chip, under it
+                if combo_on {
+                    panel(sw * 0.5 - 110.0, 74.0, 220.0, 50.0) {
+                        radius(14.0)
+                        fill(hud.rgba(0.07, 0.12, 0.17, 0.62))
+                        stroke(1.5, combo_col)
+                        text(110.0, 6.0, 11.0, combo_word) { centre() colour(dim()) }
+                        text(110.0, 19.0, 24.0, combo_big) { centre() colour(combo_col) }
+                    }
+                    if pips > 0 {
+                        pi = 0
+                        while pi < rules.PERF_CHARGE {
+                            circle(sw * 0.5 - 40.0 + (pi as float) * 20.0, 134.0, 5.0) {
+                                fill(pip_colour(pi < pips))
+                            }
+                            pi = pi + 1
+                        }
+                    }
+                }
+                // hearts, coins, misses, the clock: top right
+                hi = 0
+                while hi < 3 {
+                    hx = sw - 36.0 - ((2 - hi) as float) * 30.0
+                    hc = hud.rgba(1.0, 0.33, 0.44, 1.0)
+                    if hi >= hearts { hc = hud.rgba(1.0, 1.0, 1.0, 0.22) }
+                    circle(hx - 6.0, 24.0, 8.0) { fill(hc) }
+                    circle(hx + 6.0, 24.0, 8.0) { fill(hc) }
+                    polygon() {
+                        point(hx - 13.5, 27.0)
+                        point(hx + 13.5, 27.0)
+                        point(hx, 42.0)
+                        fill(hc)
+                    }
+                    hi = hi + 1
+                }
+                panel(sw - 120.0, 54.0, 104.0, 28.0) {
+                    radius(14.0)
+                    fill(glass())
+                    stroke(1.0, rim())
+                    circle(18.0, 14.0, 8.0) { fill(gold()) }
+                    text(34.0, 5.0, 17.0, "${run.coins_got}") { colour(cream()) }
+                    text(98.0, 9.0, 10.0, "COINS") { right() colour(dim()) }
+                }
+                if !timed {
+                    miss_col = cream()
+                    if misses_left <= 1 { miss_col = coral() }
+                    panel(sw - 188.0, 88.0, 172.0, 28.0) {
+                        radius(14.0)
+                        fill(glass())
+                        stroke(1.0, rim())
+                        text(14.0, 9.0, 10.0, "MISSES LEFT") { colour(dim()) }
+                        text(160.0, 4.0, 18.0, "${misses_left}") { right() colour(miss_col) }
+                    }
+                } else {
+                    clock_col = cream()
+                    if clock_low { clock_col = coral() }
+                    clock_label = "TIME LEFT"
+                    if l.chain { clock_label = "CHAIN CLOCK" }
+                    panel(sw - 188.0, 88.0, 172.0, 40.0) {
+                        radius(14.0)
+                        fill(glass())
+                        stroke(1.0, rim())
+                        text(14.0, 6.0, 10.0, clock_label) { colour(dim()) }
+                        text(160.0, 5.0, 28.0, clock_text) { right() colour(clock_col) }
+                    }
+                }
+                // the altitude column, right: a tick a gate, a pip where he is
+                if !timed {
+                    top = 150.0
+                    span = sh - 300.0
+                    panel(sw - 38.0, top, 8.0, span) {
+                        radius(4.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.18))
+                    }
+                    panel(sw - 38.0, top + span * (1.0 - alt_share), 8.0, span * alt_share) {
+                        radius(4.0)
+                        fill(hud.rgba(0.45, 0.95, 0.80, 0.55))
+                    }
+                    circle(sw - 34.0, top + span * (1.0 - alt_share), 8.0) {
+                        fill(coral())
+                        stroke(2.0, cream())
+                    }
+                    text(sw - 50.0, top + span * (1.0 - alt_share) - 9.0, 15.0, "${(run.y + 0.5) as int} m") { right() colour(cream()) outline(2.0, hud.rgba(0.05, 0.1, 0.18, 0.55)) }
+                }
+                // the jet, bottom middle
+                jet_col = mint()
+                if jet_low { jet_col = coral() }
+                jw = 260.0
+                panel(sw * 0.5 - jw * 0.5, sh - 46.0, jw, 28.0) {
+                    radius(14.0)
+                    fill(glass())
+                    stroke(1.0, rim())
+                    text(14.0, 9.0, 10.0, "JET") { colour(dim()) }
+                    panel(46.0, 10.0, jw - 110.0, 8.0) {
+                        radius(4.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.15))
+                    }
+                    panel(46.0, 10.0, (jw - 110.0) * jet_share, 8.0) {
+                        radius(4.0)
+                        fill(jet_col)
+                    }
+                    text(jw - 14.0, 6.0, 15.0, "${(jet_share * 100.0 + 0.5) as int}%") { right() colour(cream()) }
+                }
+                // the objectives, under the gates chip
+                oi = 0
+                while oi < n_obj {
+                    o = list.get_raw(run.objs, oi) as *Objective
+                    oy = 112.0 + (oi as float) * 24.0
+                    oc = cream()
+                    ob = hud.rgba(0.07, 0.12, 0.17, 0.5)
+                    if o.done {
+                        oc = mint()
+                        ob = hud.rgba(0.10, 0.30, 0.25, 0.6)
+                    }
+                    if oi == c.objective_pop && c.objective_age < 0.8 { ob = hud.rgba(0.9, 0.7, 0.2, 0.7) }
+                    mark = ""
+                    if o.done { mark = "OK  " }
+                    panel(16.0, oy, 232.0, 20.0) {
+                        radius(10.0)
+                        fill(ob)
+                        text(10.0, 4.0, 11.0, "${mark}${o.label}") { colour(oc) }
+                        text(222.0, 4.0, 11.0, "${rules.mini(o.cur, o.need)}/${o.need}") { right() colour(oc) }
+                    }
+                    oi = oi + 1
+                }
+                // the words of the drop, at first
+                if hint_a > 0.0 && hint != "" {
+                    text(sw * 0.5, sh * 0.80, 18.0, hint) { centre() colour(hud.rgba(1.0, 1.0, 1.0, hint_a)) outline(3.0, hud.rgba(0.05, 0.1, 0.18, 0.7 * hint_a)) }
+                }
+                // the landing chip, under the canopy
+                if chute_chip {
+                    panel(sw * 0.5 - 150.0, sh - 118.0, 300.0, 56.0) {
+                        radius(16.0)
+                        fill(glass())
+                        stroke(2.0, land_col)
+                        text(150.0, 7.0, 12.0, land_dist) { centre() colour(dim()) }
+                        text(150.0, 24.0, 18.0, land_words) { centre() colour(land_col) }
+                    }
+                }
+                // OFF LINE: the edges red while the gate is about to be missed
+                if run.warn {
+                    panel(0.0, 0.0, sw, sh) {
+                        fill(hud.rgba(1.0, 0.1, 0.2, 0.0))
+                        stroke(10.0, hud.rgba(1.0, 0.2, 0.25, 0.35))
+                    }
+                    text(sw * 0.5, sh * 0.23, 20.0, "OFF LINE") { centre() colour(coral()) outline(3.0, hud.rgba(0.05, 0.1, 0.18, 0.8)) }
+                }
+                // the aim cross under the pointer
+                if pointing {
+                    cr = 11.0
+                    cc = hud.rgba(1.0, 1.0, 1.0, 0.85)
+                    if on_gate {
+                        cr = 14.0
+                        cc = mint()
+                    }
+                    ring(mx, my, cr) { thickness(2.5) colour(cc) }
+                    circle(mx, my, 2.0) { fill(cc) }
+                }
+            }
+            // floating points
+            fi = 0
+            while fi < list.size(c.floats) {
+                f = list.get_raw(c.floats, fi) as *Floating
+                fa = 1.0 - rules.maxf(0.0, f.age - 0.5) * 2.0
+                rise = f.age * 36.0
+                text(f.x * sw, f.y * sh - rise, f.size, f.text) { centre() colour(hud.rgba(f.r, f.g, f.b, fa)) outline(3.0, hud.rgba(0.05, 0.08, 0.15, 0.7 * fa)) }
+                fi = fi + 1
+            }
+            // the banner
+            if show_banner {
+                text(sw * 0.5, sh * 0.16 - 6.0 * banner_scale, 54.0 * banner_scale, c.banner_title) { centre() colour(hud.rgba(1.0, 1.0, 1.0, banner_a)) outline(4.0, hud.rgba(0.95, 0.35, 0.25, 0.85 * banner_a)) }
+                if c.banner_sub != "" {
+                    text(sw * 0.5, sh * 0.16 + 54.0, 18.0, c.banner_sub) { centre() colour(hud.rgba(1.0, 1.0, 1.0, banner_a)) outline(3.0, hud.rgba(0.05, 0.1, 0.18, 0.7 * banner_a)) }
+                }
+            }
+            if fps_text != "" {
+                text(10.0, sh - 18.0, 11.0, fps_text) { colour(dim()) }
+            }
+            if fl_a > 0.0 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(c.flash_r, c.flash_g, c.flash_b, fl_a)) }
+            }
+        }
+    }
+}
+
+pip_colour(on: bool) -> Vec4 {
+    if on { return hud.rgba(0.36, 1.0, 0.85, 1.0) }
+    return hud.rgba(1.0, 1.0, 1.0, 0.3)
+}
+
+gates_text_len(s: string) -> int { return string.length(s) }
+
+seconds_text(s: float) -> string {
+    t = (s * 10.0) as int
+    return "${t / 10}.${t % 10}s"
+}
+
+biome_label(key: string) -> string {
+    if key == "autumn" { return "Amber Vale" }
+    if key == "storm" { return "Storm Front" }
+    if key == "dry" { return "High Desert" }
+    if key == "dusk" { return "Golden Hour" }
+    if key == "night" { return "Nightfall" }
+    if key == "ice" { return "Frost Reach" }
+    return "Summer Vale"
+}

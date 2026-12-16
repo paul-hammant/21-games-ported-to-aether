@@ -1,0 +1,181 @@
+// dive.save: what a player keeps: the stars of every drop, the best share of
+// gates and the best score on each, the endless board's top three, the suit
+// worn. Held as numbers and written as lines of text ("stars 3 2", "best 3
+// 91"...), so a test can hold it to a round trip with no disk. Scripted runs
+// do not touch the file unless DIVE_SAVE names one.
+
+import std.string
+import std.fs
+import std.os
+import ae3d.core
+import dive.rules
+import dive.rules (Level)
+
+extern calloc(count: int, size: int) -> ptr
+
+const DROPS = 22
+
+struct Save {
+    stars: ptr                 // int[DROPS]
+    best: ptr                  // int[DROPS]: share of gates, or a timed mode's score
+    score: ptr                 // int[DROPS]
+    top: ptr                   // int[3]: the endless board
+    skin: int
+}
+
+save_new() -> *Save {
+    s = heap.new(Save)
+    s.stars = calloc(DROPS, 4)
+    s.best = calloc(DROPS, 4)
+    s.score = calloc(DROPS, 4)
+    s.top = calloc(3, 4)
+    s.skin = 0
+    return s
+}
+
+stars_of(s: *Save, i: int) -> int { return (s.stars as int[])[i] }
+best_of(s: *Save, i: int) -> int { return (s.best as int[])[i] }
+score_of(s: *Save, i: int) -> int { return (s.score as int[])[i] }
+top_of(s: *Save, k: int) -> int { return (s.top as int[])[k] }
+
+total_stars(s: *Save) -> int {
+    n = 0
+    i = 0
+    while i < DROPS {
+        n = n + stars_of(s, i)
+        i = i + 1
+    }
+    return n
+}
+
+// Stars the drop before this one has, 0 for the first.
+stars_before(s: *Save, i: int) -> int {
+    if i <= 0 { return 0 }
+    return stars_of(s, i - 1)
+}
+
+unlocked(s: *Save, i: int, everything: bool) -> bool {
+    return rules.unlocked(rules.level(i), i, stars_before(s, i), total_stars(s), everything)
+}
+
+// The suits the stars have earned.
+suit_open(s: *Save, k: int) -> bool { return total_stars(s) >= rules.suit_need(k) }
+
+// A finished drop kept: the stars only ever go up, the best only up, the
+// board keeps the three highest scores of the timed modes. True when the
+// score is a best on this drop.
+record(s: *Save, idx: int, won: bool, stars: int, pct: int, score: int) -> bool {
+    l = rules.level(idx)
+    st = (s.stars as int[])
+    bs = (s.best as int[])
+    sc = (s.score as int[])
+    was_best = false
+    if rules.stream(l) {
+        was_best = bs[idx] == 0 || score > bs[idx]
+    } else {
+        was_best = bs[idx] == 0 || pct > bs[idx]
+    }
+    if !won { return false }
+    if st[idx] < stars { st[idx] = stars }
+    if rules.stream(l) {
+        if bs[idx] == 0 || score > bs[idx] { bs[idx] = score }
+        add_top(s, score)
+    } else if bs[idx] == 0 || pct > bs[idx] {
+        bs[idx] = pct
+    }
+    if sc[idx] == 0 || score > sc[idx] { sc[idx] = score }
+    return was_best
+}
+
+add_top(s: *Save, score: int) {
+    t = s.top as int[]
+    k = 0
+    while k < 3 {
+        if score > t[k] {
+            j = 2
+            while j > k {
+                t[j] = t[j - 1]
+                j = j - 1
+            }
+            t[k] = score
+            return
+        }
+        k = k + 1
+    }
+}
+
+// ── Text ───────────────────────────────────────────────────────────────
+
+encode(s: *Save) -> string {
+    out = "dive 1\n"
+    i = 0
+    while i < DROPS {
+        if stars_of(s, i) > 0 || best_of(s, i) > 0 || score_of(s, i) > 0 {
+            out = "${out}drop ${i} ${stars_of(s, i)} ${best_of(s, i)} ${score_of(s, i)}\n"
+        }
+        i = i + 1
+    }
+    out = "${out}top ${top_of(s, 0)} ${top_of(s, 1)} ${top_of(s, 2)}\n"
+    out = "${out}skin ${s.skin}\n"
+    return out
+}
+
+int_at(parts: ptr, k: int) -> int {
+    if k >= string.array_size(parts) { return 0 }
+    n, _e = string.to_int(string.array_get(parts, k))
+    return n
+}
+
+decode(text: string) -> *Save {
+    s = save_new()
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    k = 0
+    while k < n {
+        parts = string.split(string.array_get(lines, k), " ")
+        kind = string.array_get(parts, 0)
+        if kind == "drop" {
+            i = int_at(parts, 1)
+            if i >= 0 && i < DROPS {
+                (s.stars as int[])[i] = int_at(parts, 2)
+                (s.best as int[])[i] = int_at(parts, 3)
+                (s.score as int[])[i] = int_at(parts, 4)
+            }
+        } else if kind == "top" {
+            (s.top as int[])[0] = int_at(parts, 1)
+            (s.top as int[])[1] = int_at(parts, 2)
+            (s.top as int[])[2] = int_at(parts, 3)
+        } else if kind == "skin" {
+            s.skin = rules.clampi(int_at(parts, 1), 0, 3)
+        }
+        string.array_free(parts)
+        k = k + 1
+    }
+    string.array_free(lines)
+    return s
+}
+
+// ── The file ───────────────────────────────────────────────────────────
+
+// Where it lives: DIVE_SAVE, or dive.save beside the program; "" for none
+// (a scripted run keeps nothing).
+path() -> string {
+    p = os.getenv("DIVE_SAVE")
+    if p != null { return p }
+    if core.env_int("AE3D_HIDDEN", 0) != 0 { return "" }
+    return "dive.save"
+}
+
+load() -> *Save {
+    p = path()
+    if p == "" { return save_new() }
+    text, err = fs.read(p)
+    if err != "" { return save_new() }
+    return decode(text)
+}
+
+store(s: *Save) {
+    p = path()
+    if p == "" { return }
+    _err = fs.write(p, encode(s))
+}

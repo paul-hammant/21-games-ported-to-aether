@@ -1,0 +1,164 @@
+// dive.sparks: the bursts, trails and rings that answer what happens: a
+// gate's opening, a coin's glitter, a hit's red, the canopy's pop, the
+// confetti of a landing. GPU particles (ae3d.particles) an emitter a
+// colour, each burst setting its own speed, size and life; and shock rings
+// that grow and fade, turned to face the eye.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.particles
+import ae3d.particles (Emitter)
+import dive.rules
+import dive.pieces
+import dive.figures
+
+extern pow(x: float, y: float) -> float
+
+struct Shock {
+    x: float
+    y: float
+    z: float
+    r0: float
+    r1: float
+    life: float
+    age: float
+    hex: int
+    flat: bool                 // lying on the ground, not facing the eye
+}
+
+struct Keyed {
+    hex: int
+    em: ptr                    // *Emitter
+}
+
+struct Sparks {
+    e: ptr
+    emitters: ptr              // list of *Keyed, one an emitter by colour
+    shocks: ptr
+    gen: ptr
+}
+
+sparks(e: *Engine) -> *Sparks {
+    s = heap.new(Sparks)
+    s.e = e as ptr
+    s.emitters = list.new()
+    s.shocks = list.new()
+    s.gen = rules.rng(99) as ptr
+    return s
+}
+
+channel(hex: int, shift: int) -> float {
+    return pow(((hex >> shift) & 255) as float / 255.0, 2.2)
+}
+
+// The emitter for a colour, made the first time it is asked for.
+emitter_for(s: *Sparks, hex: int) -> *Emitter {
+    k = 0
+    while k < list.size(s.emitters) {
+        kd = list.get_raw(s.emitters, k) as *Keyed
+        if kd.hex == hex { return kd.em as *Emitter }
+        k = k + 1
+    }
+    r = channel(hex, 16)
+    g = channel(hex, 8)
+    b = channel(hex, 0)
+    em = particles.emitter(s.e as *Engine, 900) {
+        gpu(true)
+        position(0.0, 0.0 - 5000.0, 0.0)
+        direction(0.0, 1.0, 0.0, 180.0)
+        rate(0.0)
+        speed(5.0, 12.0)
+        life(0.5, 0.9)
+        gravity(0.0, 0.0, 0.0)
+        drag(0.6)
+        size(1.4, 0.4)
+        colour(r, g, b)
+        blend(core.BLEND_ADD)
+        glow(1.6)
+        colour_over_life(0.0, r, g, b, 1.0)
+        colour_over_life(0.7, r, g, b, 0.8)
+        colour_over_life(1.0, r, g, b, 0.0)
+    }
+    made = heap.new(Keyed)
+    made.hex = hex
+    made.em = em as ptr
+    list.add_raw(s.emitters, made as ptr)
+    return em
+}
+
+// A burst: `n` particles from `at` in every direction at about `speed`, `size`
+// across, living `life` seconds, falling at `fall` (negative: they sink).
+burst(s: *Sparks, at: Vec3, n: int, hex: int, speed: float, size: float, life: float, fall: float) {
+    em = emitter_for(s, hex)
+    particles.set_position(em, at)
+    particles.set_direction(em, core.vec3(0.0, 1.0, 0.0), 180.0)
+    particles.set_speed(em, speed * 0.4, speed)
+    particles.set_lifetime(em, life * 0.6, life)
+    particles.set_gravity(em, core.vec3(0.0, fall, 0.0))
+    particles.set_size(em, size, size * 0.25)
+    particles.burst(em, n)
+}
+
+// A fan of particles thrown along `dir` (a jet trail, a streak).
+spray(s: *Sparks, at: Vec3, dir: Vec3, cone: float, n: int, hex: int, speed: float, size: float, life: float) {
+    em = emitter_for(s, hex)
+    particles.set_position(em, at)
+    particles.set_direction(em, core.v3_normalize(dir), cone)
+    particles.set_speed(em, speed * 0.5, speed)
+    particles.set_lifetime(em, life * 0.6, life)
+    particles.set_gravity(em, core.vec3(0.0, 0.0, 0.0))
+    particles.set_size(em, size, size * 0.3)
+    particles.burst(em, n)
+}
+
+// A ring that grows from `r0` to `r1` metres in `life` seconds.
+shock(s: *Sparks, at: Vec3, r0: float, r1: float, life: float, hex: int) {
+    o = heap.new(Shock)
+    o.x = at.x
+    o.y = at.y
+    o.z = at.z
+    o.r0 = r0
+    o.r1 = r1
+    o.life = life
+    o.age = 0.0
+    o.hex = hex
+    o.flat = false
+    list.add_raw(s.shocks, o as ptr)
+}
+
+// The same lying on the ground: dust round a landing.
+dust_ring(s: *Sparks, at: Vec3, r0: float, r1: float, life: float, hex: int) {
+    shock(s, at, r0, r1, life, hex)
+    (list.get_raw(s.shocks, list.size(s.shocks) - 1) as *Shock).flat = true
+}
+
+tick(s: *Sparks, dt: float) {
+    k = list.size(s.shocks) - 1
+    while k >= 0 {
+        o = list.get_raw(s.shocks, k) as *Shock
+        o.age = o.age + dt
+        if o.age >= o.life {
+            list.remove(s.shocks, k)
+            heap.free(o)
+        }
+        k = k - 1
+    }
+}
+
+// The rings, laid into the pools: facing the eye along `fwd` (or flat).
+draw(s: *Sparks, p: *Pieces, fwd: Vec3) {
+    face = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.v3_neg(fwd))
+    k = 0
+    while k < list.size(s.shocks) {
+        o = list.get_raw(s.shocks, k) as *Shock
+        k = k + 1
+        t = o.age / o.life
+        r = o.r0 + (o.r1 - o.r0) * (1.0 - (1.0 - t) * (1.0 - t))
+        a = (1.0 - t) * (1.0 - t)
+        turn = face
+        if o.flat { turn = figures.upright() }
+        m = figures.model(p, core.vec3(o.x, o.y, o.z), turn, 1.0)
+        figures.ring_light(m, 0.0, 0.0, 0.0, r, o.hex, a * 0.9, figures.upright())
+    }
+}

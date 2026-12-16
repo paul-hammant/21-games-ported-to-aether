@@ -1,0 +1,482 @@
+// dive.cast: everything in the sky as it is drawn, each a trailing block of
+// parts (dive.figures) laid into the pools of dive.pieces: the kid and his
+// jet and scarf and canopy, the gates, the coins, the crows and storms, the
+// updrafts and whirlwinds, the drones, lasers, cores, mines, the air dash
+// pads, the cables between linked gates. Nothing here decides anything: it
+// reads what dive.sim knows and a clock.
+
+import ae3d.core
+import dive.rules
+import dive.rules (Suit)
+import dive.sim
+import dive.sim (Run)
+import dive.column
+import dive.column (Gate, Coin, Updraft, DashPad, Vortex, Crow, Storm, Gust, Drone, Laser, Core, Mine)
+import dive.pieces
+import dive.pieces (Pieces)
+import dive.figures
+import dive.figures (Frame)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern acos(x: float) -> float
+
+const PSC = 3.05
+
+pi() -> float { return 3.141592654 }
+
+v3(x: float, y: float, z: float) -> Vec3 { return core.vec3(x, y, z) }
+
+yaw(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// ── The kid ────────────────────────────────────────────────────────────
+
+struct Hero {
+    suit: int
+    flame: int
+    glow: int
+    scarf_a: int
+    scarf_b: int
+    trail: int
+    // the scarf: where it is, 6 points, and the direction it streams
+    sx: ptr                    // float[6]
+    sy: ptr
+    sz: ptr
+    dir_x: float
+    dir_y: float
+    dir_z: float
+    legs_in: bool              // the landing pose: knees tucked, arms up
+}
+
+hero(suit: *Suit) -> *Hero {
+    h = heap.new(Hero)
+    h.sx = calloc(6, 4)
+    h.sy = calloc(6, 4)
+    h.sz = calloc(6, 4)
+    h.dir_y = 1.0
+    wear(h, suit)
+    return h
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+wear(h: *Hero, suit: *Suit) {
+    h.suit = suit.suit
+    h.flame = suit.flame
+    h.glow = suit.glow
+    h.scarf_a = suit.scarf_a
+    h.scarf_b = suit.scarf_b
+    h.trail = suit.trail
+}
+
+// The scarf streams on the relative wind: six points placed along the wind
+// vector from his neck, its direction smoothed (a lag chain collapses at 20 m/s).
+scarf_step(h: *Hero, run: *Run, dt: float) {
+    wx = 0.0 - run.vx * 0.16
+    wz = 0.0 - run.vz * 0.16
+    wl = sqrt(wx * wx + 0.92 * 0.92 + wz * wz)
+    k = rules.minf(1.0, dt * 7.0)
+    h.dir_x = h.dir_x + (wx / wl - h.dir_x) * k
+    h.dir_y = h.dir_y + (0.92 / wl - h.dir_y) * k
+    h.dir_z = h.dir_z + (wz / wl - h.dir_z) * k
+}
+
+// The kid, `scale` times his size, a pose from the run, the clock `t`.
+draw_hero(p: *Pieces, h: *Hero, run: *Run, t: float, jetting: bool) {
+    sq = 1.0 + run.squash * 0.35 * sin(t * 30.0)
+    at = v3(run.x, run.y, run.z)
+    turn = figures.turned(run.rot_x, 0.0, run.rot_z)
+    s = PSC * sq
+    if run.invuln > 0.0 && ((t * 18.0) as int) % 4 == 3 { s = s * 0.9 }
+    arm = 0.95 + sin(t * 6.0) * 0.15
+    if run.chute { arm = 2.5 }
+    leg_x = 0.0 - 0.35
+    leg_y = 0.0 - 1.0
+    if h.legs_in {
+        arm = 0.0 - 0.62
+        leg_x = 0.0 - 0.12
+        leg_y = 0.0 - 0.95
+    }
+    if run.ended && run.won { turn = figures.turned(0.0, 0.0, 0.0) }
+    ps = figures.model(p, at, turn, s)
+    figures.capsule(ps, 0.0, 0.0, 0.0, 0.55, 0.8, h.suit, figures.upright())
+    figures.hoop(ps, 0.0, 0.15, 0.0, 0.5, 0xfff1de, figures.upright())
+    figures.ball(ps, 0.0, 0.95, 0.0, 0.96, 0.96, 0.96, 0xffdcbd)
+    figures.ball(ps, 0.0, 1.06, 0.0 - 0.05, 1.12, 0.92, 1.12, 0xfdfefe)
+    figures.hoop(ps, 0.0, 1.2, 0.0, 0.5, 0x19b5a5, figures.upright())
+    figures.ball(ps, 0.0, 0.88, 0.30, 0.80, 0.52, 0.54, 0x16283f)
+    figures.glow_ball(ps, 0.0 - 0.17, 0.9, 0.55, 0.15, 0.15, 0.15, 0xdff4ff)
+    figures.glow_ball(ps, 0.17, 0.9, 0.55, 0.15, 0.15, 0.15, 0xdff4ff)
+    figures.glow_box(ps, 0.0, 0.25, 0.0 - 0.6, 0.76, 0.86, 0.44, 0x19b5a5, figures.upright())
+    figures.capsule(ps, 0.0 - 0.72, 0.3, 0.0, 0.16, 0.62, h.suit, figures.turned(0.0, 0.0, arm))
+    figures.capsule(ps, 0.72, 0.3, 0.0, 0.16, 0.62, h.suit, figures.turned(0.0, 0.0, 0.0 - arm))
+    figures.capsule(ps, 0.0 - 0.3, leg_y, 0.0, 0.18, 0.5, 0x2a4a66, figures.turned(leg_x, 0.0, 0.0))
+    figures.capsule(ps, 0.3, leg_y, 0.0, 0.18, 0.5, 0x2a4a66, figures.turned(leg_x, 0.0, 0.0))
+    if !run.chute && !run.ended {
+        k = 0.85
+        if jetting { k = 1.45 }
+        k = k * (1.0 + sin(t * 40.0) * 0.22)
+        w = 0.8
+        if jetting { w = 1.25 }
+        figures.cone_light(ps, 0.0, 0.0 - 1.95, 0.0, 0.84 * w, 1.7 * k, 0.84 * w, h.flame, 0.85, figures.turned(pi(), 0.0, 0.0))
+        figures.cone_light(ps, 0.0, 0.0 - 1.6, 0.0, 0.4, 0.9 * k * 0.9, 0.4, 0xfff3c4, 1.0, figures.turned(pi(), 0.0, 0.0))
+        gl = 0.16
+        gs = 1.15
+        if jetting {
+            gl = 0.4
+            gs = 1.7
+        }
+        figures.halo(ps, 0.0, 0.0 - 1.95, 0.0, 1.5 * gs, h.glow, gl * 2.0)
+    }
+    // the scarf: five ribbon segments on the wind
+    if !run.ended {
+        seg = 0.26 * PSC
+        nx = run.x
+        ny = run.y + 0.6 * PSC
+        nz = run.z
+        i = 0
+        while i < 5 {
+            f = sin(t * 11.0 - (i as float) * 1.1) * 0.16 * (i as float)
+            a_x = nx + h.dir_x * seg * (i as float) + f
+            a_y = ny + h.dir_y * seg * (i as float)
+            a_z = nz + h.dir_z * seg * (i as float) - f
+            b_x = nx + h.dir_x * seg * ((i + 1) as float) + sin(t * 11.0 - ((i + 1) as float) * 1.1) * 0.16 * ((i + 1) as float)
+            b_y = ny + h.dir_y * seg * ((i + 1) as float)
+            b_z = nz + h.dir_z * seg * ((i + 1) as float) - sin(t * 11.0 - ((i + 1) as float) * 1.1) * 0.16 * ((i + 1) as float)
+            mid = v3((a_x + b_x) * 0.5, (a_y + b_y) * 0.5, (a_z + b_z) * 0.5)
+            along = v3(b_x - a_x, b_y - a_y, b_z - a_z)
+            col = h.scarf_a
+            if i % 2 == 1 { col = h.scarf_b }
+            wid = 0.9 - (i as float) * 0.13
+            tall = 0.62 - (i as float) * 0.07
+            // a ribbon: wide across the wind, thin
+            sc = figures.model(p, mid, core.quat_from_to(v3(0.0, 0.0, 1.0), core.v3_normalize(along)), 1.0)
+            figures.glow_box(sc, 0.0, 0.0, 0.0, tall * PSC * 0.22, 0.14 * PSC * 0.4, rules.maxf(0.4, core.v3_len(along)) * 1.1, col, figures.turned(0.0, 0.0, 0.0))
+            figures.glow_box(sc, 0.0, 0.0, 0.0, wid * PSC * 0.2, 0.14 * PSC * 0.35, rules.maxf(0.4, core.v3_len(along)) * 1.1, col, figures.turned(0.0, 0.0, 1.5708))
+            i = i + 1
+        }
+    }
+}
+
+// ── The canopy ─────────────────────────────────────────────────────────
+
+draw_chute(p: *Pieces, run: *Run, t: float) {
+    ct = rules.minf(run.chute_t / 0.45, 1.0)
+    over = (1.0 + sin(ct * pi()) * 0.22) * 1.62
+    fz = 1.0
+    if run.flare { fz = 0.88 }
+    up = 1.0
+    if run.flare { up = 1.16 }
+    at = v3(run.x, run.y, run.z)
+    turn = figures.turned(sin(t * 1.1) * 0.08, 0.0, sin(t * 1.6) * 0.13)
+    c = figures.model(p, at, turn, 1.0)
+    // the dome, 9 m across and raised over his head
+    sx = 2.35 * 2.0 * 1.12 * PSC * (over / 1.62) * 1.62 * fz * 0.5
+    sy = 2.35 * 0.78 * PSC * ct * 0.95 * up * 1.1
+    rise = (1.75 + ct * 0.9) * PSC * 0.62
+    figures.canopy(c, 0.0, rise + 2.2, 0.0, sx, sy, sx, figures.upright())
+    // the hem
+    hem_r = 2.28 * 1.12 * PSC * over / 1.62 * fz * 0.5
+    figures.hoop(c, 0.0, rise + 2.2 - 0.1, 0.0, hem_r * 1.05, 0xfff3dd, figures.upright())
+    // the risers, eight lines to his shoulders
+    i = 0
+    while i < 8 {
+        a = (i as float) / 8.0 * 6.283
+        top = v3(cos(a) * hem_r * 0.95, rise + 2.1, sin(a) * hem_r * 0.95)
+        bot = v3(sin(a) * 0.5, 0.9, cos(a) * 0.25)
+        d = core.v3_sub(top, bot)
+        mid = core.v3_mul(core.v3_add(top, bot), 0.5)
+        figures.glow_box(c, mid.x, mid.y, mid.z, 0.08, core.v3_len(d), 0.08, 0xfff3dd, figures.along(d))
+        i = i + 1
+    }
+}
+
+// ── A gate ─────────────────────────────────────────────────────────────
+
+// Gate colours: coral until threaded (mint), grey once missed.
+draw_gate(p: *Pieces, g: *Gate, t: float, ahead: int, is_next: bool, hint: bool) {
+    if g.gone { return }
+    k = 1.0
+    sc = g.r
+    hoop = 0xf2542f
+    lip = 0x8effe0
+    mem = 0xff9a6a
+    halo_c = 0xff8a52
+    near = ahead <= 1
+    if g.pop > 0.0 {
+        k = rules.maxf(g.pop, 0.0)
+        sc = g.r * (1.0 + (1.0 - k) * 0.42)
+        hoop = 0x8effe0
+        mem = 0x8effe0
+        halo_c = 0x5cffd8
+    } else if g.fade > 0.0 {
+        k = rules.maxf(g.fade, 0.0)
+        hoop = 0x93a9b6
+        mem = 0x8fa6b3
+        halo_c = 0x7d95a3
+    } else if g.got {
+        return
+    } else if ahead > 3 {
+        return
+    }
+    if g.pulse && !g.got { hoop = 0xc9a6ff }
+    if g.flash > 0.0 && g.pop <= 0.0 && g.fade <= 0.0 { hoop = 0xffb066 }
+    dim = 1.0
+    if ahead > 1 { dim = 0.22 }
+    if g.pop > 0.0 || g.fade > 0.0 { dim = 1.0 }
+    gm = figures.model(p, v3(g.x, g.y, g.z), yaw(g.spin), sc)
+    if g.fade > 0.0 {
+        figures.ghost_hoop(gm, 0.0, 0.0, 0.0, 1.0, hoop, k, figures.upright())
+    } else if g.pop > 0.0 {
+        figures.ghost_hoop(gm, 0.0, 0.0, 0.0, 1.0, hoop, k * k, figures.upright())
+        figures.disc_light(gm, 0.0, 0.0, 0.0, 0.97, mem, 0.1 * k, figures.upright())
+    } else {
+        // the hoop: thinner for the gates further down, so a column reads as a line
+        figures.glow_hoop(gm, 0.0, 0.0, 0.0, 1.0, hoop, figures.upright())
+        a_lip = 0.09
+        if is_next { a_lip = 0.5 }
+        figures.ring_light(gm, 0.0, 0.0, 0.0, 1.0, lip, a_lip * dim + 0.1, figures.upright())
+        mem_a = 0.03
+        if is_next { mem_a = 0.15 } else if near { mem_a = 0.08 }
+        figures.disc_light(gm, 0.0, 0.0, 0.0, 0.97, mem, mem_a + sin(t * 3.0 + g.ph) * 0.02, figures.upright())
+    }
+    // the halo around the one you are aiming at, a smaller one on its neighbour
+    ha = 0.04
+    hs = 1.9
+    if is_next {
+        ha = 0.42 + sin(t * 5.0) * 0.14
+        hs = 3.6
+    } else if near {
+        ha = 0.16
+        hs = 2.6
+    }
+    if g.pop > 0.0 { ha = 0.34 * k }
+    if g.fade > 0.0 { ha = 0.18 * k }
+    figures.halo(gm, 0.0, 0.0, 0.0, hs * 1.25 / g.r, halo_c, ha * dim)
+    // the shutter lid of a slam gate
+    if g.slam && !g.got && g.shut > 0.012 {
+        r = g.shut
+        figures.glow_disc(gm, 0.0, 0.0, 0.0, r, 0x626d7d, figures.upright())
+        j = 0
+        while j < 3 {
+            figures.glow_box(gm, 0.0, 0.02, ((j - 1) as float) * 0.5 * r, 1.62 * r, 0.01, 0.2 * r, 0xffb422, figures.upright())
+            j = j + 1
+        }
+        rim = 0.45 + sin(t * 26.0) * 0.4
+        if g.shut > 0.5 { rim = 0.9 }
+        figures.ring_light(gm, 0.0, 0.04, 0.0, r, 0xff3355, rim, figures.upright())
+    }
+    // a pulse gate's iris and breathing mouth
+    if g.pulse && !g.got && g.pop <= 0.0 {
+        w = pulse_w(t, g)
+        figures.ring_light(gm, 0.0, 0.0, 0.0, 0.62 / rules.maxf(w, 0.2), 0xd6b6ff, 0.5, figures.upright())
+        figures.ring_light(gm, 0.0, 0.0, 0.0, w / rules.maxf(w, 0.2), 0xe6d6ff, 0.25 + 0.6 * w, figures.upright())
+    }
+    // the aim mark on the gate being aimed at: a painted ring, four chevrons
+    if is_next && g.pop <= 0.0 && g.fade <= 0.0 {
+        figures.ring_light(gm, 0.0, 0.0, 0.0, 0.315, 0xbdfff0, 0.55 + sin(t * 5.0) * 0.25, figures.upright())
+        figures.glow_ball(gm, 0.0, 0.01, 0.0, 0.1, 0.02, 0.1, 0xffffff)
+        j = 0
+        while j < 4 {
+            a = (j as float) * 1.5708
+            d = v3(0.0 - cos(a), 0.0, 0.0 - sin(a))
+            figures.glow_cone(gm, cos(a) * 0.74, 0.05, sin(a) * 0.74, 0.2, 0.26, 0.2, 0x8effe0, core.quat_from_to(v3(0.0, 1.0, 0.0), d))
+            j = j + 1
+        }
+    }
+}
+
+pulse_w(t: float, g: *Gate) -> float { return rules.clampf(g.r / g.rb, 0.2, 1.0) }
+
+// ── Pickups ────────────────────────────────────────────────────────────
+
+draw_coin(p: *Pieces, c: *Coin, t: float) {
+    if c.taken { return }
+    y = c.y + sin(t * 2.4 + c.ph) * 0.7
+    cm = figures.model(p, v3(c.x, y, c.z), yaw(t * 3.2 + c.ph), 1.0)
+    // a coin stands on edge: its face toward z
+    face = figures.turned(1.5708, 0.0, 0.0)
+    figures.glow_disc(cm, 0.0, 0.0, 0.0, 1.45, 0xffd24a, face)
+    figures.glow_hoop(cm, 0.0, 0.0, 0.0, 1.45, 0xfff0b0, face)
+    figures.glow_disc(cm, 0.0, 0.0, 0.0, 0.62, 0xfffbe8, face)
+    figures.halo(cm, 0.0, 0.0, 0.0, 4.6, 0xffcc55, 0.18 + sin(t * 4.0 + c.ph) * 0.08 + 0.2)
+}
+
+draw_updraft(p: *Pieces, u: *Updraft, t: float) {
+    um = figures.model(p, v3(u.x, u.y, u.z), figures.upright(), 1.0)
+    i = 0
+    while i < 11 {
+        ph = (i as float) * 1.7
+        yy = (((t * (5.0 + (i as float) * 0.9) * 3.0 + (i as float) * 7.3) % 26.8) - 13.4)
+        kk = 1.0 - rules.absf(yy) / 13.4
+        a = 0.46
+        if u.used { a = 0.14 }
+        figures.halo(um, cos(ph) * (1.2 + ((i % 3) as float)), yy, sin(ph) * (1.2 + ((i % 3) as float)), (2.2 + ((i % 4) as float) * 0.7) * (0.6 + kk * 0.7), 0xe6fdff, a * kk * 0.5)
+        i = i + 1
+    }
+    figures.beam(um, 0.0, 0.0, 0.0, 4.0, 26.0, 0xd8fbff, 0.012, figures.upright())
+    ha = 0.2
+    if u.used { ha = 0.08 }
+    figures.halo(um, 0.0, 0.0, 0.0, 12.0, 0x9ff2ff, (ha + sin(t * 3.4 + u.ph) * 0.06) * 0.5)
+}
+
+draw_dash(p: *Pieces, d: *DashPad, t: float) {
+    if d.taken { return }
+    dm = figures.model(p, v3(d.x, d.y, d.z), yaw(t * 1.1), 1.0)
+    figures.post(dm, 0.0, 0.0, 0.0, 6.2, 0.4, 6.2, 0x0f4f66, figures.upright())
+    figures.glow_hoop(dm, 0.0, 0.0, 0.0, 3.1, 0x8ffff2, figures.upright())
+    by = 0.6 + sin(t * 3.4 + d.ph) * 0.55
+    figures.glow_cone(dm, 0.0, by - 1.5, 0.0, 3.0, 2.4, 3.0, 0xd6fffb, figures.turned(pi(), 0.0, 0.0))
+    figures.glow_box(dm, 0.0, by + 0.6, 0.0, 1.05, 2.2, 1.05, 0xd6fffb, figures.upright())
+    figures.beam(dm, 0.0, 0.0 - 8.0, 0.0, 2.9, 16.0, 0x6ff0ff, 0.07 + sin(t * 4.0 + d.ph) * 0.03, figures.upright())
+    figures.halo(dm, 0.0, 0.0, 0.0, 16.0, 0x54e8ff, 0.42 + sin(t * 5.0 + d.ph) * 0.16)
+}
+
+draw_core(p: *Pieces, c: *Core, t: float) {
+    if c.taken { return }
+    y = c.y + sin(t * 1.8 + c.ph) * 1.1
+    cm = figures.model(p, v3(c.x, y, c.z), yaw(t * 1.6), 1.0)
+    figures.glow_rock(cm, 0.0, 0.0, 0.0, 1.5, 0xfff2c0, figures.turned(t * 2.2, 0.0, 0.0 - t * 1.4))
+    figures.ghost_ball(cm, 0.0, 0.0, 0.0, 4.8, 4.8, 4.8, 0xffc247, 0.35)
+    figures.glow_hoop(cm, 0.0, sin(t * 2.0 + c.ph) * 0.8, 0.0, 2.9, 0x8effe0, figures.turned(0.0, 0.0, 0.0 - t * 3.0))
+    figures.halo(cm, 0.0, 0.0, 0.0, 11.0, 0xffd166, 0.4 + sin(t * 5.0 + c.ph) * 0.2)
+}
+
+// ── Hazards ────────────────────────────────────────────────────────────
+
+draw_crow(p: *Pieces, c: *Crow, t: float, far: bool) {
+    a = t * c.spd + c.ph
+    flap = sin(t * 13.0 + c.ph) * 0.75
+    cm = figures.model(p, v3(c.x, c.y, c.z), yaw(0.0 - a - 1.5708), 0.42)
+    figures.ball(cm, 0.0, 0.0, 0.0, 2.6, 2.08, 4.16, 0x2b2f3e)
+    figures.ball(cm, 0.0, 0.55, 1.7, 1.24, 1.24, 1.24, 0x22263a)
+    figures.cone(cm, 0.0, 0.5, 2.5, 0.48, 0.95, 0.48, 0xffa53e, figures.turned(1.5708, 0.0, 0.0))
+    figures.box_turned(cm, 0.0 - 2.3, 0.2, 0.0, 3.2, 0.1, 1.25, 0x3a4054, figures.turned(0.0, 0.0, flap))
+    figures.box_turned(cm, 2.3, 0.2, 0.0, 3.2, 0.1, 1.25, 0x3a4054, figures.turned(0.0, 0.0, 0.0 - flap))
+    figures.cone(cm, 0.0, 0.0, 0.0 - 2.1, 1.4, 1.6, 1.4, 0x2b2f3e, figures.turned(0.0 - 1.5708, 0.0, 0.0))
+    figures.halo(cm, 0.0, 0.0, 0.0, 12.0, 0xff2a3a, 0.4 + sin(t * 6.0 + c.ph) * 0.2)
+    figures.ghost_hoop(cm, 0.0, 0.0, 0.0, 7.0, 0xff3355, 0.35 + sin(t * 5.0 + c.ph) * 0.2, yaw(t * 1.4))
+}
+
+draw_storm(p: *Pieces, s: *Storm, t: float) {
+    sm = figures.model(p, v3(s.x, s.y, s.z), figures.upright(), 0.62)
+    i = 0
+    while i < 7 {
+        fi = (i as float)
+        rr = 2.6 + (0.5 + 0.5 * sin(fi * 3.7 + s.ph)) * 2.4
+        figures.glow_ball(sm, sin(fi * 2.3 + s.ph) * 5.0, sin(fi * 1.7) * 1.7, cos(fi * 2.9 + s.ph) * 5.0, rr * 2.0, rr * 1.7, rr * 2.0, 0x9aa6c4)
+        i = i + 1
+    }
+    figures.ghost_hoop(sm, 0.0, 0.0, 0.0, 9.0, 0xff3355, 0.3 + sin(t * 5.0 + s.ph) * 0.2, yaw(0.0 - t * 1.1))
+    figures.halo(sm, 0.0, 0.0, 0.0, 28.0, 0xff3355, 0.35 + sin(t * 5.0 + s.ph) * 0.22)
+    if s.flash > 0.0 {
+        figures.glow_box(sm, 0.0, 0.0 - 9.0, 0.0, 0.8, 16.0, 0.8, 0xfff6b0, figures.upright())
+        figures.halo(sm, 0.0, 0.0, 0.0, 40.0, 0xfff6c0, 0.5)
+    }
+}
+
+draw_gust(p: *Pieces, g: *Gust, t: float) {
+    gm = figures.model(p, v3(g.cx, (g.y0 + g.y1) * 0.5, g.cz), yaw(0.0 - g.ph), 1.0)
+    figures.beam(gm, 0.0, 0.0, 0.0, 10.0, 56.0, 0x5fe4ff, 0.05, figures.turned(0.0, 0.0, 1.5708))
+    i = 0
+    while i < 7 {
+        fi = (i as float)
+        x = ((t * (30.0 + fi * 2.0) + fi * 9.0) % 56.0) - 28.0
+        figures.streak(gm, x, sin(fi * 5.1) * 9.0, cos(fi * 3.3) * 9.0, 6.0, 0.24, 0.24, 0x9fe8ff, 0.5, figures.upright())
+        i = i + 1
+    }
+}
+
+draw_vortex(p: *Pieces, v: *Vortex, t: float) {
+    vm = figures.model(p, v3(v.x, v.y, v.z), figures.upright(), 1.0)
+    i = 0
+    while i < 6 {
+        k = (i as float) / 6.0
+        yy = 0.0 - 11.0 + k * 21.0 + sin(t * 2.0 + (i as float)) * 0.6
+        rr = 1.8 + k * 5.0
+        figures.glow_hoop(vm, 0.0, yy, 0.0, rr, 0xeaf7ff, figures.turned(0.0, t * v.spin * (1.6 - k), 0.0))
+        i = i + 1
+    }
+    figures.cone_light(vm, 0.0, 0.0 - 4.0, 0.0, 13.0, 22.0, 13.0, 0xbfe4f2, 0.45, yaw(t * v.spin * 1.4))
+    j = 0
+    while j < 10 {
+        a = t * (1.6 + v.spin) + (j as float) * 0.628
+        k = (j as float) / 10.0
+        rr = 3.0 + k * 7.0
+        figures.rock(vm, cos(a) * rr, 0.0 - 14.0 + ((((j as float) * 3.1 + t * 7.0) % 28.0)), sin(a) * rr, 0.55 + k * 0.45, 0x8a6a4a, figures.turned(a, a * 2.0, 0.0))
+        j = j + 1
+    }
+    figures.halo(vm, 0.0, 0.0, 0.0, 20.0, 0xff7a3c, 0.4)
+}
+
+draw_drone(p: *Pieces, d: *Drone, t: float) {
+    dm = figures.model(p, v3(d.x, d.y, d.z), figures.upright(), 1.0)
+    figures.box(dm, 0.0, 0.0 - 0.375, 0.0, 2.1, 0.75, 2.1, 0x39404f)
+    figures.glow_box(dm, 0.0, 0.0 - 0.5, 0.0, 1.5, 0.5, 1.5, 0xffb422, figures.upright())
+    i = 0
+    while i < 4 {
+        a = 0.785 + (i as float) * 1.5708
+        figures.box_turned(dm, 0.0, 0.1, 0.0, 3.6, 0.22, 0.34, 0x2a3040, yaw(0.0 - a))
+        figures.ghost_disc(dm, cos(a) * 1.8, 0.35, sin(a) * 1.8, 1.15, 0xcfe6f2, 0.34, figures.upright())
+        i = i + 1
+    }
+    eye = 0xffb422
+    if d.lock > 0.5 { eye = 0xff2244 }
+    figures.glow_ball(dm, 0.0, 0.0 - 0.1, 1.15, 0.84 * (1.0 + d.lock * 0.5), 0.84 * (1.0 + d.lock * 0.5), 0.84 * (1.0 + d.lock * 0.5), eye)
+    figures.halo(dm, 0.0, 0.0, 0.0, 13.0, eye, 0.28 + d.lock * 0.32)
+    figures.ghost_hoop(dm, 0.0, 0.0, 0.0, 6.0, 0xff3355, 0.3 + sin(t * 6.0 + d.ph) * 0.2, yaw(t * 1.2))
+}
+
+draw_laser(p: *Pieces, l: *Laser, t: float) {
+    lm = figures.model(p, v3(l.x, l.y, l.z), figures.upright(), 1.0)
+    figures.rock(lm, 0.0, 0.0, 0.0, 1.5, 0x2b3140, figures.turned(t * 0.5, t * 0.8, 0.0))
+    figures.glow_ball(lm, 0.0, 0.0, 0.0, 1.7 * (1.0 + sin(t * 7.0) * 0.2), 1.7 * (1.0 + sin(t * 7.0) * 0.2), 1.7 * (1.0 + sin(t * 7.0) * 0.2), 0xffd0d8)
+    am = figures.model(p, v3(l.x, l.y, l.z), yaw(0.0 - l.a), 1.0)
+    figures.streak(am, l.len * 0.5, 0.0, 0.0, l.len, 1.5, 1.5, 0xff2a10, 0.42 + sin(t * 9.0 + l.a) * 0.14, figures.upright())
+    figures.glow_box(am, l.len * 0.5, 0.0, 0.0, l.len, 0.34, 0.34, 0xfff0c8, figures.upright())
+    figures.halo(am, l.len, 0.0, 0.0, 5.0, 0xff6a3c, 0.7)
+    figures.halo(am, l.len * 0.55, 0.0, 0.0, 9.0, 0xff5a2c, 0.3)
+    // the swept disc: where the bar can reach
+    figures.ring_light(lm, 0.0, 0.0, 0.0, l.len * 0.95, 0xff7a3c, 0.2 + sin(t * 3.0 + l.a) * 0.08, figures.upright())
+    figures.ring_light(lm, 0.0, 0.0, 0.0, l.len * 0.37, 0xff7a3c, 0.1 + sin(t * 3.0 + l.a) * 0.05, figures.upright())
+    figures.halo(lm, 0.0, 0.0, 0.0, 11.0, 0xff5a3c, 0.3)
+}
+
+draw_mine(p: *Pieces, m: *Mine, t: float, near_lens: float) {
+    if m.dead { return }
+    sc = rules.clampf((near_lens - 13.0) / 9.0, 0.0, 1.0) * 0.65 + 0.35
+    if near_lens < 0.0 { sc = 1.0 }
+    y = m.y + sin(t * 0.9 + m.ph) * 1.6
+    mm = figures.model(p, v3(m.x, y, m.z), yaw(t * 1.5), sc)
+    figures.rock(mm, 0.0, 0.0, 0.0, 1.5, 0x39414f, figures.turned(t * 1.1, 0.0, 0.0))
+    figures.glow_hoop(mm, 0.0, 0.0, 0.0, 1.55, 0xff3355, figures.turned(0.0, 0.0, t * 2.4))
+    i = 0
+    while i < 8 {
+        a = (i as float) / 8.0 * 6.283
+        el = 0.3
+        if i % 2 == 0 { el = 0.0 - 0.3 }
+        d = v3(cos(a), el, sin(a))
+        figures.glow_cone(mm, cos(a) * 1.5, el * 1.5, sin(a) * 1.5, 0.68, 1.25, 0.68, 0xffb422, core.quat_from_to(v3(0.0, 1.0, 0.0), core.v3_normalize(d)))
+        i = i + 1
+    }
+    figures.halo(mm, 0.0, 0.0, 0.0, 12.0, 0xff2a3a, 0.38 + sin(t * 7.0 + m.ph) * 0.2)
+    figures.ghost_hoop(mm, 0.0, 0.0, 0.0, 4.6, 0xff3355, 0.3 + sin(t * 6.0 + m.ph) * 0.18, yaw(0.0 - t * 1.2))
+}
+
+// The cable between a pair of linked gates: violet, amber when one half is
+// threaded, mint when the pair is banked.
+draw_tether(p: *Pieces, a: *Gate, b: *Gate, lit: int, t: float) {
+    d = v3(b.x - a.x, b.y - a.y, b.z - a.z)
+    len = core.v3_len(d)
+    mid = v3((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5)
+    col = 0x9d7bff
+    if lit == 2 { col = 0x5cffd8 } else if lit == 1 { col = 0xffd166 }
+    al = 0.42
+    if lit > 0 { al = 0.75 }
+    tm = figures.model(p, mid, figures.upright(), 1.0)
+    figures.beam(tm, 0.0, 0.0, 0.0, 1.1, len, col, al + sin(t * 4.0 + a.ph) * 0.12, figures.along(d))
+    cl = 0.22
+    if lit > 0 { cl = 0.6 }
+    figures.beam(tm, 0.0, 0.0, 0.0, 0.28, len, 0xffffff, cl, figures.along(d))
+}

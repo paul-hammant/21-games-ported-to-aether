@@ -1,0 +1,1052 @@
+// dive.view: the game on the engine. Each frame: the player's input made
+// into a sim.Steer, the run stepped, what happened played (the particles, the
+// floats, the sounds), the camera set from the rig, the world and everything
+// in it laid into the pools, the HUD drawn. Four modes: the title (and the
+// drops) over a slow orbit, a drop in play, a drop paused, a drop ended with
+// its card.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll)
+import ae3d.platform
+import ae3d.skypalette
+import ae3d.skypalette (Palette)
+import ae3d.sky
+import dive.rules
+import dive.rules (Level, Suit, Rng)
+import dive.sim
+import dive.sim (Run, Steer, Event)
+import dive.column
+import dive.column (Column, Gate, Coin, Updraft, DashPad, Vortex, Crow, Storm, Gust, Drone, Laser, Core, Mine, Link)
+import dive.rig
+import dive.rig (Rig)
+import dive.pieces
+import dive.pieces (Pieces)
+import dive.figures
+import dive.cast
+import dive.cast (Hero)
+import dive.land
+import dive.biome
+import dive.biome (Biome)
+import dive.chrome
+import dive.chrome (Chrome)
+import dive.sparks
+import dive.sparks (Sparks)
+import dive.sound
+import dive.sound (Sounds)
+import dive.save
+import dive.save (Save)
+import dive.screens
+import dive.screens (Screens)
+import dive.demos
+import dive.demos (DemoPlan)
+import dive.debug
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+const TITLE = 0
+const PLAY = 1
+const PAUSE = 2
+const OVER = 3
+
+struct View {
+    e: ptr
+    mode: int
+    run: ptr                   // *Run
+    rig: ptr                   // *Rig
+    pieces: ptr                // *Pieces
+    hero: ptr                  // *Hero
+    biome: ptr                 // *Biome
+    chrome: ptr                // *Chrome
+    sparks: ptr                // *Sparks
+    sounds: ptr                // *Sounds
+    save: ptr                  // *Save
+    screens: ptr               // *Screens
+    plan: ptr                  // *DemoPlan
+    inp: ptr                   // *Steer
+    ground: ptr
+    palette: ptr
+    level: int                 // the drop being played, 0-based
+    t: float                   // seconds of the program
+    over_t: float              // seconds since the run ended
+    card_shown: bool
+    mx: float                  // the pointer, -1..1 across the frame, up positive
+    my: float
+    px: float                  // the pointer in pixels
+    py: float
+    has_mouse: bool
+    seen_x: float
+    seen_y: float
+    mouse_read: bool
+    gen: ptr                   // the view's own random numbers (shake, sparks)
+    cool_hum: float
+    cool_suction: float
+    cool_wind: float
+    show_fps: bool
+    freeze: bool
+    fast: int
+    log: bool
+    was_best: bool
+    pause_shown: bool
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    v.t = 0.0
+    v.gen = rules.rng(4242) as ptr
+    bind(engine.engine_input(e))
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 1.0)
+    core.camera_set_far(cam, 30000.0)
+    v.save = save.load() as ptr
+    sv = v.save as *Save
+    v.ground = land.ground(e, core.env_int("DIVE_TEXELS", 1024)) as ptr
+    v.pieces = pieces.pieces(e) as ptr
+    v.sparks = sparks.sparks(e) as ptr
+    v.sounds = sound.sounds(e) as ptr
+    v.chrome = chrome.chrome() as ptr
+    v.palette = skypalette.preset_named("storybook") as ptr
+    v.screens = screens.screens(e, sv, debug.all_unlocked()) as ptr
+    sv.skin = rules.clampi(core.env_int("DIVE_SKIN", sv.skin), 0, 3)
+    v.hero = cast.hero(rules.suit(sv.skin)) as ptr
+    v.inp = sim.steer() as ptr
+    v.plan = demos.plan(core.env_int("DIVE_DEMO", 0)) as ptr
+    plan = v.plan as *DemoPlan
+    if plan.number > 0 { println("dive: demo ${plan.number}: ${plan.words}") }
+    v.freeze = core.env_int("DIVE_FREEZE", 0) != 0
+    v.fast = rules.maxi(1, core.env_int("DIVE_FAST", plan.fast))
+    v.log = core.env_int("DIVE_LOG", 0) != 0
+    begin(v, start_level(plan))
+    // the screen a start can open on, or straight into the drop
+    scr = ""
+    sw = os.getenv("DIVE_SCREEN")
+    if sw != null { scr = string.copy(sw) }
+    if scr == "" && plan.screen != "" { scr = string.copy(plan.screen) }
+    sc = v.screens as *Screens
+    v.mode = TITLE
+    if scr == "title" {
+        screens.open_title(sc, e)
+    } else if scr == "drops" {
+        screens.open_drops(sc, e)
+    } else if scr == "how" {
+        screens.open(e, sc.how as *Menu, sc.how_back)
+    } else if scr == "suits" {
+        screens.open(e, sc.suits as *Menu, menu.list_widget(sc.suit_list as *Scroll))
+    } else if scr == "pause" || scr == "end" || scr == "play" || scr == "" {
+        if scr == "" && core.env_int("DIVE_LEVEL", 0) <= 0 && plan.drop <= 0 && core.env_int("DIVE_PLAY", 0) == 0 {
+            screens.open_title(sc, e)
+        } else {
+            v.mode = PLAY
+        }
+    }
+    return v
+}
+
+// The drop to start on, 0-based: the demo's, DIVE_LEVEL's (1-based), or the first.
+start_level(plan: *DemoPlan) -> int {
+    if plan.drop > 0 { return rules.clampi(plan.drop - 1, 0, rules.count() - 1) }
+    n = core.env_int("DIVE_LEVEL", 1)
+    return rules.clampi(n - 1, 0, rules.count() - 1)
+}
+
+bind(keys: *Input) {
+    input.bind_key(keys, "dive_boost", platform.KEY_SPACE)
+    input.bind_mouse(keys, "dive_boost_mouse", platform.MOUSE_LEFT)
+    input.bind_key(keys, "dive_flare", platform.KEY_LEFT_SHIFT)
+    input.bind_key(keys, "dive_flare_r", platform.KEY_RIGHT_SHIFT)
+    input.bind_axis(keys, "dive_x", platform.KEY_D, platform.KEY_A)
+    input.bind_axis(keys, "dive_z", platform.KEY_W, platform.KEY_S)
+    input.bind_axis(keys, "dive_x_arrows", platform.KEY_RIGHT, platform.KEY_LEFT)
+    input.bind_axis(keys, "dive_z_arrows", platform.KEY_UP, platform.KEY_DOWN)
+    input.bind_key(keys, "dive_pause", platform.KEY_P)
+    input.bind_key(keys, "dive_pause_esc", platform.KEY_ESCAPE)
+    input.bind_key(keys, "dive_restart", platform.KEY_R)
+    input.bind_key(keys, "dive_music", platform.KEY_M)
+    input.bind_key(keys, "dive_fps", platform.KEY_F)
+}
+
+// A drop begun: the run, the camera, the look of its biome.
+begin(v: *View, idx: int) {
+    v.level = idx
+    run = sim.start(idx)
+    v.run = run as ptr
+    v.rig = rig.rig(run) as ptr
+    v.over_t = 0.0
+    v.card_shown = false
+    v.pause_shown = false
+    l = rules.level(idx)
+    b = biome.of(l.biome)
+    v.biome = b as ptr
+    look(v, b)
+    ch = v.chrome as *Chrome
+    ch.shown_score = 0.0
+    chrome.banner(ch, drop_title(l, idx), l.hint, 1.05)
+    plan = v.plan as *DemoPlan
+    h = v.hero as *Hero
+    h.legs_in = false
+    if plan.at != "" { debug.place(run, plan.at) }
+    if plan.start_y >= 0.0 {
+        debug.lift_to(run, plan.start_y)
+        if !rules.stream(l) && plan.start_y < 600.0 {
+            run.x = run.pad_x + 22.0
+            run.z = run.pad_z - 14.0
+        }
+    }
+    ey = core.env_float("DIVE_Y", 0.0 - 1.0)
+    if ey >= 0.0 { debug.lift_to(run, ey) }
+    if plan.at != "" || ey >= 0.0 || plan.start_y >= 0.0 { sim.clear_events(run) }
+    rg = v.rig as *Rig
+    rg.x = run.x
+    rg.y = run.y + 12.5
+    rg.z = run.z - 36.0
+    rg.lx = run.x
+    rg.ly = run.y - 11.0
+    rg.lz = run.z + 14.0
+}
+
+drop_title(l: *Level, idx: int) -> string {
+    if l.chain { return "CHAIN" }
+    if l.endless { return "SKY RUN" }
+    return "DROP ${idx + 1}"
+}
+
+// The biome's light: its hour, its overcast, its haze.
+look(v: *View, b: *Biome) {
+    e = v.e as *Engine
+    plan = v.plan as *DemoPlan
+    hour = core.env_float("DIVE_HOUR", b.hour)
+    if plan.hour >= 0.0 { hour = plan.hour }
+    engine.engine_set_time_of_day(e, hour)
+    if core.env_int("DIVE_PALETTE", 1) != 0 { skypalette.palette_apply(v.palette as *Palette, e, hour) }
+    engine.engine_set_sky_overcast(e, core.env_float("DIVE_OVERCAST", b.overcast), core.vec3(0.55, 0.60, 0.68))
+    engine.engine_set_clouds(e, b.cloud, 1.0)
+    engine.engine_set_exposure(e, core.env_float("DIVE_EXPOSURE", b.exposure))
+    core.model_set_diffuse(v.ground as *Model, b.ground_r, b.ground_g, b.ground_b)
+    core.model_set_emissive(v.ground as *Model, b.glow_r, b.glow_g, b.glow_b, b.glow)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    keys = engine.engine_input(e)
+    sc = v.screens as *Screens
+    sv = v.save as *Save
+    plan = v.plan as *DemoPlan
+    ch = v.chrome as *Chrome
+    chrome.tick(ch, dt)
+    sparks.tick(v.sparks as *Sparks, dt)
+    sound.tick(v.sounds as *Sounds, dt)
+    screens.update(sc, e)
+    handle_screens(v, e, sc, sv)
+    if input.pressed(keys, "dive_fps") { v.show_fps = !v.show_fps }
+    if input.pressed(keys, "dive_music") {
+        so = v.sounds as *Sounds
+        so.music_on = !so.music_on
+        screens.set_music_on(sc, so.music_on)
+    }
+    if v.mode == PLAY {
+        play_frame(v, e, keys, dt, plan)
+    } else if v.mode == PAUSE {
+        paused_frame(v, e, dt)
+    } else if v.mode == OVER {
+        over_frame(v, e, dt)
+    } else {
+        title_frame(v, e, dt)
+    }
+}
+
+// What the menus asked for.
+handle_screens(v: *View, e: *Engine, sc: *Screens, sv: *Save) {
+    so = v.sounds as *Sounds
+    if sc.settings_changed {
+        sound.set_volume(so, screens.volume(sc))
+        so.music_on = screens.music_on(sc)
+        v.show_fps = screens.show_fps(sc)
+    }
+    if sc.want_quit { engine.engine_stop(e) }
+    if sc.want_play >= 0 {
+        sound.ui(so)
+        begin(v, sc.want_play)
+        v.mode = PLAY
+    }
+    if sc.want_restart {
+        begin(v, v.level)
+        v.mode = PLAY
+    }
+    if sc.want_next {
+        begin(v, rules.mini(v.level + 1, rules.count() - 1))
+        v.mode = PLAY
+    }
+    if sc.want_drops { screens.open_drops(sc, e) }
+    if sc.want_title {
+        v.mode = TITLE
+        begin(v, 0)
+        screens.open_title(sc, e)
+    }
+    if sc.want_suit >= 0 {
+        sv.skin = sc.want_suit
+        cast.wear(v.hero as *Hero, rules.suit(sc.want_suit))
+        save.store(sv)
+        sound.ui(so)
+    }
+    if sc.resumed { v.mode = PLAY }
+    // a menu put away under a paused drop: back to the drop
+    if v.mode == PAUSE && !screens.is_open(e) { v.mode = PLAY }
+}
+
+// The title and the drops: a slow orbit low over the column, looking across the fields.
+title_frame(v: *View, e: *Engine, dt: float) {
+    run = v.run as *Run
+    l = rules.level(v.level)
+    a = v.t * 0.055
+    rr = 210.0 + sin(v.t * 0.11) * 18.0
+    my = 186.0 + sin(v.t * 0.23) * 7.0
+    cx = sin(a) * rr
+    cz = cos(a) * rr
+    fl = rules.maxf(sqrt(cx * cx + cz * cz), 1.0)
+    rx = 0.0 - cz / fl
+    rz = cx / fl
+    top = (l.height as float)
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(cx, my, cz))
+    core.camera_look_at(cam, core.vec3(rx * 150.0, top * 0.16, rz * 150.0))
+    core.camera_set_fov(cam, 68.0)
+    core.camera_set_roll(cam, 0.0)
+    fog(v, e, my)
+    rg = v.rig as *Rig
+    rg.x = cx
+    rg.y = my
+    rg.z = cz
+    rg.lx = rx * 150.0
+    rg.ly = top * 0.16
+    rg.lz = rz * 150.0
+    rg.fov = 68.0
+    draw(v, run, rg, false)
+}
+
+paused_frame(v: *View, e: *Engine, dt: float) {
+    run = v.run as *Run
+    rg = v.rig as *Rig
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(rg.x, rg.y, rg.z))
+    core.camera_look_at(cam, core.vec3(rg.lx, rg.ly, rg.lz))
+    core.camera_set_fov(cam, rg.fov)
+    core.camera_set_roll(cam, rg.roll)
+    fog(v, e, rg.y)
+    draw(v, run, rg, true)
+    chrome.draw(v.chrome as *Chrome, e, run, "", 0.0, 0.0, false, false, fps_text(v, e))
+    sound.air(v.sounds as *Sounds, 0.0, true, false)
+}
+
+fps_text(v: *View, e: *Engine) -> string {
+    if !v.show_fps { return "" }
+    return "${(engine.engine_fps(e) + 0.5) as int} fps"
+}
+
+// A drop in play.
+play_frame(v: *View, e: *Engine, keys: *Input, dt: float, plan: *DemoPlan) {
+    run = v.run as *Run
+    rg = v.rig as *Rig
+    inp = v.inp as *Steer
+    so = v.sounds as *Sounds
+    // the pointer, and where it points on the plane the kid is aiming at
+    win = engine.engine_window(e)
+    fw = platform.window_fb_width(win) as float
+    fh = platform.window_fb_height(win) as float
+    rg.aspect = fw / rules.maxf(fh, 1.0)
+    ww = platform.window_width(win) as float
+    wh = platform.window_height(win) as float
+    mxp = input.mouse_x(keys)
+    myp = input.mouse_y(keys)
+    if !v.mouse_read {
+        v.mouse_read = true
+        v.seen_x = mxp
+        v.seen_y = myp
+    }
+    if mxp != v.seen_x || myp != v.seen_y {
+        v.has_mouse = true
+        v.seen_x = mxp
+        v.seen_y = myp
+    }
+    if v.log { println("dive: mouse ${mxp},${myp} window ${ww}x${wh} fb ${fw}x${fh}") }
+    v.px = mxp / rules.maxf(ww, 1.0) * fw
+    v.py = myp / rules.maxf(wh, 1.0) * fh
+    v.mx = mxp / rules.maxf(ww, 1.0) * 2.0 - 1.0
+    v.my = 0.0 - (myp / rules.maxf(wh, 1.0) * 2.0 - 1.0)
+    pilot = demos.piloting(plan, run.time)
+    inp.has_mouse = v.has_mouse && !pilot
+    if inp.has_mouse {
+        pdx, pdz = rig.pointer(rg, v.mx, v.my, sim.aim_plane(run), run.x, run.z)
+        inp.dx = pdx
+        inp.dz = pdz
+    } else if pilot {
+        // as a player does with the pointer: at the next gate (or the pad)
+        g = sim.next_gate(run)
+        inp.has_mouse = true
+        if g != null {
+            gg = g as *Gate
+            inp.dx = gg.x - run.x
+            inp.dz = gg.z - run.z
+        } else {
+            inp.dx = run.pad_x - run.x
+            inp.dz = run.pad_z - run.z
+        }
+    }
+    inp.kx = demos.steering_x(plan, run.time, input.axis(keys, "dive_x") + input.axis(keys, "dive_x_arrows"))
+    inp.kz = input.axis(keys, "dive_z") + input.axis(keys, "dive_z_arrows")
+    want_boost = input.held(keys, "dive_boost") || input.held(keys, "dive_boost_mouse")
+    want_flare = input.held(keys, "dive_flare") || input.held(keys, "dive_flare_r")
+    inp.boost = demos.boosting(plan, run.time, want_boost)
+    inp.flare = demos.flaring(plan, run.time, want_flare)
+    if input.pressed(keys, "dive_restart") {
+        begin(v, v.level)
+        return
+    }
+    if (input.pressed(keys, "dive_pause") || input.pressed(keys, "dive_pause_esc")) && !run.ended {
+        screens.open_pause(v.screens as *Screens, e)
+        v.mode = PAUSE
+        return
+    }
+    if plan.screen == "pause" && !v.pause_shown && run.time > 2.0 {
+        v.pause_shown = true
+        screens.open_pause(v.screens as *Screens, e)
+        v.mode = PAUSE
+        return
+    }
+    steps = v.fast
+    s = 0
+    while s < steps && !run.ended {
+        if !v.freeze { sim.frame(run, inp, dt) }
+        events(v, run, dt)
+        s = s + 1
+    }
+    if v.freeze { sim.clear_events(run) }
+    jetting = sim.boosting(run)
+    h = v.hero as *Hero
+    cast.scarf_step(h, run, dt)
+    effects(v, run, dt, jetting)
+    // trauma decays; the camera is shaken by it
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    if run.trauma > 0.0 {
+        run.trauma = rules.maxf(0.0, run.trauma - dt * 1.7)
+        k = run.trauma * run.trauma * 0.9
+        sx = (rules.next(v.gen as *Rng) - 0.5) * k
+        sy = (rules.next(v.gen as *Rng) - 0.5) * k
+        sz = (rules.next(v.gen as *Rng) - 0.5) * k
+    }
+    if run.ended {
+        v.mode = OVER
+        v.over_t = 0.0
+    }
+    if run.ended {
+        rig.ending(run, rg, v.t, dt, run.y)
+    } else {
+        rig.play(rg, run, dt, sx, sy, sz)
+    }
+    apply_camera(v, e, rg, run)
+    fog(v, e, rg.y)
+    draw(v, run, rg, true)
+    ng = run.next_gate as *Gate
+    on_gate = false
+    if ng != null && v.has_mouse && !pilot {
+        dxg = run.aim_x - ng.x
+        dzg = run.aim_z - ng.z
+        on_gate = sqrt(dxg * dxg + dzg * dzg) < ng.r * 1.05
+    }
+    k_hud = hud_scale(e)
+    chrome.draw(v.chrome as *Chrome, e, run, run_hint(run), v.px / k_hud, v.py / k_hud, v.has_mouse && !pilot && !run.ended, on_gate, fps_text(v, e))
+    sound.air(so, run.fall, run.ended, jetting)
+    sound.music(so, dt, run.fall, run.over > 0.0)
+}
+
+hud_scale(e: *Engine) -> float {
+    return hud.scale(engine.engine_hud(e))
+}
+
+run_hint(run: *Run) -> string {
+    l = rules.level(run.idx)
+    return l.hint
+}
+
+apply_camera(v: *View, e: *Engine, rg: *Rig, run: *Run) {
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(rg.x, rg.y, rg.z))
+    core.camera_look_at(cam, core.vec3(rg.lx, rg.ly, rg.lz))
+    core.camera_set_fov(cam, rg.fov)
+    core.camera_set_roll(cam, rg.roll)
+    if os.getenv("DIVE_CAM") != null {
+        core.camera_set_position(cam, core.vec3(run.x + debug_num("DIVE_CAM", 0), run.y + debug_num("DIVE_CAM", 1), run.z + debug_num("DIVE_CAM", 2)))
+        core.camera_look_at(cam, core.vec3(run.x + debug_num("DIVE_CAM", 3), run.y + debug_num("DIVE_CAM", 4), run.z + debug_num("DIVE_CAM", 5)))
+    }
+}
+
+// A drop over: the camera sways round in front of him, the kid tumbles to
+// the grass if it ended in the air; the card comes up after 1.6 s.
+over_frame(v: *View, e: *Engine, dt: float) {
+    run = v.run as *Run
+    rg = v.rig as *Rig
+    so = v.sounds as *Sounds
+    h = v.hero as *Hero
+    v.over_t = v.over_t + dt
+    if run.y > 2.0 && !run.won {
+        run.y = run.y - rules.clampf((run.y - 2.0) * 1.5, 9.0, 70.0) * dt
+        run.rot_z = run.rot_z + dt * 3.0
+        if run.y <= 2.2 {
+            run.y = 1.2
+            run.trauma = 1.0
+            sp = v.sparks as *Sparks
+            sparks.burst(sp, core.vec3(run.x, run.y, run.z), 45, 0x8fd06c, 17.0, 2.5, 1.3, 0.0 - 8.0)
+            sparks.burst(sp, core.vec3(run.x, run.y, run.z), 26, 0x9a7b4f, 14.0, 2.2, 1.1, 0.0 - 8.0)
+        }
+    }
+    if run.won { h.legs_in = true }
+    events(v, run, dt)
+    run.t = run.t + dt
+    k = 1.0
+    if run.slow > 0.0 {
+        run.slow = run.slow - dt
+        k = 0.34
+    }
+    rig.ending(run, rg, v.t, dt * k, run.y)
+    apply_camera(v, e, rg, run)
+    fog(v, e, rg.y)
+    draw(v, run, rg, true)
+    chrome.draw(v.chrome as *Chrome, e, run, "", 0.0, 0.0, false, false, fps_text(v, e))
+    sound.air(so, 0.0, true, false)
+    if !v.card_shown && v.over_t > 1.6 {
+        v.card_shown = true
+        sv = v.save as *Save
+        was = save.record(sv, run.idx, run.won, run.stars, run.pct, run.score)
+        v.was_best = was
+        save.store(sv)
+        sc = v.screens as *Screens
+        screens.tune_end(sc, run)
+        screens.open_end(sc, e, run, was)
+    }
+}
+
+// ── What happened ──────────────────────────────────────────────────────
+
+events(v: *View, run: *Run, dt: float) {
+    ch = v.chrome as *Chrome
+    sp = v.sparks as *Sparks
+    so = v.sounds as *Sounds
+    rg = v.rig as *Rig
+    l = rules.level(run.idx)
+    while sim.has_event(run) {
+        ev = sim.next_event(run)
+        at = core.vec3(ev.x, ev.y, ev.z)
+        px = core.vec3(run.x, run.y, run.z)
+        sx, sy, behind = rig.project(rg, ev.x, ev.y, ev.z)
+        if v.log { println("dive: event ${ev.kind} n=${ev.n} a=${ev.a} ${ev.text}") }
+        k = ev.kind
+        if k == sim.EV_LAUNCH {
+            sparks.burst(sp, px, 24, run_trail(v), 13.0, 1.5, 0.6, 0.0)
+            sparks.shock(sp, px, 1.5, 13.0, 0.42, 0xffd166)
+            sound.chute(so)
+        } else if k == sim.EV_GATE {
+            perf = ev.n >= 1
+            bull = ev.n == 2
+            pts = ev.a as int
+            sound.gate(so, run.combo, perf)
+            if bull { sound.bullseye(so) }
+            n1 = 13
+            if perf { n1 = 22 }
+            sparks.burst(sp, at, n1, 0x7dffd8, 14.0, 1.15, 0.6, 0.0)
+            sparks.burst(sp, at, 9, 0xffb422, 11.0, 0.95, 0.55, 0.0)
+            sparks.shock(sp, at, 4.0, run_radius(run) * 1.1, 0.3, 0x9dffe8)
+            if perf { sparks.shock(sp, at, 2.0, run_radius(run) * 0.8, 0.24, 0xffffff) }
+            if bull { sparks.shock(sp, at, 1.0, run_radius(run) * 0.9, 0.34, 0xffffff) }
+            word = ""
+            if bull { word = "BULLSEYE!  " } else if perf { word = "PERFECT  " }
+            suffix = ""
+            if run.combo > 1 { suffix = "  x${run.combo}" }
+            col_r = 1.0
+            col_g = 0.42
+            col_b = 0.34
+            size = 22.0
+            if run.combo > 4 {
+                col_r = 0.1
+                col_g = 0.71
+                col_b = 0.65
+                size = 26.0
+            }
+            if perf {
+                col_r = 1.0
+                col_g = 0.71
+                col_b = 0.13
+                size = 30.0
+            }
+            if bull {
+                col_r = 1.0
+                col_g = 0.95
+                col_b = 0.74
+                size = 34.0
+            }
+            if !behind { chrome.float_text(ch, "${word}+${rules.fmt(pts)}${suffix}", sx + 0.12, sy - 0.16, col_r, col_g, col_b, size) }
+        } else if k == sim.EV_MISS {
+            sound.miss(so)
+            sparks.burst(sp, at, 8, 0x9fb4c0, 7.0, 1.5, 0.5, 0.0 - 2.0)
+            chrome.flash(ch, 1.0, 0.2, 0.33, 0.15, 0.11)
+            if ev.n > 2 && !behind { chrome.float_text(ch, "COMBO LOST", sx, sy, 0.66, 0.76, 0.81, 18.0) }
+        } else if k == sim.EV_LAST_MISS {
+            if ev.n == 1 {
+                chrome.float_text(ch, "LAST MISS!", 0.5, 0.62, 1.0, 0.2, 0.33, 26.0)
+            } else {
+                chrome.float_text(ch, "2 MISSES LEFT", 0.5, 0.62, 1.0, 0.71, 0.13, 22.0)
+            }
+        } else if k == sim.EV_COIN {
+            sound.coin(so, ev.n)
+            sparks.burst(sp, at, 18, 0xffd24a, 12.0, 1.5, 0.7, 0.0)
+            sparks.burst(sp, at, 8, 0xfff6c8, 7.0, 1.1, 0.5, 0.0)
+            sparks.shock(sp, at, 1.0, 5.0, 0.3, 0xffd24a)
+            if !behind { chrome.float_text(ch, "+${ev.a as int}", sx, sy, 1.0, 0.76, 0.24, 20.0) }
+        } else if k == sim.EV_UPDRAFT {
+            sound.updraft(so)
+            chrome.banner(ch, "UPDRAFT!", "jet refilled", 0.9)
+            sparks.burst(sp, px, 30, 0x7ff0ff, 15.0, 1.8, 1.0, 0.0)
+            sparks.burst(sp, px, 14, 0xffffff, 9.0, 1.3, 0.7, 0.0)
+            sparks.shock(sp, px, 2.0, 11.0, 0.5, 0x7ff0ff)
+        } else if k == sim.EV_DASH {
+            sound.dash(so)
+            chrome.banner(ch, "AIR DASH!", "3.2s of DOUBLE points - steering goes heavy", 1.1)
+            chrome.flash(ch, 0.33, 0.91, 1.0, 0.18, 0.12)
+            sparks.burst(sp, px, 36, 0x54e8ff, 21.0, 1.9, 0.9, 0.0)
+            sparks.burst(sp, px, 16, 0xffffff, 12.0, 1.4, 0.7, 0.0)
+            sparks.shock(sp, px, 2.0, 15.0, 0.5, 0x54e8ff)
+            if !behind { chrome.float_text(ch, "+250", sx + 0.1, sy - 0.1, 0.33, 0.91, 1.0, 26.0) }
+        } else if k == sim.EV_DASH_OUT {
+            chrome.banner(ch, "DASH OUT", "", 0.52)
+        } else if k == sim.EV_OVERDRIVE {
+            sound.overdrive(so)
+            sub = "5 PERFECT GATES - 6s of free jet - double points"
+            if ev.n == 1 { sub = "6s of free jet - double points" }
+            chrome.banner(ch, "OVERDRIVE!", sub, 1.2)
+            chrome.flash(ch, 1.0, 0.82, 0.4, 0.22, 0.15)
+            sparks.burst(sp, px, 40, 0xffd166, 20.0, 1.9, 1.1, 0.0)
+            sparks.burst(sp, px, 22, 0xffffff, 12.0, 1.4, 0.8, 0.0)
+            sparks.shock(sp, px, 2.0, 16.0, 0.6, 0xffd166)
+            sparks.shock(sp, px, 1.0, 9.0, 0.4, 0xffffff)
+        } else if k == sim.EV_OVERDRIVE_OUT {
+            chrome.banner(ch, "OVERDRIVE OUT", "", 0.7)
+        } else if k == sim.EV_HURT {
+            sound.hurt(so)
+            sparks.burst(sp, at, 36, 0xff4455, 17.0, 2.0, 1.0, 0.0)
+            sparks.burst(sp, px, 18, 0x707a99, 11.0, 2.4, 1.2, 0.0)
+            sparks.shock(sp, px, 1.0, 6.0, 0.35, 0xff5470)
+            chrome.flash(ch, 1.0, 0.2, 0.33, 0.45, 0.1)
+        } else if k == sim.EV_CLOSE {
+            sound.close_call(so)
+            sparks.burst(sp, px, 8, 0xffffff, 6.0, 1.0, 0.4, 0.0)
+            sparks.shock(sp, px, 1.0, 5.0, 0.3, 0xffe08a)
+            chrome.float_text(ch, "${ev.text} +${ev.a as int}", 0.5, 0.56, 1.0, 0.82, 0.4, 22.0)
+        } else if k == sim.EV_CLANG {
+            sound.clang(so)
+            sparks.burst(sp, at, 26, 0xffd166, 16.0, 1.7, 0.7, 0.0)
+            sparks.burst(sp, at, 14, 0xff7a3c, 12.0, 2.2, 1.0, 0.0)
+            sparks.shock(sp, at, ev.a, ev.a * 1.6, 0.32, 0xffb422)
+            if ev.n == 1 { chrome.banner(ch, "SLAMMED", "the shutter was down - thread the OUTER band", 0.9) }
+            if !behind { chrome.float_text(ch, "CLANG!", sx, sy - 0.07, 1.0, 0.71, 0.13, 26.0) }
+        } else if k == sim.EV_LINK {
+            sound.link(so)
+            sparks.burst(sp, at, 34, 0x5cffd8, 18.0, 1.9, 0.9, 0.0)
+            sparks.shock(sp, at, 2.0, 26.0, 0.5, 0x5cffd8)
+            chrome.banner(ch, "LINK PAIR", "+jet refill", 0.7)
+            if !behind { chrome.float_text(ch, "LINK!  +${rules.fmt(ev.a as int)}", sx + 0.13, sy - 0.2, 0.36, 1.0, 0.85, 30.0) }
+        } else if k == sim.EV_COMBO {
+            sound.combo_milestone(so)
+            sparks.shock(sp, px, 2.0, 14.0, 0.5, 0xffd166)
+            sparks.burst(sp, px, 26, 0xffd166, 16.0, 1.7, 0.8, 0.0)
+            chrome.float_text(ch, "COMBO x${ev.n}  +${rules.fmt(ev.a as int)}", 0.5, 0.28, 1.0, 0.71, 0.13, 28.0)
+        } else if k == sim.EV_OBJECTIVE {
+            sound.objective(so)
+            ch.objective_pop = ev.n
+            ch.objective_age = 0.0
+            sparks.burst(sp, px, 26, 0xffd166, 15.0, 1.3, 0.9, 0.0)
+            sparks.shock(sp, px, 2.0, 16.0, 0.5, 0xffe08a)
+            chrome.float_text(ch, "OBJECTIVE!  +${rules.fmt(ev.a as int)}", 0.78, 0.28, 1.0, 0.82, 0.4, 30.0)
+        } else if k == sim.EV_CHUTE {
+            sound.chute(so)
+            chrome.banner(ch, "CHUTE!", "crosswind - watch the reticle", 1.4)
+            chrome.flash(ch, 1.0, 1.0, 1.0, 0.22, 0.14)
+            sparks.burst(sp, px, 26, 0xffffff, 10.0, 1.7, 0.8, 0.0)
+            sparks.shock(sp, px, 1.0, 6.0, 0.4, 0xffffff)
+        } else if k == sim.EV_LAND {
+            sound.land(so)
+            ground = core.vec3(run.pad_x, 1.2, run.pad_z)
+            sparks.burst(sp, px, 40, 0xffffff, 9.0, 1.6, 0.9, 0.0 - 4.0)
+            sparks.burst(sp, core.vec3(run.x, 4.0, run.z), 64, 0xffb422, 20.0, 0.8, 2.0, 0.0 - 9.0)
+            sparks.burst(sp, core.vec3(run.x, 8.0, run.z), 52, 0xff6b57, 25.0, 0.72, 2.3, 0.0 - 9.0)
+            sparks.burst(sp, core.vec3(run.x, 12.0, run.z), 44, 0x35e0c8, 29.0, 0.66, 2.4, 0.0 - 8.0)
+            sparks.burst(sp, core.vec3(run.x, 6.0, run.z), 34, 0xffffff, 17.0, 0.5, 1.8, 0.0 - 7.0)
+            sparks.dust_ring(sp, ground, 3.0, 17.0, 0.6, 0xfff0c8)
+            chrome.flash(ch, 1.0, 1.0, 1.0, 0.4, 0.12)
+        } else if k == sim.EV_CRASH {
+            sound.hurt(so)
+            sparks.burst(sp, px, 50, 0x8fd06c, 17.0, 2.5, 1.4, 0.0 - 8.0)
+            sparks.burst(sp, px, 30, 0x9a7b4f, 14.0, 2.5, 1.2, 0.0 - 8.0)
+            chrome.flash(ch, 1.0, 0.2, 0.33, 0.5, 0.14)
+        } else if k == sim.EV_END {
+            end_words(v, run, l)
+        } else if k == sim.EV_JET_EMPTY {
+            sound.jet_empty(so)
+            chrome.float_text(ch, "JET EMPTY", 0.5, 0.6, 0.74, 0.83, 0.87, 18.0)
+        } else if k == sim.EV_THUNDER {
+            lv = 0.35
+            if ev.n == 1 { lv = 1.0 }
+            sound.thunder(so, lv)
+        } else if k == sim.EV_ZAP {
+            sound.zap(so)
+            sparks.burst(sp, at, 20, 0xffd0d8, 14.0, 1.4, 0.6, 0.0)
+            chrome.float_text(ch, "ZAPPED!", 0.5, 0.58, 1.0, 0.24, 0.12, 24.0)
+        } else if k == sim.EV_MINE {
+            sound.hurt(so)
+            sparks.burst(sp, at, 46, 0xffb422, 22.0, 2.1, 1.0, 0.0)
+            sparks.burst(sp, at, 26, 0xff3355, 16.0, 2.6, 1.2, 0.0)
+            sparks.shock(sp, at, 1.0, 22.0, 0.42, 0xff5a3c)
+            if !behind { chrome.float_text(ch, "MINE!", sx, sy - 0.05, 1.0, 0.42, 0.5, 26.0) }
+        } else if k == sim.EV_DRONE_HIT {
+            sparks.burst(sp, at, 20, 0xffd166, 14.0, 1.6, 0.7, 0.0)
+            chrome.float_text(ch, "DRONE HIT!", 0.5, 0.58, 1.0, 0.2, 0.33, 22.0)
+        } else if k == sim.EV_VORTEX {
+            chrome.float_text(ch, "CAUGHT IN THE VORTEX!", 0.5, 0.6, 1.0, 0.54, 0.24, 20.0)
+        } else if k == sim.EV_SUCTION {
+            v.cool_suction = v.cool_suction - dt
+            if v.cool_suction <= 0.0 {
+                v.cool_suction = 0.45
+                sound.suction(so)
+            }
+        } else if k == sim.EV_HUM {
+            v.cool_hum = v.cool_hum - dt
+            if v.cool_hum <= 0.0 {
+                v.cool_hum = 0.8
+                sound.laser_hum(so)
+            }
+        } else if k == sim.EV_WIND {
+            v.cool_wind = v.cool_wind - dt
+            if v.cool_wind <= 0.0 {
+                v.cool_wind = 0.14
+                sparks.spray(sp, px, core.vec3(ev.a, 0.0, 0.0), 40.0, 4, 0xdff6ff, 26.0, 1.5, 0.5)
+            }
+        } else if k == sim.EV_LOCK {
+            sound.lock(so, 1.0 + rules.next(v.gen as *Rng) * 0.2)
+        } else if k == sim.EV_TICK {
+            sound.countdown(so, ev.n == 1)
+        } else if k == sim.EV_CHAIN {
+            sound.chain(so, ev.a > 0.0)
+            if ev.a > 0.5 {
+                chrome.float_text(ch, "+${fixed1(ev.a)}s", 0.78, 0.34, 0.56, 1.0, 0.88, 22.0)
+            } else if ev.a < 0.0 {
+                chrome.float_text(ch, "${fixed1(ev.a)}s", 0.78, 0.34, 1.0, 0.33, 0.44, 22.0)
+            }
+        } else if k == sim.EV_WARN {
+            sound.warn(so)
+        }
+        sim.free_event(ev)
+    }
+}
+
+fixed1(x: float) -> string {
+    sgn = ""
+    y = x
+    if y < 0.0 {
+        sgn = "-"
+        y = 0.0 - y
+    }
+    t = (y * 10.0 + 0.5) as int
+    return "${sgn}${t / 10}.${t % 10}"
+}
+
+run_trail(v: *View) -> int {
+    sv = v.save as *Save
+    return rules.suit(sv.skin).trail
+}
+
+run_radius(run: *Run) -> float { return rules.level(run.idx).radius }
+
+// The words at the end of a drop.
+end_words(v: *View, run: *Run, l: *Level) {
+    ch = v.chrome as *Chrome
+    so = v.sounds as *Sounds
+    if run.won {
+        title = "LANDED!"
+        if run.stars == 3 { title = "PERFECT DROP!" }
+        sub = "+${run.landed} landing  -  +${run.time_bonus} time bonus"
+        if l.chain {
+            title = "CHAIN OVER!"
+            if run.stars == 3 { title = "CHAIN LEGEND!" }
+            sub = "${rules.fmt(run.score)} points  -  ${run.got} gates  -  best x${run.best_combo}"
+        } else if l.endless {
+            title = "TIME!"
+            if run.stars == 3 { title = "SKY LEGEND!" }
+            sub = "${rules.fmt(run.score)} points  -  ${run.got} gates  -  ${run.coins_got} coins"
+        }
+        chrome.banner(ch, title, sub, 1.8)
+    } else {
+        sound.lose(so)
+        title = "MISSED THE PAD!"
+        sub = "Steer onto the beacon pad"
+        if run.why == "crash" {
+            title = "CRASHED!"
+            sub = "You ran out of hearts"
+        } else if run.why == "chain" {
+            title = "CHAIN BROKEN!"
+            sub = "The clock ran out - keep threading"
+        } else if run.why == "miss" {
+            title = "TOO MANY MISSES!"
+            sub = "The miss budget is gone - thread the gates"
+        }
+        chrome.banner(ch, title, sub, 1.8)
+        chrome.flash(ch, 1.0, 0.2, 0.33, 0.5, 0.14)
+    }
+}
+
+// The trail behind him, the dash's sparks: a frame's worth.
+effects(v: *View, run: *Run, dt: float, jetting: bool) {
+    sp = v.sparks as *Sparks
+    h = v.hero as *Hero
+    gen = v.gen as *Rng
+    if run.ended { return }
+    n = 0
+    if rules.next(gen) < 0.4 { n = 1 }
+    if jetting { n = 2 }
+    if n > 0 && !run.chute {
+        col = h.trail
+        if jetting { col = h.flame }
+        sparks.spray(sp, core.vec3(run.x, run.y - 1.7 * 3.05, run.z), core.vec3(0.0, 0.0 - 1.0, 0.0), 12.0, n, col, run.fall * 0.5, 1.4, 0.45)
+    }
+    if run.dash > 0.0 {
+        a = rules.next(gen) * 6.283
+        rr = 0.6 + rules.next(gen) * 2.4
+        sparks.spray(sp, core.vec3(run.x + cos(a) * rr, run.y + 2.4, run.z + sin(a) * rr), core.vec3(0.0, 0.0 - 1.0, 0.0), 10.0, 1, 0x54e8ff, run.fall * 0.55, 1.5, 0.42)
+    }
+    if run.over > 0.0 && rules.next(gen) < dt * 16.0 {
+        sparks.burst(sp, core.vec3(run.x, run.y, run.z), 2, 0xffd166, 6.0, 1.0, 0.5, 0.0)
+    }
+}
+
+// Haze that tracks the altitude: crisp ground under him, dissolving toward the hills.
+fog(v: *View, e: *Engine, cam_y: float) {
+    b = v.biome as *Biome
+    near = rules.maxf(700.0, rules.maxf(60.0, cam_y) * 1.2)
+    far = near + 5200.0
+    if core.env_int("DIVE_FOG", 1) == 0 {
+        engine.engine_set_fog(e, core.fog_distance(90000.0, 99000.0, core.vec3(b.haze_r, b.haze_g, b.haze_b), 1.0))
+        return
+    }
+    hz = sky.horizon_color(core.env_float("DIVE_HOUR", b.hour))
+    k = 0.35
+    engine.engine_set_fog(e, core.fog_distance(near, far, core.vec3(hz.x + (b.haze_r - hz.x) * k, hz.y + (b.haze_g - hz.y) * k, hz.z + (b.haze_b - hz.z) * k), core.env_float("DIVE_FOGK", 1.0)))
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+// Everything in the sky laid into the pools.
+draw(v: *View, run: *Run, rg: *Rig, with_hero: bool) {
+    p = v.pieces as *Pieces
+    c = sim.column_of(run)
+    t = run.t
+    if !with_hero { t = v.t }
+    // a quad faces the eye
+    fwd = core.v3_normalize(core.vec3(rg.lx - rg.x, rg.ly - rg.y, rg.lz - rg.z))
+    pieces.begin(p, core.quat_from_to(core.vec3(0.0, 0.0, 1.0), core.v3_neg(fwd)))
+    h = v.hero as *Hero
+    if with_hero {
+        jetting = sim.boosting(run)
+        cast.draw_hero(p, h, run, t, jetting)
+        if run.chute && !run.ended { cast.draw_chute(p, run, t) }
+    }
+    // the gates: those ahead, and any bursting or fading
+    ahead = 0
+    k = 0
+    while k < column.gate_count(c) {
+        g = column.gate_at(c, k)
+        k = k + 1
+        if g.got && g.pop <= 0.0 { continue }
+        if g.passed && !g.got && g.fade <= 0.0 { continue }
+        is_next = (run.next_gate == (g as ptr))
+        if !g.got && !g.passed {
+            if is_next { ahead = 0 } else { ahead = ahead + 1 }
+        }
+        if with_hero {
+            cast.draw_gate(p, g, t, ahead, is_next, false)
+        } else if k < 12 {
+            cast.draw_gate(p, g, t, 0, false, false)
+        }
+    }
+    // the rest, within view
+    draw_coins(p, c, rg, t)
+    draw_ups(p, c, rg, t)
+    draw_dashes(p, c, rg, t)
+    draw_cores(p, c, rg, t)
+    draw_crows(p, c, rg, t)
+    draw_storms(p, c, rg, t)
+    draw_gusts(p, c, rg, t)
+    draw_vortices(p, c, rg, t)
+    draw_drones(p, c, rg, t)
+    draw_lasers(p, c, rg, t)
+    draw_mines(p, c, rg, t)
+    draw_tethers(p, c, rg, t)
+    sparks.draw(v.sparks as *Sparks, p, fwd)
+    pieces.end(p)
+}
+
+dist(ax: float, ay: float, az: float, bx: float, by: float, bz: float) -> float {
+    return sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))
+}
+
+near(ax: float, ay: float, az: float, bx: float, by: float, bz: float, within: float) -> bool {
+    return dist(ax, ay, az, bx, by, bz) < within
+}
+
+draw_coins(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.coins) {
+        o = list.get_raw(c.coins, i) as *Coin
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 420.0) { cast.draw_coin(p, o, t) }
+    }
+}
+
+draw_ups(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.ups) {
+        o = list.get_raw(c.ups, i) as *Updraft
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 480.0) { cast.draw_updraft(p, o, t) }
+    }
+}
+
+draw_dashes(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.dashes) {
+        o = list.get_raw(c.dashes, i) as *DashPad
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 480.0) { cast.draw_dash(p, o, t) }
+    }
+}
+
+draw_cores(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.cores) {
+        o = list.get_raw(c.cores, i) as *Core
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 480.0) { cast.draw_core(p, o, t) }
+    }
+}
+
+// A crow close to the lens is hidden: a black monster across the frame.
+draw_crows(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.crows) {
+        o = list.get_raw(c.crows, i) as *Crow
+        i = i + 1
+        d = dist(o.x, o.y, o.z, rg.x, rg.y, rg.z)
+        if d < 520.0 && d > 62.0 { cast.draw_crow(p, o, t, false) }
+    }
+}
+
+draw_storms(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.storms) {
+        o = list.get_raw(c.storms, i) as *Storm
+        i = i + 1
+        d = dist(o.x, o.y, o.z, rg.x, rg.y, rg.z)
+        if d < 700.0 && d > 95.0 { cast.draw_storm(p, o, t) }
+    }
+}
+
+draw_gusts(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.gusts) {
+        o = list.get_raw(c.gusts, i) as *Gust
+        i = i + 1
+        if near(o.cx, (o.y0 + o.y1) * 0.5, o.cz, rg.x, rg.y, rg.z, 500.0) { cast.draw_gust(p, o, t) }
+    }
+}
+
+draw_vortices(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.vortex) {
+        o = list.get_raw(c.vortex, i) as *Vortex
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 700.0) { cast.draw_vortex(p, o, t) }
+    }
+}
+
+draw_drones(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.drones) {
+        o = list.get_raw(c.drones, i) as *Drone
+        i = i + 1
+        d = dist(o.x, o.y, o.z, rg.x, rg.y, rg.z)
+        if d < 600.0 && d > 26.0 { cast.draw_drone(p, o, t) }
+    }
+}
+
+draw_lasers(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.lasers) {
+        o = list.get_raw(c.lasers, i) as *Laser
+        i = i + 1
+        if near(o.x, o.y, o.z, rg.x, rg.y, rg.z, 600.0) { cast.draw_laser(p, o, t) }
+    }
+}
+
+draw_mines(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    i = 0
+    while i < list.size(c.mines) {
+        o = list.get_raw(c.mines, i) as *Mine
+        i = i + 1
+        d = dist(o.x, o.y, o.z, rg.x, rg.y, rg.z)
+        if d < 600.0 { cast.draw_mine(p, o, t, d) }
+    }
+}
+
+// The cables between linked gates.
+draw_tethers(p: *Pieces, c: *Column, rg: *Rig, t: float) {
+    k = 0
+    while k < column.gate_count(c) {
+        g = column.gate_at(c, k)
+        k = k + 1
+        if g.link >= 0 && g.partner != null {
+            q = g.partner as *Gate
+            if q.y < g.y && !g.gone && g.fade <= 0.0 {
+                lk = list.get_raw(c.links, g.link) as *Link
+                lit = 0
+                if lk.done { lit = 2 } else if lk.t > 0.0 || g.got || q.got { lit = 1 }
+                if near(g.x, g.y, g.z, rg.x, rg.y, rg.z, 600.0) { cast.draw_tether(p, g, q, lit, t) }
+            }
+        }
+    }
+}
+
+// DIVE_CAM=dx,dy,dz,lx,ly,lz: the camera put at an offset from the player and
+// looking at another, for a shot: the k-th number.
+debug_num(name: string, k: int) -> float {
+    text = os.getenv(name)
+    if text == null { return 0.0 }
+    parts = string.split(text, ",")
+    if k >= string.array_size(parts) {
+        string.array_free(parts)
+        return 0.0
+    }
+    n, _e = string.to_float(string.array_get(parts, k))
+    string.array_free(parts)
+    return n
+}
