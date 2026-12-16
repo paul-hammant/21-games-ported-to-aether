@@ -1,0 +1,664 @@
+// skyhook.course: the eighteen skies as data, no engine. Each sky is the
+// original's name, tip and rule mutators, and a course generated from its
+// recipe (the original's genCourse, R6 to R18): an S-curve of isles down -z,
+// a ring and an orb to every gap, then gates, mines, wells, lances and
+// chrono shards laid by the recipe. The clock and the score target are
+// derived from the path's length, as the original's R19/R21 made them.
+//
+//     c = course.sky(0)            // the first sky
+//     course.isle_count(c)          // 11 isles
+//     course.time_of(c)             // seconds on the clock
+
+import std.list
+import std.string
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const SKIES = 18
+
+// Rule mutators, as bits.
+const MOD_GALE = 1
+const MOD_NOGLIDE = 2
+const MOD_SHORTROPE = 4
+const MOD_HEAVY = 8
+const MOD_MOON = 16
+const MOD_SLICK = 32
+const MOD_DOUBLE = 64
+const MOD_STORMFRONT = 128
+const MOD_FEVER = 256
+const MOD_ECLIPSE = 512
+
+// Isle kinds.
+const GRASS = 0
+const CRUMBLE = 1
+const BEACON = 2
+const ICE = 3
+
+struct Isle {
+    x: float
+    y: float
+    z: float
+    r: float
+    kind: int
+    drifts: bool       // sways sideways about its place
+    amp: float
+    spd: float
+    ph: float
+}
+
+struct Ring {
+    x: float
+    y: float
+    z: float
+    amp: float         // sways along x by this much (0: still)
+    spd: float
+}
+
+struct Spot {          // an orb, a pad, a mine, a shard, a checkpoint: a place
+    x: float
+    y: float
+    z: float
+    r: float           // a well's pull radius, a lance's phase, else 0
+}
+
+struct Wisp {
+    x: float
+    y: float
+    z: float
+    ax: float
+    ay: float
+    az: float
+    spd: float
+}
+
+struct Gate {
+    x: float
+    y: float
+    z: float
+    w: float
+    yaw: float
+}
+
+struct Zone {          // a wind box, an updraft column
+    x: float
+    y: float
+    z: float
+    sx: float          // half the extent (a column: its radius, then half its height in sy)
+    sy: float
+    sz: float
+    fx: float
+    fy: float
+    fz: float
+}
+
+struct Course {
+    number: int
+    name: string
+    tip: string
+    mods: int
+    isles: ptr         // list of *Isle
+    rings: ptr         // list of *Ring
+    orbs: ptr          // list of *Spot
+    pads: ptr          // list of *Spot
+    mines: ptr         // list of *Spot
+    wells: ptr         // list of *Spot (r the pull)
+    lances: ptr        // list of *Spot (r the phase 0..1)
+    shards: ptr        // list of *Spot
+    wisps: ptr         // list of *Wisp
+    gates: ptr         // list of *Gate
+    winds: ptr         // list of *Zone
+    updrafts: ptr      // list of *Zone
+    runways: int       // ice runways laid
+    checkpoint: int    // the isle that carries the flag
+    length: int        // the path's length, metres (weighted)
+    time: int          // the clock, seconds
+    par: int
+    target: int        // the score to beat
+}
+
+// The names of the skies, in order.
+name_of(n: int) -> string {
+    names = "FIRST SWING|CLIMB HIGH|THE DESCENT|WINDY HOLLOW|CRUMBLEWAY|SKY GAUNTLET|SPRING ISLES|THE DRIFT|STORM PEAKS|THE FINAL ASCENT|THUNDERHEAD|AURORA RIFT|VOID GARDEN|GLASS REEF|LAST LIGHT|TEMPEST SPIRE|SHARD FALL|THE ECLIPSE"
+    parts = string.split(names, "|")
+    s = string.copy(string.array_get(parts, n))
+    string.array_free(parts)
+    return s
+}
+
+tip_of(n: int) -> string {
+    t = "Hold the mouse button to hook a gold ring.|Islands rise here - reel in hard to gain height.|Two rings drift side to side - time your release.|Wind zones (white streaks) push you - fight or ride them.|RUSTY platforms collapse a moment after you land - keep moving!|Everything at once. Breathe. Swing.|GOLD PADS launch you skyward - land on one and keep the swing alive.|ISLES DRIFT sideways - time your hook or ride them.|RED SKY WISPS knock you off course (-4s) - and the UPDRAFTS throw you high.|Every trap at once. Pads, drift, wisps, updrafts. Breathe. Swing.|SKY GATES: fly through one for +3s and a slingshot shove.|STORM MINES: a PERFECT release beside one blows it up. Gates are safe.|VOID WELLS drag you in - swing wide, or PERFECT-release beside one to collapse it.|ICE ISLES: no grip - you slide off them. Land fast, leave fast.|THE LAST SKY: every trap, plus a GALE that shoves you backwards all the way.|ARC LANCES: cross a lightning column while it is DARK - or PERFECT-release beside one to GROUND it for good.|CHRONO SHARDS: gold crystals hang OFF the route - every one is +6 seconds. Grab them all.|THE SUN DIES: the light goes out, the lances never sleep, and the shards are the only glow left."
+    parts = string.split(t, "|")
+    s = string.copy(string.array_get(parts, n))
+    string.array_free(parts)
+    return s
+}
+
+// The rule mutators' names and words, and the colour of its chip.
+mod_name(bit: int) -> string {
+    if bit == MOD_GALE { return "GALE" }
+    if bit == MOD_NOGLIDE { return "NO GLIDE" }
+    if bit == MOD_SHORTROPE { return "SHORT ROPE" }
+    if bit == MOD_HEAVY { return "HEAVY SKY" }
+    if bit == MOD_MOON { return "MOON AIR" }
+    if bit == MOD_SLICK { return "SLICK STONE" }
+    if bit == MOD_DOUBLE { return "DOUBLE SKY" }
+    if bit == MOD_STORMFRONT { return "STORM FRONT" }
+    if bit == MOD_FEVER { return "FEVER SKY" }
+    if bit == MOD_ECLIPSE { return "THE ECLIPSE" }
+    return ""
+}
+
+mod_words(bit: int) -> string {
+    if bit == MOD_GALE { return "a headwind shoves you backwards the whole way" }
+    if bit == MOD_NOGLIDE { return "the thin air will not catch you - you fall fast" }
+    if bit == MOD_SHORTROPE { return "the hook reaches only 62% of its range" }
+    if bit == MOD_HEAVY { return "gravity is heavier - you must pump harder" }
+    if bit == MOD_MOON { return "thin air - you hang, float and fly much further" }
+    if bit == MOD_SLICK { return "every isle is glass - grip is a quarter, you slide" }
+    if bit == MOD_DOUBLE { return "everything scores x2 - and there are no gates to hide in" }
+    if bit == MOD_STORMFRONT { return "the arc lances barely rest and a headwind bites" }
+    if bit == MOD_FEVER { return "everything scores x3 - but the clock burns 1.4x" }
+    if bit == MOD_ECLIPSE { return "the sun is dead - dark skies, x1.5 score, glowing lances" }
+    return ""
+}
+
+has(mods: int, bit: int) -> bool { return (mods & bit) != 0 }
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// The original's hash of two numbers into 0..1.
+rr2(a: float, b: float) -> float {
+    x = sin(a * 127.1 + b * 311.7) * 43758.5453
+    return x - floor(x)
+}
+
+// A number to one decimal, as the original's toFixed(1).
+r1(v: float) -> float {
+    return floor(v * 10.0 + 0.5) / 10.0
+}
+
+max2(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+hypot(a: float, b: float) -> float { return sqrt(a * a + b * b) }
+
+isle_at(c: *Course, i: int) -> *Isle { return list.get_raw(c.isles, i) as *Isle }
+ring_at(c: *Course, i: int) -> *Ring { return list.get_raw(c.rings, i) as *Ring }
+spot_at(l: ptr, i: int) -> *Spot { return list.get_raw(l, i) as *Spot }
+isle_count(c: *Course) -> int { return list.size(c.isles) }
+ring_count(c: *Course) -> int { return list.size(c.rings) }
+orb_count(c: *Course) -> int { return list.size(c.orbs) }
+gate_count(c: *Course) -> int { return list.size(c.gates) }
+mine_count(c: *Course) -> int { return list.size(c.mines) }
+well_count(c: *Course) -> int { return list.size(c.wells) }
+lance_count(c: *Course) -> int { return list.size(c.lances) }
+shard_count(c: *Course) -> int { return list.size(c.shards) }
+time_of(c: *Course) -> int { return c.time }
+
+push_isle(c: *Course, x: float, y: float, z: float, r: float, kind: int) -> *Isle {
+    s = heap.new(Isle)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.r = r
+    s.kind = kind
+    s.drifts = false
+    s.amp = 0.0
+    s.spd = 0.0
+    s.ph = 0.0
+    list.add_raw(c.isles, s as ptr)
+    return s
+}
+
+push_ring(c: *Course, x: float, y: float, z: float, amp: float, spd: float) {
+    s = heap.new(Ring)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.amp = amp
+    s.spd = spd
+    list.add_raw(c.rings, s as ptr)
+}
+
+push_spot(l: ptr, x: float, y: float, z: float, r: float) {
+    s = heap.new(Spot)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.r = r
+    list.add_raw(l, s as ptr)
+}
+
+push_zone(l: ptr, x: float, y: float, z: float, sx: float, sy: float, sz: float, fx: float, fy: float, fz: float) {
+    s = heap.new(Zone)
+    s.x = x
+    s.y = y
+    s.z = z
+    s.sx = sx
+    s.sy = sy
+    s.sz = sz
+    s.fx = fx
+    s.fy = fy
+    s.fz = fz
+    list.add_raw(l, s as ptr)
+}
+
+// A sky's recipe: isles, rise, sway, gap, then what it adds.
+struct Recipe {
+    n: int
+    rise: float
+    amp: float
+    gap: float
+    mv: int
+    crumb: int
+    wind: int
+    pad: int
+    drift: int
+    wisp: int
+    up: int
+    gate: int
+    mine: int
+    well: int
+    ice: int
+    lance: int
+    shard: int
+    mods: int
+}
+
+// The original's CCFG, after R15's +30% (two isles more on the early skies,
+// one more on the late, three metres more of gap everywhere).
+recipe(n: int) -> *Recipe {
+    r = heap.new(Recipe)
+    r.mods = 0
+    r.gate = 0
+    r.mine = 0
+    r.well = 0
+    r.ice = 0
+    r.lance = 0
+    r.shard = 0
+    r.wind = 0
+    r.pad = 0
+    r.drift = 0
+    r.wisp = 0
+    r.up = 0
+    r.crumb = 0
+    r.mv = 0
+    if n == 0 { fill(r, 9, 5.0, 5.0, 24.0, 0, 0, 0, 0, 0, 0, 0, 1) }
+    if n == 1 { fill(r, 9, 18.0, 7.0, 25.0, 0, 0, 0, 0, 0, 0, 0, 1) }
+    if n == 2 { fill(r, 9, 0.0 - 14.0, 9.0, 25.0, 1, 0, 0, 0, 0, 0, 0, 1)  r.mods = MOD_MOON }
+    if n == 3 { fill(r, 9, 6.0, 12.0, 26.0, 1, 0, 1, 0, 0, 0, 0, 0) }
+    if n == 4 { fill(r, 9, 10.0, 11.0, 26.0, 1, 1, 0, 0, 0, 0, 0, 0) }
+    if n == 5 { fill(r, 10, 13.0, 13.0, 27.0, 2, 1, 1, 0, 0, 0, 0, 0) }
+    if n == 6 { fill(r, 10, 16.0, 12.0, 27.0, 2, 0, 1, 1, 0, 0, 0, 0)  r.mods = MOD_DOUBLE }
+    if n == 7 { fill(r, 11, 18.0, 14.0, 27.0, 2, 1, 1, 1, 1, 0, 0, 0) }
+    if n == 8 { fill(r, 11, 20.0, 14.0, 28.0, 2, 1, 1, 1, 1, 1, 1, 0) }
+    if n == 9 { fill(r, 12, 24.0, 15.0, 28.0, 3, 1, 1, 1, 1, 1, 1, 0)  r.mods = MOD_SLICK }
+    if n == 10 { fill(r, 13, 26.0, 16.0, 29.0, 3, 1, 1, 1, 1, 1, 1, 3) }
+    if n == 11 { fill(r, 14, 28.0, 17.0, 29.0, 3, 1, 1, 1, 1, 1, 1, 4)  r.mine = 4 }
+    if n == 12 { fill(r, 13, 22.0, 16.0, 28.0, 3, 1, 1, 1, 1, 1, 1, 2)  r.mine = 1  r.well = 3  r.mods = MOD_HEAVY }
+    if n == 13 { fill(r, 13, 14.0, 18.0, 27.0, 2, 0, 1, 0, 1, 0, 1, 3)  r.mine = 1  r.well = 1  r.ice = 3  r.mods = MOD_SHORTROPE }
+    if n == 14 { fill(r, 14, 26.0, 19.0, 29.0, 3, 1, 1, 1, 1, 1, 1, 3)  r.mine = 2  r.well = 2  r.ice = 1  r.mods = MOD_GALE | MOD_NOGLIDE }
+    if n == 15 { fill(r, 14, 20.0, 18.0, 29.0, 3, 1, 1, 1, 1, 1, 1, 3)  r.mine = 2  r.well = 1  r.lance = 5  r.shard = 2  r.mods = MOD_STORMFRONT }
+    if n == 16 { fill(r, 15, 24.0, 20.0, 30.0, 3, 1, 1, 1, 1, 1, 1, 4)  r.mine = 3  r.well = 1  r.ice = 2  r.lance = 3  r.shard = 5  r.mods = MOD_FEVER }
+    if n == 17 { fill(r, 15, 28.0, 21.0, 30.0, 3, 1, 1, 1, 1, 1, 1, 3)  r.mine = 3  r.well = 2  r.ice = 1  r.lance = 7  r.shard = 4  r.mods = MOD_ECLIPSE | MOD_NOGLIDE }
+    // R15: every course ~30% longer
+    if r.n < 11 { r.n = r.n + 2 } else { r.n = r.n + 1 }
+    r.gap = r.gap + 3.0
+    return r
+}
+
+fill(r: *Recipe, n: int, rise: float, amp: float, gap: float, mv: int, crumb: int, wind: int, pad: int, drift: int, wisp: int, up: int, gate: int) {
+    r.n = n
+    r.rise = rise
+    r.amp = amp
+    r.gap = gap
+    r.mv = mv
+    r.crumb = crumb
+    r.wind = wind
+    r.pad = pad
+    r.drift = drift
+    r.wisp = wisp
+    r.up = up
+    r.gate = gate
+}
+
+// Sky `n`'s course, as the original's genCourse laid it.
+sky(n: int) -> *Course {
+    c = heap.new(Course)
+    c.number = n
+    c.name = name_of(n)
+    c.tip = tip_of(n)
+    c.isles = list.new()
+    c.rings = list.new()
+    c.orbs = list.new()
+    c.pads = list.new()
+    c.mines = list.new()
+    c.wells = list.new()
+    c.lances = list.new()
+    c.shards = list.new()
+    c.wisps = list.new()
+    c.gates = list.new()
+    c.winds = list.new()
+    c.updrafts = list.new()
+    c.runways = 0
+    rc = recipe(n)
+    c.mods = rc.mods
+    nf = n as float
+    cn = rc.n
+    _first = push_isle(c, 0.0, 0.0, 12.0, 5.0, GRASS)
+    px = 0.0
+    py = 0.0
+    pz = 12.0
+    i = 1
+    while i < cn {
+        fi = i as float
+        t = fi / ((cn - 1) as float)
+        last = i == cn - 1
+        gap = rc.gap
+        if i > 2 { gap = gap + rr2(fi, nf) * 7.0 }
+        z = pz - gap
+        x = sin(fi * 1.18 + nf * 0.8) * rc.amp * (0.45 + t * 0.75) + (rr2(fi * 3.0, nf) - 0.5) * 4.0
+        y = clamp(rc.rise * t + (rr2(fi * 5.0, nf) - 0.45) * 4.0, 0.0 - 12.0, 44.0)
+        r = 9.2
+        if !last {
+            r = 6.3 - t * 1.9 - rr2(fi * 11.0, nf) * 1.1
+            if r < 3.9 { r = 3.9 }
+        }
+        kind = GRASS
+        if last { kind = BEACON }
+        if !last && rc.crumb != 0 && i > 1 && i < cn - 1 {
+            if i % 3 == 0 || rr2(fi * 13.0, nf) < 0.30 { kind = CRUMBLE }
+        }
+        if !last && rc.ice != 0 && i > 1 && i < cn - 1 {
+            every = (cn - 1) / (rc.ice + 1)
+            if every < 2 { every = 2 }
+            if i % every == 0 { kind = ICE }
+        }
+        runway = false
+        want = (cn * 45) / 100
+        if want < 3 { want = 3 }
+        if rc.ice != 0 && i == want {
+            kind = ICE
+            runway = true
+            r = 10.5
+            k = 0 - 2
+            while k <= 2 {
+                fk = k as float
+                push_spot(c.orbs, r1(x + fk * 0.9), r1(y + 2.2), r1(z - fk * 3.6), 0.0)
+                k = k + 1
+            }
+        }
+        isle = push_isle(c, r1(x), r1(y), r1(z), r1(r), kind)
+        if runway { c.runways = c.runways + 1 }
+        // the ring for this gap sits between the two isles, high enough to swing under
+        rz = r1(pz - gap * 0.50)
+        rx = r1(px + (x - px) * 0.60)
+        ry = r1(max2(py, y) + 9.5 + rr2(fi * 17.0, nf) * 2.2)
+        amp = 0.0
+        if rc.mv != 0 && rr2(fi * 19.0, nf) < 0.36 { amp = r1(3.0 + rr2(fi * 23.0, nf) * 4.0) }
+        push_ring(c, rx, ry, rz, amp, 0.8 + rr2(fi * 29.0, nf) * 0.6)
+        // an orb on the glide arc, over the middle of the gap
+        push_spot(c.orbs, r1(rx + (x - rx) * 0.18), r1(ry - 1.0), r1(rz - 4.0), 0.0)
+        if !last && rc.pad != 0 && (i == 2 || i == 5) { push_spot(c.pads, r1(x), r1(y), r1(z), 0.0) }
+        if !last && rc.drift != 0 && i % 3 == 1 {
+            isle.drifts = true
+            isle.amp = 5.0 + rr2(fi * 31.0, nf) * 5.0
+            isle.spd = 0.42 + rr2(fi * 37.0, nf) * 0.3
+            isle.ph = fi * 1.9 + 1.0
+        }
+        if rc.wisp != 0 && (i == (cn * 55) / 100 || i == (cn * 85) / 100) {
+            w = heap.new(Wisp)
+            w.x = rx
+            w.y = ry + 2.0
+            w.z = rz - 6.0
+            w.ax = r1(6.0 + rr2(fi * 41.0, nf) * 4.0)
+            w.ay = 2.4
+            w.az = 8.0
+            w.spd = 0.4 + rr2(fi * 43.0, nf) * 0.2
+            list.add_raw(c.wisps, w as ptr)
+        }
+        if rc.up != 0 && i == (cn * 70) / 100 { push_zone(c.updrafts, rx, y + 11.0, rz, 5.5, 13.0, 5.5, 0.0, 0.0, 0.0) }
+        px = x
+        py = y
+        pz = z
+        i = i + 1
+    }
+    lay_wind(c, rc)
+    lay_gates(c, rc, nf)
+    lay_mines(c, rc, nf)
+    lay_wells(c, rc, nf)
+    lay_lances(c, rc, nf)
+    lay_shards(c, rc, nf)
+    c.checkpoint = cn / 2
+    if c.checkpoint < 2 { c.checkpoint = 2 }
+    // the path's length, the clock and the score to beat (R9, R19, R21)
+    clen = 0.0
+    j = 1
+    while j < list.size(c.isles) {
+        a = isle_at(c, j - 1)
+        b = isle_at(c, j)
+        dy = (b.y - a.y) * 0.55
+        clen = clen + sqrt((b.x - a.x) * (b.x - a.x) + dy * dy + (b.z - a.z) * (b.z - a.z))
+        j = j + 1
+    }
+    c.length = floor(clen + 0.5) as int
+    mps = 11.4
+    if n < 4 { mps = 9.4 } else if n < 8 { mps = 10.0 } else if n < 12 { mps = 10.6 } else if n < 16 { mps = 11.0 }
+    c.par = floor(clen / 12.5 + 7.0 + 0.5) as int
+    c.time = floor(clen / mps + 13.0 + 0.5) as int
+    raw = (list.size(c.rings) * 2900 + list.size(c.orbs) * 550 + list.size(c.gates) * 700 + list.size(c.mines) * 700 + list.size(c.wells) * 900 + list.size(c.lances) * 800 + list.size(c.shards) * 1100) as float
+    c.target = (floor(raw / 100.0 + 0.5) * 100.0) as int
+    heap.free(rc)
+    return c
+}
+
+lay_wind(c: *Course, rc: *Recipe) {
+    if rc.wind == 0 { return }
+    cn = rc.n
+    a = isle_at(c, (cn * 40) / 100)
+    b = isle_at(c, (cn * 75) / 100)
+    push_zone(c.winds, r1((a.x + b.x) / 2.0), r1((a.y + b.y) / 2.0 + 4.0), r1((a.z + b.z) / 2.0), 17.0, 10.0, 15.0, 9.0, 0.0, 0.0)
+    if cn > 9 {
+        p = isle_at(c, 2)
+        q = isle_at(c, 4)
+        push_zone(c.winds, r1((p.x + q.x) / 2.0), r1((p.y + q.y) / 2.0 + 4.0), r1((p.z + q.z) / 2.0), 17.0, 10.0, 14.0, 0.0 - 9.0, 0.0, 0.0)
+    }
+}
+
+round_to(v: float) -> int { return floor(v + 0.5) as int }
+
+// SKY GATES: a detour on the outside of the curve, past a ring.
+lay_gates(c: *Course, rc: *Recipe, nf: float) {
+    k = 0
+    while k < rc.gate {
+        cn = rc.n
+        j = round_to(((cn - 2) as float) * ((k as float) + 0.5) / max2(rc.gate as float, 1.0)) + 1
+        hi = list.size(c.rings) - 1
+        if j < 1 { j = 1 }
+        if j > hi { j = hi }
+        a = isle_at(c, j)
+        b = isle_at(c, j + 1)
+        if j + 1 >= list.size(c.isles) { b = a }
+        r0 = ring_at(c, j)
+        dx = b.x - a.x
+        dz = b.z - a.z
+        dl = hypot(dx, dz)
+        if dl == 0.0 { dl = 1.0 }
+        nx = 0.0 - dz / dl
+        nz = dx / dl
+        fj = j as float
+        sgn = 0.0 - 1.0
+        if k % 2 == 1 { sgn = 1.0 }
+        side = sgn * (6.5 + rr2(fj, nf) * 4.0)
+        gx = r0.x * 0.35 + b.x * 0.65 + nx * side
+        gz = r0.z * 0.35 + b.z * 0.65 + nz * side
+        top = a.y
+        if b.y > top { top = b.y }
+        gy = top + 6.5 + rr2(fj, 3.0) * 2.5
+        g = heap.new(Gate)
+        g.x = r1(gx)
+        g.y = r1(gy)
+        g.z = r1(gz)
+        g.w = 11.0
+        g.yaw = floor(atan2(dx, dz) * 100.0 + 0.5) / 100.0
+        list.add_raw(c.gates, g as ptr)
+        k = k + 1
+    }
+}
+
+// The ring and the isles either side of gap j, the way the lay-outs read them.
+gap_a(c: *Course, j: int) -> *Isle { return isle_at(c, j) }
+gap_b(c: *Course, j: int) -> *Isle {
+    if j + 1 >= list.size(c.isles) { return isle_at(c, j) }
+    return isle_at(c, j + 1)
+}
+
+hi_of(a: *Isle, b: *Isle) -> float {
+    if a.y > b.y { return a.y }
+    return b.y
+}
+
+// STORM MINES: spiked charges on the racing line.
+lay_mines(c: *Course, rc: *Recipe, nf: float) {
+    k = 0
+    while k < rc.mine {
+        cn = rc.n
+        j = 2 + round_to(((cn - 3) as float) * ((k as float) + 0.5) / (rc.mine as float))
+        hi = list.size(c.rings) - 1
+        if j < 1 { j = 1 }
+        if j > hi { j = hi }
+        a = gap_a(c, j)
+        b = gap_b(c, j)
+        r0 = ring_at(c, j)
+        dx = b.x - a.x
+        dz = b.z - a.z
+        dl = hypot(dx, dz)
+        if dl == 0.0 { dl = 1.0 }
+        fj = j as float
+        sgn = 1.0
+        if k % 2 == 1 { sgn = 0.0 - 1.0 }
+        off = sgn * (3.2 + rr2(fj, 7.0) * 2.6)
+        push_spot(c.mines, r1(r0.x * 0.45 + (a.x + b.x) / 2.0 * 0.55 - dz / dl * off), r1(hi_of(a, b) + 7.5 + rr2(fj, 9.0) * 2.0), r1(r0.z * 0.45 + (a.z + b.z) / 2.0 * 0.55 + dx / dl * off), 0.0)
+        k = k + 1
+    }
+}
+
+// VOID WELLS: the first on the line, the rest off it.
+lay_wells(c: *Course, rc: *Recipe, nf: float) {
+    k = 0
+    while k < rc.well {
+        cn = rc.n
+        j = 2 + round_to(((cn - 3) as float) * ((k as float) + 0.62) / (rc.well as float))
+        hi = list.size(c.rings) - 1
+        if j < 1 { j = 1 }
+        if j > hi { j = hi }
+        a = gap_a(c, j)
+        b = gap_b(c, j)
+        r0 = ring_at(c, j)
+        dx = b.x - a.x
+        dz = b.z - a.z
+        dl = hypot(dx, dz)
+        if dl == 0.0 { dl = 1.0 }
+        fj = j as float
+        sgn = 1.0
+        if k % 2 == 1 { sgn = 0.0 - 1.0 }
+        off = sgn * (9.5 + rr2(fj, 13.0) * 4.5)
+        if k == 0 { off = sgn * (3.0 + rr2(fj, 13.0) * 2.0) }
+        push_spot(c.wells, r1(r0.x * 0.5 + (a.x + b.x) / 2.0 * 0.5 + dx / dl * off), r1(hi_of(a, b) + 7.0 + rr2(fj, 17.0) * 2.5), r1(r0.z * 0.42 + (a.z + b.z) / 2.0 * 0.58 + dz / dl * off * 0.25), r1(9.0 + rr2(fj, 21.0) * 3.0))
+        k = k + 1
+    }
+}
+
+// ARC LANCES: a timed hazard, half on the line, half beside it.
+lay_lances(c: *Course, rc: *Recipe, nf: float) {
+    k = 0
+    while k < rc.lance {
+        cn = rc.n
+        j = 2 + round_to(((cn - 3) as float) * ((k as float) + 0.5) / (rc.lance as float))
+        hi = list.size(c.rings) - 1
+        if j < 1 { j = 1 }
+        if j > hi { j = hi }
+        a = gap_a(c, j)
+        b = gap_b(c, j)
+        r0 = ring_at(c, j)
+        dx = b.x - a.x
+        dz = b.z - a.z
+        dl = hypot(dx, dz)
+        if dl == 0.0 { dl = 1.0 }
+        fj = j as float
+        on_line = k % 2 == 0
+        off = 0.0
+        if on_line {
+            sgn = 0.0 - 1.0
+            if k % 4 < 2 { sgn = 1.0 }
+            off = sgn * (2.4 + rr2(fj, 23.0) * 1.8)
+        } else {
+            sgn = 0.0 - 1.0
+            if k % 2 == 1 { sgn = 1.0 }
+            off = sgn * (8.5 + rr2(fj, 27.0) * 3.0)
+        }
+        phase = floor(rr2(fj, 29.0) * 1000.0 + 0.5) / 1000.0
+        push_spot(c.lances, r1(r0.x * 0.42 + (a.x + b.x) / 2.0 * 0.58 + dx / dl * off), r1(hi_of(a, b) + 8.5 + rr2(fj, 31.0) * 1.5), r1(r0.z * 0.42 + (a.z + b.z) / 2.0 * 0.58 + dz / dl * off * 0.3), phase)
+        k = k + 1
+    }
+}
+
+// CHRONO SHARDS: off the arc, 9 to 14 m.
+lay_shards(c: *Course, rc: *Recipe, nf: float) {
+    k = 0
+    while k < rc.shard {
+        cn = rc.n
+        j = 1 + round_to(((cn - 2) as float) * ((k as float) + 0.5) / (rc.shard as float))
+        hi = list.size(c.rings) - 1
+        if j < 1 { j = 1 }
+        if j > hi { j = hi }
+        a = gap_a(c, j)
+        b = gap_b(c, j)
+        r0 = ring_at(c, j)
+        dx = b.x - a.x
+        dz = b.z - a.z
+        dl = hypot(dx, dz)
+        if dl == 0.0 { dl = 1.0 }
+        fj = j as float
+        sgn = 0.0 - 1.0
+        if k % 2 == 1 { sgn = 1.0 }
+        side = sgn * (9.0 + rr2(fj, 37.0) * 5.0)
+        push_spot(c.shards, r1(r0.x * 0.30 + (a.x + b.x) / 2.0 * 0.70 - dz / dl * side), r1(hi_of(a, b) + 7.2 + rr2(fj, 41.0) * 2.6), r1(r0.z * 0.30 + (a.z + b.z) / 2.0 * 0.70 + dx / dl * side * 0.35), 0.0)
+        k = k + 1
+    }
+}
+
+free_list(l: ptr) {
+    k = 0
+    while k < list.size(l) {
+        heap.free(list.get_raw(l, k))
+        k = k + 1
+    }
+    list.free(l)
+}
+
+free(c: *Course) {
+    free_list(c.isles)
+    free_list(c.rings)
+    free_list(c.orbs)
+    free_list(c.pads)
+    free_list(c.mines)
+    free_list(c.wells)
+    free_list(c.lances)
+    free_list(c.shards)
+    free_list(c.wisps)
+    free_list(c.gates)
+    free_list(c.winds)
+    free_list(c.updrafts)
+    heap.free(c)
+}

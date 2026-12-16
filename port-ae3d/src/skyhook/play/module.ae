@@ -1,0 +1,1791 @@
+// skyhook.play: one sky's play as numbers, no engine: the courier, the hook
+// and its rope, the isles that crumble and drift, the pads, updrafts and
+// winds, the wisps, mines, wells, lances and shards, the gates, the orbs, the
+// chain and the clock. A frame is `play.step(p, pad, dt)`; what happened in
+// it is left in `p.events` for the sound, the sparks and the HUD to read
+// (play.take). The original's stepGame (R4 to R22) held to its numbers.
+//
+//     p = play.start(course.sky(0), 0)
+//     pad = play.pad()
+//     pad.hold = true
+//     play.step(p, pad, 1.0 / 60.0)
+
+import std.list
+import std.string
+import skyhook.course
+import skyhook.course (Course, Isle, Ring, Spot, Wisp, Gate, Zone)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+const G_ACC = 22.0
+const MOVE = 11.0
+const REEL = 5.5
+const JUMP = 12.0
+const AIRACC = 16.0
+const ROPEG = 0.46
+const MAXSPD = 21.0
+const CHAIN_LIFE = 4.6
+
+// What happened in a frame, for the senses.
+const EV_FIRE = 1          // the hook leaves
+const EV_LATCH = 2
+const EV_RELEASE = 3
+const EV_PERFECT = 4       // n: the chain
+const EV_LAND = 5          // n: how hard, 0..1
+const EV_JUMP = 6
+const EV_ORB = 7
+const EV_GATE = 8
+const EV_MINE_BLAST = 9
+const EV_MINE_CLEAR = 10
+const EV_HURT = 11         // x wisp, mine, well, lance struck you
+const EV_WELL_COLLAPSE = 12
+const EV_WELL_GRAB = 13
+const EV_LANCE_STRIKE = 14
+const EV_LANCE_GROUND = 15
+const EV_LANCE_CHARGE = 16
+const EV_SHARD = 17
+const EV_CHECKPOINT = 18
+const EV_BOUNCE = 19
+const EV_FALL = 20
+const EV_WIN = 21
+const EV_LOSE = 22
+const EV_TICK = 23
+const EV_RUMBLE = 24
+const EV_ZAP = 25          // a wisp zapped
+const EV_CLOSE = 26        // a close call
+const EV_TARGET = 27
+const EV_FLASH = 28
+const EV_NOTE = 29         // a milestone's words in text
+const EV_FLOAT = 30        // a floating text at the place
+const EV_SKATE = 31
+const EV_ARM = 32          // a mine arms
+
+struct Event {
+    kind: int
+    x: float
+    y: float
+    z: float
+    n: float
+    text: string
+}
+
+// The player's frame: what the keys and the mouse say.
+struct Pad {
+    ix: float          // A/D: -1..1
+    iz: float          // W/S: -1..1 (W is -1: forward)
+    jump: bool         // space pressed this frame
+    hold: bool         // the hook button is down
+    pressed: bool      // the hook button went down this frame
+    released: bool     // and up
+    reel_in: bool      // W while hooked
+    reel_out: bool     // S while hooked
+    turn: float        // Q (+1) / E (-1) camera
+    aim_ring: int      // the ring under the cursor (-1: none)
+}
+
+struct Dyn {           // a ring, orb, shard, mine, well, lance or wisp as it is now
+    x: float
+    y: float
+    z: float
+    bx: float          // where it hangs
+    by: float
+    bz: float
+    a: float           // phase
+    t: float
+    cd: float
+    dead: bool
+    got: bool
+    live: bool         // a lance firing
+    armed: bool
+    arm: float
+    agg: float
+    hot: float
+    told: bool
+    warned: bool
+    nm: float
+    r: float
+}
+
+struct IsleState {
+    x: float
+    z: float
+    y: float           // the top
+    drop: float        // how far it has fallen
+    state: int         // 0 whole, 1 crumbling, 2 fallen
+    t: float
+    vy: float
+    seen: bool
+}
+
+struct Play {
+    c: *Course
+    t: float
+    // the courier
+    px: float
+    py: float
+    pz: float
+    vx: float
+    vy: float
+    vz: float
+    grounded: bool
+    was_ground: bool
+    squash: float
+    yaw: float
+    ground_isle: int
+    last_isle: int
+    // the hook
+    rope: bool
+    ring: int
+    len: float
+    len0: float
+    fly: bool
+    fly_t: float
+    fly_dur: float
+    fly_ring: int
+    maxlen: float
+    // the camera's heading, which the controls turn by
+    cam_yaw: float
+    // the sky
+    mods: int
+    time_left: float
+    score: float
+    got: int
+    total: int
+    combo: int
+    best_chain: int
+    chain_life: float
+    chain_t: float
+    flow: float
+    invuln: float
+    hurt: float
+    falls: int
+    coyote: float
+    jump_buf: float
+    freeze: float
+    over: bool
+    won: bool
+    intro: float
+    last_chain: float
+    kill_y: float
+    ceil_y: float
+    start_z: float
+    end_z: float
+    best_z: float
+    gates_got: int
+    wells_down: int
+    lances_down: int
+    shards_got: int
+    tgt_hit: bool
+    skate: float
+    sos: float
+    last_tick: int
+    perfect_glow: float
+    near_well: float
+    land_t: float
+    swing: float
+    landed: bool
+    fall_vy: float
+    stars_text: string
+    // the parts
+    isles: ptr         // list of *IsleState
+    rings: ptr         // list of *Dyn
+    orbs: ptr
+    shards: ptr
+    mines: ptr
+    wells: ptr
+    lances: ptr
+    wisps: ptr
+    gates: ptr         // list of *Dyn (got, hot = flash)
+    pads: ptr          // list of *Dyn (cd, hot)
+    cps: ptr           // list of *Dyn
+    events: ptr        // list of *Event
+    dir_x: float       // the down-course unit vector, as the original's CWDX/CWDZ
+    dir_z: float
+}
+
+pad() -> *Pad {
+    d = heap.new(Pad)
+    d.ix = 0.0
+    d.iz = 0.0
+    d.jump = false
+    d.hold = false
+    d.pressed = false
+    d.released = false
+    d.reel_in = false
+    d.reel_out = false
+    d.turn = 0.0
+    d.aim_ring = 0 - 1
+    return d
+}
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+abs(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+hypot(a: float, b: float) -> float { return sqrt(a * a + b * b) }
+
+dist3(ax: float, ay: float, az: float, bx: float, by: float, bz: float) -> float {
+    return sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))
+}
+
+// A float's fraction, as `x % 1` is for a positive x.
+fmod(a: float, b: float) -> float { return a - floor(a / b) * b }
+
+dyn(x: float, y: float, z: float, a: float) -> *Dyn {
+    d = heap.new(Dyn)
+    d.x = x
+    d.y = y
+    d.z = z
+    d.bx = x
+    d.by = y
+    d.bz = z
+    d.a = a
+    d.t = 0.0
+    d.cd = 0.0
+    d.dead = false
+    d.got = false
+    d.live = false
+    d.armed = false
+    d.arm = 0.0
+    d.agg = 0.0
+    d.hot = 0.0
+    d.told = false
+    d.warned = false
+    d.nm = 0.0
+    d.r = 0.0
+    return d
+}
+
+dyn_at(l: ptr, i: int) -> *Dyn { return list.get_raw(l, i) as *Dyn }
+isle_at(p: *Play, i: int) -> *IsleState { return list.get_raw(p.isles, i) as *IsleState }
+count(l: ptr) -> int { return list.size(l) }
+
+// A sky's play begun: the courier on the launch isle, the clock full.
+start(c: *Course, skin: int) -> *Play {
+    p = heap.new(Play)
+    p.c = c
+    p.t = 0.0
+    p.isles = list.new()
+    p.rings = list.new()
+    p.orbs = list.new()
+    p.shards = list.new()
+    p.mines = list.new()
+    p.wells = list.new()
+    p.lances = list.new()
+    p.wisps = list.new()
+    p.gates = list.new()
+    p.pads = list.new()
+    p.cps = list.new()
+    p.events = list.new()
+    p.mods = c.mods
+    p.maxlen = 76.0
+    if course.has(p.mods, course.MOD_SHORTROPE) { p.maxlen = 76.0 * 0.62 }
+    k = 0
+    low = 1000000.0
+    high = 0.0 - 1000000.0
+    while k < course.isle_count(c) {
+        isl = course.isle_at(c, k)
+        st = heap.new(IsleState)
+        st.x = isl.x
+        st.z = isl.z
+        st.y = isl.y
+        st.drop = 0.0
+        st.state = 0
+        st.t = 0.0
+        st.vy = 0.0
+        st.seen = false
+        list.add_raw(p.isles, st as ptr)
+        if isl.y < low { low = isl.y }
+        if isl.y > high { high = isl.y }
+        k = k + 1
+    }
+    k = 0
+    while k < course.ring_count(c) {
+        r = course.ring_at(c, k)
+        d = dyn(r.x, r.y, r.z, (k as float) * 1.37)
+        list.add_raw(p.rings, d as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.orb_count(c) {
+        s = course.spot_at(c.orbs, k)
+        list.add_raw(p.orbs, dyn(s.x, s.y, s.z, (k as float) * 0.9) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.shard_count(c) {
+        s = course.spot_at(c.shards, k)
+        list.add_raw(p.shards, dyn(s.x, s.y, s.z, (k as float) * 1.9) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.mine_count(c) {
+        s = course.spot_at(c.mines, k)
+        list.add_raw(p.mines, dyn(s.x, s.y, s.z, (k as float) * 2.3) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.well_count(c) {
+        s = course.spot_at(c.wells, k)
+        d = dyn(s.x, s.y, s.z, (k as float) * 3.7)
+        d.r = s.r
+        list.add_raw(p.wells, d as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.lance_count(c) {
+        s = course.spot_at(c.lances, k)
+        d = dyn(s.x, s.y, s.z, s.r * 3.7)
+        list.add_raw(p.lances, d as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.wisps) {
+        w = list.get_raw(c.wisps, k) as *Wisp
+        list.add_raw(p.wisps, dyn(w.x, w.y, w.z, (k as float) * 2.1) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.gate_count(c) {
+        g = list.get_raw(c.gates, k) as *Gate
+        d = dyn(g.x, g.y, g.z, (k as float) * 1.3)
+        d.r = g.yaw
+        list.add_raw(p.gates, d as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.pads) {
+        s = course.spot_at(c.pads, k)
+        list.add_raw(p.pads, dyn(s.x, s.y, s.z, 0.0) as ptr)
+        k = k + 1
+    }
+    cp = course.isle_at(c, c.checkpoint)
+    list.add_raw(p.cps, dyn(cp.x, cp.y + 0.7, cp.z, 0.0) as ptr)
+    p.kill_y = low - 26.0
+    p.ceil_y = high + 11.0
+    begin(p)
+    return p
+}
+
+begin(p: *Play) {
+    c = p.c
+    a = course.isle_at(c, 0)
+    p.px = a.x
+    p.py = a.y
+    p.pz = a.z + 2.5
+    p.vx = 0.0
+    p.vy = 0.0
+    p.vz = 0.0
+    p.grounded = true
+    p.was_ground = true
+    p.squash = 1.0
+    p.yaw = 3.14159265
+    p.ground_isle = 0
+    p.last_isle = 0 - 1
+    p.rope = false
+    p.ring = 0 - 1
+    p.len = 0.0
+    p.len0 = 0.0
+    p.fly = false
+    p.fly_t = 0.0
+    p.fly_dur = 0.1
+    p.fly_ring = 0 - 1
+    p.cam_yaw = 3.14159265
+    p.time_left = c.time as float
+    p.score = 0.0
+    p.got = 0
+    p.total = course.orb_count(c)
+    p.combo = 0
+    p.best_chain = 0
+    p.chain_life = 0.0
+    p.chain_t = 0.0
+    p.flow = 0.0
+    p.invuln = 0.0
+    p.hurt = 0.0
+    p.falls = 0
+    p.coyote = 0.0
+    p.jump_buf = 0.0
+    p.freeze = 0.0
+    p.over = false
+    p.won = false
+    p.intro = 1.0
+    p.last_chain = 0.0
+    p.start_z = a.z
+    p.end_z = course.isle_at(c, course.isle_count(c) - 1).z
+    p.best_z = 1000000.0
+    p.gates_got = 0
+    p.wells_down = 0
+    p.lances_down = 0
+    p.shards_got = 0
+    p.tgt_hit = false
+    p.skate = 0.0
+    p.sos = 0.0
+    p.last_tick = 0 - 1
+    p.perfect_glow = 0.0
+    p.near_well = 0.0
+    p.land_t = 0.0
+    p.swing = 0.0
+    p.landed = false
+    p.fall_vy = 0.0
+    p.dir_x = 0.0
+    p.dir_z = 0.0 - 1.0
+    p.stars_text = ""
+}
+
+free(p: *Play) {
+    clear_events(p)
+    list.free(p.events)
+    free_all(p.isles)
+    free_all(p.rings)
+    free_all(p.orbs)
+    free_all(p.shards)
+    free_all(p.mines)
+    free_all(p.wells)
+    free_all(p.lances)
+    free_all(p.wisps)
+    free_all(p.gates)
+    free_all(p.pads)
+    free_all(p.cps)
+    heap.free(p)
+}
+
+free_all(l: ptr) {
+    k = 0
+    while k < list.size(l) {
+        heap.free(list.get_raw(l, k))
+        k = k + 1
+    }
+    list.free(l)
+}
+
+// ── Events ─────────────────────────────────────────────────────────────
+
+emit(p: *Play, kind: int, x: float, y: float, z: float, n: float, text: string) {
+    e = heap.new(Event)
+    e.kind = kind
+    e.x = x
+    e.y = y
+    e.z = z
+    e.n = n
+    e.text = string.copy(text)
+    list.add_raw(p.events, e as ptr)
+}
+
+event_at(p: *Play, i: int) -> *Event { return list.get_raw(p.events, i) as *Event }
+
+clear_events(p: *Play) {
+    k = 0
+    while k < list.size(p.events) {
+        heap.free(list.get_raw(p.events, k))
+        k = k + 1
+    }
+    list.clear(p.events)
+}
+
+// How many events of a kind this frame so far.
+events_of(p: *Play, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(p.events) {
+        if event_at(p, k).kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── Scoring ────────────────────────────────────────────────────────────
+
+has(p: *Play, bit: int) -> bool { return (p.mods & bit) != 0 }
+
+flow_add(p: *Play, v: float) { p.flow = clamp(p.flow + v, 0.0, 1.0) }
+
+chain_max(n: int) -> int {
+    if n > 8 { return 8 }
+    return n
+}
+
+// Points added, multiplied by the flow and by the sky's mutators, and the
+// pop-up said in words (the original's addScore).
+add_score(p: *Play, base: int, x: float, y: float, z: float, label: string) {
+    if base <= 0 { return }
+    m = 1.0 + clamp(p.flow, 0.0, 1.0)
+    if has(p, course.MOD_DOUBLE) { m = m * 2.0 }
+    if has(p, course.MOD_FEVER) { m = m * 3.0 }
+    if has(p, course.MOD_ECLIPSE) { m = m * 1.5 }
+    n = floor((base as float) * m + 0.5) as int
+    p.score = p.score + (n as float)
+    if label != "" { emit(p, EV_FLOAT, x, y + 0.6, z, n as float, "${label} +${n}") }
+    tg = p.c.target
+    if tg > 0 && !p.tgt_hit && p.score >= (tg as float) {
+        p.tgt_hit = true
+        emit(p, EV_TARGET, x, y, z, 0.0, "TARGET BEATEN")
+        flow_add(p, 0.15)
+    }
+}
+
+// The multiplier of the current chain, as shown.
+chain_mult(p: *Play) -> int { return chain_max(p.combo) }
+
+// ── The ring the cursor is on ──────────────────────────────────────────
+
+ring_pos(p: *Play, i: int) -> *Dyn { return dyn_at(p.rings, i) }
+
+// The ring a click would take when none is under the cursor: the nearest
+// in range down-course (the original's fallbackRing).
+fallback_ring(p: *Play) -> int {
+    ft = focus_ring(p)
+    if ft >= 0 { return ft }
+    best = 0 - 1
+    bd = 1000000000.0
+    k = 0
+    while k < list.size(p.rings) {
+        r = dyn_at(p.rings, k)
+        if r.z <= p.pz + 2.0 {
+            dx = r.x - p.px
+            dy = r.y - p.py
+            dz = r.z - p.pz
+            d2 = dx * dx + dy * dy * 0.35 + dz * dz
+            if d2 <= p.maxlen * p.maxlen * 0.8 && d2 < bd {
+                bd = d2
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// The ring the courier is heading for: the one he hangs from, else the
+// nearest down-course in reach (the original's focusTarget). -1: the beacon.
+focus_ring(p: *Play) -> int {
+    if p.rope && p.ring >= 0 { return p.ring }
+    best = 0 - 1
+    bd = 1000000000.0
+    k = 0
+    while k < list.size(p.rings) {
+        r = dyn_at(p.rings, k)
+        if r.z <= p.pz + 2.0 {
+            dx = r.x - p.px
+            dz = r.z - p.pz
+            dy = r.y - p.py
+            d2 = dx * dx + dy * dy * 0.35 + dz * dz
+            if d2 <= p.maxlen * p.maxlen * 0.8 && d2 < bd {
+                bd = d2
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// Where the beacon's gem hangs.
+beacon_x(p: *Play) -> float { return isle_at(p, list.size(p.isles) - 1).x }
+beacon_y(p: *Play) -> float { return isle_at(p, list.size(p.isles) - 1).y + 7.2 - 0.7 }
+beacon_z(p: *Play) -> float { return isle_at(p, list.size(p.isles) - 1).z }
+
+// The down-course heading: toward the next ring beyond the courier, else
+// the beacon (the original's courseBearing).
+course_bearing(p: *Play) {
+    bz = 0.0 - 1000000000.0
+    bx = 0.0
+    found = false
+    k = 0
+    while k < list.size(p.rings) {
+        r = dyn_at(p.rings, k)
+        if k != p.ring || !p.rope {
+            if r.z < p.pz - 1.5 && (!found || r.z > bz) {
+                bz = r.z
+                bx = r.x
+                found = true
+            }
+        }
+        k = k + 1
+    }
+    if !found {
+        bx = beacon_x(p)
+        bz = beacon_z(p)
+        found = true
+    }
+    yaw = atan2(bx - p.px, bz - p.pz)
+    p.dir_x = sin(yaw)
+    p.dir_z = cos(yaw)
+}
+
+// ── The hook ───────────────────────────────────────────────────────────
+
+try_hook(p: *Play, aim: int) {
+    if p.rope || p.fly { return }
+    r = aim
+    if r < 0 { r = fallback_ring(p) }
+    if r < 0 { return }
+    d = dyn_at(p.rings, r)
+    p.fly = true
+    p.fly_ring = r
+    p.fly_t = 0.0
+    dd = dist3(p.px, p.py + 1.25, p.pz, d.x, d.y, d.z)
+    p.fly_dur = clamp(dd / 170.0, 0.045, 0.22)
+    emit(p, EV_FIRE, p.px, p.py + 1.25, p.pz, 0.0, "")
+}
+
+latch(p: *Play, r: int) {
+    d = dyn_at(p.rings, r)
+    p.rope = true
+    p.ring = r
+    p.len = clamp(dist3(p.px, p.py, p.pz, d.x, d.y, d.z), 2.5, p.maxlen)
+    p.len0 = p.len
+    d.hot = 1.0
+    p.fly = false
+    dx = d.x - p.px
+    dy = d.y - p.py
+    dz = d.z - p.pz
+    dl = sqrt(dx * dx + dy * dy + dz * dz)
+    if dl > 0.01 {
+        k = 4.5 + clamp(dl - 6.0, 0.0, 40.0) * 0.11
+        p.vx = p.vx + dx / dl * k
+        p.vy = p.vy + dy / dl * k
+        p.vz = p.vz + dz / dl * k
+        p.vy = p.vy + 2.2
+    }
+    cf = sin(p.cam_yaw)
+    sf = cos(p.cam_yaw)
+    p.vx = p.vx + cf * 9.0
+    p.vz = p.vz + sf * 9.0
+    if p.grounded {
+        if p.vy < 11.0 { p.vy = 11.0 }
+        p.grounded = false
+    }
+    emit(p, EV_LATCH, d.x, d.y, d.z, 0.0, "")
+    p.freeze = 0.035
+}
+
+// Let go of the rope. At the bottom of the swing, going down-course, it is a
+// PERFECT release: a lift, a faster flight, a chain, and what lies near is
+// cleared.
+release(p: *Play) {
+    if p.fly {
+        p.fly = false
+        emit(p, EV_RELEASE, p.px, p.py, p.pz, 0.0, "")
+        return
+    }
+    if !p.rope { return }
+    spd = sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz)
+    p.rope = false
+    p.ring = 0 - 1
+    emit(p, EV_RELEASE, p.px, p.py, p.pz, 0.0, "")
+    course_bearing(p)
+    fwd = p.vx * p.dir_x + p.vz * p.dir_z
+    sweet = spd > 10.5 && fwd > spd * 0.45
+    lift = 3.2 + clamp(spd - 6.0, 0.0, 20.0) * 0.30
+    p.chain_t = 0.5
+    if sweet {
+        lift = lift + 2.6
+        p.perfect_glow = 1.0
+        p.combo = p.combo + 1
+        flow_add(p, 0.16 + (if_min(p.combo, 6) as float) * 0.012)
+        n = p.combo
+        emit(p, EV_PERFECT, p.px, p.py, p.pz, n as float, "")
+        p.freeze = 0.05
+        mult = 1 + if_min(n - 1, 7)
+        gain = 90 * mult
+        label = "PERFECT!"
+        if n > 1 { label = "PERFECT x${chain_max(n)}" }
+        add_score(p, gain, p.px, p.py + 3.4, p.pz, label)
+        if p.best_chain < n { p.best_chain = n }
+        p.last_chain = 0.7
+        p.chain_life = CHAIN_LIFE
+        if n == 4 || n == 6 {
+            emit(p, EV_FLASH, p.px, p.py, p.pz, 0.13, "CHAIN x${n}")
+        }
+        if n == 8 { emit(p, EV_FLASH, p.px, p.py, p.pz, 0.20, "CHAIN MAX  -  SCORE x8") }
+        clear_near(p)
+    } else {
+        if p.combo > 2 { emit(p, EV_FLOAT, p.px, p.py + 2.6, p.pz, 0.0, "CHAIN BROKEN") }
+        p.combo = 0
+        p.chain_life = 0.0
+    }
+    p.vy = p.vy + lift
+    if sweet {
+        p.vx = p.vx * 1.09
+        p.vz = p.vz * 1.09
+    } else {
+        p.vx = p.vx * 1.02
+        p.vz = p.vz * 1.02
+    }
+}
+
+if_min(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+// What a PERFECT release beside a trap does to it.
+clear_near(p: *Play) {
+    k = 0
+    while k < list.size(p.mines) {
+        m = dyn_at(p.mines, k)
+        if !m.dead && dist3(m.x, m.y, m.z, p.px, p.py, p.pz) < 12.0 { mine_blast(p, m, true) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.wells) {
+        w = dyn_at(p.wells, k)
+        if !w.dead && dist3(w.x, w.y, w.z, p.px, p.py, p.pz) < w.r * 0.95 { well_collapse(p, w) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.lances) {
+        ln = dyn_at(p.lances, k)
+        if !ln.dead && dist3(ln.x, ln.y, ln.z, p.px, p.py, p.pz) < 17.0 { lance_ground(p, ln) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.wisps) {
+        w = dyn_at(p.wisps, k)
+        if !w.dead && dist3(w.x, w.y, w.z, p.px, p.py, p.pz) < 9.0 {
+            w.dead = true
+            emit(p, EV_ZAP, w.x, w.y, w.z, 0.0, "STORM WISP DESTROYED")
+            add_score(p, 500, p.px, p.py + 5.0, p.pz, "WISP ZAPPED")
+            flow_add(p, 0.25)
+            return
+        }
+        k = k + 1
+    }
+}
+
+lance_ground(p: *Play, ln: *Dyn) {
+    if ln.dead { return }
+    ln.dead = true
+    ln.live = false
+    p.lances_down = p.lances_down + 1
+    flow_add(p, 0.22)
+    p.freeze = 0.05
+    emit(p, EV_LANCE_GROUND, ln.x, ln.y, ln.z, 0.0, "ARC LANCE GROUNDED")
+    add_score(p, 450, ln.x, ln.y + 3.0, ln.z, "LANCE GROUNDED")
+    total = list.size(p.lances)
+    if p.lances_down >= total && total > 0 {
+        add_score(p, 1200, ln.x, ln.y + 6.0, ln.z, "ALL LANCES DOWN")
+        emit(p, EV_NOTE, ln.x, ln.y, ln.z, 0.0, "EVERY LANCE GROUNDED  -  +1200")
+    }
+}
+
+well_collapse(p: *Play, w: *Dyn) {
+    if w.dead { return }
+    w.dead = true
+    p.wells_down = p.wells_down + 1
+    p.freeze = 0.08
+    flow_add(p, 0.3)
+    emit(p, EV_WELL_COLLAPSE, w.x, w.y, w.z, 0.0, "VOID WELL COLLAPSED")
+    add_score(p, 600, w.x, w.y + 3.0, w.z, "WELL COLLAPSED")
+}
+
+mine_blast(p: *Play, m: *Dyn, cleared: bool) {
+    if m.dead { return }
+    m.dead = true
+    if cleared {
+        emit(p, EV_MINE_CLEAR, m.x, m.y, m.z, 0.0, "STORM MINE DISARMED")
+        p.freeze = 0.06
+        add_score(p, 400, m.x, m.y + 2.0, m.z, "MINE CLEARED")
+        flow_add(p, 0.25)
+        return
+    }
+    emit(p, EV_MINE_BLAST, m.x, m.y, m.z, 0.0, "")
+    p.freeze = 0.09
+    p.invuln = 1.4
+    p.hurt = 1.0
+    p.combo = 0
+    p.time_left = fmax(0.0, p.time_left - 5.0)
+    dx = p.px - m.x
+    dy = p.py - m.y
+    dz = p.pz - m.z
+    if dy < 0.5 { dy = 0.5 }
+    dl = sqrt(dx * dx + dy * dy + dz * dz)
+    p.vx = p.vx + dx / dl * 21.0
+    p.vy = p.vy + dy / dl * 21.0 + 8.0
+    p.vz = p.vz + dz / dl * 21.0
+    p.grounded = false
+    p.rope = false
+    p.ring = 0 - 1
+    emit(p, EV_FLOAT, m.x, m.y + 3.0, m.z, 0.0, "MINE  -5s")
+}
+
+fmax(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// A hit that throws the courier off and costs seconds.
+strike(p: *Play, fromx: float, fromy: float, fromz: float, push: float, up: float, secs: float, text: string, hold: float) {
+    p.invuln = hold
+    p.hurt = 1.0
+    p.combo = 0
+    p.time_left = fmax(0.0, p.time_left - secs)
+    dx = p.px - fromx
+    dy = p.py - fromy
+    dz = p.pz - fromz
+    if dy < 0.4 { dy = 0.4 }
+    dl = sqrt(dx * dx + dy * dy + dz * dz)
+    p.vx = p.vx + dx / dl * push
+    p.vy = p.vy + dy / dl * push + up
+    p.vz = p.vz + dz / dl * push
+    p.grounded = false
+    p.rope = false
+    p.ring = 0 - 1
+    emit(p, EV_HURT, fromx, fromy, fromz, secs, text)
+}
+
+// ── A frame ────────────────────────────────────────────────────────────
+
+step(p: *Play, pad: *Pad, dt: float) {
+    if p.over { return }
+    if p.freeze > 0.0 {
+        p.freeze = p.freeze - dt
+        return
+    }
+    c = p.c
+    t = p.t + dt
+    p.t = t
+    x0 = p.px
+    y0 = p.py
+    z0 = p.pz
+    update_isles(p, dt)
+    update_pads(p, dt)
+    update_wisps(p, dt)
+    update_wells(p, dt)
+    update_gates(p, dt, x0, y0, z0)
+    update_mines(p, dt)
+    update_lances(p, dt)
+    update_shards(p, dt)
+    update_rings(p, dt)
+    update_orbs(p, dt)
+    // the hook leaves
+    if pad.pressed { try_hook(p, pad.aim_ring) }
+    if p.fly {
+        p.fly_t = p.fly_t + dt
+        if p.fly_t >= p.fly_dur { latch(p, p.fly_ring) }
+    }
+    if pad.released { release(p) }
+    // camera-relative input
+    ix = pad.ix
+    iz = pad.iz
+    sy = sin(p.cam_yaw)
+    cz = cos(p.cam_yaw)
+    ice = p.grounded && p.ground_isle >= 0 && (course.isle_at(c, p.ground_isle).kind == course.ICE || has(p, course.MOD_SLICK))
+    acc = AIRACC
+    if p.rope { acc = 30.0 }
+    if p.grounded {
+        acc = 58.0
+        if ice {
+            if has(p, course.MOD_SLICK) { acc = 7.0 } else { acc = 13.0 }
+        }
+    }
+    moving = ix != 0.0 || iz != 0.0
+    if moving {
+        il = 1.0 / hypot(ix, iz)
+        wx = (0.0 - ix * cz - iz * sy) * il
+        wz = (ix * sy - iz * cz) * il
+        p.vx = p.vx + wx * acc * dt
+        p.vz = p.vz + wz * acc * dt
+        if p.grounded {
+            hs = hypot(p.vx, p.vz)
+            cap = MOVE
+            if ice { cap = MAXSPD * 1.35 }
+            if hs > cap {
+                p.vx = p.vx * cap / hs
+                p.vz = p.vz * cap / hs
+            }
+        }
+    } else if p.grounded {
+        fr = 10.0
+        if ice {
+            if has(p, course.MOD_SLICK) { fr = 0.20 } else { fr = 0.35 }
+        }
+        f = fmax(0.0, 1.0 - fr * dt)
+        p.vx = p.vx * f
+        p.vz = p.vz * f
+    }
+    if ice {
+        sk = hypot(p.vx, p.vz)
+        if sk > 6.5 {
+            p.skate = p.skate + dt
+            if p.skate > 0.5 {
+                p.skate = 0.0
+                add_score(p, 70, p.px, p.py + 2.2, p.pz, "SKATE")
+                flow_add(p, 0.055)
+                emit(p, EV_SKATE, p.px, p.py, p.pz, 0.0, "")
+            }
+        } else {
+            p.skate = 0.0
+        }
+    }
+    // jump: coyote time and a buffer so it never eats an input
+    if pad.jump { p.jump_buf = 0.14 }
+    if p.jump_buf > 0.0 && (p.grounded || p.coyote > 0.0) {
+        p.vy = JUMP
+        p.grounded = false
+        p.coyote = 0.0
+        p.jump_buf = 0.0
+        emit(p, EV_JUMP, p.px, p.py, p.pz, 0.12, "")
+    }
+    p.jump_buf = fmax(0.0, p.jump_buf - dt)
+    // holding the button hooks the next ring: chains flow
+    if p.chain_t > 0.0 {
+        p.chain_t = p.chain_t - dt
+        if pad.hold && !p.rope && !p.fly && !p.over && pad.aim_ring >= 0 {
+            p.chain_t = 0.0
+            try_hook(p, pad.aim_ring)
+            if p.last_chain > 0.0 {
+                p.last_chain = 0.0
+                add_score(p, 120, p.px, p.py + 2.6, p.pz, "FLOW")
+            }
+        }
+    }
+    p.coyote = fmax(0.0, p.coyote - dt)
+    if p.last_chain > 0.0 { p.last_chain = p.last_chain - dt }
+    // the chain is a tempo, not a trophy
+    if p.chain_life > 0.0 {
+        p.chain_life = p.chain_life - dt
+        if p.chain_life <= 0.0 {
+            p.chain_life = 0.0
+            if p.combo >= 3 { emit(p, EV_FLOAT, p.px, p.py + 3.2, p.pz, 0.0, "CHAIN LOST") }
+            p.combo = 0
+        }
+    }
+    // gravity, with a glide that catches a fast fall
+    gmul = 1.0
+    if p.rope { gmul = ROPEG }
+    spd0 = sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz)
+    if !p.rope && !p.grounded && p.vy < 0.0 && spd0 > 13.0 && !has(p, course.MOD_NOGLIDE) { gmul = 0.70 }
+    if has(p, course.MOD_HEAVY) { gmul = gmul * 1.20 }
+    if has(p, course.MOD_MOON) { gmul = gmul * 0.68 }
+    p.vy = p.vy - G_ACC * gmul * dt
+    if has(p, course.MOD_GALE) && !p.grounded {
+        p.vz = p.vz + 6.2 * dt
+    }
+    // the thin air above the course pushes back down
+    over = p.py - p.ceil_y
+    if over > 0.0 {
+        p.vy = p.vy - over * 4.5 * dt
+        p.vy = p.vy - G_ACC * clamp(over / 5.0, 0.0, 1.4) * dt
+    }
+    // the rope: light drag, and an auto-pump so a dying pendulum never hangs
+    if p.rope {
+        f = fmax(0.0, 1.0 - 0.16 * dt)
+        p.vx = p.vx * f
+        p.vz = p.vz * f
+        p.vy = p.vy * fmax(0.0, 1.0 - 0.12 * dt)
+        if p.ring >= 0 {
+            r = dyn_at(p.rings, p.ring)
+            ax = p.px - r.x
+            ay = p.py - r.y
+            az = p.pz - r.z
+            rl = sqrt(ax * ax + ay * ay + az * az)
+            if rl == 0.0 { rl = 1.0 }
+            ax = ax / rl
+            az = az / rl
+            tx = 0.0 - az
+            tz = ax
+            tl = hypot(tx, tz)
+            if tl == 0.0 { tl = 1.0 }
+            dot = (p.vx * tx + p.vz * tz) / tl
+            wantx = tx / tl
+            wantz = tz / tl
+            if dot < 0.0 {
+                wantx = 0.0 - wantx
+                wantz = 0.0 - wantz
+            }
+            tang = abs(dot)
+            if tang < 7.0 {
+                k = (7.0 - tang) * 3.2
+                p.vx = p.vx + wantx * k * dt
+                p.vz = p.vz + wantz * k * dt
+            }
+            p.swing = p.swing + tang * dt
+        }
+    }
+    // wind
+    k = 0
+    while k < list.size(c.winds) {
+        w = list.get_raw(c.winds, k) as *Zone
+        if abs(p.px - w.x) < w.sx && abs(p.py - w.y) < w.sy + 2.0 && abs(p.pz - w.z) < w.sz {
+            p.vx = p.vx + w.fx * dt * 1.5
+            p.vy = p.vy + w.fy * dt * 1.5
+            p.vz = p.vz + w.fz * dt * 1.5
+        }
+        k = k + 1
+    }
+    // the rope reels in to about 70% of the hook's reach, and W and S work it
+    if p.rope {
+        floor_len = fmax(4.0, p.len0 * 0.70)
+        if p.len > floor_len { p.len = fmax(floor_len, p.len - REEL * dt) }
+        if pad.reel_in { p.len = fmax(3.0, p.len - 10.0 * dt) }
+        if pad.reel_out { p.len = fmin(p.maxlen, p.len + 8.0 * dt) }
+    }
+    integrate(p, dt)
+    pads_and_drafts(p, dt)
+    after_move(p, dt)
+    // the chain tier's flash, the target, and the clock
+    p.flow = clamp(p.flow - dt * (if_ground(p, 0.20, 0.055)), 0.0, 1.0)
+    p.invuln = fmax(0.0, p.invuln - dt)
+    p.hurt = fmax(0.0, p.hurt - dt * 1.6)
+    p.perfect_glow = fmax(0.0, p.perfect_glow - dt * 3.0)
+    if p.intro > 0.0 {
+        p.intro = p.intro - dt
+    } else {
+        burn = 1.0
+        if has(p, course.MOD_FEVER) { burn = 1.4 }
+        p.time_left = p.time_left - dt * burn
+    }
+    tl = p.time_left
+    if tl < 12.0 && tl > 0.0 {
+        s2 = floor(tl + 0.9999) as int
+        if s2 != p.last_tick {
+            p.last_tick = s2
+            emit(p, EV_TICK, p.px, p.py, p.pz, 0.0, "")
+        }
+    } else {
+        p.last_tick = 0 - 1
+    }
+    if p.time_left <= 0.0 {
+        p.time_left = 0.0
+        lose(p)
+    }
+    p.cam_yaw = p.cam_yaw + pad.turn * 2.2 * dt
+}
+
+if_ground(p: *Play, a: float, b: float) -> float {
+    if p.grounded { return a }
+    return b
+}
+
+lose(p: *Play) {
+    if p.over { return }
+    p.over = true
+    if p.rope { release(p) }
+    emit(p, EV_LOSE, p.px, p.py, p.pz, 0.0, "")
+}
+
+win(p: *Play) {
+    if p.over { return }
+    if p.rope { release(p) }
+    p.over = true
+    p.won = true
+    emit(p, EV_WIN, p.px, p.py, p.pz, 0.0, "BEACON LIT!")
+}
+
+// ── The isles, pads and the rest of what moves by itself ───────────────
+
+update_isles(p: *Play, dt: float) {
+    c = p.c
+    k = 0
+    while k < list.size(p.isles) {
+        st = isle_at(p, k)
+        is = course.isle_at(c, k)
+        if is.drifts {
+            o = sin(p.t * is.spd + is.ph) * is.amp
+            nx = is.x + o
+            dx = nx - st.x
+            st.x = nx
+            if p.ground_isle == k { p.px = p.px + dx }
+        }
+        if st.state == 1 {
+            st.t = st.t + dt
+            if st.t > 0.9 {
+                st.state = 2
+                st.vy = 0.0
+            }
+        } else if st.state == 2 {
+            st.vy = st.vy + 20.0 * dt
+            st.drop = st.drop + st.vy * dt
+        }
+        k = k + 1
+    }
+}
+
+update_pads(p: *Play, dt: float) {
+    k = 0
+    while k < list.size(p.pads) {
+        d = dyn_at(p.pads, k)
+        d.cd = fmax(0.0, d.cd - dt)
+        d.hot = fmax(0.0, d.hot - dt * 2.0)
+        k = k + 1
+    }
+}
+
+// Storm wisps: a lissajous patrol, hunting the courier when he is near.
+update_wisps(p: *Play, dt: float) {
+    c = p.c
+    t = p.t
+    k = 0
+    while k < list.size(p.wisps) {
+        w = dyn_at(p.wisps, k)
+        cw = list.get_raw(c.wisps, k) as *Wisp
+        if w.dead {
+            k = k + 1
+            continue
+        }
+        w.cd = fmax(0.0, w.cd - dt)
+        d = dist3(p.px, p.py, p.pz, w.x, w.y, w.z)
+        hunt = clamp(1.0 - (d - 9.0) / 16.0, 0.0, 1.0)
+        w.agg = w.agg + (hunt - w.agg) * fmin(1.0, 2.0 * dt)
+        if w.agg > 0.02 {
+            dx = p.px - w.bx
+            dy = (p.py - w.by) * 0.5
+            dz = p.pz - w.bz
+            l = sqrt(dx * dx + dy * dy + dz * dz)
+            if l > 0.5 {
+                w.bx = w.bx + dx / l * hunt * 3.4 * dt
+                w.by = w.by + dy / l * hunt * 3.4 * dt
+                w.bz = w.bz + dz / l * hunt * 3.4 * dt
+            }
+        }
+        px = sin(t * cw.spd + w.a) * cw.ax
+        pz = cos(t * cw.spd * 0.83 + w.a) * cw.az
+        py = sin(t * cw.spd * 1.7 + w.a) * cw.ay
+        w.x = w.bx + px
+        w.y = w.by + py
+        w.z = w.bz + pz
+        w.nm = fmax(0.0, w.nm - dt)
+        if d < 5.2 && w.nm <= 0.0 && p.invuln <= 0.0 {
+            w.nm = 3.0
+            add_score(p, 150, p.px, p.py + 2.2, p.pz, "CLOSE CALL")
+            emit(p, EV_CLOSE, p.px, p.py, p.pz, 0.0, "")
+        }
+        if p.invuln <= 0.0 && w.cd <= 0.0 && d < 2.9 {
+            w.cd = 1.6
+            strike(p, w.x, w.y, w.z, 17.0, 6.0, 4.0, "STRIKE -4s", 1.3)
+        }
+        k = k + 1
+    }
+}
+
+update_wells(p: *Play, dt: float) {
+    near = 0.0
+    k = 0
+    while k < list.size(p.wells) {
+        w = dyn_at(p.wells, k)
+        if w.dead {
+            k = k + 1
+            continue
+        }
+        w.t = w.t + dt
+        w.cd = fmax(0.0, w.cd - dt)
+        d = dist3(w.x, w.y, w.z, p.px, p.py, p.pz)
+        if d < w.r * 1.9 { near = fmax(near, clamp(1.0 - (d - 2.0) / (w.r * 1.9), 0.0, 1.0)) }
+        if d < w.r && !p.over {
+            kk = 1.0 - d / w.r
+            f = kk * kk * 30.0
+            if d == 0.0 { d = 1.0 }
+            ux = (w.x - p.px) / d
+            uy = (w.y - p.py) / d
+            uz = (w.z - p.pz) / d
+            p.vx = p.vx + ux * f * dt
+            p.vy = p.vy + uy * f * dt
+            p.vz = p.vz + uz * f * dt
+            sw = kk * kk * 9.0 * dt
+            p.vx = p.vx + (0.0 - uz) * sw
+            p.vz = p.vz + ux * sw
+            if p.invuln <= 0.0 && w.cd <= 0.0 && d < 2.6 {
+                w.cd = 2.2
+                strike(p, w.x, w.y, w.z, 26.0, 7.0, 5.0, "VOID GRAB -5s", 1.6)
+                emit(p, EV_WELL_GRAB, w.x, w.y, w.z, 0.0, "THE VOID HAS YOU")
+            }
+        }
+        k = k + 1
+    }
+    p.near_well = near
+}
+
+// A gate is passed when the segment of the courier's frame crosses its plane inside its frame.
+update_gates(p: *Play, dt: float, x0: float, y0: float, z0: float) {
+    c = p.c
+    k = 0
+    while k < list.size(p.gates) {
+        g = dyn_at(p.gates, k)
+        cg = list.get_raw(c.gates, k) as *Gate
+        g.hot = fmax(0.0, g.hot - dt * 2.0)
+        if g.got {
+            k = k + 1
+            continue
+        }
+        if !g.told && dist3(p.px, p.py, p.pz, g.x, g.y, g.z) < 52.0 {
+            g.told = true
+            emit(p, EV_NOTE, g.x, g.y, g.z, 0.0, "SKY GATE AHEAD")
+        }
+        sa = sin(cg.yaw)
+        ca = cos(cg.yaw)
+        ax = x0 - g.x
+        az = z0 - g.z
+        bx = p.px - g.x
+        bz = p.pz - g.z
+        la = ax * sa + az * ca
+        lb = bx * sa + bz * ca
+        if (la < 0.0) != (lb < 0.0) && abs(la - lb) > 0.000001 {
+            u = la / (la - lb)
+            lxa = ax * ca - az * sa
+            lxb = bx * ca - bz * sa
+            lx = lxa + (lxb - lxa) * u
+            ya = y0 - g.y
+            yb = p.py - g.y
+            ly = ya + (yb - ya) * u
+            if abs(lx) < cg.w / 2.0 - 0.4 && abs(ly) < 4.0 - 0.4 + 0.0 {
+                g.got = true
+                g.hot = 1.0
+                p.gates_got = p.gates_got + 1
+                p.time_left = p.time_left + 3.0
+                p.freeze = 0.04
+                flow_add(p, 0.30)
+                p.vx = p.vx + sa * 5.5
+                p.vz = p.vz + ca * 5.5
+                p.vy = p.vy + 1.5
+                emit(p, EV_GATE, g.x, g.y, g.z, 0.0, "")
+                gain = 300 + if_min(p.combo, 5) * 60
+                add_score(p, gain, g.x, g.y + 2.0, g.z, "GATE")
+                emit(p, EV_FLOAT, g.x, g.y + 4.0, g.z, 0.0, "+3s")
+                if p.gates_got >= list.size(p.gates) {
+                    add_score(p, 1000, g.x, g.y + 5.0, g.z, "GATE RUN")
+                    emit(p, EV_NOTE, g.x, g.y, g.z, 0.0, "ALL GATES RUN!")
+                }
+            }
+        }
+        k = k + 1
+    }
+}
+
+update_mines(p: *Play, dt: float) {
+    t = p.t
+    k = 0
+    while k < list.size(p.mines) {
+        m = dyn_at(p.mines, k)
+        if m.dead {
+            k = k + 1
+            continue
+        }
+        m.t = m.t + dt
+        m.x = m.bx + sin(t * 0.5 + m.a) * 1.8
+        m.y = m.by + sin(t * 1.3 + m.a) * 1.2
+        m.z = m.bz + cos(t * 0.43 + m.a) * 1.8
+        d = dist3(p.px, p.py, p.pz, m.x, m.y, m.z)
+        if !m.armed {
+            if d < 40.0 {
+                m.armed = true
+                m.arm = 0.0
+                emit(p, EV_ARM, m.x, m.y, m.z, 0.0, "")
+            }
+        } else {
+            m.arm = fmin(1.0, m.arm + dt / 0.7)
+            if p.invuln <= 0.0 && d < 2.9 && m.arm > 0.55 { mine_blast(p, m, false) }
+        }
+        k = k + 1
+    }
+}
+
+lance_off(p: *Play) -> float {
+    if has(p, course.MOD_STORMFRONT) { return 1.45 }
+    return 2.55
+}
+
+lance_live_time(p: *Play) -> float {
+    if has(p, course.MOD_STORMFRONT) { return 1.95 }
+    return 1.30
+}
+
+// ARC LANCES: dark, charge, live, on a cycle.
+update_lances(p: *Play, dt: float) {
+    t = p.t
+    l_off = lance_off(p)
+    l_live = lance_live_time(p)
+    l_chg = 0.80
+    k = 0
+    while k < list.size(p.lances) {
+        ln = dyn_at(p.lances, k)
+        if ln.dead {
+            k = k + 1
+            continue
+        }
+        cyc = l_off + l_live
+        tt = fmod(t + ln.a, cyc)
+        dark = tt < l_off
+        charging = dark && tt > l_off - l_chg
+        was = ln.live
+        ln.live = !dark
+        ln.arm = 0.0
+        if charging { ln.arm = (tt - (l_off - l_chg)) / l_chg }
+        d = dist3(ln.x, ln.y, ln.z, p.px, p.py, p.pz)
+        if ln.live && !was {
+            emit(p, EV_LANCE_STRIKE, ln.x, ln.y, ln.z, d, "")
+            if !ln.told && d < 52.0 {
+                ln.told = true
+                emit(p, EV_NOTE, ln.x, ln.y, ln.z, 0.0, "ARC LANCE")
+            }
+        }
+        if charging && !ln.warned {
+            ln.warned = true
+            if d < 48.0 { emit(p, EV_LANCE_CHARGE, ln.x, ln.y, ln.z, 0.0, "") }
+        }
+        if !charging { ln.warned = false }
+        ln.cd = fmax(0.0, ln.cd - dt)
+        if ln.live && p.invuln <= 0.0 && ln.cd <= 0.0 {
+            dx = p.px - ln.x
+            dz = p.pz - ln.z
+            dy = p.py - ln.y
+            if dx * dx + dz * dz < 4.0 && dy > 0.0 - 9.0 && dy < 17.0 {
+                ln.cd = 2.4
+                l = hypot(dx, dz)
+                if l == 0.0 { l = 1.0 }
+                p.invuln = 1.4
+                p.hurt = 1.0
+                p.combo = 0
+                p.vx = p.vx + dx / l * 15.0
+                p.vz = p.vz + dz / l * 15.0
+                p.vy = 11.0
+                p.grounded = false
+                p.rope = false
+                p.ring = 0 - 1
+                p.time_left = fmax(0.0, p.time_left - 4.0)
+                p.freeze = 0.08
+                emit(p, EV_HURT, ln.x, p.py, ln.z, 4.0, "STRUCK -4s")
+            }
+        }
+        k = k + 1
+    }
+}
+
+update_shards(p: *Play, dt: float) {
+    k = 0
+    while k < list.size(p.shards) {
+        s = dyn_at(p.shards, k)
+        if s.got {
+            k = k + 1
+            continue
+        }
+        s.y = s.by + sin(p.t * 1.4 + s.a) * 0.4
+        dd = dist3(s.x, s.y, s.z, p.px, p.py, p.pz)
+        if dd < 13.0 && !p.grounded {
+            f = clamp((1.0 - dd / 13.0) * 15.0, 0.0, 15.0) * dt
+            s.x = s.x + (p.px - s.x) * f
+            s.bz = s.bz + (p.pz - s.bz) * f
+            s.z = s.bz
+        }
+        if !s.told && dd < 50.0 {
+            s.told = true
+            emit(p, EV_NOTE, s.x, s.y, s.z, 0.0, "CHRONO SHARD  -  +6s, OFF THE LINE")
+        }
+        if dd < 3.6 {
+            s.got = true
+            p.shards_got = p.shards_got + 1
+            p.time_left = p.time_left + 6.0
+            flow_add(p, 0.20)
+            p.freeze = 0.05
+            emit(p, EV_SHARD, s.x, s.y, s.z, 0.0, "")
+            add_score(p, 600, s.x, s.y + 2.0, s.z, "TIME SHARD")
+            if p.shards_got >= list.size(p.shards) {
+                add_score(p, 1500, s.x, s.y + 5.0, s.z, "ALL SHARDS")
+                emit(p, EV_NOTE, s.x, s.y, s.z, 0.0, "EVERY SHARD CLAIMED  -  +1500")
+            }
+        }
+        k = k + 1
+    }
+}
+
+update_rings(p: *Play, dt: float) {
+    c = p.c
+    k = 0
+    while k < list.size(p.rings) {
+        r = dyn_at(p.rings, k)
+        cr = course.ring_at(c, k)
+        if cr.amp != 0.0 { r.x = r.bx + sin(p.t * cr.spd + r.a) * cr.amp }
+        r.hot = fmax(0.0, r.hot - dt * 2.5)
+        k = k + 1
+    }
+}
+
+// An orb that the courier is near flies to him (R6).
+update_orbs(p: *Play, dt: float) {
+    k = 0
+    while k < list.size(p.orbs) {
+        o = dyn_at(p.orbs, k)
+        if o.got {
+            k = k + 1
+            continue
+        }
+        o.y = o.by + sin(p.t * 2.5 + o.a) * 0.05 + (o.y - o.by) * 0.0
+        if !p.grounded {
+            dd = dist3(o.x, o.y, o.z, p.px, p.py, p.pz)
+            if dd < 16.0 {
+                f = clamp((1.0 - dd / 16.0) * 16.0, 0.0, 16.0) * dt
+                o.x = o.x + (p.px - o.x) * f
+                o.by = o.by + (p.py - o.by) * f
+                o.z = o.z + (p.pz - o.z) * f
+                o.y = o.by
+            }
+        }
+        k = k + 1
+    }
+}
+
+// ── Motion ─────────────────────────────────────────────────────────────
+
+// Two substeps: move, hold the rope's length, and find the ground.
+integrate(p: *Play, dt: float) {
+    c = p.c
+    prev_y = p.py
+    p.landed = false
+    p.fall_vy = p.vy
+    sub = 2
+    h = dt / (sub as float)
+    p.ground_isle = 0 - 1
+    s2 = 0
+    while s2 < sub {
+        p.px = p.px + p.vx * h
+        p.py = p.py + p.vy * h
+        p.pz = p.pz + p.vz * h
+        if p.rope && p.ring >= 0 {
+            r = dyn_at(p.rings, p.ring)
+            ax = p.px - r.x
+            ay = p.py - r.y
+            az = p.pz - r.z
+            d = sqrt(ax * ax + ay * ay + az * az)
+            if d > p.len {
+                ux = ax / d
+                uy = ay / d
+                uz = az / d
+                p.px = r.x + ux * p.len
+                p.py = r.y + uy * p.len
+                p.pz = r.z + uz * p.len
+                rad = p.vx * ux + p.vy * uy + p.vz * uz
+                if rad > 0.0 {
+                    p.vx = p.vx - ux * rad * 1.02
+                    p.vy = p.vy - uy * rad * 1.02
+                    p.vz = p.vz - uz * rad * 1.02
+                }
+            }
+        }
+        p.grounded = false
+        k = 0
+        while k < list.size(p.isles) {
+            st = isle_at(p, k)
+            is = course.isle_at(c, k)
+            if st.state != 2 {
+                dx = p.px - st.x
+                dz = p.pz - st.z
+                rr = is.r - 0.25
+                if dx * dx + dz * dz < rr * rr && prev_y >= st.y - 0.05 && p.py <= st.y && p.vy <= 0.0 {
+                    p.py = st.y
+                    p.vy = 0.0
+                    p.grounded = true
+                    p.landed = true
+                    p.ground_isle = k
+                    if is.kind == course.CRUMBLE && st.state == 0 {
+                        st.state = 1
+                        st.t = 0.0
+                        emit(p, EV_RUMBLE, st.x, st.y, st.z, 0.0, "")
+                    }
+                    break
+                }
+            }
+            k = k + 1
+        }
+        s2 = s2 + 1
+    }
+}
+
+// Pads throw him up; updrafts lift him.
+pads_and_drafts(p: *Play, dt: float) {
+    c = p.c
+    if p.grounded && p.ground_isle >= 0 {
+        k = 0
+        while k < list.size(p.pads) {
+            pd = dyn_at(p.pads, k)
+            dx = p.px - pd.x
+            dz = p.pz - pd.z
+            if dx * dx + dz * dz < 3.2 && abs(p.py - pd.y) < 1.6 && pd.cd <= 0.0 {
+                pd.cd = 0.7
+                pd.hot = 1.0
+                imp = clamp(15.0 + abs(p.fall_vy) * 0.42, 15.0, 27.0)
+                p.vy = imp
+                p.grounded = false
+                p.ground_isle = 0 - 1
+                p.vx = p.vx + sin(p.cam_yaw) * 3.5
+                p.vz = p.vz + cos(p.cam_yaw) * 3.5
+                p.squash = 1.5
+                p.freeze = 0.04
+                emit(p, EV_BOUNCE, pd.x, pd.y, pd.z, 0.0, "BOOST!")
+            }
+            k = k + 1
+        }
+    }
+    k = 0
+    while k < list.size(c.updrafts) {
+        u = list.get_raw(c.updrafts, k) as *Zone
+        dx = p.px - u.x
+        dz = p.pz - u.z
+        if dx * dx + dz * dz < u.sx * u.sx && p.py > u.y - u.sy - 1.0 && p.py < u.y + u.sy {
+            if p.vy < 0.0 { p.vy = p.vy + 34.0 * dt } else { p.vy = p.vy + 20.0 * dt }
+            if p.vy > 19.0 { p.vy = 19.0 }
+        }
+        k = k + 1
+    }
+}
+
+// Landing, orbs, the flag, the beacon and the fall.
+after_move(p: *Play, dt: float) {
+    c = p.c
+    if p.landed && p.ground_isle >= 0 {
+        p.last_isle = p.ground_isle
+        if p.pz < p.best_z { p.best_z = p.pz }
+    }
+    if p.landed && !p.was_ground {
+        hard = p.fall_vy < 0.0 - 15.0
+        impact = clamp(abs(p.fall_vy) / 20.0, 0.08, 0.35)
+        p.squash = 0.7
+        if hard { p.squash = 0.5 }
+        n = impact
+        if hard { n = 1.0 }
+        emit(p, EV_LAND, p.px, p.py, p.pz, n, "")
+        p.land_t = 0.25
+    }
+    if p.was_ground && !p.grounded { p.coyote = 0.13 }
+    p.was_ground = p.grounded
+    vl = sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz)
+    if vl > MAXSPD {
+        p.vx = p.vx * MAXSPD / vl
+        p.vy = p.vy * MAXSPD / vl
+        p.vz = p.vz * MAXSPD / vl
+    }
+    p.squash = p.squash + (1.0 - p.squash) * fmin(1.0, 8.0 * dt)
+    // orbs
+    k = 0
+    while k < list.size(p.orbs) {
+        o = dyn_at(p.orbs, k)
+        if !o.got && dist3(p.px, p.py, p.pz, o.x, o.y, o.z) < 3.3 {
+            o.got = true
+            p.got = p.got + 1
+            flow_add(p, 0.07)
+            emit(p, EV_ORB, o.x, o.y, o.z, 0.0, "")
+            g = 80 + if_min(p.combo, 5) * 20
+            add_score(p, g, o.x, o.y + 1.0, o.z, "ORB")
+        }
+        k = k + 1
+    }
+    // the flag
+    k = 0
+    while k < list.size(p.cps) {
+        cp = dyn_at(p.cps, k)
+        if !cp.got {
+            dx = p.px - cp.x
+            dz = p.pz - cp.z
+            if dx * dx + dz * dz < 9.0 && abs(p.py - cp.y) < 3.0 {
+                cp.got = true
+                flow_add(p, 0.22)
+                emit(p, EV_CHECKPOINT, cp.x, cp.y, cp.z, 0.0, "CHECKPOINT")
+                add_score(p, 300, cp.x, cp.y + 4.5, cp.z, "CHECKPOINT")
+            }
+        }
+        k = k + 1
+    }
+    // the beacon: landing on the shrine isle, or touching the gem
+    if !p.over {
+        bi = list.size(p.isles) - 1
+        if dist3(p.px, p.py, p.pz, beacon_x(p), beacon_y(p), beacon_z(p)) < 4.2 || (p.ground_isle == bi && p.ground_isle >= 0) { win(p) }
+    }
+    if p.py < p.kill_y && !p.over { respawn(p) }
+    // the sky rescue: below every isle with no ring to grab, he is caught
+    if !p.over && !p.grounded && !p.rope && p.py > p.kill_y - 2.0 {
+        ly = 1000000.0
+        k = 0
+        while k < list.size(p.isles) {
+            st = isle_at(p, k)
+            if st.state != 2 && abs(st.z - p.pz) < 48.0 && st.y < ly { ly = st.y }
+            k = k + 1
+        }
+        in_ring = false
+        k = 0
+        while k < list.size(p.rings) {
+            r = dyn_at(p.rings, k)
+            if dist3(p.px, p.py, p.pz, r.x, r.y, r.z) < p.maxlen * 0.92 { in_ring = true }
+            k = k + 1
+        }
+        if ly < 100000000.0 && p.py < ly - 6.0 && !in_ring && p.vy < 0.0 {
+            p.sos = p.sos + dt
+            if p.sos > 0.32 {
+                p.sos = 0.0
+                respawn(p)
+            }
+        } else {
+            p.sos = 0.0
+        }
+    } else {
+        p.sos = 0.0
+    }
+}
+
+// Back on the nearest isle within sight, for 2 or 3 seconds; farther, to the flag or the start for 6.
+respawn(p: *Play) {
+    p.falls = p.falls + 1
+    c = p.c
+    ni = 0 - 1
+    nd = 1000000000.0
+    k = 0
+    while k < list.size(p.isles) {
+        st = isle_at(p, k)
+        if st.state != 2 {
+            dx = st.x - p.px
+            dy = (st.y - p.py) * 0.65
+            dz = st.z - p.pz
+            d = sqrt(dx * dx + dy * dy + dz * dz)
+            if d < nd {
+                nd = d
+                ni = k
+            }
+        }
+        k = k + 1
+    }
+    pen = 6.0
+    if ni >= 0 && nd < 78.0 {
+        st = isle_at(p, ni)
+        p.px = st.x
+        p.py = st.y + 0.2
+        p.pz = st.z
+        pen = 3.0
+        if nd < 40.0 { pen = 2.0 }
+    } else {
+        cp = dyn_at(p.cps, 0)
+        a = course.isle_at(c, 0)
+        if cp.got {
+            p.px = cp.x
+            p.py = cp.y
+            p.pz = cp.z
+        } else {
+            p.px = a.x
+            p.py = a.y
+            p.pz = a.z + 2.5
+        }
+    }
+    p.vx = 0.0
+    p.vy = 0.0
+    p.vz = 0.0
+    p.rope = false
+    p.ring = 0 - 1
+    p.fly = false
+    p.chain_t = 0.0
+    p.cam_yaw = 3.14159265
+    p.invuln = 1.0
+    p.time_left = p.time_left - pen
+    emit(p, EV_FALL, p.px, p.py, p.pz, pen, "-${pen as int}s")
+}
+
+// ── The end of the sky ─────────────────────────────────────────────────
+
+// The three challenges of a win (the original's CRIT): every orb, under par,
+// and the third by what the sky teaches. Each as words and met-or-not.
+challenge_words(p: *Play, i: int) -> string {
+    c = p.c
+    if i == 0 { return "ALL ${p.total} ORBS" }
+    if i == 1 { return "UNDER PAR ${c.par}s" }
+    ns = course.shard_count(c)
+    nl = course.lance_count(c)
+    nw = course.well_count(c)
+    ng = course.gate_count(c)
+    if ns >= 3 { return "CLAIM ALL ${ns} SHARDS" }
+    if nl >= 4 { return "GROUND ALL ${nl} LANCES" }
+    if nw >= ng && ng > 0 { return "ALL ${ng} GATES" }
+    if nw >= 2 { return "COLLAPSE ALL ${nw} WELLS" }
+    return "PERFECT CHAIN x5"
+}
+
+used(p: *Play) -> float { return (p.c.time as float) - fmax(0.0, p.time_left) }
+
+challenge_met(p: *Play, i: int) -> bool {
+    c = p.c
+    if i == 0 { return p.got >= p.total && p.total > 0 }
+    if i == 1 { return used(p) <= (c.par as float) }
+    ns = course.shard_count(c)
+    nl = course.lance_count(c)
+    nw = course.well_count(c)
+    ng = course.gate_count(c)
+    if ns >= 3 { return p.shards_got >= ns }
+    if nl >= 4 { return p.lances_down >= nl }
+    if nw >= ng && ng > 0 { return p.gates_got >= ng }
+    if nw >= 2 { return p.wells_down >= nw }
+    return p.best_chain >= 5
+}
+
+// One star for the win and one for each challenge met: 1 to 4... the
+// original's three, 1 + the number of challenges met capped at 3.
+stars(p: *Play) -> int {
+    met = 0
+    i = 0
+    while i < 3 {
+        if challenge_met(p, i) { met = met + 1 }
+        i = i + 1
+    }
+    s = 1 + met
+    if s > 3 { s = 3 }
+    return s
+}
+
+// The letter's number: S 4, A 3, B 2, C 1 (R19's rank rule).
+rank(p: *Play) -> int {
+    st = stars(p)
+    tg = fmax(1.0, p.c.target as float)
+    q = (st as float) / 3.0 * 0.52 + fmin(1.12, p.score / tg) / 1.12 * 0.48
+    if q >= 0.90 { return 4 }
+    if q >= 0.76 { return 3 }
+    if q >= 0.58 { return 2 }
+    return 1
+}
+
+rank_letter(r: int) -> string {
+    if r == 4 { return "S" }
+    if r == 3 { return "A" }
+    if r == 2 { return "B" }
+    if r == 1 { return "C" }
+    return "-"
+}
+
+// The bonus banked at a win: the clock left at 9 a second, 500, and 750 for three stars.
+bank_win(p: *Play) -> int {
+    tb = floor(fmax(0.0, p.time_left) * 9.0 + 0.5) as int
+    clean = 0
+    if stars(p) == 3 { clean = 750 }
+    p.score = p.score + ((tb + 500 + clean) as float)
+    return tb
+}
+
+// How far along the crossing he got, 0..100 (the lose panel).
+progress(p: *Play) -> int {
+    span = abs(p.start_z - p.end_z)
+    if span < 1.0 { span = 1.0 }
+    bz = p.best_z
+    if bz > 100000.0 { bz = p.start_z }
+    v = clamp((p.start_z - bz) / span, 0.0, 1.0)
+    return floor(v * 100.0 + 0.5) as int
+}
+
+speed(p: *Play) -> float { return sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz) }
+
+// Whether a release now would be PERFECT (the HUD's RELEASE NOW).
+sweet(p: *Play) -> bool {
+    if !p.rope { return false }
+    course_bearing(p)
+    s = speed(p)
+    return s > 10.5 && (p.vx * p.dir_x + p.vz * p.dir_z) > s * 0.45
+}
