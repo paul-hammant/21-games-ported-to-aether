@@ -1,0 +1,719 @@
+// ghosthunt.chrome: the HUD, drawn with ae3d.hudvg in brass and ember on
+// smoked glass (the original's DOM chrome). Top left the floor's plaque:
+// its name, its curse, the objective, the pressure pips and the two orders
+// still worth chasing (R30). Top right the score, the souls caught and the
+// clock. Bottom left the three hearts, spirit sense's eyes and the salt
+// grains; bottom middle the flash gauge, a brass instrument plate (R32)
+// and the storm meter. The reticle in the middle, and the lock bracket
+// round the wisp it would take with the live price of the catch (R31). The
+// floating words of what happened, in lanes; plates for the curse, the
+// pressure and the storm; the floor's title card; the one message lane at
+// the bottom (the guard band, the thief, the seance, the hint: one at a
+// time, by urgency, R19); the boss bar; and the red rim of danger, the
+// white of a scream, the shutter, the cold breath of a heart lost.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import ghosthunt.bestiary
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.haunt
+import ghosthunt.layout
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+exports (Chrome, chrome, take, draw, reset, toast)
+
+struct Float {
+    words: string
+    style: int
+    lane: int
+    t: float
+    x: float
+}
+
+struct Chrome {
+    floats: ptr             // list of *Float
+    banner_head: string
+    banner_title: string
+    banner_note: string
+    banner_hot: int
+    banner_t: float
+    toast_words: string
+    toast_t: float
+    card_t: float
+    hurt_t: float
+    hurt_angle: float
+    shutter_t: float
+    captures: int
+    clock: float
+    curse_shown: bool
+    hint_t: float
+}
+
+chrome() -> *Chrome {
+    c = heap.new(Chrome)
+    c.floats = list.new()
+    reset(c)
+    return c
+}
+
+// A new floor: the title card from the top, no banner, no words.
+reset(c: *Chrome) {
+    k = 0
+    while k < list.size(c.floats) {
+        heap.free(list.get_raw(c.floats, k) as *Float)
+        k = k + 1
+    }
+    list.clear(c.floats)
+    c.banner_title = ""
+    c.banner_t = 99.0
+    c.toast_words = ""
+    c.toast_t = 99.0
+    c.card_t = 0.0
+    c.hurt_t = 99.0
+    c.shutter_t = 99.0
+    c.curse_shown = false
+    c.hint_t = 0.0
+}
+
+toast(c: *Chrome, words: string) {
+    c.toast_words = string.copy(words)
+    c.toast_t = 0.0
+}
+
+banner(c: *Chrome, head: string, title: string, note: string, hot: int) {
+    c.banner_head = string.copy(head)
+    c.banner_title = string.copy(title)
+    c.banner_note = string.copy(note)
+    c.banner_hot = hot
+    c.banner_t = 0.0
+}
+
+// The hunt's events this frame: words float up, plates go up, the shutter
+// flashes, a heart is lost.
+take(c: *Chrome, h: *Hunt, px: float, pz: float, yaw: float) {
+    k = 0
+    while k < list.size(h.events) {
+        ev = list.get_raw(h.events, k) as *Event
+        k = k + 1
+        if ev.code == rules.EV_TEXT {
+            f = heap.new(Float)
+            f.words = string.copy(ev.words)
+            f.style = ev.style
+            f.lane = ev.n
+            f.t = 0.0
+            f.x = 0.0
+            if list.size(c.floats) > 9 {
+                heap.free(list.get_raw(c.floats, 0) as *Float)
+                list.remove(c.floats, 0)
+            }
+            list.add_raw(c.floats, f as ptr)
+        } else if ev.code == rules.EV_BANNER {
+            parts = string.split(ev.more, "|")
+            head = ""
+            note = ""
+            if string.array_size(parts) >= 2 {
+                head = string.array_get(parts, 0)
+                note = string.array_get(parts, 1)
+            }
+            banner(c, head, ev.words, note, ev.n)
+            string.array_free(parts)
+        } else if ev.code == rules.EV_BOUNTY {
+            toast(c, ev.words)
+        } else if ev.code == rules.EV_SHUTTER {
+            c.shutter_t = 0.0
+        } else if ev.code == rules.EV_HURT {
+            c.hurt_t = 0.0
+            c.hurt_angle = atan2(ev.x - px, 0.0 - (ev.z - pz)) - (0.0 - yaw)
+        } else if ev.code == rules.EV_CAPTURE {
+            c.captures = c.captures + 1
+        }
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+cream(a: float) -> Vec4 { return hud.rgba(1.0, 0.94, 0.82, a) }
+dim(a: float) -> Vec4 { return hud.rgba(0.72, 0.64, 0.56, a) }
+gold(a: float) -> Vec4 { return hud.rgba(1.0, 0.84, 0.42, a) }
+ember(a: float) -> Vec4 { return hud.rgba(1.0, 0.45, 0.25, a) }
+glass(a: float) -> Vec4 { return hud.rgba(0.06, 0.045, 0.05, a) }
+rim(a: float) -> Vec4 { return hud.rgba(0.85, 0.66, 0.34, a) }
+cyan(a: float) -> Vec4 { return hud.rgba(0.62, 0.91, 1.0, a) }
+
+style_colour(style: int, a: float) -> Vec4 {
+    match style {
+        rules.S_GOLD -> { return gold(a) }
+        rules.S_RED -> { return hud.rgba(1.0, 0.36, 0.3, a) }
+        rules.S_MISS -> { return dim(a) }
+        rules.S_HIT -> { return cyan(a) }
+        _ -> { return cream(a) }
+    }
+}
+
+pres_colour(n: int, a: float) -> Vec4 {
+    match n {
+        1 -> { return hud.rgba(1.0, 0.84, 0.42, a) }
+        2 -> { return hud.rgba(1.0, 0.6, 0.42, a) }
+        3 -> { return hud.rgba(1.0, 0.35, 0.23, a) }
+        _ -> { return hud.rgba(0.44, 0.5, 0.6, a) }
+    }
+}
+
+hex_colour(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+draw(c: *Chrome, e: *Engine, h: *Hunt, hn: *Haunt, v: View, lock: *Ghost, guard: *Ghost, fov: float, rdt: float) {
+    c.clock = c.clock + rdt
+    c.card_t = c.card_t + rdt
+    c.banner_t = c.banner_t + rdt
+    c.toast_t = c.toast_t + rdt
+    c.hurt_t = c.hurt_t + rdt
+    c.shutter_t = c.shutter_t + rdt
+    if !h.first_snap { c.hint_t = c.hint_t + rdt }
+    k = list.size(c.floats) - 1
+    while k >= 0 {
+        f = list.get_raw(c.floats, k) as *Float
+        f.t = f.t + rdt
+        if f.t > 1.6 {
+            heap.free(f)
+            list.remove(c.floats, k)
+        }
+        k = k - 1
+    }
+    // the curse's plate, once the title card has cleared (floor 1 has none)
+    fl = h.floor as *Floor
+    cu = h.curse as *Curse
+    if !c.curse_shown && c.card_t > 2.25 && h.state == rules.PLAY {
+        c.curse_shown = true
+        if !h.endless && h.level > 0 {
+            note = cu.note
+            banner(c, "THIS FLOOR IS PLAYED UNDER", "CURSE - ${cu.name}", note, 0)
+        }
+    }
+    ui = engine.engine_hud(e)
+    sk = hud.scale(ui)
+    win = engine.engine_window(e)
+    fbw = platform.window_fb_width(win)
+    fbh = platform.window_fb_height(win)
+    sw = (fbw as float) / sk
+    sh = (fbh as float) / sk
+    cam = engine.engine_camera(e)
+
+    // what the plaque says
+    title = "FLOOR ${h.level + 1} - ${fl.name}"
+    if h.endless { title = "THE VIGIL - WAVE ${h.wave}" }
+    curse_line = ""
+    if !h.endless && h.level > 0 {
+        curse_line = "CURSE - ${cu.name}"
+        if cu.pts > 1.0 { curse_line = "${curse_line}   score x${floors.pts_text(cu.pts)}" }
+    }
+    obj = objective(h)
+    pres_words = "CALM"
+    if h.pres > 0 { pres_words = "x${floors.pts_text(rules.pres_pts(h.pres))} - ${rules.pres_name(h.pres)}" }
+    orders = rules.sorted_bounties(h)
+    shown = 0
+    more = 0
+    k = 0
+    while k < list.size(orders) {
+        b = list.get_raw(orders, k) as *Bounty
+        if k >= 2 && !b.done && !b.lost { more = more + 1 }
+        k = k + 1
+    }
+    plaque_h = 104.0
+    if list.size(orders) > 0 { plaque_h = plaque_h + 22.0 * 2.0 }
+    if more > 0 { plaque_h = plaque_h + 20.0 }
+    pw = 420.0
+    ow = hud.measure_width(ui, obj, 12.0 * sk) / sk + 32.0
+    if ow > pw { pw = ow }
+    if pw > sw * 0.48 { pw = sw * 0.48 }
+
+    // the lock bracket
+    lock_on = lock != null && lock.dist >= 0.0
+    bx = 0.0
+    by = 0.0
+    bsize = 0.0
+    tag = ""
+    worth = 0
+    if lock != null {
+        p = core.camera_world_to_screen(cam, core.vec3(lock.x, haunt.aim_y(lock), lock.z), fbw, fbh)
+        bx = p.x / sk
+        by = p.y / sk
+        dx = lock.x - v.cx
+        dy = haunt.aim_y(lock) - v.cy
+        dz = lock.z - v.cz
+        d3 = sqrt(dx * dx + dy * dy + dz * dz)
+        bsize = 2.34 / d3 * (sh * 0.5) / tan_half(fov)
+        if bsize < 54.0 { bsize = 54.0 }
+        if bsize > 480.0 { bsize = 480.0 }
+        s = lock.spec as *Species
+        worth = rules.capture_worth(h, lock.kind, lock.held)
+        tag = "${(d3 + 0.5) as int} m - ${s.label} - ${worth}"
+        cmb = rules.combo_next(h)
+        if cmb > 1 { tag = "${tag} x${cmb}" }
+        if lock.hp > 1 { tag = "${tag}  ${lock.hp} ARMOUR" }
+        if lock.echo { tag = "${tag}  ECHO?" }
+        if lock.chained { tag = "${tag}  CHAINED" }
+        if lock.bonus && !lock.echo { tag = "${tag}  BONUS" }
+        if !h.endless && !lock.bonus && rules.real_left(h) == 1 { tag = "x${floors.pts_text(rules.pres_pts(h.pres))} LAST  ${tag}" }
+        lock_on = d3 >= 4.2
+    }
+    ready = h.cd <= 0.0 && hn.latched == null
+    cdk = 1.0 - h.cd / (rules.CD * cu.cd)
+    if hn.latched != null { cdk = 0.0 }
+    if cdk < 0.0 { cdk = 0.0 }
+    flash_words = "FLASH READY"
+    if !ready { flash_words = "RECHARGING" }
+    if hn.latched != null { flash_words = "FLASH JAMMED BY A LEECH" }
+
+    // the bottom lane: one message, the most urgent
+    lane = ""
+    lane_red = false
+    if guard != null && hn.latched == null {
+        gx = guard.x - v.px
+        gz = guard.z - v.pz
+        side = gx * cos(v.yaw) - gz * sin(v.yaw)
+        front = 0.0 - gx * sin(v.yaw) - gz * cos(v.yaw)
+        a = atan2(side, front) * 57.29578
+        hz = sqrt(gx * gx + gz * gz)
+        if hz < 4.6 {
+            words = "IT IS ON YOUR LEFT - SNAP"
+            if a >= 0.0 { words = "IT IS ON YOUR RIGHT - SNAP" }
+            if absf(a) < 26.0 { words = "DEAD AHEAD - SNAP" }
+            if absf(a) >= 132.0 { words = "BEHIND YOU - TURN AND SNAP" }
+            lane = "${words}  -  ${tenths(hz)} M"
+            lane_red = true
+        }
+    }
+    if lane == "" && hn.latched != null { lane = "A LEECH IS ON YOU - AIM AT ITS FACE AND SNAP" }
+    if lane == "" && haunt.seance_near(hn, v) { lane = "PRESS  E  -  OPEN THE SEANCE CIRCLE  (+400 - but the house wakes)" }
+    if lane == "" {
+        th = haunt.thief_near(hn, v)
+        if th != null && th.dist < 7.0 { lane = "IT IS ABOUT TO VANISH - ${(th.dist + 0.5) as int} M - CORNER IT NOW" }
+    }
+    if lane == "" && !h.first_snap && c.hint_t > 1.6 && c.hint_t < 11.0 && c.banner_t > 2.6 { lane = "AIM AT A WISP AND CLICK" }
+    lane_w = 0.0
+    if lane != "" { lane_w = hud.measure_width(ui, lane, 15.0 * sk) / sk + 44.0 }
+
+    boss = haunt.boss_of(hn)
+    danger = hn.danger
+    card_a = 0.0
+    if c.card_t < 1.2 { card_a = 1.0 } else if c.card_t < 2.1 { card_a = 1.0 - (c.card_t - 1.2) / 0.9 }
+    card_top = "FLOOR ${h.level + 1} - ${upper(fl.diff)}"
+    card_name = fl.name
+    if h.endless {
+        card_top = "ENDLESS MODE"
+        card_name = "THE VIGIL"
+    }
+    show_banner = c.banner_t < 2.6 && c.banner_title != ""
+    ba = 1.0
+    if c.banner_t > 2.0 { ba = (2.6 - c.banner_t) / 0.6 }
+    bw = 0.0
+    if show_banner {
+        bw = hud.measure_width(ui, c.banner_title, 34.0 * sk) / sk + 90.0
+        nw = hud.measure_width(ui, c.banner_note, 14.0 * sk) / sk + 90.0
+        if nw > bw { bw = nw }
+        if bw < 440.0 { bw = 440.0 }
+    }
+    toast_on = c.toast_t < 1.6 && c.toast_words != ""
+    tw = 0.0
+    if toast_on { tw = hud.measure_width(ui, c.toast_words, 15.0 * sk) / sk + 40.0 }
+    redk = h.red_pulse
+    if danger > 0.02 { redk = maxf(redk, danger * (0.13 + 0.07 * sin(c.clock * 8.0)) * 3.0) }
+    storm_on = h.frenzy > 0.01 || h.storm_t > 0.0
+    storm_k = h.frenzy
+    storm_words = "SPIRIT STORM"
+    if h.storm_t > 0.0 {
+        storm_k = h.storm_t / rules.STORM_TIME
+        storm_words = "SPIRIT STORM  ${tenths(h.storm_t)}s  -  SCORE x2"
+    } else if h.frenzy >= 1.0 {
+        storm_words = "SPIRIT STORM READY  -  [F]"
+    }
+    pips = h.ghost_total
+    if pips > 16 { pips = 16 }
+
+    hudvg.draw(ui) {
+        group() {
+            scale(sk, sk)
+            // the edges of the frame: danger's red rim, a heart lost, a scream
+            if redk > 0.01 {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(60.0, hud.rgba(0.75, 0.05, 0.08, minf(0.55, redk)))
+                    feather(80.0)
+                }
+            }
+            if c.hurt_t < 0.6 {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(90.0, hud.rgba(0.9, 0.08, 0.12, 0.5 * (1.0 - c.hurt_t / 0.6)))
+                    feather(100.0)
+                }
+            }
+            if h.screech_flash > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(1.0, 0.98, 0.92, h.screech_flash * 0.9)) }
+            }
+            if c.shutter_t < 0.22 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.92, 0.96, 1.0, 0.55 * (1.0 - c.shutter_t / 0.22))) }
+            }
+            if h.storm_t > 0.0 {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(50.0, hud.rgba(0.45, 0.85, 1.0, 0.22))
+                    feather(90.0)
+                }
+            }
+            if hn.latched != null {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(140.0, hud.rgba(0.12, 0.2, 0.02, 0.55 + 0.2 * sin(c.clock * 5.0)))
+                    feather(160.0)
+                }
+            }
+
+            // the floor's plaque, top left
+            panel(18.0, 18.0, pw, plaque_h) {
+                radius(10.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                text(16.0, 12.0, 17.0, title) { colour(gold(1.0)) }
+                if curse_line != "" { text(16.0, 36.0, 11.5, curse_line) { colour(hud.rgba(0.79, 0.63, 1.0, 1.0)) } }
+                text(16.0, 54.0, 12.0, obj) { colour(cream(0.92)) }
+                text(16.0, 78.0, 11.0, "PRESSURE") { colour(dim(1.0)) }
+                circle(94.0, 84.0, 4.0) { fill(pres_colour(h.pres, 1.0)) }
+                circle(106.0, 84.0, 4.0) { if h.pres >= 2 { fill(pres_colour(h.pres, 1.0)) } else { fill(hud.rgba(1.0, 1.0, 1.0, 0.12)) } }
+                circle(118.0, 84.0, 4.0) { if h.pres >= 3 { fill(pres_colour(h.pres, 1.0)) } else { fill(hud.rgba(1.0, 1.0, 1.0, 0.12)) } }
+                if h.pres < 1 {
+                    circle(94.0, 84.0, 4.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.12)) }
+                }
+                text(132.0, 78.0, 11.0, pres_words) { colour(pres_colour(h.pres, 1.0)) }
+                k2 = 0
+                while k2 < list.size(orders) && k2 < 2 {
+                    b = list.get_raw(orders, k2) as *Bounty
+                    oy = 104.0 + (k2 as float) * 22.0
+                    box_col = dim(0.8)
+                    word_col = cream(0.9)
+                    if b.done {
+                        box_col = gold(1.0)
+                        word_col = gold(0.9)
+                    }
+                    if b.lost {
+                        box_col = hud.rgba(0.6, 0.3, 0.3, 0.8)
+                        word_col = dim(0.6)
+                    }
+                    panel(16.0, oy - 1.0, 12.0, 12.0) {
+                        radius(2.0)
+                        stroke(1.2, box_col)
+                        if b.done { fill(box_col) }
+                    }
+                    label = b.label
+                    if b.goal > 0 && !b.done && b.key != "time" { label = "${label}  ${b.prog}/${b.goal}" }
+                    text(36.0, oy - 2.0, 12.0, label) { colour(word_col) }
+                    k2 = k2 + 1
+                }
+                if more > 0 {
+                    text(36.0, 104.0 + 44.0 - 2.0, 11.0, "+${more} MORE ORDERS  [P] LIST") { colour(dim(0.9)) }
+                }
+            }
+
+            // the score, the souls and the clock, top right
+            panel(sw - 18.0 - 236.0, 18.0, 236.0, 96.0) {
+                radius(10.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                text(218.0, 10.0, 34.0, "${h.score}") { right() colour(cream(1.0)) }
+                text(18.0, 18.0, 11.0, "SCORE") { colour(dim(1.0)) }
+                text(18.0, 56.0, 13.0, "SOULS ${h.captured}/${h.ghost_total}") { colour(cyan(1.0)) }
+                text(218.0, 56.0, 13.0, rules.fmt(h.elapsed)) { right() colour(cream(0.9)) }
+                pk = 0
+                while pk < pips {
+                    circle(24.0 + (pk as float) * 12.0, 84.0, 3.6) {
+                        if pk < h.captured { fill(cyan(1.0)) } else { fill(hud.rgba(1.0, 1.0, 1.0, 0.14)) }
+                    }
+                    pk = pk + 1
+                }
+            }
+
+            // hearts, sense, salt: bottom left
+            panel(18.0, sh - 104.0, 250.0, 86.0) {
+                radius(10.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                hk = 0
+                while hk < 3 {
+                    heart(26.0 + (hk as float) * 30.0, 24.0, hk < h.hearts)
+                    hk = hk + 1
+                }
+                text(112.0, 12.0, 10.5, "SPIRIT SENSE [Q]") { colour(dim(1.0)) }
+                ek = 0
+                while ek < rules.max_sense(h.ability) {
+                    ex = 120.0 + (ek as float) * 22.0
+                    ellipse_eye(ex, 38.0, ek < h.senses)
+                    ek = ek + 1
+                }
+                text(16.0, 56.0, 10.5, "SALT [R]") { colour(dim(1.0)) }
+                gk = 0
+                while gk < 3 {
+                    circle(80.0 + (gk as float) * 16.0, 62.0, 5.0) {
+                        if gk < h.salt_n { fill(hud.rgba(0.88, 0.95, 1.0, 1.0)) } else { fill(hud.rgba(1.0, 1.0, 1.0, 0.1)) }
+                    }
+                    gk = gk + 1
+                }
+            }
+
+            // the flash gauge: a brass plate with a recessed channel
+            panel(sw * 0.5 - 150.0, sh - 66.0, 300.0, 44.0) {
+                radius(8.0)
+                fill(hud.rgba(0.16, 0.11, 0.06, 0.86))
+                stroke(1.5, rim(0.8))
+                panel(14.0, 26.0, 272.0, 8.0) {
+                    radius(4.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.6))
+                }
+                panel(14.0, 26.0, 272.0 * cdk, 8.0) {
+                    radius(4.0)
+                    if hn.latched != null { fill(hud.rgba(0.78, 0.94, 0.38, 1.0)) } else if ready { fill(gold(1.0)) } else { fill(hud.rgba(0.62, 0.45, 0.2, 1.0)) }
+                }
+                text(150.0, 6.0, 12.0, flash_words) {
+                    centre()
+                    if ready { colour(gold(1.0)) } else { colour(dim(1.0)) }
+                }
+            }
+            // the storm meter over it
+            if storm_on {
+                panel(sw * 0.5 - 150.0, sh - 98.0, 300.0, 26.0) {
+                    radius(13.0)
+                    fill(glass(0.7))
+                    stroke(1.0, cyan(0.5))
+                    panel(4.0, 4.0, 292.0 * storm_k, 18.0) {
+                        radius(9.0)
+                        fill(cyan(0.55))
+                    }
+                    text(150.0, 6.0, 11.0, storm_words) { centre() colour(cream(1.0)) }
+                }
+            }
+
+            // the reticle
+            if !lock_on {
+                circle(sw * 0.5, sh * 0.5, 9.0) {
+                    if ready { stroke(1.5, cream(0.75)) } else { stroke(1.5, dim(0.45)) }
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                }
+                circle(sw * 0.5, sh * 0.5, 1.8) { fill(cream(0.85)) }
+            }
+            if lock_on {
+                corner_bracket(bx, by, bsize, ready, worth >= 400, lock.chained, lock.echo)
+                text(bx, by + bsize * 0.5 + 8.0, 12.0, tag) {
+                    centre()
+                    colour(gold(0.95))
+                    outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.7))
+                }
+            }
+
+            // the words of what happened, rising in their lanes
+            fk = 0
+            while fk < list.size(c.floats) {
+                f = list.get_raw(c.floats, fk) as *Float
+                a = 1.0
+                if f.t > 1.1 { a = (1.6 - f.t) / 0.5 }
+                rise = f.t * 40.0
+                size = 20.0
+                if f.style == rules.S_MISS { size = 15.0 }
+                text(sw * 0.5 + f.x, sh * 0.5 - 60.0 - (f.lane as float) * 0.6 - rise, size, f.words) {
+                    centre()
+                    colour(style_colour(f.style, a))
+                    outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.6 * a))
+                }
+                fk = fk + 1
+            }
+
+            // the bottom lane
+            if lane != "" {
+                panel(sw * 0.5 - lane_w * 0.5, sh - 150.0, lane_w, 34.0) {
+                    radius(6.0)
+                    if lane_red { fill(hud.rgba(0.35, 0.04, 0.04, 0.78)) } else { fill(glass(0.75)) }
+                    if lane_red { stroke(1.0, hud.rgba(1.0, 0.4, 0.3, 0.8)) } else { stroke(1.0, rim(0.6)) }
+                    text(lane_w * 0.5, 9.0, 15.0, lane) { centre() colour(cream(1.0)) }
+                }
+            }
+
+            // a bounty's toast, under the plaque
+            if toast_on {
+                panel(18.0, 18.0 + plaque_h + 10.0, tw, 30.0) {
+                    radius(6.0)
+                    fill(hud.rgba(0.25, 0.17, 0.04, 0.85))
+                    stroke(1.0, gold(0.9))
+                    text(20.0, 7.0, 15.0, c.toast_words) { colour(gold(1.0)) }
+                }
+            }
+
+            // the boss bar
+            if boss != null {
+                panel(sw * 0.5 - 220.0, 22.0, 440.0, 46.0) {
+                    radius(8.0)
+                    fill(glass(0.8))
+                    if boss.open { stroke(1.5, gold(1.0)) } else { stroke(1.0, hud.rgba(0.65, 0.29, 0.88, 0.8)) }
+                    text(16.0, 6.0, 13.0, "THE MATRIARCH") { colour(hud.rgba(0.95, 0.78, 0.93, 1.0)) }
+                    text(424.0, 6.0, 13.0, "${boss.hp} / ${boss.maxhp}") { right() colour(cream(1.0)) }
+                    panel(16.0, 28.0, 408.0, 8.0) {
+                        radius(4.0)
+                        fill(hud.rgba(0.0, 0.0, 0.0, 0.6))
+                    }
+                    panel(16.0, 28.0, 408.0 * (boss.hp as float) / (boss.maxhp as float), 8.0) {
+                        radius(4.0)
+                        fill(hud.rgba(0.66, 0.29, 0.88, 1.0))
+                    }
+                }
+                bs = "HER CROWN IS SHUT - WAIT FOR IT"
+                if boss.open { bs = "CROWN OPEN - FIRE NOW" }
+                text(sw * 0.5, 74.0, 12.0, bs) {
+                    centre()
+                    if boss.open { colour(gold(1.0)) } else { colour(dim(1.0)) }
+                }
+            }
+
+            // a plate: the curse, the pressure, the storm, a wave
+            if show_banner {
+                panel(sw * 0.5 - bw * 0.5, sh * 0.22, bw, 104.0) {
+                    radius(10.0)
+                    fill(hud.rgba(0.1, 0.06, 0.05, 0.86 * ba))
+                    if c.banner_hot >= 2 { stroke(2.0, hud.rgba(1.0, 0.3, 0.15, 0.9 * ba)) } else { stroke(1.5, rim(0.85 * ba)) }
+                    text(bw * 0.5, 14.0, 12.0, c.banner_head) { centre() colour(hud.rgba(0.91, 0.78, 0.6, ba)) }
+                    text(bw * 0.5, 34.0, 34.0, c.banner_title) {
+                        centre()
+                        if c.banner_hot >= 2 { colour(hud.rgba(1.0, 0.25, 0.1, ba)) } else if c.banner_hot == 1 { colour(hud.rgba(1.0, 0.55, 0.35, ba)) } else { colour(gold(ba)) }
+                    }
+                    text(bw * 0.5, 78.0, 14.0, c.banner_note) { centre() colour(cream(0.85 * ba)) }
+                }
+            }
+
+            // the floor's title card
+            if card_a > 0.01 {
+                text(sw * 0.5, sh * 0.36, 16.0, card_top) {
+                    centre()
+                    colour(hud.rgba(0.91, 0.78, 0.6, card_a))
+                    outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.6 * card_a))
+                }
+                text(sw * 0.5, sh * 0.36 + 26.0, 52.0, card_name) {
+                    centre()
+                    colour(gold(card_a))
+                    outline(3.0, hud.rgba(0.0, 0.0, 0.0, 0.7 * card_a))
+                }
+            }
+        }
+    }
+    list.free(orders)
+}
+
+// A heart: two circles and a point.
+heart(_ctx: ptr, x: float, y: float, full: bool) {
+    col = hud.rgba(0.95, 0.25, 0.3, 1.0)
+    if !full { col = hud.rgba(1.0, 1.0, 1.0, 0.14) }
+    hudvg.circle(_ctx, x - 5.0, y - 3.0, 6.5) { fill(col) }
+    hudvg.circle(_ctx, x + 5.0, y - 3.0, 6.5) { fill(col) }
+    hudvg.polygon(_ctx) {
+        point(x - 11.2, y - 1.0)
+        point(x + 11.2, y - 1.0)
+        point(x, y + 11.0)
+        fill(col)
+    }
+}
+
+// Spirit sense's eye: an almond with a pupil, lit when charged.
+ellipse_eye(_ctx: ptr, x: float, y: float, on: bool) {
+    col = hud.rgba(0.79, 0.63, 1.0, 1.0)
+    if !on { col = hud.rgba(1.0, 1.0, 1.0, 0.16) }
+    hudvg.panel(_ctx, x - 9.0, y - 5.0, 18.0, 10.0) {
+        radius(5.0)
+        stroke(1.4, col)
+        fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+    }
+    hudvg.circle(_ctx, x, y, 2.6) { fill(col) }
+}
+
+// The lock bracket: four corners round the figure, gold when the flash is
+// ready, brighter for a rich catch, gold-chained for the sworn.
+corner_bracket(_ctx: ptr, x: float, y: float, size: float, ready: bool, rich: bool, sworn: bool, echo: bool) {
+    col = hud.rgba(0.62, 0.91, 1.0, 0.9)
+    if ready { col = hud.rgba(1.0, 0.84, 0.42, 0.95) }
+    if rich { col = hud.rgba(1.0, 0.92, 0.55, 1.0) }
+    if sworn { col = hud.rgba(1.0, 0.82, 0.48, 1.0) }
+    if echo { col = hud.rgba(0.7, 0.7, 0.85, 0.9) }
+    hh = size * 0.5
+    l = size * 0.22
+    x0 = x - hh
+    x1 = x + hh
+    y0 = y - hh
+    y1 = y + hh
+    hudvg.line(_ctx, x0, y0, x0 + l, y0) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x0, y0, x0, y0 + l) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x1, y0, x1 - l, y0) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x1, y0, x1, y0 + l) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x0, y1, x0 + l, y1) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x0, y1, x0, y1 - l) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x1, y1, x1 - l, y1) { thickness(2.0) colour(col) }
+    hudvg.line(_ctx, x1, y1, x1, y1 - l) { thickness(2.0) colour(col) }
+    hudvg.circle(_ctx, x, y, 2.0) { fill(col) }
+}
+
+// The objective line (the original's objectiveLine): the count, what is
+// new on this floor, and the one or two sharpest hints.
+objective(h: *Hunt) -> string {
+    fl = h.floor as *Floor
+    m = fl.mix as *Mix
+    if h.endless { return "Survive the night - wave ${h.wave}" }
+    if h.pres > 0 { return "${rules.pres_name(h.pres)} - ${rules.pres_note(h.pres)}" }
+    if fl.boss { return "BANISH THE MATRIARCH - ${fl.ghosts} WISPS" }
+    t = "Capture all ${fl.ghosts} wisps"
+    s = floors.new_species(h.level)
+    if s != "" { t = "${t}  -  NEW: ${s}" }
+    hint = ""
+    if floors.has_kind(m, bestiary.HOUND) { hint = "HOUNDS: SHOOT THEM ONLY MID-LUNGE - OR SALT THEM" }
+    else if floors.has_kind(m, bestiary.BROOD) { hint = "SILENCE THE BROODS - HARVEST THE SHARDS" }
+    else if floors.has_kind(m, bestiary.MIRROR) { hint = "MIRRORS LIE" }
+    else if floors.has_kind(m, bestiary.TETHER) { hint = "SWORN: ONE FLASH, BOTH" }
+    else if floors.has_kind(m, bestiary.LEECH) { hint = "LEECHES JAM YOUR FLASH" }
+    else if fl.seance { hint = "SEANCE TABLE - PRESS E" }
+    else if h.level >= 2 { hint = "THE HOUSE THROWS" }
+    if hint != "" && s == "" { t = "${t}  -  ${hint}" }
+    return t
+}
+
+upper(s: string) -> string { return string.to_upper(s) }
+
+tenths(v: float) -> string {
+    t = ((v * 10.0) + 0.5) as int
+    return "${t / 10}.${t % 10}"
+}
+
+tan_half(fov: float) -> float {
+    a = fov * 3.1415927 / 360.0
+    return sin(a) / cos(a)
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}

@@ -16,6 +16,7 @@ import ghosthunt.bestiary
 import ghosthunt.rules
 import ghosthunt.haunt
 import ghosthunt.player
+import ghosthunt.layout
 
 extern atan2(y: float, x: float) -> float
 extern sqrt(x: float) -> float
@@ -51,6 +52,14 @@ struct DemoPlan {
     storm_ready: bool
     hearts: int              // hearts at the start (0: as usual)
     reload: int              // a reload worn (-1 none)
+    chase: bool              // while hunting: no clear shot, so walk at it
+    stuck: float             // how long the chase has gone nowhere
+    dodge: float             // stepping round what is in the way, seconds left
+    dodge_x: float           // where to
+    dodge_z: float
+    dodges: int
+    last_x: float
+    last_z: float
 }
 
 plan_new(number: int) -> *DemoPlan {
@@ -285,13 +294,23 @@ intent(p: *DemoPlan, t: float, it: Intent) -> Intent {
     out = it
     if between(t, p.walk_from, p.walk_to) { out.ahead = 1.0 }
     if between(t, p.turn_from, p.turn_to) { out.turn = p.turn_rate }
+    if p.chase { out.ahead = 1.0 }
+    if p.dodge > 0.0 { out.ahead = 1.0 }
     return out
 }
 
 // While hunting, the eye turns toward the wisp nearest it (the original's
 // __aim, eased so it reads as a hand on the mouse).
 aim(p: *DemoPlan, t: float, dt: float, hn: *Haunt, pl: *Player) {
+    p.chase = false
     if !between(t, p.hunt_from, p.hunt_to) { return }
+    if p.dodge > 0.0 {
+        // walking to the side point, then back to the hunt
+        p.dodge = p.dodge - dt
+        turn_to(pl, atan2(0.0 - (p.dodge_x - pl.x), 0.0 - (p.dodge_z - pl.z)), dt)
+        if (p.dodge_x - pl.x) * (p.dodge_x - pl.x) + (p.dodge_z - pl.z) * (p.dodge_z - pl.z) < 0.5 { p.dodge = 0.0 }
+        return
+    }
     best = null as *Ghost
     bd = 1000000.0
     k = 0
@@ -316,6 +335,36 @@ aim(p: *DemoPlan, t: float, dt: float, hn: *Haunt, pl: *Player) {
     dist = sqrt(bd)
     want_pitch = atan2(haunt.aim_y(best) - rules.EYE, dist)
     pl.pitch = pl.pitch + (want_pitch - pl.pitch) * k2
+    // no clear line, or far: walk at it (not into it)
+    v = View { px: pl.x, pz: pl.z, yaw: pl.yaw, cx: pl.ex, cy: pl.ey, cz: pl.ez,
+               lx: 0.0 - sin(pl.yaw) * cos(pl.pitch), ly: sin(pl.pitch), lz: 0.0 - cos(pl.yaw) * cos(pl.pitch) }
+    p.chase = (haunt.lock_target(hn, v) == null || dist > 16.0) && absf(diff) < 0.6
+    // walking into a prop: off to a clear spot beside it, then on
+    moved = sqrt((pl.x - p.last_x) * (pl.x - p.last_x) + (pl.z - p.last_z) * (pl.z - p.last_z))
+    p.last_x = pl.x
+    p.last_z = pl.z
+    if p.chase && moved < 0.6 * dt { p.stuck = p.stuck + dt } else { p.stuck = 0.0 }
+    if p.stuck > 0.5 {
+        p.stuck = 0.0
+        p.dodges = p.dodges + 1
+        lay = hn.lay as *Layout
+        side = 1.0
+        if p.dodges % 2 == 0 { side = 0.0 - 1.0 }
+        r = 5.0 + ((p.dodges % 3) as float) * 2.0
+        k = 0
+        while k < 8 {
+            a = pl.yaw + side * (1.2 + (k as float) * 0.25)
+            x = pl.x - sin(a) * r
+            z = pl.z - cos(a) * r
+            if layout.box_free(lay, x, z, 0.8) && x * x < (lay.size * 0.5 - 1.5) * (lay.size * 0.5 - 1.5) && z * z < (lay.size * 0.5 - 1.5) * (lay.size * 0.5 - 1.5) {
+                p.dodge_x = x
+                p.dodge_z = z
+                p.dodge = 2.0
+                break
+            }
+            k = k + 1
+        }
+    }
 }
 
 // A demo's shutter: at snap_at, or while hunting whenever the lock is on
@@ -330,3 +379,17 @@ snapping(p: *DemoPlan, t: float, dt: float, hn: *Haunt, v: View) -> bool {
 
 extern sin(x: float) -> float
 extern cos(x: float) -> float
+
+turn_to(pl: *Player, want: float, dt: float) {
+    diff = want - pl.yaw
+    while diff > 3.1415927 { diff = diff - 6.2831853 }
+    while diff < 0.0 - 3.1415927 { diff = diff + 6.2831853 }
+    k = dt * 6.0
+    if k > 1.0 { k = 1.0 }
+    pl.yaw = pl.yaw + diff * k
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
