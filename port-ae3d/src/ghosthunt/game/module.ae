@@ -22,9 +22,12 @@ import ghosthunt.debug
 import ghosthunt.demos
 import ghosthunt.controls
 import ghosthunt.chrome
+import ghosthunt.campaign
+import ghosthunt.screens
 
 extern sin(x: float) -> float
 extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
 
 exports (Game, game_new, setup, start, frame, finish, begin_floor, view_of, S_PLAY, S_TITLE, S_FLOORS, S_WIN, S_LOSE, S_PAUSE)
 
@@ -51,6 +54,11 @@ struct Game {
     figures: ptr            // *Figures
     fx: ptr                 // *Fx
     chrome: ptr             // *Chrome
+    camp: ptr               // *Campaign
+    screens: ptr            // *Screens
+    ended: bool             // the floor's end has been recorded
+    best_before: int
+    orbit: float            // the title's camera, round the hall
     plan: ptr               // *DemoPlan
     time: float             // the game's clock (slowed by hit-stop)
     real: float             // since the floor began, real seconds
@@ -84,6 +92,10 @@ start(g: *Game, e: *Engine) {
     g.figures = figures.figures(e) as ptr
     g.fx = fx.fx(e) as ptr
     g.chrome = chrome.chrome() as ptr
+    g.camp = campaign.load() as ptr
+    cp = g.camp as *Campaign
+    if g.ability < 0 && cp.ab >= 0 { g.ability = cp.ab }
+    g.screens = screens.screens(e, cp, debug.all_open()) as ptr
     p = demos.plan_of(g.plan)
     if p.number > 0 {
         g.level = demos.start_level(p, g.level)
@@ -92,6 +104,32 @@ start(g: *Game, e: *Engine) {
         println("ghosthunt: demo ${p.number}: ${p.words}")
     }
     begin_floor(g, e, g.level, g.endless)
+    first = debug.screen()
+    if p.screen != "" { first = p.screen }
+    if first == "" && !g.scripted && core.env_int("GHOSTHUNT_LEVEL", 0) == 0 && p.number == 0 && !g.endless { first = "title" }
+    if first == "title" || first == "floors" { title(g, e) }
+    if first == "floors" { screens.open_floors(g.screens as *Screens, e) }
+    if first == "pause" { screens.open_pause(g.screens as *Screens, e, g.hunt as *Hunt) }
+    if first == "pause" { g.screen = S_PAUSE }
+    if first == "win" {
+        h = g.hunt as *Hunt
+        h.captured = h.ghost_total
+        h.elapsed = 52.0
+        rules.win_tally(h)
+    }
+    if first == "lose" { rules.lose(g.hunt as *Hunt) }
+}
+
+// The title over the house: the camera slowly round the foyer's hall, a
+// few wisps drifting in it, every menu closed but the title.
+title(g: *Game, e: *Engine) {
+    g.screen = S_TITLE
+    h = g.hunt as *Hunt
+    h.grace = 1000000.0
+    h.invuln = 1000000.0
+    lantern.set_visible(g.lantern as *Lantern, false)
+    screens.open_title(g.screens as *Screens, e)
+    lock(g, e, false)
 }
 
 // Floor n (or the Vigil on floor n's room), from its first second.
@@ -119,6 +157,12 @@ begin_floor(g: *Game, e: *Engine, n: int, endless: bool) {
     demos.stock(demos.plan_of(g.plan), h, hn, pl)
     g.real = 0.0
     g.screen = S_PLAY
+    g.ended = false
+    cp = g.camp as *Campaign
+    g.best_before = campaign.best_at(cp, n)
+    pl.sensitivity = cp.sens
+    if g.screens != null { screens.close_all(g.screens as *Screens, e) }
+    if g.lantern != null { lantern.set_visible(g.lantern as *Lantern, true) }
     if g.chrome != null { chrome.reset(g.chrome as *Chrome) }
 }
 
@@ -158,13 +202,25 @@ frame(g: *Game, e: *Engine, delta: float) {
     g.time = g.time + dt
     g.real = g.real + rdt
     plan = demos.plan_of(g.plan)
+    if !chosen(g, e) { return }
+    h = g.hunt as *Hunt
+    hn = g.haunt as *Haunt
+    pl = g.player as *Player
+    lay = g.lay as *Layout
 
     // what was asked
     it = player.intent_none()
     asked = Asked { snap: false, sense: false, storm: false, salt: false, seance: false, pause: false }
-    if !g.scripted {
+    playing = g.screen == S_PLAY && !screens.is_open(e)
+    if !g.scripted && playing {
         if !g.locked && input.pressed(keys, "snap") { lock(g, e, true) } else if input.pressed(keys, "snap") || input.pressed(keys, "snap_key") { asked.snap = true }
-        if g.locked && input.pressed(keys, "pause") { lock(g, e, false) }
+        if g.locked && input.pressed(keys, "pause") {
+            lock(g, e, false)
+        } else if input.pressed(keys, "pause") || input.pressed(keys, "pause_key") {
+            g.screen = S_PAUSE
+            lock(g, e, false)
+            screens.open_pause(g.screens as *Screens, e, h)
+        }
         it.ahead = input.axis(keys, "walk")
         it.side = input.axis(keys, "sidestep")
         it.turn = input.axis(keys, "turn")
@@ -182,7 +238,27 @@ frame(g: *Game, e: *Engine, delta: float) {
     it = demos.intent(plan, g.real, it)
     demos.aim(plan, g.real, rdt, hn, pl)
 
-    if h.state == rules.PLAY {
+    if g.screen == S_PAUSE {
+        // the house holds its breath
+        dt = 0.0
+        gdt = 0.0
+        rdt = 0.0
+    }
+    if g.screen == S_TITLE {
+        // round the hall, looking in at its middle
+        g.orbit = g.orbit + rdt * 0.09
+        pl.ex = sin(g.orbit) * 11.0
+        pl.ez = cos(g.orbit) * 11.0
+        pl.ey = 3.2 + sin(g.time * 0.4) * 0.4
+        pl.ax = atan2(pl.ex, pl.ez)
+        pl.ay = 0.0 - 0.14
+        pl.ar = 0.0
+        pl.fov = 76.0
+        pl.x = pl.ex
+        pl.z = pl.ez
+        pl.yaw = pl.ax
+        haunt.step(hn, view_of(pl), rdt * 0.4, rdt, g.time)
+    } else if h.state == rules.PLAY && g.screen == S_PLAY {
         player.step(pl, lay, it, dt, rdt, h.shake, h.recoil)
         v = view_of(pl)
         if asked.snap || demos.snapping(plan, g.real, rdt, hn, v) {
@@ -206,14 +282,19 @@ frame(g: *Game, e: *Engine, delta: float) {
             haunt.kill_all(hn)
             haunt.spawn_floor(hn)
         }
-    } else {
+    } else if g.screen != S_PAUSE {
         haunt.step(hn, view_of(pl), dt * 0.35, rdt, g.time)
         rules.step(h, rdt, dt)
     }
+    ended(g, e, h)
     events(g, h)
     chrome.take(g.chrome as *Chrome, h, pl.x, pl.z, pl.yaw)
     if debug.log() && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
-        println("  t=${g.real} at ${pl.x},${pl.z} yaw ${pl.yaw} live ${haunt.live_count(hn)} score ${h.score} state ${h.state} chase ${plan.chase} dodge ${plan.dodge} speed ${player.speed(pl)} ahead ${it.ahead}")
+        println("  t=${g.real} at ${pl.x},${pl.z} yaw ${pl.yaw} live ${haunt.live_count(hn)} score ${h.score} state ${h.state} chase ${plan.chase} dodge ${plan.dodge} ahead ${it.ahead}")
+        if haunt.ghost_count(hn) > 0 {
+            g0 = haunt.ghost_at(hn, 0)
+            println("    ghost 0 kind ${g0.kind} at ${g0.x},${g0.z} state ${g0.state} stun ${g0.stun} grace ${h.grace} invuln ${h.invuln}")
+        }
     }
     // the camera, the lantern, the house
     v2 = view_of(pl)
@@ -231,7 +312,8 @@ frame(g: *Game, e: *Engine, delta: float) {
     fx.draw_polts(g.fx as *Fx, hn, v2.cx, v2.cy, v2.cz)
     mansion.flicker(g.mansion as *Mansion, g.time)
     look.frame(g.look as *Look, e, rules.pres_fog(h.pres), h.bloom_kick)
-    if core.env_int("GHOSTHUNT_HUD", 1) != 0 {
+    if g.screen != S_PLAY { (g.chrome as *Chrome).card_t = 99.0 }
+    if core.env_int("GHOSTHUNT_HUD", 1) != 0 && g.screen != S_TITLE {
         chrome.draw(g.chrome as *Chrome, e, h, hn, v2, haunt.lock_target(hn, v2), haunt.nearest_clear(hn, v2), player.fov(pl), rdt)
     }
     rules.drain_events(h)
@@ -256,6 +338,85 @@ events(g: *Game, h: *Hunt) {
         }
         k = k + 1
     }
+}
+
+// The floor's end, recorded once: the campaign told, the card up.
+ended(g: *Game, e: *Engine, h: *Hunt) {
+    if g.ended || (h.state != rules.WIN && h.state != rules.LOSE) { return }
+    g.ended = true
+    cp = g.camp as *Campaign
+    sc = g.screens as *Screens
+    lock(g, e, false)
+    if h.state == rules.WIN {
+        unlocked = campaign.record_win(cp, h.level, h.stars, h.score)
+        _s = campaign.save(cp)
+        g.screen = S_WIN
+        screens.open_win(sc, e, h, g.best_before, unlocked, h.combo_max)
+    } else {
+        rec = false
+        if h.endless {
+            rec = campaign.record_vigil(cp, h.score, h.wave)
+            _t = campaign.save(cp)
+        }
+        g.screen = S_LOSE
+        screens.open_lose(sc, e, h, h.combo_max, cp.vigil, rec, cp.vw)
+    }
+    if debug.log() { println("ghosthunt: the floor ends: state ${h.state} score ${h.score} stars ${h.stars} rank ${h.rank}") }
+}
+
+// What the screens asked for; false when the frame should stop here (a
+// new floor was begun, or the game is quitting).
+chosen(g: *Game, e: *Engine) -> bool {
+    sc = g.screens as *Screens
+    screens.update(sc, e)
+    cp = g.camp as *Campaign
+    if sc.reload != g.ability && g.screen == S_TITLE {
+        g.ability = sc.reload
+        cp.ab = sc.reload
+    }
+    cp.sens = sc.sens
+    match sc.want {
+        screens.WANT_HUNT -> {
+            n = cp.u - 1
+            if debug.all_open() { n = 0 }
+            begin_floor(g, e, n, false)
+            return false
+        }
+        screens.WANT_FLOOR -> {
+            begin_floor(g, e, sc.want_floor, false)
+            return false
+        }
+        screens.WANT_VIGIL -> {
+            begin_floor(g, e, 0, true)
+            return false
+        }
+        screens.WANT_NEXT -> {
+            n = g.level + 1
+            if n >= floors.COUNT { n = floors.COUNT - 1 }
+            begin_floor(g, e, n, false)
+            return false
+        }
+        screens.WANT_RETRY -> {
+            begin_floor(g, e, g.level, g.endless)
+            return false
+        }
+        screens.WANT_RESUME -> {
+            screens.close_all(sc, e)
+            g.screen = S_PLAY
+        }
+        screens.WANT_FLOORS -> {
+            begin_floor(g, e, g.level, false)
+            title(g, e)
+            screens.open_floors(sc, e)
+        }
+        screens.WANT_QUIT -> {
+            _s = campaign.save(cp)
+            engine.engine_stop(e)
+            return false
+        }
+        _ -> { }
+    }
+    return true
 }
 
 lock(g: *Game, e: *Engine, on: bool) {

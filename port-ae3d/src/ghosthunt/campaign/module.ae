@@ -1,0 +1,189 @@
+// ghosthunt.campaign: what is kept between nights (the original's
+// localStorage 'gh13'): how far the house is open, the stars and the best
+// score of every floor, the Vigil's best and deepest wave, the reload worn,
+// the mouse's sensitivity. Stars open the reloads (5, 13, 22); a win opens
+// the next floor. Written as a few plain lines to a file:
+//
+//     gh13
+//     u 3
+//     stars 3,2,0,...
+//     best 2400,1800,0,...
+//     vigil 5200 12
+//     ab -1
+//     sens 1.0
+//
+// GHOSTHUNT_SAVE names the file (build/ghosthunt.save by default); a
+// scripted run (AE3D_FRAMES) neither reads nor writes one unless it is set.
+
+import std.fs
+import std.os
+import std.string
+import ae3d.core
+import ghosthunt.floors
+import ghosthunt.rules
+
+extern calloc(count: int, size: int) -> ptr
+
+exports (Campaign, campaign, encode, decode, total_stars, unlocked, record_win, record_vigil, load, save, path,
+         star_at, best_at, ability_open)
+
+struct Campaign {
+    u: int                  // floors open (1: the foyer only)
+    stars: ptr              // int[COUNT]
+    best: ptr               // int[COUNT]
+    vigil: int
+    vw: int
+    ab: int
+    sens: float
+}
+
+campaign() -> *Campaign {
+    c = heap.new(Campaign)
+    c.u = 1
+    c.stars = calloc(floors.COUNT, 4)
+    c.best = calloc(floors.COUNT, 4)
+    c.ab = 0 - 1
+    c.sens = 1.0
+    return c
+}
+
+star_at(c: *Campaign, n: int) -> int { return (c.stars as int[])[n] }
+best_at(c: *Campaign, n: int) -> int { return (c.best as int[])[n] }
+
+total_stars(c: *Campaign) -> int {
+    t = 0
+    k = 0
+    while k < floors.COUNT {
+        t = t + (c.stars as int[])[k]
+        k = k + 1
+    }
+    return t
+}
+
+// Floor n open: within u, or everything (#all).
+unlocked(c: *Campaign, n: int, all: bool) -> bool { return all || n < c.u }
+
+ability_open(c: *Campaign, i: int) -> bool { return i < 0 || total_stars(c) >= rules.ability_need(i) }
+
+// A floor won with `stars` and `score`: its best kept, the next floor
+// open. Returns the reload this win unlocked, or -1.
+record_win(c: *Campaign, level: int, stars: int, score: int) -> int {
+    before = total_stars(c)
+    s = c.stars as int[]
+    b = c.best as int[]
+    if stars > s[level] { s[level] = stars }
+    if score > b[level] { b[level] = score }
+    next = level + 2
+    if next > floors.COUNT { next = floors.COUNT }
+    if next > c.u { c.u = next }
+    after = total_stars(c)
+    k = 0
+    while k < 3 {
+        need = rules.ability_need(k)
+        if before < need && after >= need { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// A Vigil ended at `wave` with `score`: true for a new best.
+record_vigil(c: *Campaign, score: int, wave: int) -> bool {
+    if wave > c.vw { c.vw = wave }
+    if score > c.vigil {
+        c.vigil = score
+        return true
+    }
+    return false
+}
+
+ints(p: ptr) -> string {
+    out = ""
+    k = 0
+    while k < floors.COUNT {
+        if k > 0 { out = "${out}," }
+        out = "${out}${(p as int[])[k]}"
+        k = k + 1
+    }
+    return out
+}
+
+encode(c: *Campaign) -> string {
+    return "gh13\nu ${c.u}\nstars ${ints(c.stars)}\nbest ${ints(c.best)}\nvigil ${c.vigil} ${c.vw}\nab ${c.ab}\nsens ${c.sens}\n"
+}
+
+read_ints(text: string, into: ptr) {
+    parts = string.split(text, ",")
+    k = 0
+    while k < string.array_size(parts) && k < floors.COUNT {
+        v, err = string.to_int(string.array_get(parts, k))
+        if err == "" { (into as int[])[k] = v }
+        k = k + 1
+    }
+    string.array_free(parts)
+}
+
+// A campaign from its lines; anything unreadable is left as new.
+decode(text: string) -> *Campaign {
+    c = campaign()
+    lines = string.split(text, "\n")
+    k = 0
+    while k < string.array_size(lines) {
+        words = string.split(string.array_get(lines, k), " ")
+        n = string.array_size(words)
+        if n >= 2 {
+            key = string.array_get(words, 0)
+            val = string.array_get(words, 1)
+            match key {
+                "u" -> {
+                    v, err = string.to_int(val)
+                    if err == "" && v >= 1 && v <= floors.COUNT { c.u = v }
+                }
+                "stars" -> { read_ints(val, c.stars) }
+                "best" -> { read_ints(val, c.best) }
+                "vigil" -> {
+                    v, err = string.to_int(val)
+                    if err == "" { c.vigil = v }
+                    if n >= 3 {
+                        w, err2 = string.to_int(string.array_get(words, 2))
+                        if err2 == "" { c.vw = w }
+                    }
+                }
+                "ab" -> {
+                    v, err = string.to_int(val)
+                    if err == "" && v >= 0 - 1 && v <= 2 { c.ab = v }
+                }
+                "sens" -> {
+                    f, err = string.to_float(val)
+                    if err == "" && f > 0.1 && f < 4.0 { c.sens = f }
+                }
+                _ -> { }
+            }
+        }
+        string.array_free(words)
+        k = k + 1
+    }
+    string.array_free(lines)
+    return c
+}
+
+// Where the campaign is kept, or "" for nowhere (a scripted run).
+path() -> string {
+    p = os.getenv("GHOSTHUNT_SAVE")
+    if p != null { return p }
+    if core.env_int("AE3D_FRAMES", 0) > 0 { return "" }
+    return "build/ghosthunt.save"
+}
+
+load() -> *Campaign {
+    p = path()
+    if p == "" { return campaign() }
+    text, err = fs.read(p)
+    if err != "" { return campaign() }
+    return decode(text)
+}
+
+save(c: *Campaign) -> bool {
+    p = path()
+    if p == "" { return false }
+    return fs.write(p, encode(c)) == ""
+}

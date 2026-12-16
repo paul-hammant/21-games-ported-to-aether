@@ -1,0 +1,433 @@
+// ghosthunt.screens: the title, the floor select, the reloads, the win and
+// lose cards and the pause card, as the engine's menus (ae3d.menu) in
+// brass on smoked glass. The title: HUNT (the deepest floor open), FLOORS,
+// THE VIGIL, the reload worn (locked ones say how many stars they want),
+// the mouse's sensitivity, and the three lines that teach the game. The
+// floor select: fourteen rows, each its name, its curse, its stars, its
+// rank and best, or a lock. The win card (R14, R31): the rank and the
+// grade, the target and what S needs, the orders cleared, the time against
+// par, the bonuses, the best chain, the storms, the pressure reached, the
+// score and a new best, a reload unlocked. The lose card: the floor, the
+// curse, the orders, the wisps caught; the Vigil's wave and rank. The pause
+// card prints every order.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.campaign
+
+exports (Screens, screens, update, open_title, open_floors, open_win, open_lose, open_pause, close_all, is_open,
+         WANT_NONE, WANT_HUNT, WANT_FLOOR, WANT_VIGIL, WANT_NEXT, WANT_RETRY, WANT_RESUME, WANT_QUIT, WANT_FLOORS)
+
+const WANT_NONE = 0
+const WANT_HUNT = 1
+const WANT_FLOOR = 2
+const WANT_VIGIL = 3
+const WANT_NEXT = 4
+const WANT_RETRY = 5
+const WANT_RESUME = 6
+const WANT_QUIT = 7
+const WANT_FLOORS = 8
+
+struct Screens {
+    camp: ptr               // *Campaign
+    all: bool
+    title: ptr
+    t_hunt: int
+    t_floors: int
+    t_vigil: int
+    t_reload: int
+    t_reload_words: int
+    t_sens: int
+    t_quit: int
+    floors_menu: ptr
+    f_list: ptr
+    f_back: int
+    win: ptr
+    w_rank: int
+    w_lines: ptr            // label ids, a list of ints boxed as widget ids
+    w_next: int
+    w_retry: int
+    w_floors: int
+    lose: ptr
+    l_title: int
+    l_lines: ptr
+    l_retry: int
+    l_floors: int
+    pause: ptr
+    p_lines: ptr
+    p_resume: int
+    p_retry: int
+    p_floors: int
+    p_quit: int
+    want: int
+    want_floor: int
+    reload: int             // the reload chosen
+    sens: float
+}
+
+ghost_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.02, 0.01, 0.03, 0.55),
+        panel: hud.rgba(0.07, 0.05, 0.06, 0.94),
+        panel_line: hud.rgba(0.80, 0.62, 0.32, 1.0),
+        face: hud.rgba(0.16, 0.11, 0.07, 1.0),
+        face_hover: hud.rgba(0.28, 0.19, 0.09, 1.0),
+        face_down: hud.rgba(0.10, 0.07, 0.04, 1.0),
+        text: hud.rgba(1.0, 0.92, 0.76, 1.0),
+        text_dim: hud.rgba(0.66, 0.58, 0.52, 1.0),
+        accent: hud.rgba(1.0, 0.80, 0.38, 1.0),
+        field: hud.rgba(0.04, 0.03, 0.03, 1.0)
+    }
+}
+
+cream() -> Vec4 { return hud.rgba(1.0, 0.94, 0.82, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.66, 0.58, 0.52, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.84, 0.42, 1.0) }
+violet() -> Vec4 { return hud.rgba(0.79, 0.63, 1.0, 1.0) }
+
+rank_colour(r: string) -> Vec4 {
+    match r {
+        "S" -> { return hud.rgba(1.0, 0.89, 0.48, 1.0) }
+        "A" -> { return hud.rgba(0.56, 0.9, 1.0, 1.0) }
+        "B" -> { return hud.rgba(0.79, 0.63, 1.0, 1.0) }
+        _ -> { return hud.rgba(0.54, 0.5, 0.6, 1.0) }
+    }
+}
+
+stars_text(n: int) -> string {
+    match n {
+        1 -> { return "* - -" }
+        2 -> { return "* * -" }
+        3 -> { return "* * *" }
+        _ -> { return "- - -" }
+    }
+}
+
+// ── The floor select's rows ────────────────────────────────────────────
+
+draw_floor_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    c = sc.camp as *Campaign
+    s = hud.px(o, 1.0)
+    face = hud.rgba(0.13, 0.09, 0.07, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.24, 0.16, 0.09, 1.0) }
+    hud.round_rect(o, x, y, w, h, 6.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 1.0 * s, gold()) }
+    f = floors.at(row)
+    open = campaign.unlocked(c, row, sc.all)
+    name_col = cream()
+    if !open { name_col = dim() }
+    _a = hud.text(o, x + 14.0 * s, y + 7.0 * s, 17.0 * s, "${row + 1}.  ${f.name}", name_col)
+    cu = f.curse as *Curse
+    line = "${f.ghosts} wisps - ${cu.name}"
+    if cu.pts > 1.0 { line = "${line} x${floors.pts_text(cu.pts)}" }
+    if !open { line = "LOCKED - clear floor ${row} to open it" }
+    _b = hud.text(o, x + 14.0 * s, y + 31.0 * s, 12.0 * s, line, dim())
+    if open {
+        st = campaign.star_at(c, row)
+        _c = hud.text_box(o, x, y + 7.0 * s, w - 14.0 * s, 17.0 * s, stars_text(st), gold(), hud.ALIGN_RIGHT)
+        best = campaign.best_at(c, row)
+        if best > 0 {
+            r = floors.rank_of(row, best)
+            _d = hud.text_box(o, x, y + 31.0 * s, w - 14.0 * s, 12.0 * s, "RANK ${r}  -  best ${best}", rank_colour(r), hud.ALIGN_RIGHT)
+        } else {
+            _e = hud.text_box(o, x, y + 31.0 * s, w - 14.0 * s, 12.0 * s, "target ${floors.rank_target(row)}", dim(), hud.ALIGN_RIGHT)
+        }
+    }
+}
+
+// ── Building them ──────────────────────────────────────────────────────
+
+lines(m: *Menu, n: int, y0: float, step: float, w: float) -> ptr {
+    out = list.new()
+    k = 0
+    while k < n {
+        id = menu.label(m, "", hud.CENTRE, 0.0, y0 + (k as float) * step, w, step)
+        list.add_raw(out, heap.new(Id) as ptr)
+        (list.get_raw(out, k) as *Id).id = id
+        k = k + 1
+    }
+    return out
+}
+
+struct Id {
+    id: int
+}
+
+line_id(l: ptr, k: int) -> int { return (list.get_raw(l, k) as *Id).id }
+
+set_lines(m: *Menu, l: ptr, words: ptr) {
+    k = 0
+    while k < list.size(l) {
+        t = ""
+        if k < list.size(words) {
+            got, _e = list.get_string(words, k)
+            t = got
+        }
+        menu.set_label(m, line_id(l, k), t)
+        k = k + 1
+    }
+}
+
+screens(e: *Engine, c: *Campaign, all: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.camp = c as ptr
+    sc.all = all
+    sc.reload = c.ab
+    sc.sens = c.sens
+    menu.set_theme(engine.engine_menus(e), ghost_theme())
+
+    title = menu.menu_new("title")
+    menu.set_closable(title, false)
+    menu.set_panel(title, hud.CENTRE, 0.0, 30.0, 640.0, 560.0)
+    _t1 = menu.label(title, "GHOSTHUNT", hud.CENTRE, 0.0, 0.0 - 236.0, 600.0, 54.0)
+    _t2 = menu.label(title, "the mansion wisps are loose again", hud.CENTRE, 0.0, 0.0 - 196.0, 600.0, 24.0)
+    _t3 = menu.label(title, "WASD move - MOUSE look - CLICK flash-snap - SHIFT run - Q sense - F storm - R salt - P pause", hud.CENTRE, 0.0, 0.0 - 166.0, 620.0, 22.0)
+    _h1 = menu.label(title, "1  Aim the viewfinder at a wisp and SNAP it. Three touches ends the hunt.", hud.CENTRE, 0.0, 0.0 - 128.0, 600.0, 22.0)
+    _h2 = menu.label(title, "2  The house climbs a PRESSURE ladder: the longer a floor runs, the faster", hud.CENTRE, 0.0, 0.0 - 104.0, 600.0, 22.0)
+    _h3 = menu.label(title, "    the wisps move, and the more every catch pays.", hud.CENTRE, 0.0, 0.0 - 82.0, 600.0, 22.0)
+    _h4 = menu.label(title, "3  SALT holds a wisp for 14 s, pays x2, burns a hound's hide away.", hud.CENTRE, 0.0, 0.0 - 58.0, 600.0, 22.0)
+    sc.t_sens = menu.slider(title, "Mouse sensitivity", hud.CENTRE, 0.0, 0.0 - 16.0, 440.0, 32.0, 0.2, 3.0, c.sens, 0.05)
+    start = c.ab + 1
+    sc.t_reload = menu.choice(title, "Reload", hud.CENTRE, 0.0, 24.0, 440.0, 32.0, "BARE HANDS|STEADY HAND|DEEP FLASH|THIRD EYE", start)
+    sc.t_reload_words = menu.label(title, "", hud.CENTRE, 0.0, 56.0, 600.0, 22.0)
+    sc.t_hunt = menu.button(title, "HUNT", hud.CENTRE, 0.0 - 170.0, 112.0, 150.0, 46.0)
+    sc.t_floors = menu.button(title, "FLOORS", hud.CENTRE, 0.0, 112.0, 150.0, 46.0)
+    sc.t_vigil = menu.button(title, "THE VIGIL", hud.CENTRE, 170.0, 112.0, 150.0, 46.0)
+    sc.t_quit = menu.button(title, "Quit", hud.CENTRE, 0.0, 176.0, 150.0, 34.0)
+    _f1 = menu.label(title, "Endless night: waves that never stop. Progress is kept in build/ghosthunt.save.", hud.CENTRE, 0.0, 222.0, 600.0, 20.0)
+    sc.title = title as ptr
+
+    fm = menu.menu_new("floors")
+    menu.set_panel(fm, hud.CENTRE, 0.0, 0.0, 640.0, 600.0)
+    _fl = menu.label(fm, "THE FLOORS OF THE HOUSE", hud.CENTRE, 0.0, 0.0 - 270.0, 600.0, 34.0)
+    sc.f_list = menu.scroll_list(fm, hud.CENTRE, 0.0, 0.0 - 6.0, 600.0, 470.0) {
+        rows(floors.COUNT, 52.0)
+        gap(3.0)
+        draw_rows(draw_floor_row, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+        start_row(0)
+    } as ptr
+    sc.f_back = menu.button(fm, "Back", hud.CENTRE, 0.0, 262.0, 200.0, 36.0)
+    sc.floors_menu = fm as ptr
+
+    win = menu.menu_new("floor cleared")
+    menu.set_closable(win, false)
+    menu.set_panel(win, hud.CENTRE, 0.0, 0.0, 600.0, 580.0)
+    _w0 = menu.label(win, "THE FLOOR IS QUIET", hud.CENTRE, 0.0, 0.0 - 258.0, 560.0, 34.0)
+    sc.w_rank = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 214.0, 560.0, 40.0)
+    sc.w_lines = lines(win, 15, 0.0 - 176.0, 24.0, 560.0) as ptr
+    sc.w_next = menu.button(win, "NEXT FLOOR", hud.CENTRE, 0.0 - 170.0, 250.0, 150.0, 40.0)
+    sc.w_retry = menu.button(win, "AGAIN", hud.CENTRE, 0.0, 250.0, 150.0, 40.0)
+    sc.w_floors = menu.button(win, "FLOORS", hud.CENTRE, 170.0, 250.0, 150.0, 40.0)
+    sc.win = win as ptr
+
+    lose = menu.menu_new("the hunt is over")
+    menu.set_closable(lose, false)
+    menu.set_panel(lose, hud.CENTRE, 0.0, 0.0, 600.0, 520.0)
+    sc.l_title = menu.label(lose, "THE HOUSE TOOK YOU", hud.CENTRE, 0.0, 0.0 - 226.0, 560.0, 34.0)
+    sc.l_lines = lines(lose, 13, 0.0 - 184.0, 24.0, 560.0) as ptr
+    sc.l_retry = menu.button(lose, "AGAIN", hud.CENTRE, 0.0 - 90.0, 220.0, 150.0, 40.0)
+    sc.l_floors = menu.button(lose, "FLOORS", hud.CENTRE, 90.0, 220.0, 150.0, 40.0)
+    sc.lose = lose as ptr
+
+    pm = menu.menu_new("paused")
+    menu.set_panel(pm, hud.CENTRE, 0.0, 0.0, 560.0, 540.0)
+    _p0 = menu.label(pm, "PAUSED", hud.CENTRE, 0.0, 0.0 - 240.0, 520.0, 34.0)
+    sc.p_lines = lines(pm, 12, 0.0 - 200.0, 23.0, 520.0) as ptr
+    sc.p_resume = menu.button(pm, "Resume", hud.CENTRE, 0.0 - 180.0, 230.0, 160.0, 38.0)
+    sc.p_retry = menu.button(pm, "Restart", hud.CENTRE, 0.0, 230.0, 160.0, 38.0)
+    sc.p_floors = menu.button(pm, "Floors", hud.CENTRE, 180.0, 230.0, 160.0, 38.0)
+    sc.p_quit = menu.button(pm, "Quit", hud.CENTRE, 0.0, 186.0, 160.0, 32.0)
+    sc.pause = pm as ptr
+    return sc
+}
+
+// ── Opening them ───────────────────────────────────────────────────────
+
+open_title(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    close_all(sc, e)
+    menu.push(menus, sc.title as *Menu)
+    menu.set_focus(sc.title as *Menu, sc.t_hunt)
+}
+
+open_floors(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    menu.push(menus, sc.floors_menu as *Menu)
+    menu.set_focus(sc.floors_menu as *Menu, menu.list_widget(sc.f_list as *Scroll))
+}
+
+// The cleared floor's card from the hunt's tally; `best_before` the
+// floor's best before this, `unlocked` a reload this win opened (-1 none).
+open_win(sc: *Screens, e: *Engine, h: *Hunt, best_before: int, unlocked: int, combo_max: int) {
+    menus = engine.engine_menus(e)
+    f = h.floor as *Floor
+    m = sc.win as *Menu
+    tgt = floors.rank_target(h.level)
+    menu.set_label(m, sc.w_rank, "RANK ${h.rank}  -  ${rules.grade_text(h.orders_done)}  -  ${stars_text(h.stars)}")
+    w = list.new()
+    _r = list.add(w, "TARGET ${tgt}  -  S NEEDS ${((tgt as float) * 1.3 + 0.5) as int}")
+    real_orders = 0
+    k = 0
+    while k < rules.bounty_count(h) {
+        if !rules.bounty_at(h, k).bonus { real_orders = real_orders + 1 }
+        k = k + 1
+    }
+    _r = list.add(w, "${h.orders_done} of ${real_orders} orders cleared - the stars are the orders, the rank is the score")
+    k = 0
+    while k < rules.bounty_count(h) && k < 6 {
+        b = rules.bounty_at(h, k)
+        mark = "x"
+        if b.done { mark = "v" }
+        _r = list.add(w, "${mark}  ${b.label}")
+        k = k + 1
+    }
+    _r = list.add(w, "time ${rules.fmt(h.elapsed)} / par ${rules.fmt(f.par as float)}   -   time bonus +${h.time_bonus}")
+    _r = list.add(w, "untouched +${h.hp_bonus} (${h.hearts} hearts left)   -   best chain x${combo_max}")
+    storms = "storms fired ${h.storm_n}"
+    if h.storm_n > 0 { storms = "${storms}  -  +${h.storm_bonus}" }
+    pres = "THE HOUSE NEVER STIRRED"
+    if h.pres > 0 { pres = "${rules.pres_name(h.pres)} - x${floors.pts_text(rules.pres_pts(h.pres))}" }
+    _r = list.add(w, "${storms}   -   pressure: ${pres}")
+    best = "first clear"
+    if best_before > 0 { best = "previous best ${best_before}" }
+    if h.score > best_before { best = "NEW BEST  (${best})" }
+    _r = list.add(w, "SCORE ${h.score}   -   ${best}")
+    if unlocked >= 0 { _q = list.add(w, "RELOAD UNLOCKED - ${rules.ability_name(unlocked)}: ${rules.ability_words(unlocked)}") }
+    if h.level + 1 >= floors.COUNT { _q = list.add(w, "You cleansed the whole mansion!") }
+    set_lines(m, sc.w_lines as ptr, w)
+    list.free(w)
+    menu.push(menus, m)
+    menu.set_focus(m, sc.w_next)
+}
+
+open_lose(sc: *Screens, e: *Engine, h: *Hunt, combo_max: int, vigil_best: int, new_best: bool, deepest: int) {
+    menus = engine.engine_menus(e)
+    f = h.floor as *Floor
+    m = sc.lose as *Menu
+    cu = h.curse as *Curse
+    w = list.new()
+    if h.endless {
+        menu.set_label(m, sc.l_title, "THE NIGHT WON")
+        _r = list.add(w, "THE VIGIL - wave reached ${h.wave}  -  RANK ${floors.rank_of_wave(h.wave)}")
+        _r = list.add(w, "time held out ${rules.fmt(h.elapsed)}   -   best chain x${combo_max}")
+        _r = list.add(w, "best vigil ${vigil_best}   -   deepest wave ${deepest}")
+        nb = ""
+        if new_best { nb = "   NEW BEST" }
+        _r = list.add(w, "SCORE ${h.score}${nb}")
+    } else {
+        menu.set_label(m, sc.l_title, "THE HOUSE TOOK YOU")
+        _r = list.add(w, "FLOOR ${h.level + 1} - ${f.name}")
+        _r = list.add(w, "CURSE: ${cu.name}")
+        k = 0
+        while k < rules.bounty_count(h) && k < 6 {
+            b = rules.bounty_at(h, k)
+            mark = "x"
+            if b.done { mark = "v" }
+            _r = list.add(w, "${mark}  ${b.label}")
+            k = k + 1
+        }
+        _r = list.add(w, "wisps caught ${h.captured} / ${h.ghost_total}  (${h.ghost_total - h.captured} left)   -   time ${rules.fmt(h.elapsed)}")
+        _r = list.add(w, "best chain x${combo_max}   -   SCORE ${h.score}")
+    }
+    _r = list.add(w, "")
+    _r = list.add(w, "Tip: chain catches to fill the SPIRIT STORM and press [F]:")
+    _r = list.add(w, "half-speed wisps, a lit house, double points.")
+    set_lines(m, sc.l_lines as ptr, w)
+    list.free(w)
+    menu.push(menus, m)
+    menu.set_focus(m, sc.l_retry)
+}
+
+open_pause(sc: *Screens, e: *Engine, h: *Hunt) {
+    menus = engine.engine_menus(e)
+    if menu.is_open(menus) { return }
+    f = h.floor as *Floor
+    m = sc.pause as *Menu
+    w = list.new()
+    if h.endless {
+        _r = list.add(w, "THE VIGIL - WAVE ${h.wave}")
+    } else {
+        _r = list.add(w, "FLOOR ${h.level + 1} - ${f.name}")
+        _r = list.add(w, "CURSE: ${(h.curse as *Curse).name} - ${(h.curse as *Curse).note}")
+    }
+    _r = list.add(w, "caught ${h.captured}/${h.ghost_total}   score ${h.score}   hearts ${h.hearts}   ${rules.fmt(h.elapsed)}")
+    _r = list.add(w, "")
+    k = 0
+    while k < rules.bounty_count(h) && k < 7 {
+        b = rules.bounty_at(h, k)
+        mark = "-"
+        if b.done { mark = "v" }
+        if b.lost { mark = "x" }
+        t = "${mark}  ${b.label}"
+        if b.goal > 0 && !b.done && b.key != "time" { t = "${t}  ${b.prog}/${b.goal}" }
+        if b.bonus { t = "${t}  (bonus)" }
+        _r = list.add(w, t)
+        k = k + 1
+    }
+    set_lines(m, sc.p_lines as ptr, w)
+    list.free(w)
+    menu.push(menus, m)
+    menu.set_focus(m, sc.p_resume)
+}
+
+close_all(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    while menu.is_open(menus) { _m = menu.pop(menus) }
+}
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+
+// The frame's clicks: what the screens want (sc.want, sc.want_floor).
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    c = sc.camp as *Campaign
+    sc.want = WANT_NONE
+    t = sc.title as *Menu
+    // the reload: a locked one says how many stars it wants
+    ri = menu.choice_index(t, sc.t_reload) - 1
+    if ri >= 0 && !campaign.ability_open(c, ri) {
+        menu.set_label(t, sc.t_reload_words, "${rules.ability_name(ri)} needs ${rules.ability_need(ri)} stars - you have ${campaign.total_stars(c)}")
+        sc.reload = 0 - 1
+    } else {
+        menu.set_label(t, sc.t_reload_words, rules.ability_words(ri))
+        sc.reload = ri
+    }
+    sc.sens = menu.value(t, sc.t_sens)
+    if clicked(menus, t, sc.t_hunt) { sc.want = WANT_HUNT }
+    if clicked(menus, t, sc.t_floors) { open_floors(sc, e) }
+    if clicked(menus, t, sc.t_vigil) { sc.want = WANT_VIGIL }
+    if clicked(menus, t, sc.t_quit) { sc.want = WANT_QUIT }
+    fm = sc.floors_menu as *Menu
+    if clicked(menus, fm, sc.f_back) { _b = menu.pop(menus) }
+    if menu.top(menus) == fm {
+        picked = menu.picked(sc.f_list as *Scroll)
+        if picked >= 0 && campaign.unlocked(c, picked, sc.all) {
+            sc.want = WANT_FLOOR
+            sc.want_floor = picked
+        }
+    }
+    w = sc.win as *Menu
+    if clicked(menus, w, sc.w_next) { sc.want = WANT_NEXT }
+    if clicked(menus, w, sc.w_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, w, sc.w_floors) { sc.want = WANT_FLOORS }
+    l = sc.lose as *Menu
+    if clicked(menus, l, sc.l_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, l, sc.l_floors) { sc.want = WANT_FLOORS }
+    p = sc.pause as *Menu
+    if clicked(menus, p, sc.p_resume) { sc.want = WANT_RESUME }
+    if clicked(menus, p, sc.p_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, p, sc.p_floors) { sc.want = WANT_FLOORS }
+    if clicked(menus, p, sc.p_quit) { sc.want = WANT_QUIT }
+}
