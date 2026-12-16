@@ -1,0 +1,127 @@
+// The picture's modules over a headless engine (made, never run): the
+// plate cut by its holes and chasms, the tray and the parts built for a
+// board, the HUD's words for the sim's events.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Input)
+import marble.tray
+import marble.tray (Tray)
+import marble.things
+import marble.things (Things, Thing, Spin)
+import marble.props
+import marble.props (Prop)
+import marble.chrome
+import marble.chrome (Hud2, Note)
+
+board_sim(n: int) -> *Sim { return sim.new_sim(boards.get(boards.all(), n - 1)) }
+
+scene_cases(fw: @keep ptr) {
+    spec.describe(fw, "the plate") {
+        spec.it("board 1: 166 whole cells and 3 holed ones (34 vertices each)") callback {
+            s = board_sim(1)
+            m = tray.plate_mesh(s)
+            spec.assert_eq(core.mesh_vertex_count(m.mesh), 166 * 4 + 3 * 34)
+        }
+        spec.it("board 6: the two chasms' 44 cells are left out of the plate") callback {
+            s = board_sim(6)
+            m = tray.plate_mesh(s)
+            spec.assert_eq(core.mesh_vertex_count(m.mesh), (169 - 44 - 3) * 4 + 3 * 34)
+        }
+        spec.it("board 6: a chasm has a floor a cell and a wall where it meets the plate") callback {
+            s = board_sim(6)
+            m = tray.pit_mesh(s)
+            // 44 floors; each 2 x 11 chasm has 2 + 2 + 11 + 11 edge faces
+            spec.assert_eq(core.mesh_vertex_count(m.mesh), (44 + 2 * 26) * 4)
+        }
+    }
+    spec.describe(fw, "the toy built") {
+        spec.it("board 30: a shelf and its coping a merged wall, a prop a hole") callback {
+            e = engine.engine_new()
+            s = board_sim(30)
+            t = tray.build(e, s)
+            shelves = 0
+            i = 0
+            while i < list.size(t.models) {
+                m = list.get_raw(t.models, i) as *Model
+                if m.name == "Shelf" { shelves = shelves + 1 }
+                i = i + 1
+            }
+            spec.assert_eq(shelves, list.size(s.walls))
+            // the corner caps and a prop for each hole
+            spec.assert_eq(list.size(t.props), 1 + sim.count(s, boards.HOLE))
+            th = things.build(e, s, t)
+            spec.assert_eq(list.size(th.marbles), 1)
+            drawn = sim.count(s, boards.GEM) + sim.count(s, boards.CHECK) + sim.count(s, boards.WARDEN) + sim.count(s, boards.BELT) + sim.count(s, boards.BUMPER)
+            spec.assert_true(list.size(th.list) >= drawn)
+            things.free_things(th)
+            tray.free_tray(t)
+            engine.engine_free(e)
+        }
+        spec.it("a taken gem is hidden; a rolling marble turns") callback {
+            e = engine.engine_new()
+            s = board_sim(1)
+            t = tray.build(e, s)
+            th = things.build(e, s, t)
+            g = sim.obj(s, boards.GEM, 0)
+            g.lit = true
+            b = sim.ball(s, 0)
+            b.state = sim.ROLL
+            b.vx = 3.0
+            things.frame(th, s, 1.0 / 60.0)
+            i = 0
+            hidden = false
+            while i < list.size(th.list) {
+                tg = list.get_raw(th.list, i) as *Thing
+                if tg.kind == boards.GEM { hidden = !(tg.p as *Prop).on }
+                i = i + 1
+            }
+            spec.assert_true(hidden)
+            sp = list.get_raw(th.spins, 0) as *Spin
+            spec.assert_true(sp.q.w < 0.9999)
+            things.free_things(th)
+            tray.free_tray(t)
+            engine.engine_free(e)
+        }
+    }
+    spec.describe(fw, "the HUD's words") {
+        spec.it("a gem says how many are left and floats its points") callback {
+            h = chrome.hud2()
+            s = board_sim(4)
+            s.gems_got = 1
+            sim.emit(s, sim.EV_GEM, 1.0, 2.0, 220.0, 1)
+            chrome.events(h, s)
+            spec.assert_eq(list.size(h.notes), 2)
+            toast = list.get_raw(h.notes, 1) as *Note
+            spec.assert_true(toast.text == "1 gem to go")
+            num = list.get_raw(h.notes, 0) as *Note
+            spec.assert_true(num.world)
+            spec.assert_true(num.text == "+220")
+        }
+        spec.it("a new toast takes the place of the one showing") callback {
+            h = chrome.hud2()
+            chrome.say(h, "one", 0xffffff)
+            chrome.say(h, "two", 0xffffff)
+            first = list.get_raw(h.notes, 0) as *Note
+            spec.assert_true(first.t >= first.life)
+        }
+        spec.it("the objective names what the cup still wants") callback {
+            s = board_sim(21)
+            spec.assert_true(chrome.objective(s) == "light the rings in order: 0/4")
+            s2 = board_sim(33)
+            spec.assert_true(chrome.objective(s2) == "the cup is sealed: take every gem (0/5)")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("marble scene")
+    scene_cases(fw)
+    return spec.run_summary(fw)
+}
