@@ -17,6 +17,7 @@ port-ae3d/
   src/<game>/main.ae            one program a game: build/<game>
   src/<game>/<module>/module.ae that game's own modules: import <game>.<module>
   src/hello/main.ae             the scaffold's proof; the smallest program that builds and shoots
+  src/gallery/main.ae           the kit on screen
   tests/kit/  tests/<game>/     std.spec suites, test_*.ae
   shots/<game>/                 <name>-vk.png and <name>-gl.png
   progress/<game>.md            a game's phases, shots, tests and kit wishes
@@ -49,6 +50,10 @@ All run from `port-ae3d/` (each `cd`s there itself).
   (every directory under `tests/` when none is named), stopping at the first
   failure. A suite's `main` ends `return spec.run_summary(fw)`; see
   `tests/hello/test_hello.ae`.
+- `./mutate.sh <tests dir> <file under src> '<sed expression>' [suite]`
+  shows a suite can fail: it breaks one line in a copy of `src` (never in
+  `src` itself) and runs the suites against the copy. `killed` is the answer
+  wanted; `SURVIVED` means nothing covers that line.
 - `./coverage.sh <game> [suites|game|report|all]` line coverage of
   `src/<game>` and `src/kit` by that game's suites and its demo runs.
 

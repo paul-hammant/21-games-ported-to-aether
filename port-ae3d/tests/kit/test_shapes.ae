@@ -1,0 +1,158 @@
+// kit.shapes: every solid is closed and wound outward (its volume is the
+// solid's own, and no triangle faces against its normals), and has the size
+// asked for. No engine: meshes only.
+
+import std.spec
+import ae3d.core
+import kit.shapes
+
+const PI = 3.14159265358979
+
+// The size of a model's mesh along each axis.
+size(m: *Model) -> Vec3 { return core.mesh_size(m.mesh, core.vec3(1.0, 1.0, 1.0)) }
+
+round_things(fw: @keep ptr) {
+    spec.describe(fw, "round things") {
+        cone = shapes.cone(1.0, 3.0, 64)
+        spec.it("a cone holds a third of its cylinder") callback { spec.assert_near(shapes.volume(cone), PI * 1.0 * 3.0 / 3.0, 0.02) }
+        spec.it("a cone faces out everywhere") callback { spec.assert_eq(shapes.backward(cone), 0) }
+        spec.it("a cone is 2 by 3 by 2, point up") callback {
+            s = size(cone)
+            spec.assert_near(s.x, 2.0, 0.01)
+            spec.assert_near(s.y, 3.0, 0.0001)
+        }
+        spec.it("a cone has a side and a base: 2 x 64 + 64 triangles") callback { spec.assert_eq(shapes.triangles(cone), 192) }
+        f = shapes.frustum(0.5, 1.0, 2.0, 64)
+        spec.it("a tapered cylinder's volume") callback { spec.assert_near(shapes.volume(f), PI * 2.0 / 3.0 * (1.0 + 0.5 + 0.25), 0.02) }
+        spec.it("a tapered cylinder faces out") callback { spec.assert_eq(shapes.backward(f), 0) }
+        open = shapes.frustum_open(0.5, 1.0, 2.0, 12)
+        spec.it("an open one has no ends: 24 triangles") callback { spec.assert_eq(shapes.triangles(open), 24) }
+        t = shapes.torus(2.0, 0.5, 48, 24)
+        spec.it("a torus's volume is 2 pi^2 R r^2") callback { spec.assert_near(shapes.volume(t), 2.0 * PI * PI * 2.0 * 0.25, 0.15) }
+        spec.it("a torus faces out") callback { spec.assert_eq(shapes.backward(t), 0) }
+        spec.it("a torus lies flat: 5 across, 1 tall") callback {
+            s = size(t)
+            spec.assert_near(s.x, 5.0, 0.01)
+            spec.assert_near(s.y, 1.0, 0.01)
+        }
+        d = shapes.disc(2.0, 16)
+        spec.it("a disc is flat and faces up") callback {
+            spec.assert_near(size(d).y, 0.0, 0.0001)
+            spec.assert_near(core.mesh_normal(d.mesh, 0).y, 1.0, 0.0001)
+            spec.assert_eq(shapes.backward(d), 0)
+        }
+        r = shapes.ring(1.0, 2.0, 16)
+        spec.it("a ring is 32 triangles facing up") callback {
+            spec.assert_eq(shapes.triangles(r), 32)
+            spec.assert_eq(shapes.backward(r), 0)
+        }
+    }
+}
+
+described(fw: @keep ptr) {
+    spec.describe(fw, "shapes described by points") {
+        can = shapes.lathe(64) {
+            at(0.0, 0.0)
+            at(1.0, 0.0)
+            at(1.0, 2.0)
+            at(0.0, 2.0)
+        }
+        spec.it("a lathe's can is a cylinder") callback { spec.assert_near(shapes.volume(can), PI * 2.0, 0.02) }
+        spec.it("a lathe faces out") callback { spec.assert_eq(shapes.backward(can), 0) }
+        pipe = shapes.tube(0.5, 64) {
+            at3(0.0, 0.0, 0.0)
+            at3(0.0, 2.0, 0.0)
+            at3(0.0, 4.0, 0.0)
+        }
+        spec.it("a straight tube is a cylinder") callback { spec.assert_near(shapes.volume(pipe), PI * 0.25 * 4.0, 0.01) }
+        spec.it("a tube faces out") callback { spec.assert_eq(shapes.backward(pipe), 0) }
+        bent = shapes.tube(0.2, 8) {
+            at3(0.0, 0.0, 0.0)
+            at3(0.0, 2.0, 0.0)
+            at3(2.0, 3.0, 1.0)
+            at3(3.0, 3.0, 4.0)
+        }
+        spec.it("a bent tube faces out too") callback { spec.assert_eq(shapes.backward(bent), 0) }
+        gable = shapes.extrude(6.0) {
+            at(0.0 - 3.0, 0.0)
+            at(3.0, 0.0)
+            at(0.0, 2.0)
+        }
+        spec.it("an extruded triangle: area 6 by depth 6") callback { spec.assert_near(shapes.volume(gable), 36.0, 0.0001) }
+        spec.it("an extrusion faces out") callback { spec.assert_eq(shapes.backward(gable), 0) }
+        // an L: concave, so the ears have to be chosen
+        ell = shapes.extrude(1.0) {
+            at(0.0, 0.0)
+            at(3.0, 0.0)
+            at(3.0, 1.0)
+            at(1.0, 1.0)
+            at(1.0, 3.0)
+            at(0.0, 3.0)
+        }
+        spec.it("a concave outline keeps its area: an L of 5") callback { spec.assert_near(shapes.volume(ell), 5.0, 0.0001) }
+        spec.it("a concave extrusion faces out") callback { spec.assert_eq(shapes.backward(ell), 0) }
+    }
+}
+
+boxes(fw: @keep ptr) {
+    spec.describe(fw, "boxes and facets") {
+        rb = shapes.rounded_box(2.0, 1.0, 3.0, 0.2, 4)
+        spec.it("a rounded box is the size asked") callback {
+            s = size(rb)
+            spec.assert_near(s.x, 2.0, 0.0001)
+            spec.assert_near(s.y, 1.0, 0.0001)
+            spec.assert_near(s.z, 3.0, 0.0001)
+        }
+        spec.it("a rounded box holds a little less than the box") callback {
+            v = shapes.volume(rb)
+            spec.assert_true(v < 6.0)
+            spec.assert_true(v > 5.6)
+        }
+        spec.it("a rounded box faces out") callback { spec.assert_eq(shapes.backward(rb), 0) }
+        oct = shapes.octahedron(1.0)
+        spec.it("an octahedron: 8 faces, volume 4/3") callback {
+            spec.assert_eq(shapes.triangles(oct), 8)
+            spec.assert_near(shapes.volume(oct), 4.0 / 3.0, 0.0001)
+        }
+        tet = shapes.tetrahedron(1.0)
+        spec.it("a tetrahedron: 4 faces, volume 8 / (9 root 3)") callback {
+            spec.assert_eq(shapes.triangles(tet), 4)
+            spec.assert_near(shapes.volume(tet), 0.5132, 0.001)
+        }
+        ico = shapes.icosahedron(1.0)
+        spec.it("an icosahedron: 20 faces, volume 2.536") callback {
+            spec.assert_eq(shapes.triangles(ico), 20)
+            spec.assert_near(shapes.volume(ico), 2.536, 0.002)
+        }
+        spec.it("the facets face out") callback {
+            spec.assert_eq(shapes.backward(oct), 0)
+            spec.assert_eq(shapes.backward(tet), 0)
+            spec.assert_eq(shapes.backward(ico), 0)
+        }
+    }
+}
+
+joined(fw: @keep ptr) {
+    spec.describe(fw, "joining") {
+        whole = shapes.empty()
+        part = shapes.octahedron(1.0)
+        upright = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+        shapes.add(whole, part, core.vec3(5.0, 0.0, 0.0), core.vec3(2.0, 2.0, 2.0), upright)
+        shapes.add(whole, part, core.vec3(0.0 - 5.0, 0.0, 0.0), core.vec3(1.0, 1.0, 1.0), core.quat_rotate(1.0, core.vec3(0.0, 0.0, 1.0)))
+        shapes.done(whole)
+        spec.it("two parts: 16 faces") callback { spec.assert_eq(shapes.triangles(whole), 16) }
+        spec.it("a part twice the size holds eight times: 4/3 x 9") callback { spec.assert_near(shapes.volume(whole), 12.0, 0.0001) }
+        spec.it("the parts are where they were put: 7 to -5.84 across") callback { spec.assert_near(size(whole).x, 12.8415, 0.01) }
+        spec.it("a turned part still faces out") callback { spec.assert_eq(shapes.backward(whole), 0) }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kit.shapes")
+    round_things(fw)
+    described(fw)
+    boxes(fw)
+    joined(fw)
+    return spec.run_summary(fw)
+}
