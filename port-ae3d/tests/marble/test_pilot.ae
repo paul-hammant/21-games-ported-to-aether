@@ -1,0 +1,84 @@
+// marble.pilot over marble.sim: the demos' hands play boards to the cup
+// headless, and every one of the 94 boards runs under them without a
+// marble leaving the plate (the original's #sweep).
+
+import std.spec
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Input, Ball)
+import marble.pilot
+
+extern fabs(x: float) -> float
+
+// The board played by the pilot for up to `seconds`; the sim left as it ends.
+played(n: int, seconds: float) -> *Sim {
+    s = sim.new_sim(boards.get(boards.all(), n - 1))
+    p = pilot.pilot(s)
+    t = 0.0
+    while t < seconds && s.state != sim.WON {
+        sim.step(s, 1.0 / 60.0, pilot.hands(p, s, 1.0 / 60.0))
+        sim.events_clear(s)
+        t = t + 1.0 / 60.0
+    }
+    pilot.free_pilot(p)
+    return s
+}
+
+pilot_cases(fw: @keep ptr) {
+    spec.describe(fw, "the pilot") {
+        spec.it("plays board 1, First Roll, to the cup with its gem, under the gold time") callback {
+            s = played(1, 60.0)
+            spec.assert_eq(s.state, sim.WON)
+            spec.assert_eq(s.gems_got, 1)
+            spec.assert_true(s.win_time < rules.par3(s.board.star3))
+            sim.free_sim(s)
+        }
+        spec.it("plays board 94, The Two Looms, across the pulse floors with every gem") callback {
+            s = played(94, 200.0)
+            spec.assert_eq(s.state, sim.WON)
+            spec.assert_eq(s.gems_got, 3)
+            sim.free_sim(s)
+        }
+        spec.it("plays the two-marble board: both in the cup") callback {
+            s = played(9, 120.0)
+            spec.assert_eq(s.state, sim.WON)
+            spec.assert_eq(sim.ball(s, 0).state, sim.CUP)
+            spec.assert_eq(sim.ball(s, 1).state, sim.CUP)
+            sim.free_sim(s)
+        }
+        spec.it("uses a warp to cross Warp Works' wall") callback {
+            s = played(15, 120.0)
+            spec.assert_eq(s.state, sim.WON)
+            sim.free_sim(s)
+        }
+    }
+    spec.describe(fw, "the sweep") {
+        spec.it("all 94 boards run 20 seconds under the pilot, no marble off the plate") callback {
+            bad = 0
+            n = 1
+            while n <= 94 {
+                s = played(n, 20.0)
+                i = 0
+                while i < sim.balls(s) {
+                    b = sim.ball(s, i)
+                    if b.state == sim.ROLL && (fabs(b.x) > rules.HALF || fabs(b.z) > rules.HALF) {
+                        bad = bad + 1
+                        println("board ${n}: marble ${i} at ${b.x}, ${b.z}")
+                    }
+                    i = i + 1
+                }
+                sim.free_sim(s)
+                n = n + 1
+            }
+            spec.assert_eq(bad, 0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("marble pilot")
+    pilot_cases(fw)
+    return spec.run_summary(fw)
+}

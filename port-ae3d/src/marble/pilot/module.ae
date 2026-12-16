@@ -90,6 +90,14 @@ costs(p: *Pilot, s: *Sim) {
                 else if c < BLOCKED && d < rules.CELL * 2.1 { c = c + 1 }
                 i = i + 1
             }
+            i = 0
+            while i < sim.count(s, boards.BUMPER) {
+                bp = sim.obj(s, boards.BUMPER, i)
+                d = fabs(bp.x - cx) + fabs(bp.z - cz)
+                if c < BLOCKED && d < 0.1 { c = c + 30 }
+                else if c < BLOCKED && d < rules.CELL * 1.1 { c = c + 3 }
+                i = i + 1
+            }
             intarr.intarr_set_raw(p.cost, z * N + x, c)
             x = x + 1
         }
@@ -119,7 +127,7 @@ free_pilot(pp: ptr) {
 
 // The cheapest way from cell `from` to cell `to` (Dijkstra over the 169
 // cells, four ways); its cells into p.path. False when there is none.
-plan(p: *Pilot, from: int, to: int) -> bool {
+plan(p: *Pilot, s: *Sim, from: int, to: int) -> bool {
     i = 0
     while i < N * N {
         intarr.intarr_set_raw(p.dist, i, BLOCKED)
@@ -167,6 +175,7 @@ plan(p: *Pilot, from: int, to: int) -> bool {
                 }
                 k = k + 1
             }
+            relax_warps(p, s, best, bd, to)
         }
     }
     intarr.intarr_free(done)
@@ -192,40 +201,101 @@ plan(p: *Pilot, from: int, to: int) -> bool {
 
 cell_at(x: float, z: float) -> int { return cell_of(z) * N + cell_of(x) }
 
-// What to go for next: the next ring, a key, the nearest gem, the cup.
-target(p: *Pilot, s: *Sim, b: *Ball) -> int {
+// A warp ring is a step to its other ring.
+relax_warps(p: *Pilot, s: *Sim, at: int, d: int, to: int) {
+    i = 0
+    while i < sim.count(s, boards.WARP) {
+        w = sim.obj(s, boards.WARP, i)
+        a = cell_at(w.x, w.z)
+        b = cell_at(w.hx, w.hz)
+        other = 0 - 1
+        if at == a { other = b }
+        if at == b { other = a }
+        if other >= 0 && d + 2 < intarr.intarr_get_raw(p.dist, other) {
+            intarr.intarr_set_raw(p.dist, other, d + 2)
+            intarr.intarr_set_raw(p.prev, other, at)
+        }
+        i = i + 1
+    }
+}
+
+// The first thing worth going for that has a way to it: the next ring,
+// the keys, the gems nearest first, the cup.
+choose(p: *Pilot, s: *Sim, b: *Ball, here: int) {
+    p.path_n = 0
     i = 0
     while i < sim.count(s, boards.WAY) {
         w = sim.obj(s, boards.WAY, i)
-        if !w.lit && w.idx == s.ways_done { return cell_at(w.x, w.z) }
+        if !w.lit && w.idx == s.ways_done && try_for(p, s, here, cell_at(w.x, w.z)) { return }
         i = i + 1
     }
-    best = 0 - 1
-    bd = 1000000.0
     i = 0
     while i < sim.count(s, boards.KEY) {
         k = sim.obj(s, boards.KEY, i)
-        d = fabs(k.x - b.x) + fabs(k.z - b.z)
-        if !k.lit && d < bd {
-            bd = d
-            best = cell_at(k.x, k.z)
-        }
+        if !k.lit && try_for(p, s, here, cell_at(k.x, k.z)) { return }
         i = i + 1
     }
-    if best >= 0 { return best }
+    // gems, nearest first (a few passes, each the nearest left)
+    tried = intarr.intarr_new_filled_raw(sim.count(s, boards.GEM) + 1, 0)
+    pass = 0
+    while pass < sim.count(s, boards.GEM) {
+        best = 0 - 1
+        bd = 1000000.0
+        i = 0
+        while i < sim.count(s, boards.GEM) {
+            g = sim.obj(s, boards.GEM, i)
+            d = fabs(g.x - b.x) + fabs(g.z - b.z)
+            if !g.lit && intarr.intarr_get_raw(tried, i) == 0 && d < bd {
+                bd = d
+                best = i
+            }
+            i = i + 1
+        }
+        if best < 0 { pass = 1000 }
+        else {
+            intarr.intarr_set_raw(tried, best, 1)
+            g = sim.obj(s, boards.GEM, best)
+            if try_for(p, s, here, cell_at(g.x, g.z)) {
+                intarr.intarr_free(tried)
+                return
+            }
+        }
+        pass = pass + 1
+    }
+    intarr.intarr_free(tried)
+    _ok = try_for(p, s, here, cell_at(s.goal_x, s.goal_z))
+}
+
+try_for(p: *Pilot, s: *Sim, here: int, cell: int) -> bool {
+    // a gem set into a shelf (boards 4 and 55 have one) is out of reach
+    if intarr.intarr_get_raw(p.cost, cell) >= BLOCKED && cell != cell_at(s.goal_x, s.goal_z) { return false }
+    p.target = cell
+    return plan(p, s, here, cell)
+}
+
+// Will the floor be there at (x, z) in a moment: a pulse tile up, a slab
+// not crumbled.
+floor_ahead(s: *Sim, x: float, z: float) -> bool {
     i = 0
-    while i < sim.count(s, boards.GEM) {
-        g = sim.obj(s, boards.GEM, i)
-        c = cell_at(g.x, g.z)
-        d = fabs(g.x - b.x) + fabs(g.z - b.z)
-        if !g.lit && d < bd && intarr.intarr_get_raw(p.cost, c) < BLOCKED {
-            bd = d
-            best = c
+    while i < sim.count(s, boards.TILES) {
+        t = sim.obj(s, boards.TILES, i)
+        if x > t.x0 && x < t.x1 && z > t.z0 && z < t.z1 {
+            col = floor((x - t.x0) / rules.CELL) as int
+            now = sim.tile_k(s, t, col)
+            s.clock = s.clock + 0.45
+            soon = sim.tile_k(s, t, col)
+            s.clock = s.clock - 0.45
+            return now > 0.8 && soon > 0.8
         }
         i = i + 1
     }
-    if best >= 0 { return best }
-    return cell_at(s.goal_x, s.goal_z)
+    i = 0
+    while i < sim.count(s, boards.FADE) {
+        f = sim.obj(s, boards.FADE, i)
+        if x > f.x0 && x < f.x1 && z > f.z0 && z < f.z1 { return f.state == 0 }
+        i = i + 1
+    }
+    return true
 }
 
 clampf(v: float, lo: float, hi: float) -> float {
@@ -247,8 +317,7 @@ hands(pp: ptr, s: *Sim, dt: float) -> Input {
     if p.replan <= 0.0 || p.path_n < 1 {
         p.replan = 0.3
         costs(p, s)
-        p.target = target(p, s, b)
-        if !plan(p, here, p.target) { p.path_n = 0 }
+        choose(p, s, b, here)
     }
     // the next cell: the one after the first on the path within reach
     gx = s.goal_x
@@ -270,6 +339,10 @@ hands(pp: ptr, s: *Sim, dt: float) -> Input {
             gx = s.goal_x
             gz = s.goal_z
         }
+    }
+    if !floor_ahead(s, gx, gz) {
+        gx = centre(here % N)
+        gz = centre(here / N)
     }
     dx = gx - b.x
     dz = gz - b.z
