@@ -1,0 +1,274 @@
+// skyhook.rig: the camera, as pure functions of the play's state. It chases
+// the thing he is flying to (the next ring, or the beacon), sits behind and
+// above him pulled back with his speed, holds its heading while he hangs
+// from a ring, opens on a wide shot for the first second (R11), and tells
+// which ring the cursor is on (the original's updateAim).
+
+import ae3d.core
+import skyhook.play
+import skyhook.play (Play, Dyn)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+extern tan(x: float) -> float
+
+const AIMR = 0.42
+
+struct Rig {
+    cx: float
+    cy: float
+    cz: float          // where the camera is
+    lx: float
+    ly: float
+    lz: float          // what it looks at
+    fov: float         // degrees
+    aspect: float
+    snap: bool
+    roll: float
+}
+
+rig(aspect: float) -> *Rig {
+    r = heap.new(Rig)
+    r.cx = 0.0
+    r.cy = 0.0
+    r.cz = 0.0
+    r.lx = 0.0
+    r.ly = 0.0
+    r.lz = 0.0
+    r.fov = 49.0
+    r.aspect = aspect
+    r.snap = true
+    r.roll = 0.0
+    return r
+}
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// A frame: the heading, then the camera's place and look.
+update(r: *Rig, p: *Play, dt: float) {
+    spd = play.speed(p)
+    // the heading: toward what he is flying to, else along his velocity
+    ft = play.focus_ring(p)
+    want = 0.0
+    has_want = false
+    if ft >= 0 {
+        d = play.dyn_at(p.rings, ft)
+        want = atan2(d.x - p.px, d.z - p.pz)
+        has_want = true
+    } else if play.hypot(p.vx, p.vz) > 3.2 {
+        want = atan2(p.vx, p.vz)
+        has_want = true
+    }
+    if has_want {
+        d2 = want - p.cam_yaw
+        while d2 > 3.14159265 { d2 = d2 - 6.2831853 }
+        while d2 < 0.0 - 3.14159265 { d2 = d2 + 6.2831853 }
+        rate = 2.6
+        if p.rope { rate = 1.5 }
+        k = rate * dt
+        if k > 1.0 { k = 1.0 }
+        p.cam_yaw = p.cam_yaw + d2 * k
+    }
+    cf = sin(p.cam_yaw)
+    sf = cos(p.cam_yaw)
+    back = 10.4 + clamp(spd - 8.0, 0.0, 26.0) * 0.16
+    hgt = 2.7 + clamp(spd - 11.0, 0.0, 20.0) * 0.035
+    side = 1.7
+    tx = p.px - cf * back - sf * side
+    ty = p.py + hgt
+    tz = p.pz - sf * back + cf * side
+    // the look: ahead down the course, lifted, toward the next rings
+    lx = p.px + cf * 15.0 + p.vx * 0.12
+    ly = p.py + 2.2 + p.vy * 0.12
+    lz = p.pz + sf * 15.0 + p.vz * 0.12
+    n = 0
+    ax = 0.0
+    ay = 0.0
+    az = 0.0
+    k2 = 0
+    while k2 < play.count(p.rings) && n < 4 {
+        d = play.dyn_at(p.rings, k2)
+        dx = d.x - p.px
+        dz = d.z - p.pz
+        if d.z <= p.pz + 3.0 && dx * dx + dz * dz <= p.maxlen * p.maxlen {
+            ax = ax + d.x
+            ay = ay + d.y
+            az = az + d.z
+            n = n + 1
+        }
+        k2 = k2 + 1
+    }
+    if n > 0 {
+        nf = n as float
+        lx = lx + (ax / nf - lx) * 0.24
+        ly = ly + (ay / nf - ly) * 0.24
+        lz = lz + (az / nf - lz) * 0.24
+    }
+    if p.rope && p.ring >= 0 {
+        d = play.dyn_at(p.rings, p.ring)
+        lx = lx + (d.x - lx) * 0.30
+        ly = ly + (d.y - ly) * 0.30
+        lz = lz + (d.z - lz) * 0.30
+    }
+    // the opening shot: wide, behind and above, eased into the play camera
+    if p.intro > 0.0 {
+        u = clamp(p.intro / 1.0, 0.0, 1.0)
+        e = u * u * (3.0 - 2.0 * u)
+        tx = tx + (p.px + 7.0 - tx) * e * 0.95
+        ty = ty + (p.py + 9.5 - ty) * e * 0.95
+        tz = tz + (p.pz + 19.0 - tz) * e * 0.95
+        lx = lx + (p.px - 2.0 - lx) * e * 0.9
+        ly = ly + (p.py + 6.0 - ly) * e * 0.9
+        lz = lz + (p.pz - 70.0 - lz) * e * 0.9
+    }
+    // never sink into an isle
+    k3 = 0
+    while k3 < play.count(p.isles) {
+        st = play.isle_at(p, k3)
+        is = play.isle_radius(p, k3)
+        dx = tx - st.x
+        dz = tz - st.z
+        if st.state != 2 && dx * dx + dz * dz < (is + 1.2) * (is + 1.2) && ty < st.y + 2.2 && ty > st.y - is * 2.4 { ty = st.y + 2.2 }
+        k3 = k3 + 1
+    }
+    if r.snap {
+        r.cx = tx
+        r.cy = ty
+        r.cz = tz
+        r.lx = lx
+        r.ly = ly
+        r.lz = lz
+        r.snap = false
+    } else {
+        kk = 1.0 - exp(0.0 - 11.0 * dt)
+        if p.rope { kk = 1.0 - exp(0.0 - 13.0 * dt) }
+        r.cx = r.cx + (tx - r.cx) * kk
+        r.cy = r.cy + (ty - r.cy) * kk
+        r.cz = r.cz + (tz - r.cz) * kk
+        lk = 1.0 - exp(0.0 - 9.0 * dt)
+        if p.intro > 0.0 { lk = 1.0 - exp(0.0 - 16.0 * dt) }
+        r.lx = r.lx + (lx - r.lx) * lk
+        r.ly = r.ly + (ly - r.ly) * lk
+        r.lz = r.lz + (lz - r.lz) * lk
+    }
+    pan(r, p)
+    target_fov = 49.0 + clamp(spd - 11.0, 0.0, 20.0) * 0.55
+    if p.rope { target_fov = target_fov + 1.5 }
+    fk = 6.0 * dt
+    if fk > 1.0 { fk = 1.0 }
+    r.fov = r.fov + (target_fov - r.fov) * fk
+}
+
+// The framing lock (R21): pan the whole rig in its own right and up until the
+// courier sits on a chosen point of the screen, the horizontal mark sliding
+// away from where the next rings are (R21's route bias).
+pan(r: *Rig, p: *Play) {
+    f = forward(r)
+    rt = right_of(f)
+    up = core.v3_normalize(core.v3_cross(rt, f))
+    // the route bias: the empty half of the frame ends up behind him
+    n = 0
+    bx = 0.0
+    k = 0
+    while k < play.count(p.rings) && n < 3 {
+        d = play.dyn_at(p.rings, k)
+        if d.z <= p.pz + 3.0 {
+            s = project(r, d.x, d.y, d.z)
+            if s.z > 0.0 {
+                bx = bx + s.x
+                n = n + 1
+            }
+        }
+        k = k + 1
+    }
+    mark_x = 0.0
+    if n > 0 { mark_x = clamp(0.0 - bx / (n as float) * 0.42, 0.0 - 0.30, 0.30) }
+    mark_y = 0.0 - 0.34
+    if p.intro > 0.0 { mark_y = 0.0 - 0.18 }
+    v = core.vec3(p.px - r.cx, p.py + 1.0 - r.cy, p.pz - r.cz)
+    depth = core.v3_dot(v, f)
+    if depth < 1.0 { depth = 1.0 }
+    s = project(r, p.px, p.py + 1.0, p.pz)
+    if s.z < 0.0 { return }
+    hf = tan(r.fov * 3.14159265 / 360.0)
+    wf = hf * r.aspect
+    dx = (s.x - mark_x) * depth * wf
+    dy = (s.y - mark_y) * depth * hf
+    if dx > 7.0 || dx < 0.0 - 7.0 || dy > 7.0 || dy < 0.0 - 7.0 { return }
+    sx = rt.x * dx + up.x * dy
+    sy = rt.y * dx + up.y * dy
+    sz = rt.z * dx + up.z * dy
+    r.cx = r.cx + sx
+    r.cy = r.cy + sy
+    r.cz = r.cz + sz
+    r.lx = r.lx + sx
+    r.ly = r.ly + sy
+    r.lz = r.lz + sz
+}
+
+// Camera basis: forward and right and up, as the engine's lookAt would make them.
+forward(r: *Rig) -> Vec3 {
+    f = core.vec3(r.lx - r.cx, r.ly - r.cy, r.lz - r.cz)
+    return core.v3_normalize(f)
+}
+
+right_of(f: Vec3) -> Vec3 {
+    rr = core.v3_cross(f, core.vec3(0.0, 1.0, 0.0))
+    if core.v3_len_sq(rr) < 0.000001 { rr = core.vec3(1.0, 0.0, 0.0) }
+    return core.v3_normalize(rr)
+}
+
+// A world point as the screen sees it, -1..1 each way; z the depth in front of the camera.
+project(r: *Rig, x: float, y: float, z: float) -> Vec3 {
+    f = forward(r)
+    rt = right_of(f)
+    up = core.v3_normalize(core.v3_cross(rt, f))
+    v = core.vec3(x - r.cx, y - r.cy, z - r.cz)
+    depth = core.v3_dot(v, f)
+    if depth < 0.01 { return core.vec3(0.0, 0.0, 0.0 - 1.0) }
+    hf = tan(r.fov * 3.14159265 / 360.0)
+    wf = hf * r.aspect
+    return core.vec3(core.v3_dot(v, rt) / (depth * wf), core.v3_dot(v, up) / (depth * hf), depth)
+}
+
+// The ring the cursor (mx, my in -1..1) is on, as the original's aim assist
+// scored it; -1 if none.
+aim(r: *Rig, p: *Play, mx: float, my: float) -> int {
+    f = forward(r)
+    best = 0 - 1
+    bs = 0.0 - 1000000000.0
+    k = 0
+    while k < play.count(p.rings) {
+        d = play.dyn_at(p.rings, k)
+        dist = play.dist3(p.px, p.py, p.pz, d.x, d.y, d.z)
+        if dist <= p.maxlen {
+            s = project(r, d.x, d.y, d.z)
+            if s.z > 0.0 && s.x > 0.0 - 1.6 && s.x < 1.6 && s.y > 0.0 - 1.6 && s.y < 1.6 {
+                dx = (s.x - mx) * 0.5 * r.aspect
+                dy = s.y - my
+                sd = sqrt(dx * dx + dy * dy)
+                if sd <= AIMR {
+                    v = core.vec3(d.x - p.px, d.y - p.py, d.z - p.pz)
+                    v = core.v3_normalize(v)
+                    fw = core.v3_dot(v, f)
+                    if fw >= 0.15 {
+                        sc = (AIMR - sd) * 2.0 + fw * 1.4 - dist * 0.02
+                        if sc > bs {
+                            bs = sc
+                            best = k
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    return best
+}

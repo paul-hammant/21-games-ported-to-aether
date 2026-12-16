@@ -1,0 +1,168 @@
+// Skyhook on ae3d. Hold the mouse to fire a hook at a gold ring, release at
+// the bottom of the swing to sail on. Chain swings across eighteen floating
+// skies to the golden beacon before the clock dies.
+//
+//     ./build.sh skyhook && AE3D_ROOT=ext/ae3d ./build/skyhook
+//
+// WASD move (W and S reel the rope in and out while hooked), Space jumps, the
+// left mouse button holds the hook (aim with the cursor), Q/E turn the camera,
+// P pauses, R restarts the sky.
+//
+// Debug start (skyhook.debug): SKYHOOK_LEVEL, _ALL, _DEMO, _ISLE, _TIME, _HOUR.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import ae3d.skypalette
+import ae3d.skypalette (Palette)
+import skyhook.course
+import skyhook.course (Course)
+import skyhook.play
+import skyhook.play (Play, Pad)
+import skyhook.look
+import skyhook.look (Pal)
+import skyhook.world
+import skyhook.world (World)
+import skyhook.rig
+import skyhook.rig (Rig)
+import skyhook.predict
+import skyhook.predict (Pred)
+import skyhook.controls
+import skyhook.debug
+import skyhook.demos
+import skyhook.demos (DemoPlan, Pilot)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Game {
+    e: *Engine
+    sky: int
+    c: *Course
+    p: *Play
+    pal: *Pal
+    day: *Palette
+    w: *World
+    r: *Rig
+    pr: *Pred
+    pad: *Pad
+    plan: *DemoPlan
+    pilot: *Pilot
+    t: float
+    ready: bool
+    unlocked: int
+}
+
+var g_game: ptr = null
+
+// A sky begun: its course, palette, world and a courier on the launch isle.
+begin_sky(g: *Game, n: int) {
+    g.sky = n
+    g.c = course.sky(n)
+    g.pal = look.pal(n)
+    g.day = look.apply(g.e, g.pal, debug.hour())
+    g.p = play.start(g.c, 0)
+    g.w = world.build(g.e, g.c, g.pal)
+    g.pr = predict.pred()
+    st = debug.time_left()
+    if g.plan.time_left >= 0.0 { st = g.plan.time_left }
+    if st >= 0.0 { g.p.time_left = st }
+    iso = debug.isle()
+    if g.plan.isle >= 0 { iso = g.plan.isle }
+    if iso > 0 && iso < course.isle_count(g.c) {
+        s = course.isle_at(g.c, iso)
+        g.p.px = s.x
+        g.p.py = s.y
+        g.p.pz = s.z + 2.0
+        g.p.intro = 0.0
+    }
+    g.r = rig.rig(16.0 / 9.0)
+    rig.update(g.r, g.p, 0.016)
+    g.r.snap = true
+    g.ready = true
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    g.e = e
+    controls.bind_game(engine.engine_input(e))
+    n = g.plan.sky
+    if n < 0 { n = debug.level() }
+    if n > 0 && g.plan.sky < 0 { n = n - 1 }
+    if n < 0 { n = 0 }
+    if n >= course.SKIES { n = course.SKIES - 1 }
+    begin_sky(g, n)
+}
+
+// The keys and the mouse as one frame of the pad.
+read_pad(g: *Game, keys: *Input, pad: *Pad, t: float) {
+    pad.ix = input.axis(keys, "sky_strafe")
+    pad.iz = input.axis(keys, "sky_walk")
+    pad.jump = input.pressed(keys, "sky_jump")
+    pad.hold = input.held(keys, "sky_hook") || input.held(keys, "sky_hook_key")
+    pad.pressed = input.pressed(keys, "sky_hook") || input.pressed(keys, "sky_hook_key")
+    pad.released = input.released(keys, "sky_hook") || input.released(keys, "sky_hook_key")
+    pad.reel_in = input.held(keys, "sky_reel_in")
+    pad.reel_out = input.held(keys, "sky_reel_out")
+    pad.turn = input.axis(keys, "sky_turn")
+    pad.aim_ring = rig.aim(g.r, g.p, 0.0, 0.0 - 0.1)
+}
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    if !g.ready { return }
+    g.t = g.t + delta
+    pad = g.pad
+    pad.pressed = false
+    pad.released = false
+    pad.jump = false
+    pad.hold = false
+    pad.ix = 0.0
+    pad.iz = 0.0
+    pad.reel_in = false
+    pad.reel_out = false
+    pad.turn = 0.0
+    keys = engine.engine_input(e)
+    pl = g.plan
+    if pl.auto {
+        predict.predict(g.pr, g.p)
+        demos.fly(g.pilot, g.p, g.r, g.pr, pad, delta)
+    } else if pl.walk {
+        pad.iz = 0.0 - 1.0
+    } else {
+        read_pad(g, keys, pad, g.t)
+    }
+    play.step(g.p, pad, delta)
+    play.clear_events(g.p)
+    rig.update(g.r, g.p, delta)
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(g.r.cx, g.r.cy, g.r.cz))
+    core.camera_look_at(cam, core.vec3(g.r.lx, g.r.ly, g.r.lz))
+    core.camera_set_fov(cam, g.r.fov)
+    world.frame(g.w, g.p, g.p.t)
+}
+
+main() {
+    g = heap.new(Game)
+    g.plan = demos.plan(debug.demo())
+    g.pilot = demos.pilot()
+    g.pad = play.pad()
+    g.t = 0.0
+    g.ready = false
+    if debug.demo() > 0 { println("skyhook: demo ${debug.demo()}: ${g.plan.words}") }
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Skyhook")
+    engine.engine_set_post(e, true, true, 0.9, 0.35)
+    engine.engine_set_exposure(e, core.env_float("SKYHOOK_EXPOSURE", 0.5))
+    engine.engine_set_camera_input(e, false)
+    holder = engine.object(e, "Skyhook", null)
+    engine.script(holder, "skyhook", null, start, update)
+    engine.engine_run(e)
+    engine.engine_free(e)
+}

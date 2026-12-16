@@ -1,0 +1,335 @@
+// skyhook.parts: a thing made of parts, in a trailing block, after
+// farm.vox: each kind of part (box, drum, ball, cone, gem, disc, hoop) is one
+// instanced mesh with a transform and a colour to every part, one draw for
+// each kind. A model can be kept, its parts remembered about a pivot, and
+// placed again every frame (a ring turning, an orb bobbing, the courier).
+//
+//     ring = parts.model(e, "Ring") {
+//         keep()
+//         glow(1.0, 0.8, 0.3, 0.9)                         // emissive, strength
+//         hoop(0.0, 0.0, 0.0, 2.0, 0xffcf66)               // x, y, z, diameter, colour
+//         ball(0.0, 0.0, 0.0, 0.4, 0xffffff)
+//     }
+//     parts.place(ring, at, turn)                          // every frame
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+
+extern pow(x: float, y: float) -> float
+
+const CUBE = 0
+const DRUM = 1
+const BALL = 2
+const CONE = 3
+const GEM = 4
+const DISC = 5
+const HOOP = 6
+const KINDS = 7
+
+struct Part {
+    kind: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    q: Quat
+    r: float
+    g: float
+    b: float
+}
+
+struct Parts {
+    list: ptr           // *Part
+    jitter: float
+    keep: bool
+    emit_r: float
+    emit_g: float
+    emit_b: float
+    emit_k: float
+    add: bool
+    alpha: float
+    seed: int
+}
+
+struct PartsModel {
+    models: ptr         // KINDS entries of *Model (null where the kind has none)
+    parts: ptr          // the parts, kept (null unless kept)
+    count: int
+}
+
+var g_seed = 20261216
+
+rnd() -> float {
+    g_seed = (g_seed * 1103515245 + 12345) & 2147483647
+    return (g_seed as float) / 2147483648.0
+}
+
+seed(s: int) { g_seed = s }
+
+// An sRGB hex colour's channel as linear light, as three.js did.
+channel(hex: int, shift: int) -> float {
+    v = ((hex >> shift) & 255) as float / 255.0
+    return pow(v, 2.2)
+}
+
+parts_new() -> ptr {
+    v = heap.new(Parts)
+    v.list = list.new()
+    v.jitter = 0.0
+    v.keep = false
+    v.emit_k = 0.0
+    v.emit_r = 0.0
+    v.emit_g = 0.0
+    v.emit_b = 0.0
+    v.add = false
+    v.alpha = 1.0
+    return v as ptr
+}
+
+turn_y(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+turn_xyz(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qz, core.quat_mul(qy, qx))
+}
+
+put(v: *Parts, kind: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    p = heap.new(Part)
+    p.kind = kind
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.q = q
+    k = 1.0 + (rnd() - 0.5) * v.jitter
+    p.r = channel(hex, 16) * k
+    p.g = channel(hex, 8) * k
+    p.b = channel(hex, 0) * k
+    list.add_raw(v.list, p as ptr)
+}
+
+// ── In the block ───────────────────────────────────────────────────────
+
+// The parts kept, laid about a pivot at the origin, to be placed again.
+keep(_ctx: ptr) { (_ctx as *Parts).keep = true }
+
+// The colour spread of the parts after it, a share either way.
+jitter(_ctx: ptr, share: float) { (_ctx as *Parts).jitter = share }
+
+// The whole thing lit from within: an emissive colour and its strength.
+glow(_ctx: ptr, r: float, g: float, b: float, strength: float) {
+    v = _ctx as *Parts
+    v.emit_r = r
+    v.emit_g = g
+    v.emit_b = b
+    v.emit_k = strength
+}
+
+// Added to what is behind it (light, a halo, a beam), not drawn over it.
+additive(_ctx: ptr) { (_ctx as *Parts).add = true }
+
+// Mixed with what is behind it by this much.
+see_through(_ctx: ptr, alpha: float) { (_ctx as *Parts).alpha = alpha }
+
+// A box standing on y, w by d across, h tall.
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) {
+    put(_ctx as *Parts, CUBE, x, y + h * 0.5, z, w, h, d, turn_y(0.0), hex)
+}
+
+// A box centred on (x, y, z), turned about x, then y, then z.
+box_rot(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, rx: float, ry: float, rz: float) {
+    put(_ctx as *Parts, CUBE, x, y, z, w, h, d, turn_xyz(rx, ry, rz), hex)
+}
+
+// An upright drum standing on y, `r` round and `h` tall.
+drum(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    q = core.quat_rotate(1.5707963, core.vec3(0.0, 0.0, 1.0))
+    put(_ctx as *Parts, DRUM, x, y + h * 0.5, z, h, r, r, q, hex)
+}
+
+// A ball centred at (x, y, z), `r` round (its radius), squashed by (sx, sy, sz) if asked.
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) {
+    put(_ctx as *Parts, BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, turn_y(0.0), hex)
+}
+
+ball_oval(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) {
+    put(_ctx as *Parts, BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, turn_y(0.0), hex)
+}
+
+// A cone standing on y: `r` its base's radius, `h` tall, its point up.
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    put(_ctx as *Parts, CONE, x, y + h * 0.5, z, r * 2.0, h, r * 2.0, turn_y(0.0), hex)
+}
+
+// A cone turned over: its point down (an isle's keel).
+cone_down(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    q = core.quat_rotate(3.1415927, core.vec3(1.0, 0.0, 0.0))
+    put(_ctx as *Parts, CONE, x, y - h * 0.5, z, r * 2.0, h, r * 2.0, q, hex)
+}
+
+// A cone leaning: turned about x, then z.
+cone_rot(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, rz: float) {
+    put(_ctx as *Parts, CONE, x, y, z, r * 2.0, h, r * 2.0, turn_xyz(rx, 0.0, rz), hex)
+}
+
+// A two-pointed gem (an octahedron) `r` from its middle to a point.
+gem(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) {
+    put(_ctx as *Parts, GEM, x, y, z, r * 2.0, r * 2.0, r * 2.0, turn_y(0.0), hex)
+}
+
+gem_stretched(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) {
+    put(_ctx as *Parts, GEM, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, turn_y(0.0), hex)
+}
+
+// A flat disc lying at y, `r` its radius, facing up.
+disc(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) {
+    put(_ctx as *Parts, DISC, x, y, z, r * 2.0, 1.0, r * 2.0, turn_y(0.0), hex)
+}
+
+// A hoop lying flat, `d` across (its middle line), the tube about 12% of that.
+hoop(_ctx: ptr, x: float, y: float, z: float, d: float, hex: int) {
+    put(_ctx as *Parts, HOOP, x, y, z, d, d, d, turn_y(0.0), hex)
+}
+
+// A hoop standing upright, its axis along z (a ring seen from the front).
+hoop_up(_ctx: ptr, x: float, y: float, z: float, d: float, hex: int) {
+    q = core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0))
+    put(_ctx as *Parts, HOOP, x, y, z, d, d, d, q, hex)
+}
+
+hoop_rot(_ctx: ptr, x: float, y: float, z: float, d: float, hex: int, rx: float, ry: float, rz: float) {
+    put(_ctx as *Parts, HOOP, x, y, z, d, d, d, turn_xyz(rx, ry, rz), hex)
+}
+
+// ── Building it ────────────────────────────────────────────────────────
+
+mesh_for(kind: int) -> *Model {
+    if kind == CUBE { return loader.cube(1.0) }
+    if kind == DRUM { return loader.cylinder(1.0, 0.5, 10) }
+    if kind == BALL { return loader.sphere(0.5, 12, 8) }
+    if kind == CONE { return shapes.cone(0.5, 1.0, 10) }
+    if kind == GEM { return shapes.octahedron(0.5) }
+    if kind == DISC { return shapes.disc(0.5, 16) }
+    return shapes.torus(0.5, 0.06, 20, 6)
+}
+
+kind_name(kind: int) -> string {
+    if kind == CUBE { return "box" }
+    if kind == DRUM { return "drum" }
+    if kind == BALL { return "ball" }
+    if kind == CONE { return "cone" }
+    if kind == GEM { return "gem" }
+    if kind == DISC { return "disc" }
+    return "hoop"
+}
+
+count_kind(v: *Parts, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(v.list) {
+        p = list.get_raw(v.list, k) as *Part
+        if p.kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+instanced(e: *Engine, v: *Parts, kind: int, name: string) -> *Model {
+    n = count_kind(v, kind)
+    if n == 0 { return null }
+    m = mesh_for(kind)
+    core.model_set_name(m, "${name} ${kind_name(kind)}")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    if v.emit_k > 0.0 { core.model_set_emissive(m, v.emit_r, v.emit_g, v.emit_b, v.emit_k) }
+    if v.add { core.model_set_blend(m, core.BLEND_ADD) }
+    if v.alpha < 1.0 {
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.model_set_alpha(m, v.alpha)
+    }
+    _ok = core.model_enable_instancing(m, n)
+    _c = core.model_enable_instance_colors(m)
+    i = 0
+    k = 0
+    while k < list.size(v.list) {
+        p = list.get_raw(v.list, k) as *Part
+        if p.kind == kind {
+            core.model_set_instance_transform(m, i, core.vec3(p.x, p.y, p.z), core.vec3(p.sx, p.sy, p.sz), p.q)
+            core.model_set_instance_color(m, i, p.r, p.g, p.b)
+            i = i + 1
+        }
+        k = k + 1
+    }
+    engine.engine_add_model(e, m)
+    return m
+}
+
+// The parts the block laid, as models in the engine.
+builder model(e: *Engine, name: string) with parts_new -> *PartsModel {
+    out = heap.new(PartsModel)
+    out.models = list.new()
+    out.parts = null
+    out.count = 0
+    if _builder == null { return out }
+    v = _builder as *Parts
+    out.count = list.size(v.list)
+    k = 0
+    while k < KINDS {
+        list.add_raw(out.models, instanced(e, v, k, name) as ptr)
+        k = k + 1
+    }
+    if v.keep {
+        out.parts = v.list
+    } else {
+        k = 0
+        while k < list.size(v.list) {
+            heap.free(list.get_raw(v.list, k))
+            k = k + 1
+        }
+        list.free(v.list)
+    }
+    heap.free(v)
+    return out
+}
+
+model_of(m: *PartsModel, kind: int) -> *Model { return list.get_raw(m.models, kind) as *Model }
+
+// A kept model's parts placed about `at`, turned by `q`, scaled by `s`.
+place_scaled(m: *PartsModel, at: Vec3, q: Quat, s: float) {
+    if m.parts == null { return }
+    idx = heap.new(IdxBox)
+    k = 0
+    while k < KINDS {
+        idx.i[k] = 0
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(m.parts) {
+        p = list.get_raw(m.parts, k) as *Part
+        local = core.vec3(p.x * s, p.y * s, p.z * s)
+        pos = core.v3_add(at, core.quat_apply(q, local))
+        turn = core.quat_mul(q, p.q)
+        mm = model_of(m, p.kind)
+        core.model_set_instance_transform(mm, idx.i[p.kind], pos, core.vec3(p.sx * s, p.sy * s, p.sz * s), turn)
+        idx.i[p.kind] = idx.i[p.kind] + 1
+        k = k + 1
+    }
+    heap.free(idx)
+}
+
+struct IdxBox {
+    i: int[8]
+}
+
+place(m: *PartsModel, at: Vec3, q: Quat) { place_scaled(m, at, q, 1.0) }
+
+// Out of sight (placed a long way down), until placed again.
+away(m: *PartsModel) { place_scaled(m, core.vec3(0.0, 0.0 - 9000.0, 0.0), turn_y(0.0), 1.0) }

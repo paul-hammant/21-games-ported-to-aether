@@ -1,0 +1,803 @@
+// skyhook.world: a sky's things in the engine, made of parts (skyhook.parts)
+// in the sky's own palette: the isles (turf, strata keel, groves, boulders,
+// the beacon's shrine), the gold rings, the orbs, sky gates, storm mines,
+// void wells, arc lances, chrono shards, wisps, pads, updraft columns and
+// wind boxes, the cloud floor, and the courier himself. `build` makes them;
+// `frame` places them from a skyhook.play's state.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import skyhook.course
+import skyhook.course (Course, Isle, Zone)
+import skyhook.play
+import skyhook.play (Play, Dyn, IsleState)
+import skyhook.look
+import skyhook.look (Pal)
+import skyhook.parts
+import skyhook.parts (PartsModel)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern floor(x: float) -> float
+
+struct World {
+    e: *Engine
+    pal: *Pal
+    isles: ptr          // *PartsModel each
+    rings: ptr
+    orbs: ptr
+    gates: ptr
+    mines: ptr
+    wells: ptr
+    lances: ptr
+    shards: ptr
+    wisps: ptr
+    pads: ptr
+    flag: *PartsModel
+    gem: *PartsModel
+    beams: *PartsModel
+    vent: *PartsModel
+    courier: *PartsModel
+    rope: ptr           // *Model, instanced segments
+    rope_n: int
+    sea: *PartsModel
+    guide: ptr          // the route's beads, *Model instanced
+    guide_n: int
+    beads: *PartsModel
+    reticle: *PartsModel
+    land: *PartsModel
+    winds: ptr          // *PartsModel (additive boxes)
+    ups: ptr
+    scatter: *PartsModel
+}
+
+const ROPE_SEGS = 20
+const BEADS = 34
+
+yaw_q(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// ── Props ──────────────────────────────────────────────────────────────
+
+hash2(a: float, b: float) -> float {
+    x = sin(a * 127.1 + b * 311.7) * 43758.5453
+    return x - floor(x)
+}
+
+// One of four trees, standing on y = 0 at (x, z): a tiered conifer, a
+// broadleaf of lobes, a bare wind-spire, a clumped shrub (R22).
+tree(_ctx: ptr, p: *Pal, x: float, z: float, s: float, seed: float) {
+    kind = floor(hash2(seed, 3.0) * 4.0) as int
+    if kind == 3 && s < 0.7 { kind = 1 }
+    if kind == 2 && s < 0.62 { kind = 1 }
+    lean = (hash2(seed, 5.0) - 0.5) * 0.18
+    bark = 0x5a3f2c
+    if kind == 0 {
+        parts.drum(_ctx, x, 0.0, z, 0.10 * s, 1.1 * s, bark)
+        parts.cone_rot(_ctx, x, 1.8 * s, z, 0.95 * s, 1.9 * s, p.tree_a, lean, lean)
+        parts.cone_rot(_ctx, x, 2.9 * s, z, 0.75 * s, 1.6 * s, p.tree_b, lean, lean)
+        parts.cone_rot(_ctx, x, 3.9 * s, z, 0.50 * s, 1.4 * s, p.tree_a, lean, lean)
+    } else if kind == 1 {
+        parts.drum(_ctx, x, 0.0, z, 0.12 * s, 1.4 * s, bark)
+        parts.ball(_ctx, x, 1.9 * s, z, 0.95 * s, p.tree_a)
+        parts.ball(_ctx, x + 0.5 * s, 2.3 * s, z + 0.2 * s, 0.7 * s, p.tree_b)
+        parts.ball(_ctx, x - 0.45 * s, 2.5 * s, z - 0.3 * s, 0.65 * s, p.tree_a)
+        parts.ball(_ctx, x + 0.1 * s, 3.0 * s, z - 0.1 * s, 0.6 * s, p.tree_b)
+    } else if kind == 2 {
+        parts.drum(_ctx, x, 0.0, z, 0.13 * s, 3.2 * s, bark)
+        parts.box_rot(_ctx, x + 0.5 * s, 2.4 * s, z, 0.07 * s, 1.2 * s, 0.07 * s, bark, 0.0, 0.0, 0.9)
+        parts.box_rot(_ctx, x - 0.45 * s, 2.9 * s, z + 0.1 * s, 0.07 * s, 1.0 * s, 0.07 * s, bark, 0.0, 0.0, -0.9)
+        parts.ball(_ctx, x, 3.3 * s, z, 0.38 * s, p.tree_b)
+    } else {
+        parts.ball_oval(_ctx, x, 0.35 * s, z, 0.7 * s, 0.45 * s, 0.7 * s, p.tree_a)
+        parts.ball_oval(_ctx, x + 0.5 * s, 0.3 * s, z + 0.2 * s, 0.5 * s, 0.35 * s, 0.5 * s, p.tree_b)
+        parts.ball_oval(_ctx, x - 0.45 * s, 0.28 * s, z - 0.25 * s, 0.45 * s, 0.33 * s, 0.45 * s, p.tree_a)
+    }
+}
+
+boulder(_ctx: ptr, p: *Pal, x: float, z: float, s: float) {
+    parts.gem_stretched(_ctx, x, 0.25 * s, z, 0.7 * s, 0.5 * s, 0.6 * s, p.strata[1])
+    parts.gem_stretched(_ctx, x + 0.5 * s, 0.15 * s, z + 0.3 * s, 0.35 * s, 0.3 * s, 0.35 * s, p.strata[3])
+}
+
+// An isle: a turf cap, a keel in stone bands, and what stands on it.
+isle_model(e: *Engine, p: *Pal, is: *Isle, k: int) -> *PartsModel {
+    r = is.r
+    seed = is.x * 0.7 + is.z * 0.13 + 1.0
+    parts.seed(((seed * 1000.0) as int) & 1048575)
+    crumble = is.kind == course.CRUMBLE
+    ice = is.kind == course.ICE
+    top = p.turf_a
+    top2 = p.turf_b
+    rim = p.turf_c
+    if crumble {
+        top = 0x6a3a22
+        top2 = 0x8a4e2c
+        rim = 0x40200f
+    }
+    if ice {
+        top = 0x9fd8ec
+        top2 = 0xc8eefc
+        rim = 0x5a9ab8
+    }
+    nt = 0
+    if is.kind == course.GRASS || is.kind == course.CRUMBLE { nt = 1 + (floor(hash2(seed, 9.0) * 2.99) as int) }
+    if r < 4.4 && nt > 1 { nt = 1 }
+    beacon = is.kind == course.BEACON
+    m = parts.model(e, "Isle ${k}") {
+        keep()
+        jitter(0.05)
+        // the cap: turf with a dark rim, a dry patch and a lighter lobe (R22)
+        drum(0.0, 0.0 - 0.14 * r - 0.02, 0.0, r * 1.00, 0.16 * r + 0.02, rim)
+        drum(0.0, 0.0 - 0.03, 0.0, r * 0.97, 0.03, top)
+        disc(r * 0.18, 0.012, r * 0.12, r * 0.55, top2)
+        disc(0.0 - r * 0.30, 0.016, 0.0 - r * 0.25, r * 0.42, p.dry)
+        // the keel: weathered bands tapering to a point
+        drum(0.0, 0.0 - 0.14 * r - 0.34 * r, 0.0, r * 0.94, 0.34 * r, p.strata[0])
+        drum(0.0, 0.0 - 0.14 * r - 0.62 * r, 0.0, r * 0.80, 0.30 * r, p.strata[1])
+        drum(0.0, 0.0 - 0.14 * r - 0.88 * r, 0.0, r * 0.64, 0.28 * r, p.strata[2])
+        drum(0.0, 0.0 - 0.14 * r - 1.10 * r, 0.0, r * 0.46, 0.24 * r, p.strata[3])
+        cone_down(0.0, 0.0 - 0.14 * r - 1.10 * r, 0.0, r * 0.34, r * 0.95, p.strata[4])
+        // a grove: trees, saplings and boulders by the seed
+        j = 0
+        while j < nt {
+            a = seed * 2.1 + (j as float) * 2.4
+            q = r * (0.25 + hash2(seed, (j as float) + 20.0) * 0.38)
+            tree(p, cos(a) * q, sin(a) * q, 0.9 + hash2(seed, (j as float) + 40.0) * 0.8, seed + (j as float))
+            j = j + 1
+        }
+        if !beacon && !ice {
+            a2 = seed * 1.3 + 0.7
+            boulder(p, cos(a2) * r * 0.55, sin(a2) * r * 0.5, 0.9 + hash2(seed, 77.0) * 0.6)
+        }
+        if beacon {
+            // the shrine: pedestal, gold ring, four pillars and the obelisk
+            drum(0.0, 0.0, 0.0, r * 0.42, 0.5, 0x8a8478)
+            hoop(0.0, 0.53, 0.0, r * 1.0, 0xffd166)
+            j = 0
+            while j < 4 {
+                a = (j as float) * 1.5708 + 0.4
+                drum(cos(a) * r * 0.62, 0.0, sin(a) * r * 0.62, 0.19, 2.4, 0x8a8478)
+                gem(cos(a) * r * 0.62, 2.7, sin(a) * r * 0.62, 0.22, 0xffd166)
+                j = j + 1
+            }
+            drum(0.0, 0.5, 0.0, 0.32, 5.4, 0x8a8478)
+        }
+        if is.kind == course.CRUMBLE {
+            box_rot(0.0, 0.3, 0.0, r * 0.5, 0.06, 0.1, 0x2a1408, 0.0, 0.5, 0.0)
+        }
+    }
+    return m
+}
+
+// ── The things that are not isles ──────────────────────────────────────
+
+ring_body(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Ring") {
+        keep()
+        glow(1.0, 0.72, 0.25, 1.3)
+        hoop_up(0.0, 0.0, 0.0, 4.1, 0xffcf5a)
+        gem(2.5, 0.0, 0.0, 0.16, 0xfff0b0)
+        gem(0.0 - 2.5, 0.0, 0.0, 0.16, 0xfff0b0)
+        gem(0.0, 2.5, 0.0, 0.16, 0xfff0b0)
+        gem(0.0, 0.0 - 2.5, 0.0, 0.16, 0xfff0b0)
+    }
+    return m
+}
+
+ring_core(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Ring core") {
+        keep()
+        additive()
+        hoop_rot(0.0, 0.0, 0.0, 3.0, 0xff9a40, 1.5708, 0.0, 0.0)
+        hoop_rot(0.0, 0.0, 0.0, 2.2, 0xffd890, 1.5708, 0.0, 0.0)
+        hoop_rot(0.0, 0.0, 0.0, 1.5, 0xfff4d0, 1.5708, 0.0, 0.0)
+    }
+    return m
+}
+
+orb(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Orb") {
+        keep()
+        glow(0.25, 0.85, 1.0, 1.4)
+        gem(0.0, 0.0, 0.0, 0.62, 0x58e0ff)
+        hoop_rot(0.0, 0.0, 0.0, 1.84, 0x9af0ff, 1.1, 0.0, 0.0)
+    }
+    return m
+}
+
+orb_glow(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Orb glow") {
+        keep()
+        additive()
+        ball(0.0, 0.0, 0.0, 1.3, 0x103848)
+    }
+    return m
+}
+
+gate_model(e: *Engine, w: float) -> *PartsModel {
+    h = 8.0
+    m = parts.model(e, "Gate") {
+        keep()
+        glow(0.25, 0.9, 0.8, 1.2)
+        drum(0.0 - w / 2.0, 0.0 - h / 2.0, 0.0, 0.34, h, 0x3ae0c0)
+        drum(w / 2.0, 0.0 - h / 2.0, 0.0, 0.34, h, 0x3ae0c0)
+        box(0.0, h / 2.0 - 0.15, 0.0, w, 0.3, 0.4, 0x3ae0c0)
+        gem(0.0 - w / 2.0, h / 2.0 + 0.8, 0.0, 0.5, 0xbffff0)
+        gem(w / 2.0, h / 2.0 + 0.8, 0.0, 0.5, 0xbffff0)
+    }
+    return m
+}
+
+gate_curtain(e: *Engine, w: float) -> *PartsModel {
+    m = parts.model(e, "Gate curtain") {
+        keep()
+        additive()
+        box(0.0, 0.0 - 4.0, 0.0, w - 0.6, 8.0, 0.06, 0x103a34)
+    }
+    return m
+}
+
+mine_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Mine") {
+        keep()
+        glow(1.0, 0.25, 0.1, 0.9)
+        ball(0.0, 0.0, 0.0, 0.9, 0x4a1a1a)
+        gem(0.0, 0.0, 0.0, 1.8, 0xa03020)
+        gem_stretched(0.0, 0.0, 0.0, 0.35, 0.35, 2.4, 0xff5a30)
+        gem_stretched(0.0, 0.0, 0.0, 2.4, 0.35, 0.35, 0xff5a30)
+    }
+    return m
+}
+
+mine_halo(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Mine halo") {
+        keep()
+        additive()
+        ball(0.0, 0.0, 0.0, 2.4, 0x300a06)
+    }
+    return m
+}
+
+well_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Well") {
+        keep()
+        glow(0.7, 0.25, 1.0, 1.0)
+        ball(0.0, 0.0, 0.0, 1.5, 0x1a0830)
+        hoop_rot(0.0, 0.0, 0.0, 5.0, 0xc060ff, 0.3, 0.0, 0.0)
+        hoop_rot(0.0, 0.0, 0.0, 6.4, 0x8a30e0, 1.2, 0.0, 0.0)
+        gem(2.6, 0.0, 0.0, 0.35, 0xe0a0ff)
+        gem(0.0 - 2.6, 0.0, 0.0, 0.35, 0xe0a0ff)
+    }
+    return m
+}
+
+well_field(e: *Engine, r: float) -> *PartsModel {
+    m = parts.model(e, "Well field") {
+        keep()
+        additive()
+        ball(0.0, 0.0, 0.0, r, 0x0c0418)
+    }
+    return m
+}
+
+lance_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Lance") {
+        keep()
+        glow(0.5, 0.8, 1.0, 1.0)
+        drum(0.0, 0.0 - 1.8, 0.0, 0.5, 3.6, 0x3a4a78)
+        gem(0.0, 2.2, 0.0, 0.95, 0x9fdcff)
+        hoop(0.0, 1.0, 0.0, 3.2, 0x7fb8ff)
+        hoop(0.0, 0.0, 0.0, 4.4, 0x5a90e0)
+    }
+    return m
+}
+
+lance_column(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Lance column") {
+        keep()
+        additive()
+        drum(0.0, 0.0 - 9.0, 0.0, 1.0, 26.0, 0x4a7aa0)
+    }
+    return m
+}
+
+shard_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Shard") {
+        keep()
+        glow(1.0, 0.8, 0.3, 1.5)
+        gem_stretched(0.0, 0.0, 0.0, 0.7, 1.3, 0.7, 0xffd166)
+        hoop_rot(0.0, 0.0, 0.0, 3.0, 0xffe08a, 0.0, 0.0, 0.5)
+    }
+    return m
+}
+
+shard_beam(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Shard beam") {
+        keep()
+        additive()
+        drum(0.0, 0.0 - 12.0, 0.0, 0.5, 24.0, 0x3a2a0a)
+    }
+    return m
+}
+
+wisp_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Wisp") {
+        keep()
+        glow(1.0, 0.2, 0.3, 1.3)
+        ball(0.0, 0.0, 0.0, 1.5, 0x802030)
+        ball(0.0, 0.0, 1.2, 0.5, 0xffe0e0)
+        gem(0.0, 1.6, 0.0, 0.6, 0xff5a70)
+    }
+    return m
+}
+
+wisp_halo(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Wisp halo") {
+        keep()
+        additive()
+        ball(0.0, 0.0, 0.0, 3.2, 0x38060c)
+    }
+    return m
+}
+
+pad_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Pad") {
+        keep()
+        glow(1.0, 0.75, 0.2, 1.1)
+        drum(0.0, 0.0, 0.0, 1.6, 0.18, 0xffc830)
+        hoop(0.0, 0.2, 0.0, 2.8, 0xffe890)
+        gem_stretched(0.0, 0.7, 0.0, 0.5, 0.35, 0.5, 0xfff0a0)
+    }
+    return m
+}
+
+updraft_model(e: *Engine, r: float, h: float) -> *PartsModel {
+    m = parts.model(e, "Updraft") {
+        keep()
+        additive()
+        drum(0.0, 0.0 - h / 2.0, 0.0, r, h, 0x0c2a38)
+        hoop(0.0, 0.0 - h / 2.0 + 2.0, 0.0, r * 1.6, 0x4a9ac0)
+    }
+    return m
+}
+
+wind_model(e: *Engine, sx: float, sy: float, sz: float) -> *PartsModel {
+    m = parts.model(e, "Wind") {
+        keep()
+        additive()
+        box(0.0, 0.0 - sy, 0.0, sx * 2.0, sy * 2.0, sz * 2.0, 0x0a1620)
+    }
+    return m
+}
+
+flag_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Flag") {
+        keep()
+        drum(0.0, 0.0, 0.0, 0.07, 3.2, 0xb0a890)
+        box(0.68, 2.3, 0.0, 1.3, 0.8, 0.04, 0xd8403a)
+    }
+    return m
+}
+
+gem_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Beacon gem") {
+        keep()
+        glow(1.0, 0.82, 0.35, 1.6)
+        gem(0.0, 0.0, 0.0, 1.15, 0xffd166)
+        hoop_rot(0.0, 0.0, 0.0, 3.0, 0xffe08a, 0.0, 0.0, 0.0)
+    }
+    return m
+}
+
+beam_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Beacon beam") {
+        keep()
+        additive()
+        drum(0.0, 0.0, 0.0, 1.6, 70.0, 0x4a3a10)
+    }
+    return m
+}
+
+// The courier: twelve parts, facing +z, feet on y = 0 (R17).
+courier_model(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Courier") {
+        keep()
+        jitter(0.02)
+        box(0.0 - 0.17, 0.0, 0.05, 0.22, 0.14, 0.40, 0xd8c8b0)
+        box(0.17, 0.0, 0.05, 0.22, 0.14, 0.40, 0xd8c8b0)
+        box(0.0 - 0.17, 0.14, 0.0, 0.2, 0.55, 0.22, 0x4a3a3e)
+        box(0.17, 0.14, 0.0, 0.2, 0.55, 0.22, 0x4a3a3e)
+        drum(0.0, 0.62, 0.0, 0.34, 0.62, 0x2a8a88)
+        box(0.0, 1.14, 0.0 - 0.02, 0.62, 0.1, 0.4, 0xe0a030)
+        ball(0.0, 1.42, 0.02, 0.27, 0xd8a888)
+        ball(0.0, 1.52, 0.0 - 0.02, 0.30, 0x4a3a52)
+        box(0.0, 1.38, 0.2, 0.34, 0.1, 0.1, 0xe8a830)
+        box_rot(0.0, 0.8, 0.0 - 0.3, 0.62, 0.9, 0.08, 0xc03a48, 0.18, 0.0, 0.0)
+        box_rot(0.0, 0.3, 0.0 - 0.38, 0.62, 0.3, 0.06, 0x8a2030, 0.3, 0.0, 0.0)
+        box_rot(0.0 - 0.38, 0.95, 0.12, 0.14, 0.14, 0.5, 0x2a8a88, 0.5, 0.0, 0.0)
+        box_rot(0.38, 0.95, 0.12, 0.14, 0.14, 0.5, 0x2a8a88, 0.5, 0.0, 0.0)
+    }
+    return m
+}
+
+courier_glow(e: *Engine) -> *PartsModel {
+    m = parts.model(e, "Courier vent") {
+        keep()
+        glow(1.0, 0.7, 0.3, 1.5)
+        ball(0.0, 0.85, 0.0 - 0.45, 0.14, 0xffc060)
+    }
+    return m
+}
+
+sea_model(e: *Engine, p: *Pal, y: float, z0: float, z1: float) -> *PartsModel {
+    mid = (z0 + z1) / 2.0
+    span = (z0 - z1) / 2.0 + 3000.0
+    parts.seed(4242)
+    m = parts.model(e, "Cloud floor") {
+        keep()
+        jitter(0.05)
+        glow(look.ch(p.mid, 16) * 1.1 + look.ch(p.hor, 16) * 0.18 + 0.05, look.ch(p.mid, 8) * 1.1 + look.ch(p.hor, 8) * 0.18 + 0.05, look.ch(p.mid, 0) * 1.1 + look.ch(p.hor, 0) * 0.18 + 0.06, 0.20)
+        disc(0.0, 0.0, 0.0, span, p.sea)
+        j = 0
+        while j < 70 {
+            fj = j as float
+            a = hash2(fj, 1.0) * 6.2832
+            q = 30.0 + hash2(fj, 2.0) * (span - 40.0) * 0.5
+            sz = 14.0 + hash2(fj, 3.0) * 34.0
+            disc(cos(a) * q, 0.15 + (fj - 7.0 * floor(fj / 7.0)) * 0.12, sin(a) * q * 0.9, sz, p.cloud)
+            j = j + 1
+        }
+    }
+    parts.place(m, core.vec3(0.0, y, mid), yaw_q(0.0))
+    return m
+}
+
+// ── The world ──────────────────────────────────────────────────────────
+
+build(e: *Engine, c: *Course, p: *Pal) -> *World {
+    w = heap.new(World)
+    w.e = e
+    w.pal = p
+    w.isles = list.new()
+    w.rings = list.new()
+    w.orbs = list.new()
+    w.gates = list.new()
+    w.mines = list.new()
+    w.wells = list.new()
+    w.lances = list.new()
+    w.shards = list.new()
+    w.wisps = list.new()
+    w.pads = list.new()
+    w.winds = list.new()
+    w.ups = list.new()
+    k = 0
+    while k < course.isle_count(c) {
+        is = course.isle_at(c, k)
+        list.add_raw(w.isles, isle_model(e, p, is, k) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.ring_count(c) {
+        list.add_raw(w.rings, ring_body(e) as ptr)
+        list.add_raw(w.rings, ring_core(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.orb_count(c) {
+        list.add_raw(w.orbs, orb(e) as ptr)
+        list.add_raw(w.orbs, orb_glow(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.gate_count(c) {
+        g = list.get_raw(c.gates, k) as *course.Gate
+        list.add_raw(w.gates, gate_model(e, g.w) as ptr)
+        list.add_raw(w.gates, gate_curtain(e, g.w) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.mine_count(c) {
+        list.add_raw(w.mines, mine_model(e) as ptr)
+        list.add_raw(w.mines, mine_halo(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.well_count(c) {
+        sp = course.spot_at(c.wells, k)
+        list.add_raw(w.wells, well_model(e) as ptr)
+        list.add_raw(w.wells, well_field(e, sp.r * 0.5) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.lance_count(c) {
+        list.add_raw(w.lances, lance_model(e) as ptr)
+        list.add_raw(w.lances, lance_column(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < course.shard_count(c) {
+        list.add_raw(w.shards, shard_model(e) as ptr)
+        list.add_raw(w.shards, shard_beam(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.wisps) {
+        list.add_raw(w.wisps, wisp_model(e) as ptr)
+        list.add_raw(w.wisps, wisp_halo(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.pads) {
+        list.add_raw(w.pads, pad_model(e) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.updrafts) {
+        u = list.get_raw(c.updrafts, k) as *Zone
+        list.add_raw(w.ups, updraft_model(e, u.sx, u.sy * 2.0) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.winds) {
+        u = list.get_raw(c.winds, k) as *Zone
+        list.add_raw(w.winds, wind_model(e, u.sx, u.sy, u.sz) as ptr)
+        k = k + 1
+    }
+    w.flag = flag_model(e)
+    w.gem = gem_model(e)
+    w.beams = beam_model(e)
+    w.courier = courier_model(e)
+    w.vent = courier_glow(e)
+    low = 1000000.0
+    k = 0
+    while k < course.isle_count(c) {
+        is = course.isle_at(c, k)
+        if is.y < low { low = is.y }
+        k = k + 1
+    }
+    first = course.isle_at(c, 0)
+    lastz = course.isle_at(c, course.isle_count(c) - 1).z
+    w.sea = sea_model(e, p, low - 36.0, first.z, lastz)
+    // the rope, a string of drums
+    rm = loader.cylinder(1.0, 0.5, 6)
+    core.model_set_name(rm, "Rope")
+    core.model_matte(rm, 1.0, 0.85, 0.5)
+    core.model_set_emissive(rm, 1.0, 0.7, 0.3, 1.0)
+    _ok = core.model_enable_instancing(rm, ROPE_SEGS)
+    _c = core.model_enable_instance_colors(rm)
+    k = 0
+    while k < ROPE_SEGS {
+        core.model_set_instance_color(rm, k, 1.0, 0.8, 0.45)
+        core.model_set_instance_transform(rm, k, core.vec3(0.0, 0.0 - 9000.0, 0.0), core.vec3(0.01, 0.01, 0.01), yaw_q(0.0))
+        k = k + 1
+    }
+    engine.engine_add_model(e, rm)
+    w.rope = rm as ptr
+    return w
+}
+
+free(w: *World) {
+    heap.free(w)
+}
+
+// ── A frame ────────────────────────────────────────────────────────────
+
+away_pos() -> Vec3 { return core.vec3(0.0, 0.0 - 9000.0, 0.0) }
+
+pm(l: ptr, i: int) -> *PartsModel { return list.get_raw(l, i) as *PartsModel }
+
+// The rope from his chest to the ring, sagging a little, as segments.
+rope_frame(w: *World, p: *Play, t: float) {
+    rm = w.rope as *Model
+    k = 0
+    if !p.rope && !p.fly {
+        while k < ROPE_SEGS {
+            core.model_set_instance_transform(rm, k, away_pos(), core.vec3(0.01, 0.01, 0.01), yaw_q(0.0))
+            k = k + 1
+        }
+        return
+    }
+    ax = p.px
+    ay = p.py + 1.15
+    az = p.pz
+    r = 0
+    if p.rope { r = p.ring } else { r = p.fly_ring }
+    d = play.dyn_at(p.rings, r)
+    bx = d.x
+    by = d.y
+    bz = d.z
+    if p.fly {
+        u = p.fly_t / p.fly_dur
+        if u > 1.0 { u = 1.0 }
+        bx = ax + (bx - ax) * u
+        by = ay + (by - ay) * u
+        bz = az + (bz - az) * u
+    }
+    dist = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay) + (bz - az) * (bz - az))
+    sag = 0.0
+    if p.rope { sag = 0.0 }
+    k = 0
+    while k < ROPE_SEGS {
+        u0 = (k as float) / (ROPE_SEGS as float)
+        u1 = ((k + 1) as float) / (ROPE_SEGS as float)
+        x0 = ax + (bx - ax) * u0
+        y0 = ay + (by - ay) * u0 - sag * 4.0 * u0 * (1.0 - u0)
+        z0 = az + (bz - az) * u0
+        x1 = ax + (bx - ax) * u1
+        y1 = ay + (by - ay) * u1 - sag * 4.0 * u1 * (1.0 - u1)
+        z1 = az + (bz - az) * u1
+        dx = x1 - x0
+        dy = y1 - y0
+        dz = z1 - z0
+        l = sqrt(dx * dx + dy * dy + dz * dz)
+        if l < 0.001 { l = 0.001 }
+        q = core.quat_from_to(core.vec3(1.0, 0.0, 0.0), core.vec3(dx / l, dy / l, dz / l))
+        core.model_set_instance_transform(rm, k, core.vec3((x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0), core.vec3(l * 1.05, 0.09, 0.09), q)
+        k = k + 1
+    }
+}
+
+// Everything placed from the play's state.
+frame(w: *World, p: *Play, t: float) {
+    c = p.c
+    k = 0
+    while k < list.size(p.isles) {
+        st = play.isle_at(p, k)
+        is = course.isle_at(c, k)
+        im = pm(w.isles, k)
+        at = core.vec3(st.x, st.y - 0.7 - st.drop, st.z)
+        q = yaw_q(0.0)
+        if st.state == 1 { at = core.vec3(st.x + sin(t * 60.0) * 0.08, st.y - 0.7, st.z + cos(t * 55.0) * 0.08) }
+        if st.state == 2 { q = core.quat_rotate(st.t * 0.0 + st.drop * 0.02, core.vec3(0.0, 0.0, 1.0)) }
+        parts.place(im, at, q)
+        k = k + 1
+    }
+    // the rings turn, the next one brighter
+    k = 0
+    while k < list.size(p.rings) {
+        r = play.dyn_at(p.rings, k)
+        sc = 1.0 + 0.05 * sin(t * 3.0 + r.a) + r.hot * 0.3
+        q = core.quat_mul(yaw_q(t * 0.8 + r.a), core.quat_rotate(sin(t * 0.7 + r.a) * 0.3, core.vec3(1.0, 0.0, 0.0)))
+        at = core.vec3(r.x, r.y, r.z)
+        parts.place_scaled(pm(w.rings, k * 2), at, q, sc)
+        parts.place_scaled(pm(w.rings, k * 2 + 1), at, q, sc)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.orbs) {
+        o = play.dyn_at(p.orbs, k)
+        a = pm(w.orbs, k * 2)
+        b = pm(w.orbs, k * 2 + 1)
+        if o.got {
+            parts.away(a)
+            parts.away(b)
+        } else {
+            at = core.vec3(o.x, o.y, o.z)
+            sc = 1.0 + 0.07 * sin(t * 4.0 + o.a)
+            parts.place_scaled(a, at, yaw_q(t * 1.6 + o.a), sc)
+            parts.place_scaled(b, at, yaw_q(0.0), sc)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.gates) {
+        g = play.dyn_at(p.gates, k)
+        at = core.vec3(g.x, g.y, g.z)
+        q = yaw_q(g.r)
+        parts.place(pm(w.gates, k * 2), at, q)
+        if g.got { parts.away(pm(w.gates, k * 2 + 1)) } else { parts.place(pm(w.gates, k * 2 + 1), core.vec3(g.x, g.y + 4.0, g.z), q) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.mines) {
+        m = play.dyn_at(p.mines, k)
+        if m.dead {
+            parts.away(pm(w.mines, k * 2))
+            parts.away(pm(w.mines, k * 2 + 1))
+        } else {
+            at = core.vec3(m.x, m.y, m.z)
+            sc = 0.86 + 0.14 * m.arm
+            q = core.quat_mul(yaw_q(t * (0.9 + m.arm * 1.4) + m.a), core.quat_rotate(t * 0.6, core.vec3(1.0, 0.0, 0.0)))
+            parts.place_scaled(pm(w.mines, k * 2), at, q, sc)
+            hs = 0.9 + 0.5 * m.arm + 0.14 * sin(t * 5.0 + m.a)
+            if m.arm <= 0.0 { hs = 0.1 }
+            parts.place_scaled(pm(w.mines, k * 2 + 1), at, yaw_q(0.0), hs)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.wells) {
+        wl = play.dyn_at(p.wells, k)
+        if wl.dead {
+            parts.away(pm(w.wells, k * 2))
+            parts.away(pm(w.wells, k * 2 + 1))
+        } else {
+            at = core.vec3(wl.x, wl.y, wl.z)
+            q = core.quat_mul(yaw_q(t * 0.9 + wl.a), core.quat_rotate(t * 0.55, core.vec3(1.0, 0.0, 0.0)))
+            parts.place_scaled(pm(w.wells, k * 2), at, q, 1.0 + 0.1 * sin(t * 2.2 + wl.a))
+            parts.place_scaled(pm(w.wells, k * 2 + 1), at, yaw_q(0.0), 1.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.lances) {
+        ln = play.dyn_at(p.lances, k)
+        at = core.vec3(ln.x, ln.y, ln.z)
+        parts.place(pm(w.lances, k * 2), at, yaw_q(t * (0.4 + ln.arm * 2.4) + ln.a))
+        if ln.dead {
+            parts.away(pm(w.lances, k * 2 + 1))
+        } else {
+            wd = 0.42 + ln.arm * 0.35
+            if ln.live { wd = 1.0 + 0.16 * sin(t * 30.0) }
+            parts.place_scaled(pm(w.lances, k * 2 + 1), at, yaw_q(0.0), wd)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.shards) {
+        s = play.dyn_at(p.shards, k)
+        if s.got {
+            parts.away(pm(w.shards, k * 2))
+            parts.away(pm(w.shards, k * 2 + 1))
+        } else {
+            at = core.vec3(s.x, s.y, s.z)
+            parts.place(pm(w.shards, k * 2), at, yaw_q(t * 1.5 + s.a))
+            parts.place(pm(w.shards, k * 2 + 1), at, yaw_q(0.0))
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.wisps) {
+        ws = play.dyn_at(p.wisps, k)
+        if ws.dead {
+            parts.away(pm(w.wisps, k * 2))
+            parts.away(pm(w.wisps, k * 2 + 1))
+        } else {
+            at = core.vec3(ws.x, ws.y, ws.z)
+            face = atan2(p.px - ws.x, p.pz - ws.z)
+            parts.place_scaled(pm(w.wisps, k * 2), at, yaw_q(face), 1.0 + 0.2 * sin(t * 7.0 + ws.a) * 0.3 + ws.agg * 0.4)
+            parts.place_scaled(pm(w.wisps, k * 2 + 1), at, yaw_q(0.0), 1.0 + 0.12 * sin(t * 4.0) + ws.agg * 0.4)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.pads) {
+        pd = play.dyn_at(p.pads, k)
+        parts.place_scaled(pm(w.pads, k), core.vec3(pd.x, pd.y, pd.z), yaw_q(t * 1.4), 1.0 + pd.hot * 0.5)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.updrafts) {
+        u = list.get_raw(c.updrafts, k) as *Zone
+        parts.place(pm(w.ups, k), core.vec3(u.x, u.y, u.z), yaw_q(t * 0.3))
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.winds) {
+        u = list.get_raw(c.winds, k) as *Zone
+        parts.place(pm(w.winds, k), core.vec3(u.x, u.y, u.z), yaw_q(0.0))
+        k = k + 1
+    }
+    // the flag and the beacon's gem and beam
+    cp = play.dyn_at(p.cps, 0)
+    parts.place(w.flag, core.vec3(cp.x, cp.y - 0.7, cp.z), yaw_q(0.0))
+    bx = play.beacon_x(p)
+    bz = play.beacon_z(p)
+    by = play.beacon_y(p) + sin(t * 2.0) * 0.28
+    parts.place(w.gem, core.vec3(bx, by, bz), core.quat_mul(yaw_q(t * 1.5), core.quat_rotate(sin(t * 0.9) * 0.25, core.vec3(0.0, 0.0, 1.0))))
+    parts.place(w.beams, core.vec3(bx, by - 6.0, bz), yaw_q(0.0))
+    // the courier
+    sp = play.speed(p)
+    face = p.yaw
+    if sp > 1.5 { face = atan2(p.vx, p.vz) }
+    p.yaw = face
+    q = core.quat_mul(yaw_q(face), core.quat_rotate(0.0 - play.clamp(p.vz * 0.015, 0.0 - 0.4, 0.4) * 0.0, core.vec3(1.0, 0.0, 0.0)))
+    sq = 1.18
+    parts.place_scaled(w.courier, core.vec3(p.px, p.py, p.pz), q, sq)
+    parts.place_scaled(w.vent, core.vec3(p.px, p.py, p.pz), q, sq)
+    rope_frame(w, p, t)
+}

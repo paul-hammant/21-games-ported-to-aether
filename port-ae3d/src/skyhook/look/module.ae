@@ -1,0 +1,205 @@
+// skyhook.look: the eighteen skies' colours (the original's SKYPAL, R9 to
+// R18) and the stone, turf and foliage tones its R12/R22 passes derived from
+// them, and what it takes to put one on the engine: the sunset hour, the sun's
+// colour, the sky pulled toward the sky's own body colour, the fog, the grade.
+//
+//     p = look.pal(3)
+//     day = look.apply(e, p, 17.5)
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.skypalette
+import ae3d.skypalette (Palette)
+
+extern pow(x: float, y: float) -> float
+extern floor(x: float) -> float
+
+struct Pal {
+    name: string
+    g: int
+    gb: int
+    gd: int
+    t: int
+    rock: int
+    deep: int
+    fog: int
+    sun: int
+    hor: int
+    cold: int
+    zen: int
+    mid: int
+    turf_a: int
+    turf_b: int
+    turf_c: int
+    dirt: int
+    dry: int
+    rock_a: int
+    rock_b: int
+    tree_a: int
+    tree_b: int
+    strata: int[6]
+    sea: int
+    cloud: int
+}
+
+fill(p: *Pal, name: string, g: int, gb: int, gd: int, t: int, rock: int, deep: int, fog: int, sun: int, hor: int, cold: int, zen: int, mid: int) {
+    p.name = name
+    p.g = g
+    p.gb = gb
+    p.gd = gd
+    p.t = t
+    p.rock = rock
+    p.deep = deep
+    p.fog = fog
+    p.sun = sun
+    p.hor = hor
+    p.cold = cold
+    p.zen = zen
+    p.mid = mid
+}
+
+// A hex colour's channel, 0..1, as the original's C() read it.
+ch(h: int, shift: int) -> float { return ((h >> shift) & 255) as float / 255.0 }
+
+clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// Linear 0..1 values as the hex that parts reads back to the same linear light.
+lin_hex(r: float, g: float, b: float) -> int {
+    ri = floor(pow(clamp01(r), 1.0 / 2.2) * 255.0 + 0.5) as int
+    gi = floor(pow(clamp01(g), 1.0 / 2.2) * 255.0 + 0.5) as int
+    bi = floor(pow(clamp01(b), 1.0 / 2.2) * 255.0 + 0.5) as int
+    return (ri << 16) | (gi << 8) | bi
+}
+
+desat(v: float, luma: float, k: float) -> float { return v + (luma - v) * k }
+
+// The rock tone of a hex: pulled 68% toward its luma, a stone value, a warm bias (R12).
+stone(h: int, k: float, warm: float, ci: int) -> float {
+    r = ch(h, 16)
+    g = ch(h, 8)
+    b = ch(h, 0)
+    l = r * 0.30 + g * 0.59 + b * 0.11
+    v = r
+    bias = 0.055
+    if ci == 1 {
+        v = g
+        bias = 0.028
+    }
+    if ci == 2 {
+        v = b
+        bias = 0.006
+    }
+    return clamp01(desat(v, l, 0.68) * k + bias * warm)
+}
+
+hr0(p: *Pal) -> float { return ch(p.hor, 16) }
+
+derive(p: *Pal) {
+    gr = ch(p.g, 16)
+    gg = ch(p.g, 8)
+    gbl = ch(p.g, 0)
+    p.turf_a = lin_hex(gr * 0.62, gg * 0.62, gbl * 0.62)
+    p.turf_b = lin_hex(ch(p.gb, 16) * 0.43, ch(p.gb, 8) * 0.43, ch(p.gb, 0) * 0.43)
+    p.turf_c = lin_hex(ch(p.gd, 16) * 0.34, ch(p.gd, 8) * 0.34, ch(p.gd, 0) * 0.34)
+    p.dirt = lin_hex(gr * 0.36 + 0.055, gg * 0.36 + 0.055, gbl * 0.36 + 0.055)
+    p.dry = lin_hex(gr * 0.95 + 0.035, gg * 0.68 + 0.020, gbl * 0.34)
+    ra_r = stone(p.rock, 0.82, 1.0, 0)
+    ra_g = stone(p.rock, 0.82, 1.0, 1)
+    ra_b = stone(p.rock, 0.82, 1.0, 2)
+    rb_r = stone(p.deep, 0.92, 0.6, 0)
+    rb_g = stone(p.deep, 0.92, 0.6, 1)
+    rb_b = stone(p.deep, 0.92, 0.6, 2)
+    p.rock_a = lin_hex(ra_r, ra_g, ra_b)
+    p.rock_b = lin_hex(rb_r, rb_g, rb_b)
+    tr = ch(p.t, 16)
+    tg = ch(p.t, 8)
+    tb = ch(p.t, 0)
+    tl = tr * 0.30 + tg * 0.59 + tb * 0.11
+    p.tree_a = lin_hex(desat(tr, tl, 0.30) * 0.62, desat(tg, tl, 0.30) * 0.62, desat(tb, tl, 0.30) * 0.62)
+    br = ch(p.gb, 16)
+    bg = ch(p.gb, 8)
+    bb = ch(p.gb, 0)
+    bl = br * 0.30 + bg * 0.59 + bb * 0.11
+    p.tree_b = lin_hex(desat(br, bl, 0.45) * 0.50, desat(bg, bl, 0.45) * 0.50, desat(bb, bl, 0.45) * 0.50)
+    i = 0
+    while i < 6 {
+        u = (i as float) / 5.0
+        b = 0.66
+        if i % 2 == 1 { b = 1.38 }
+        b = b * (1.0 - u * 0.26)
+        uu = pow(u, 1.3)
+        sr = clamp01(ra_r * b) + (rb_r - clamp01(ra_r * b)) * uu
+        sg = clamp01(ra_g * b) + (rb_g - clamp01(ra_g * b)) * uu
+        sb = clamp01(ra_b * b) + (rb_b - clamp01(ra_b * b)) * uu
+        p.strata[i] = lin_hex(sr, sg, sb)
+        i = i + 1
+    }
+    cr = ch(p.cold, 16) * 0.20
+    cg = ch(p.cold, 8) * 0.20
+    cb = ch(p.cold, 0) * 0.20
+    mr = ch(p.mid, 16)
+    mg = ch(p.mid, 8)
+    mb = ch(p.mid, 0)
+    p.sea = lin_hex(mr * 0.25 + 0.04, mg * 0.25 + 0.04, mb * 0.25 + 0.05)
+    hr = ch(p.hor, 16)
+    hg = ch(p.hor, 8)
+    hb = ch(p.hor, 0)
+    p.cloud = lin_hex(clamp01(hr * 0.20 + 0.075), clamp01(hg * 0.18 + 0.07), clamp01(hb * 0.20 + 0.11))
+}
+
+// Sky `n`'s palette.
+pal(n: int) -> *Pal {
+    p = heap.new(Pal)
+    if n == 0 { fill(p, "EMBER DUSK", 0x3f9c58, 0x86e06a, 0x1d5a3a, 0x2f8a62, 0x7a52b0, 0x1c1040, 0x2a1a52, 0xffd9a4, 0xff7a34, 0x3f56d8, 0x18124e, 0x33205e) }
+    if n == 1 { fill(p, "AUTUMN HOLLOW", 0x4e9a72, 0x9fe0a0, 0x1d4a3e, 0xc87a2e, 0xc07a3c, 0x301a28, 0x3a2246, 0xffcf8a, 0xffa03a, 0x4a6ad8, 0x201448, 0x40265a) }
+    if n == 2 { fill(p, "JADE SHALLOWS", 0x2f9f8a, 0x74e6c0, 0x14584e, 0x1f7b70, 0x4f8fa8, 0x122a3e, 0x1a3050, 0xffe0b0, 0x5fd8f0, 0x2a5ad0, 0x101e4a, 0x1c3c66) }
+    if n == 3 { fill(p, "FROST VEIL", 0x6fa8c0, 0xb4e0f0, 0x30506a, 0x4a7a9e, 0x9ab4d0, 0x22304e, 0x263458, 0xe8f4ff, 0xffb98a, 0x3a6ad8, 0x141e48, 0x263a68) }
+    if n == 4 { fill(p, "CINDER BLOOM", 0x59a04a, 0xa8e060, 0x274a24, 0x8a5a2a, 0x8a4a68, 0x28102e, 0x34203c, 0xffc06a, 0xff6a5a, 0x6a3ad8, 0x241246, 0x48244e) }
+    if n == 5 { fill(p, "ORCHID ALIEN", 0xa83f96, 0xe07ac8, 0x4d1f45, 0x8a2a78, 0xb05aa0, 0x331040, 0x3a1a4c, 0xffc0e0, 0xff5aa8, 0x4a3ad0, 0x260c44, 0x4c1a60) }
+    if n == 6 { fill(p, "BLOSSOM DRIFT", 0x74c85a, 0xc8f088, 0x356a2a, 0xe8a8cc, 0xa87aa0, 0x332040, 0x3c2450, 0xffe8c0, 0xff9ab8, 0x5a5ad8, 0x221446, 0x442a5e) }
+    if n == 7 { fill(p, "LAVENDER REACH", 0x7a6ad0, 0xb8a8f0, 0x352a6a, 0x6a4aa8, 0x8a78c0, 0x201846, 0x2e2258, 0xe8d0ff, 0xa87af0, 0x3a4ad0, 0x1c1248, 0x362a6c) }
+    if n == 8 { fill(p, "STORM GLASS", 0x4a7a8a, 0x86b4c8, 0x1e3844, 0x35606e, 0x6a86a0, 0x18243a, 0x1e2c4e, 0xd0e8ff, 0xffb070, 0x3a5ac8, 0x121c3a, 0x22345a) }
+    if n == 9 { fill(p, "CYRN VOID", 0x1f6f7a, 0x3ad0d8, 0x0d2c34, 0x1a9aa2, 0x3f96a6, 0x0e2028, 0x141c3a, 0xb0f0ff, 0x4fe8f0, 0x2a3ac0, 0x0c1434, 0x182c52) }
+    if n == 10 { fill(p, "THUNDERHEAD", 0x4e8a52, 0x9ad86a, 0x22401f, 0x2f7a58, 0x4a5aa8, 0x140f30, 0x1e2450, 0xffdca0, 0x4fb8ff, 0x2a44c8, 0x0e1436, 0x1e2a62) }
+    if n == 11 { fill(p, "AURORA RIFT", 0x2fa07a, 0x6ff0bc, 0x0f4a42, 0x1f8a72, 0x9a3f8a, 0x1a0a2a, 0x241246, 0xd8fff0, 0x40f0c8, 0xc040e0, 0x14082e, 0x2a1050) }
+    if n == 12 { fill(p, "GLASS REEF", 0x3fa8a0, 0x8ff0e0, 0x12544e, 0x2a9a92, 0x6fb8c8, 0x102a44, 0x1a3450, 0xfff0d8, 0xff8a6a, 0x2f6ad8, 0x0e2044, 0x1c3a60) }
+    if n == 13 { fill(p, "VOID GARDEN", 0x5aa03a, 0xa8f060, 0x1e4a1e, 0x2f7a3a, 0x7a3a9a, 0x12061e, 0x1c0e30, 0xffe0f0, 0xc040ff, 0x8a20d0, 0x0a0418, 0x180a2e) }
+    if n == 14 { fill(p, "LAST LIGHT", 0x6a8a5a, 0xb8c88a, 0x2a3a26, 0x8a6a3a, 0x8a7a70, 0x180c18, 0x2a1420, 0xfff4e0, 0xff6a2a, 0x5a2a9a, 0x100818, 0x241028) }
+    if n == 15 { fill(p, "TEMPEST SPIRE", 0x50906a, 0x9adfa0, 0x1e4a42, 0x3a8a7a, 0x5a6a9a, 0x140f34, 0x1e2250, 0xffe0b0, 0x7fc0ff, 0x2a4ad8, 0x0e1238, 0x203060) }
+    if n == 16 { fill(p, "SHARD FALL", 0x8a9a4a, 0xd0e070, 0x3a4a22, 0xc08a3a, 0x4a8a96, 0x1a2038, 0x2c2a44, 0xfff0c0, 0xffc24a, 0x3a6ad8, 0x141838, 0x2a3050) }
+    if n == 17 { fill(p, "THE ECLIPSE", 0x3a5a4e, 0x6a8f7a, 0x14241f, 0x4a5a6a, 0x4a4a60, 0x0a0814, 0x140e24, 0xc0d0ff, 0x6a3aff, 0x3a1a8a, 0x04030c, 0x0e0a20) }
+
+    derive(p)
+    return p
+}
+
+// The sky's palette on the engine: a sunset hour, its sun, its fog, its grade.
+// The caller frees the answer with skypalette.palette_free.
+apply(e: *Engine, p: *Pal, hour: float) -> *Palette {
+    hr = ch(p.hor, 16)
+    hg = ch(p.hor, 8)
+    hb = ch(p.hor, 0)
+    cr = ch(p.cold, 16)
+    cg = ch(p.cold, 8)
+    cb = ch(p.cold, 0)
+    // the fog: mostly the cold colour with a whisper of the warm horizon (R9)
+    fr = (cr * 0.84 + hr * 0.16) * 0.55
+    fg = (cg * 0.84 + hg * 0.16) * 0.55
+    fb = (cb * 0.84 + hb * 0.16) * 0.80
+    day = skypalette.palette() {
+        key(hour) {
+            sun(ch(p.sun, 16), ch(p.sun, 8), ch(p.sun, 0), 1.0)
+            tint(ch(p.mid, 16), ch(p.mid, 8), ch(p.mid, 0), 0.55)
+            fog_range(150.0, 1400.0)
+            look(1.04, 1.0, 1.02, 1.14, 1.05)
+        }
+    }
+    engine.engine_set_time_of_day(e, hour)
+    skypalette.palette_apply(day, e, hour)
+    return day
+}

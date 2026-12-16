@@ -1,0 +1,213 @@
+// skyhook.demos: what SKYHOOK_DEMO=n does, as one table. A demo says which
+// sky it plays, where it starts (an isle by its number), what screen it opens
+// on, and whether the autopilot flies (the original's R5 test autopilot: aims
+// at the next ring, hooks, releases at the bottom of the swing). The table is
+// also its own documentation: SKYHOOK_DEMO prints the chosen one's words.
+
+import ae3d.core
+import skyhook.play
+import skyhook.play (Play, Pad, Dyn)
+import skyhook.rig
+import skyhook.rig (Rig)
+import skyhook.predict
+import skyhook.predict (Pred)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const NEVER = 0.0 - 1.0
+
+struct DemoPlan {
+    number: int
+    words: string
+    sky: int               // the sky to play (-1: as chosen)
+    auto: bool             // the autopilot flies
+    first: string          // a screen open at the start: "title", "select", "pause", "win", "lose"
+    isle: int              // start on this isle (-1: the first)
+    time_left: float       // the clock set at the start (< 0: as it is)
+    seconds: float         // how long the run shows, if it wants a number of frames
+    endless: bool
+    still: bool            // no input at all
+    walk: bool             // walks forward
+    jump_at: float
+    hold_from: float       // the hook button held between these
+    hold_to: float
+    aim_ahead: bool        // aims at the nearest ring ahead
+}
+
+demos(number: int) -> *DemoPlan {
+    p = heap.new(DemoPlan)
+    p.number = number
+    p.words = ""
+    p.sky = 0 - 1
+    p.auto = false
+    p.first = ""
+    p.isle = 0 - 1
+    p.time_left = NEVER
+    p.endless = false
+    p.still = false
+    p.walk = false
+    p.jump_at = NEVER
+    p.hold_from = NEVER
+    p.hold_to = NEVER
+    p.aim_ahead = false
+    return p
+}
+
+// Demo `n`: its block fills the plan when it is the one chosen.
+demo(_ctx: @into ptr, n: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p == null || p.number != n { return null }
+    p.words = words
+    return p as ptr
+}
+
+sky(_ctx: ptr, n: int) {
+    if _ctx != null { (_ctx as *DemoPlan).sky = n - 1 }
+}
+
+autopilot(_ctx: ptr) {
+    if _ctx != null { (_ctx as *DemoPlan).auto = true }
+}
+
+screen(_ctx: ptr, name: string) {
+    if _ctx != null { (_ctx as *DemoPlan).first = name }
+}
+
+on_isle(_ctx: ptr, n: int) {
+    if _ctx != null { (_ctx as *DemoPlan).isle = n }
+}
+
+clock(_ctx: ptr, seconds: float) {
+    if _ctx != null { (_ctx as *DemoPlan).time_left = seconds }
+}
+
+holds_between(_ctx: ptr, from: float, to: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    p.hold_from = from
+    p.hold_to = to
+}
+
+walks(_ctx: ptr) {
+    if _ctx != null { (_ctx as *DemoPlan).walk = true }
+}
+
+jumps_at(_ctx: ptr, at: float) {
+    if _ctx != null { (_ctx as *DemoPlan).jump_at = at }
+}
+
+// The plan for demo `number` (0: none).
+plan(number: int) -> *DemoPlan {
+    return demos(number) {
+        demo(1, "the autopilot crosses the first sky, FIRST SWING, hooking and releasing at the bottom of each swing") {
+            sky(1)
+            autopilot()
+        }
+        demo(2, "the autopilot flies the pads and drifting isles of SPRING ISLES") {
+            sky(7)
+            autopilot()
+        }
+        demo(3, "the autopilot flies THUNDERHEAD: the sky gates") {
+            sky(11)
+            autopilot()
+        }
+        demo(4, "the autopilot flies AURORA RIFT: gates and storm mines") {
+            sky(12)
+            autopilot()
+        }
+        demo(5, "the autopilot flies VOID GARDEN: gravity wells") {
+            sky(13)
+            autopilot()
+        }
+        demo(6, "the autopilot flies GLASS REEF: ice isles and the runway") {
+            sky(14)
+            autopilot()
+        }
+        demo(7, "the autopilot flies TEMPEST SPIRE: arc lances and chrono shards") {
+            sky(16)
+            autopilot()
+        }
+        demo(8, "the autopilot flies THE ECLIPSE") {
+            sky(18)
+            autopilot()
+        }
+        demo(9, "the title screen") { screen("title") }
+        demo(10, "the sky select") { screen("select") }
+        demo(11, "the win panel") {
+            sky(1)
+            screen("win")
+        }
+        demo(12, "the lose panel") {
+            sky(1)
+            screen("lose")
+        }
+        demo(13, "walks forward off the first isle and falls: the rescue puts him back") {
+            sky(1)
+            walks()
+        }
+        demo(14, "stands on the last isle of the first sky: it wins") {
+            sky(1)
+            on_isle(10)
+        }
+        demo(15, "the pause menu") { screen("pause") }
+    }
+}
+
+// ── The autopilot ──────────────────────────────────────────────────────
+
+struct Pilot {
+    hang: float
+}
+
+pilot() -> *Pilot {
+    a = heap.new(Pilot)
+    a.hang = 0.0
+    return a
+}
+
+// The original's autoStep: the best ring ahead, hooked when the glide will
+// not do, released at the bottom of the swing or after three seconds.
+fly(a: *Pilot, p: *Play, r: *Rig, pr: *Pred, pad: *Pad, dt: float) {
+    f = rig.forward(r)
+    best = 0 - 1
+    bs = 0.0 - 1000000000.0
+    k = 0
+    while k < play.count(p.rings) {
+        d = play.dyn_at(p.rings, k)
+        dd = play.dist3(p.px, p.py, p.pz, d.x, d.y, d.z)
+        if dd <= p.maxlen * 0.95 {
+            v = core.v3_normalize(core.vec3(d.x - p.px, d.y - p.py, d.z - p.pz))
+            fw = core.v3_dot(v, f)
+            if fw >= 0.05 {
+                ahead = p.pz - d.z
+                bonus = 0.0
+                if d.z < play.beacon_z(p) + 200.0 { bonus = 6.0 }
+                sc = ahead * 0.6 + fw * 22.0 - dd * 0.12 + bonus
+                if sc > bs {
+                    bs = sc
+                    best = k
+                }
+            }
+        }
+        k = k + 1
+    }
+    pad.aim_ring = best
+    pad.hold = best >= 0
+    if best < 0 { return }
+    spd = play.speed(p)
+    if !p.rope && !p.fly {
+        a.hang = 0.0
+        if !p.grounded && (pr.fall || !pr.land) { pad.pressed = true }
+        else if p.grounded { pad.pressed = true }
+    } else if p.rope {
+        a.hang = a.hang + dt
+        fw2 = p.vx * sin(p.cam_yaw) + p.vz * cos(p.cam_yaw)
+        if (spd > 11.0 && fw2 > spd * 0.45) || a.hang > 3.0 {
+            pad.hold = false
+            pad.released = true
+        }
+    } else {
+        a.hang = a.hang + dt
+    }
+}
