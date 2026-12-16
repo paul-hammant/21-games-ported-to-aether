@@ -80,6 +80,7 @@ struct Game {
     scripted: bool
     music: bool
     quit: bool
+    run: bool             // the Sky Run is on, not a numbered sky
 }
 
 var g_game: ptr = null
@@ -95,14 +96,20 @@ leave_sky(g: *Game) {
 }
 
 // A sky begun: its course, palette, world and a courier on the launch isle.
-begin_sky(g: *Game, n: int) {
+begin_sky(g: *Game, n: int) { begin(g, n, false) }
+
+// The endless Sky Run, on the third sky's palette as the original had it.
+begin_run(g: *Game) { begin(g, 2, true) }
+
+begin(g: *Game, n: int, run: bool) {
     leave_sky(g)
     g.sky = n
-    g.c = course.sky(n)
+    g.run = run
+    if run { g.c = course.run(0) } else { g.c = course.sky(n) }
     g.pal = look.pal(n)
     g.day = look.apply(g.e, g.pal, look.hour_of(g.pal, debug.hour()))
     engine.engine_set_exposure(g.e, look.exposure_of(g.pal, core.env_float("SKYHOOK_EXPOSURE", 0.5)))
-    g.p = play.start(g.c, g.rec.skin)
+    if run { g.p = play.start_run(g.c, g.rec.skin) } else { g.p = play.start(g.c, g.rec.skin) }
     g.w = world.build(g.e, g.c, g.pal)
     g.pr = predict.pred()
     st = debug.time_left()
@@ -150,6 +157,7 @@ start(state: ptr, go: *GameObject) {
     if n < 0 { n = save.next_sky(g.rec, debug.all_unlocked()) }
     if n >= course.SKIES { n = course.SKIES - 1 }
     begin_sky(g, n)
+    if g.plan.endless { begin_run(g) }
     first = g.plan.first
     if first == "" && g.plan.number == 0 && debug.level() == 0 { first = "title" }
     if first == "title" {
@@ -222,6 +230,15 @@ finish(g: *Game) {
     p = g.p
     e = g.e
     g.shown = true
+    if p.endless {
+        d = play.run_final(p)
+        record = d > g.rec.run
+        if record { g.rec.run = d }
+        if !g.scripted { _s = save.save(g.rec, g.save_path) }
+        g.mode = M_LOSE
+        screens.open_run_end(g.scr, e, p, d, record, g.rec.run)
+        return
+    }
     if p.won {
         stars = play.stars(p)
         rank = play.rank(p)
@@ -268,7 +285,10 @@ update(state: ptr, go: *GameObject, delta: float) {
         begin_sky(g, save.next_sky(g.rec, debug.all_unlocked()))
     }
     if sc.want_sky >= 0 { begin_sky(g, sc.want_sky) }
-    if sc.want_retry { begin_sky(g, g.sky) }
+    if sc.want_run { begin_run(g) }
+    if sc.want_retry {
+        if g.run { begin_run(g) } else { begin_sky(g, g.sky) }
+    }
     if sc.want_next { begin_sky(g, g.sky + 1) }
     if sc.want_select {
         g.mode = M_SELECT
@@ -283,7 +303,9 @@ update(state: ptr, go: *GameObject, delta: float) {
     open_menu = screens.is_open(e)
     if g.mode == M_PLAY && !open_menu {
         if input.pressed(keys, "sky_pause") || input.pressed(keys, "sky_escape") { screens.open_pause(sc, e) }
-        if input.pressed(keys, "sky_restart") { begin_sky(g, g.sky) }
+        if input.pressed(keys, "sky_restart") {
+            if g.run { begin_run(g) } else { begin_sky(g, g.sky) }
+        }
         if input.pressed(keys, "sky_music") {
             g.music = !g.music
             g.snd.on = g.music
@@ -339,7 +361,7 @@ update(state: ptr, go: *GameObject, delta: float) {
     core.camera_set_fov(cam, g.r.fov)
     world.frame(g.w, g.p, g.p.t)
     predict.predict(g.pr, g.p)
-    if g.mode != M_TITLE && g.mode != M_SELECT { gamehud.draw(g.hud, e, g.p, g.r, g.pr, delta, g.mode == M_PLAY && !open_menu, false) }
+    if g.mode != M_TITLE && g.mode != M_SELECT { gamehud.draw(g.hud, e, g.p, g.r, g.pr, delta, g.mode == M_PLAY && !open_menu, g.rec.run) }
 }
 
 menu_suit(g: *Game) {
@@ -355,6 +377,7 @@ main() {
     g.t = 0.0
     g.ready = false
     g.quit = false
+    g.run = false
     g.music = true
     if debug.demo() > 0 { println("skyhook: demo ${debug.demo()}: ${g.plan.words}") }
     g_game = g as ptr

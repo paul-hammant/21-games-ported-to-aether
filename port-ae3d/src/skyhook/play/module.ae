@@ -190,6 +190,9 @@ struct Play {
     swing: float
     landed: bool
     fall_vy: float
+    endless: bool      // Sky Run: no beacon, the clock fed by isles and orbs
+    mile: int          // 100 m milestones passed
+    dist: float        // metres flown down the run
     stars_text: string
     // the parts
     isles: ptr         // list of *IsleState
@@ -379,6 +382,33 @@ start(c: *Course, skin: int) -> *Play {
     return p
 }
 
+// A Sky Run begun: the same play over the run's long course, with no beacon to
+// reach: the clock is fed by new isles (+2 s) and orbs (+3 s) and a rule
+// changes every 400 m (the original's startEndless).
+start_run(c: *Course, skin: int) -> *Play {
+    p = start(c, skin)
+    p.endless = true
+    low = 1000000.0
+    high = 0.0 - 1000000.0
+    k = 0
+    while k < course.isle_count(c) {
+        y = course.isle_at(c, k).y
+        if y < low { low = y }
+        if y > high { high = y }
+        k = k + 1
+    }
+    p.kill_y = low - 30.0
+    p.ceil_y = high + 20.0
+    p.time_left = c.time as float
+    p.total = 0
+    p.mods = 0
+    cp = dyn_at(p.cps, 0)
+    cp.got = true
+    st0 = isle_at(p, 0)
+    st0.seen = true
+    return p
+}
+
 begin(p: *Play) {
     c = p.c
     a = course.isle_at(c, 0)
@@ -439,6 +469,9 @@ begin(p: *Play) {
     p.swing = 0.0
     p.landed = false
     p.fall_vy = 0.0
+    p.endless = false
+    p.mile = 0
+    p.dist = 0.0
     p.dir_x = 0.0
     p.dir_z = 0.0 - 1.0
     p.stars_text = ""
@@ -1043,6 +1076,7 @@ step(p: *Play, pad: *Pad, dt: float) {
     // before it moved him, with the same point at both ends: it never fired)
     update_gates(p, dt, x0, y0, z0)
     after_move(p, dt)
+    if p.endless { run_frame(p) }
     // the chain tier's flash, the target, and the clock
     p.flow = clamp(p.flow - dt * (if_ground(p, 0.20, 0.055)), 0.0, 1.0)
     p.invuln = fmax(0.0, p.invuln - dt)
@@ -1070,6 +1104,79 @@ step(p: *Play, pad: *Pad, dt: float) {
         lose(p)
     }
     p.cam_yaw = p.cam_yaw + pad.turn * 2.2 * dt
+}
+
+// The run's distance and its milestones: every 100 m is +2 s and 250 a hundred
+// metres; every 400 m a rule of the sky changes and stays (R13).
+run_frame(p: *Play) {
+    d = p.start_z - p.pz
+    if d > p.dist { p.dist = d }
+    m = floor(p.dist / 100.0) as int
+    if m > p.mile {
+        p.mile = m
+        p.time_left = p.time_left + 2.0
+        p.score = p.score + ((250 * m) as float)
+        emit(p, EV_NOTE, p.px, p.py, p.pz, 0.0, "${m * 100} M  -  +${250 * m}")
+        emit(p, EV_TICK, p.px, p.py, p.pz, 0.0, "")
+        if m % 4 == 0 {
+            bit = rule_after(p.mods, m / 4 - 1)
+            if bit != 0 {
+                p.mods = p.mods | bit
+                emit(p, EV_NOTE, p.px, p.py, p.pz, 0.0, "RULE CHANGE  -  ${course.mod_name(bit)}")
+                if bit == course.MOD_SHORTROPE { p.maxlen = 76.0 * 0.62 }
+            }
+        }
+    }
+}
+
+// The rule a run takes on at its n-th 400 m: those it has not got, in the
+// original's order (GALE, SHORT ROPE, HEAVY, NO GLIDE, MOON, SLICK, DOUBLE), taken by
+// the 400 m's number modulo how many are left.
+rule_after(have: int, n: int) -> int {
+    count = 0
+    k = 0
+    while k < 7 {
+        if (have & rule_bit(k)) == 0 { count = count + 1 }
+        k = k + 1
+    }
+    if count == 0 { return 0 }
+    want = n % count
+    k = 0
+    seen = 0
+    while k < 7 {
+        bit = rule_bit(k)
+        if (have & bit) == 0 {
+            if seen == want { return bit }
+            seen = seen + 1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+rule_bit(k: int) -> int {
+    if k == 0 { return course.MOD_GALE }
+    if k == 1 { return course.MOD_SHORTROPE }
+    if k == 2 { return course.MOD_HEAVY }
+    if k == 3 { return course.MOD_NOGLIDE }
+    if k == 4 { return course.MOD_MOON }
+    if k == 5 { return course.MOD_SLICK }
+    return course.MOD_DOUBLE
+}
+
+// The run's end: the distance pays 3 a metre; the medal by how far.
+run_final(p: *Play) -> int {
+    d = floor(p.dist + 0.5) as int
+    p.score = p.score + ((d * 3) as float)
+    return d
+}
+
+medal(d: int) -> string {
+    if d >= 1200 { return "SKY LORD" }
+    if d >= 800 { return "STORM RIDER" }
+    if d >= 500 { return "WIND CHASER" }
+    if d >= 250 { return "ISLE HOPPER" }
+    return "GROUNDED"
 }
 
 if_ground(p: *Play, a: float, b: float) -> float {
@@ -1553,6 +1660,15 @@ after_move(p: *Play, dt: float) {
     if p.landed && p.ground_isle >= 0 {
         p.last_isle = p.ground_isle
         if p.pz < p.best_z { p.best_z = p.pz }
+        if p.endless {
+            lst = isle_at(p, p.ground_isle)
+            if !lst.seen {
+                lst.seen = true
+                p.time_left = p.time_left + 2.0
+                emit(p, EV_FLOAT, p.px, p.py + 3.0, p.pz, 0.0, "+2s")
+                emit(p, EV_TICK, p.px, p.py, p.pz, 0.0, "")
+            }
+        }
     }
     if p.landed && !p.was_ground {
         hard = p.fall_vy < 0.0 - 15.0
@@ -1584,6 +1700,10 @@ after_move(p: *Play, dt: float) {
             emit(p, EV_ORB, o.x, o.y, o.z, 0.0, "")
             g = 80 + if_min(p.combo, 5) * 20
             add_score(p, g, o.x, o.y + 1.0, o.z, "ORB")
+            if p.endless {
+                p.time_left = p.time_left + 3.0
+                emit(p, EV_FLOAT, o.x, o.y + 2.2, o.z, 0.0, "+3s")
+            }
         }
         k = k + 1
     }
@@ -1604,7 +1724,7 @@ after_move(p: *Play, dt: float) {
         k = k + 1
     }
     // the beacon: landing on the shrine isle, or touching the gem
-    if !p.over {
+    if !p.over && !p.endless {
         bi = list.size(p.isles) - 1
         if dist3(p.px, p.py, p.pz, beacon_x(p), beacon_y(p), beacon_z(p)) < 4.2 || (p.ground_isle == bi && p.ground_isle >= 0) { win(p) }
     }
@@ -1659,6 +1779,23 @@ respawn(p: *Play) {
             }
         }
         k = k + 1
+    }
+    if p.endless && p.last_isle >= 0 {
+        st = isle_at(p, p.last_isle)
+        p.px = st.x
+        p.py = st.y + 0.2
+        p.pz = st.z
+        p.vx = 0.0
+        p.vy = 0.0
+        p.vz = 0.0
+        p.rope = false
+        p.ring = 0 - 1
+        p.fly = false
+        p.chain_t = 0.0
+        p.invuln = 1.2
+        p.time_left = p.time_left - 4.0
+        emit(p, EV_FALL, p.px, p.py, p.pz, 4.0, "-4s")
+        return
     }
     pen = 6.0
     if ni >= 0 && nd < 78.0 {
