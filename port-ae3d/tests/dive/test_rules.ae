@@ -1,0 +1,350 @@
+// Dive's rules (dive.rules) held to the original's numbers: the drops table
+// and its scaling, what a gate pays, the fall speed, ranks, stars, medals,
+// objectives. No window.
+//
+//     ./run_tests.sh dive
+
+import std.spec
+import std.list
+import dive.rules
+import dive.rules (Level, Objective)
+
+table(fw: @keep ptr) {
+    spec.describe(fw, "the drops") {
+        spec.it("there are twenty drops, SKY RUN and CHAIN") callback { spec.assert_eq(rules.count(), 22) }
+        a = rules.level(0)
+        spec.it("First Fall: 420 m authored becomes 1,050 m, 16 gates become 34") callback {
+            spec.assert_str_eq(a.name, "First Fall")
+            spec.assert_eq(a.height, 1050)
+            spec.assert_eq(a.rings, 34)
+        }
+        spec.it("its fall of 15 becomes 21 m/s") callback { spec.assert_eq(a.fall, 21) }
+        spec.it("coins 5 -> 10, updrafts 1 -> 2") callback {
+            spec.assert_eq(a.coins, 10)
+            spec.assert_eq(a.ups, 2)
+        }
+        b = rules.level(2)
+        spec.it("Crow Patrol: 5 crows -> 9, 2 gusts -> 3") callback {
+            spec.assert_eq(b.crows, 9)
+            spec.assert_eq(b.gusts, 3)
+            spec.assert_str_eq(b.biome, "autumn")
+        }
+        spec.it("Spin Rings and on have moving gates, the first four do not") callback {
+            spec.assert_true(!rules.level(3).moving)
+            spec.assert_true(rules.level(4).moving)
+        }
+        m = rules.level(18)
+        spec.it("Minefall: 9 mines -> 15") callback { spec.assert_eq(m.mines, 15) }
+        spec.it("SKY RUN and CHAIN are not scaled, bar the fall") callback {
+            s = rules.level(20)
+            c = rules.level(21)
+            spec.assert_true(s.endless && !s.chain && c.chain)
+            spec.assert_eq(s.height, 1000)
+            spec.assert_eq(s.fall, 34)
+            spec.assert_eq(s.coins, 10)
+            spec.assert_eq(c.fall, 36)
+        }
+        spec.it("every drop has a name, a hint, a tag and a biome") callback {
+            ok = true
+            k = 0
+            while k < rules.count() {
+                l = rules.level(k)
+                if l.name == "" || l.hint == "" || l.tag == "" || l.biome == "" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the seven biomes are all used") callback {
+            seen = 0
+            k = 0
+            while k < rules.count() {
+                bio = rules.level(k).biome
+                if bio == "green" { seen = seen | 1 }
+                if bio == "autumn" { seen = seen | 2 }
+                if bio == "storm" { seen = seen | 4 }
+                if bio == "dry" { seen = seen | 8 }
+                if bio == "dusk" { seen = seen | 16 }
+                if bio == "ice" { seen = seen | 32 }
+                if bio == "night" { seen = seen | 64 }
+                k = k + 1
+            }
+            spec.assert_eq(seen, 127)
+        }
+        spec.it("every drop is taller than the one gate gap times its gates") callback {
+            ok = true
+            k = 0
+            while k < 20 {
+                l = rules.level(k)
+                if rules.gap(l) * (l.rings as float) > (l.height as float) { ok = false }
+                if l.radius < 5.0 || l.radius > 7.0 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+pacing(fw: @keep ptr) {
+    spec.describe(fw, "pacing") {
+        a = rules.level(0)
+        spec.it("gate gap: (1050 - 100) / 35 m") callback { spec.assert_near(rules.gap(a), 950.0 / 35.0, 0.001) }
+        spec.it("a timed mode's gap is 22 m") callback { spec.assert_near(rules.gap(rules.level(20)), 22.0, 0.001) }
+        spec.it("gold on the first drop: 34 gates x 2,200 = 74,800") callback { spec.assert_eq(rules.par(a), 74800) }
+        spec.it("a timed mode has no gold") callback { spec.assert_eq(rules.par(rules.level(21)), 0) }
+        spec.it("misses allowed: 34 gates -> 7+, never under 7 or over 14") callback {
+            k = 0
+            ok = true
+            while k < 20 {
+                m = rules.miss_max(rules.level(k), k)
+                if m < 7 || m > 14 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_eq(rules.miss_max(rules.level(21), 21), 99)
+        }
+        spec.it("the assist starts at 0.78 and bottoms at 0.34") callback {
+            spec.assert_near(rules.assist(a, 0), 0.78, 0.0001)
+            spec.assert_near(rules.assist(rules.level(19), 19), 0.34, 0.0001)
+            spec.assert_near(rules.assist(rules.level(20), 20), 0.6, 0.0001)
+        }
+        spec.it("the perfect zone shrinks from 44% to 26%, the bullseye from 20% to 11%") callback {
+            spec.assert_near(rules.perfect_share(0), 0.44, 0.0001)
+            spec.assert_near(rules.perfect_share(19), 0.26, 0.0001)
+            spec.assert_near(rules.bull_share(0), 0.20, 0.0001)
+            spec.assert_near(rules.bull_share(19), 0.11, 0.0001)
+        }
+    }
+}
+
+falling(fw: @keep ptr) {
+    spec.describe(fw, "the fall") {
+        a = rules.level(0)
+        spec.it("freefall is the drop's own speed") callback { spec.assert_near(rules.fall_speed(a, false, false, false, false, false), 21.0, 0.001) }
+        spec.it("the jet is 1.6 times") callback { spec.assert_near(rules.fall_speed(a, false, false, true, false, false), 33.6, 0.001) }
+        spec.it("flaring is 0.55 times") callback { spec.assert_near(rules.fall_speed(a, false, true, false, false, false), 11.55, 0.001) }
+        spec.it("the air dash is 1.4 times") callback { spec.assert_near(rules.fall_speed(a, false, false, false, true, false), 29.4, 0.001) }
+        spec.it("an updraft's lift is 0.32 times") callback { spec.assert_near(rules.fall_speed(a, false, false, false, false, true), 6.72, 0.001) }
+        spec.it("under the canopy 9.6, flared 6.6") callback {
+            spec.assert_near(rules.fall_speed(a, true, false, false, false, false), 9.6, 0.001)
+            spec.assert_near(rules.fall_speed(a, true, true, false, false, false), 6.6, 0.001)
+        }
+    }
+}
+
+paying(fw: @keep ptr) {
+    spec.describe(fw, "what things pay") {
+        spec.it("a plain gate at combo 1: 100") callback { spec.assert_eq(rules.gate_points(1, false, false, false), 100) }
+        spec.it("combo steps stop at ten: 1,000") callback { spec.assert_eq(rules.gate_points(25, false, false, false), 1000) }
+        spec.it("perfect doubles, bullseye triples") callback {
+            spec.assert_eq(rules.gate_points(3, true, false, false), 600)
+            spec.assert_eq(rules.gate_points(3, true, true, false), 900)
+        }
+        spec.it("burning doubles again") callback { spec.assert_eq(rules.gate_points(3, true, true, true), 1800) }
+        spec.it("every fifth gate of a combo pays 400 a step") callback {
+            spec.assert_eq(rules.combo_bonus(5), 2000)
+            spec.assert_eq(rules.combo_bonus(10), 4000)
+            spec.assert_eq(rules.combo_bonus(7), 0)
+            spec.assert_eq(rules.combo_bonus(4), 0)
+        }
+        spec.it("a coin: 120 a combo step to six, doubled in overdrive") callback {
+            spec.assert_eq(rules.coin_points(0, false), 120)
+            spec.assert_eq(rules.coin_points(9, false), 720)
+            spec.assert_eq(rules.coin_points(3, true), 720)
+        }
+        spec.it("a link pair: 1,200 and 400 a combo step to ten") callback {
+            spec.assert_eq(rules.link_bonus(2), 2000)
+            spec.assert_eq(rules.link_bonus(30), 5200)
+        }
+        spec.it("a landing: 600 on the middle, 300, 150") callback {
+            spec.assert_eq(rules.landing_points(2.0), 600)
+            spec.assert_eq(rules.landing_points(6.0), 300)
+            spec.assert_eq(rules.landing_points(14.0), 150)
+        }
+        spec.it("the time bonus: 7 a second under 150, never below none") callback {
+            spec.assert_eq(rules.time_bonus(50.0), 700)
+            spec.assert_eq(rules.time_bonus(200.0), 0)
+        }
+    }
+}
+
+ranks(fw: @keep ptr) {
+    spec.describe(fw, "stars, ranks and medals") {
+        spec.it("stars from the share of gates: 95 -> 3, 70 -> 2, else 1") callback {
+            spec.assert_eq(rules.stars_for_drop(100), 3)
+            spec.assert_eq(rules.stars_for_drop(95), 3)
+            spec.assert_eq(rules.stars_for_drop(94), 2)
+            spec.assert_eq(rules.stars_for_drop(70), 2)
+            spec.assert_eq(rules.stars_for_drop(69), 1)
+        }
+        spec.it("SKY RUN: 7,000 for three stars, 66% of it for two") callback {
+            s = rules.level(20)
+            spec.assert_eq(rules.stars_for_score(s, 7000), 3)
+            spec.assert_eq(rules.stars_for_score(s, 4620), 2)
+            spec.assert_eq(rules.stars_for_score(s, 4619), 1)
+        }
+        spec.it("CHAIN: 16,000 three stars, 9,000 two") callback {
+            c = rules.level(21)
+            spec.assert_eq(rules.stars_for_score(c, 16000), 3)
+            spec.assert_eq(rules.stars_for_score(c, 9000), 2)
+            spec.assert_eq(rules.stars_for_score(c, 4000), 1)
+        }
+        spec.it("a flawless run is S") callback { spec.assert_str_eq(rules.grade(3, 100, 3, 150000, 74800, 3, 3), "S") }
+        spec.it("a clean sloppy one is B") callback { spec.assert_str_eq(rules.grade(2, 75, 3, 50000, 74800, 1, 3), "B") }
+        spec.it("a scrape is C") callback { spec.assert_str_eq(rules.grade(1, 40, 1, 5000, 74800, 0, 3), "C") }
+        spec.it("a solid run is A") callback { spec.assert_str_eq(rules.grade(2, 96, 2, 90000, 74800, 2, 3), "A") }
+        spec.it("medals: gold at par, silver at 62%, bronze at 34%") callback {
+            spec.assert_eq(rules.medal(74800, 74800), 0)
+            spec.assert_eq(rules.medal(46400, 74800), 1)
+            spec.assert_eq(rules.medal(25500, 74800), 2)
+            spec.assert_eq(rules.medal(100, 74800), 0 - 1)
+            spec.assert_eq(rules.medal(100, 0), 0 - 1)
+        }
+        spec.it("thousands are grouped") callback {
+            spec.assert_str_eq(rules.fmt(7), "7")
+            spec.assert_str_eq(rules.fmt(1005), "1,005")
+            spec.assert_str_eq(rules.fmt(156941), "156,941")
+            spec.assert_str_eq(rules.fmt(1000000), "1,000,000")
+        }
+    }
+}
+
+unlocking(fw: @keep ptr) {
+    spec.describe(fw, "unlocking and suits") {
+        spec.it("the first drop is open; the next wants a star on the one before") callback {
+            spec.assert_true(rules.unlocked(rules.level(0), 0, 0, 0, false))
+            spec.assert_true(!rules.unlocked(rules.level(1), 1, 0, 0, false))
+            spec.assert_true(rules.unlocked(rules.level(1), 1, 1, 1, false))
+        }
+        spec.it("SKY RUN wants 12 stars, CHAIN 20") callback {
+            spec.assert_true(!rules.unlocked(rules.level(20), 20, 0, 11, false))
+            spec.assert_true(rules.unlocked(rules.level(20), 20, 0, 12, false))
+            spec.assert_true(!rules.unlocked(rules.level(21), 21, 0, 19, false))
+            spec.assert_true(rules.unlocked(rules.level(21), 21, 0, 20, false))
+        }
+        spec.it("DIVE_ALL opens everything") callback { spec.assert_true(rules.unlocked(rules.level(21), 21, 0, 0, true)) }
+        spec.it("four suits: Sunset free, Mint 6, Ember 14, Nova 24 stars") callback {
+            spec.assert_str_eq(rules.suit(0).name, "Sunset")
+            spec.assert_eq(rules.suit(0).need, 0)
+            spec.assert_eq(rules.suit(1).need, 6)
+            spec.assert_eq(rules.suit(2).need, 14)
+            spec.assert_eq(rules.suit(3).need, 24)
+            spec.assert_eq(rules.suit(0).suit, 0xff7d5c)
+            spec.assert_eq(rules.suit(3).trail, 0xb28cff)
+        }
+    }
+}
+
+generator(fw: @keep ptr) {
+    spec.describe(fw, "the seeded generator") {
+        a = rules.rng(977 * 3 + 13)
+        b = rules.rng(977 * 3 + 13)
+        spec.it("the same seed gives the same run of numbers") callback {
+            same = true
+            k = 0
+            while k < 50 {
+                if rules.next(a) != rules.next(b) { same = false }
+                k = k + 1
+            }
+            spec.assert_true(same)
+        }
+        spec.it("numbers are in [0, 1)") callback {
+            r = rules.rng(5)
+            ok = true
+            k = 0
+            while k < 2000 {
+                x = rules.next(r)
+                if x < 0.0 || x >= 1.0 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("mulberry32 from seed 0: the first draw is 0.2664 (as the original's)") callback {
+            r = rules.rng(0)
+            spec.assert_near(rules.next(r), 0.26642920868471265, 0.0000001)
+        }
+        spec.it("pick stays under n and uses every value") callback {
+            r = rules.rng(11)
+            seen = 0
+            k = 0
+            while k < 300 {
+                seen = seen | (1 << rules.pick(r, 7))
+                k = k + 1
+            }
+            spec.assert_eq(seen, 127)
+        }
+    }
+}
+
+objectives(fw: @keep ptr) {
+    spec.describe(fw, "objectives") {
+        spec.it("a drop has two or three, the first an anchor") callback {
+            r = rules.rng(1)
+            os = rules.objectives(rules.level(0), 0, r)
+            spec.assert_true(list.size(os) == 2)
+            first = list.get_raw(os, 0) as *Objective
+            spec.assert_eq(first.kind, rules.OBJ_GATES)
+            os2 = rules.objectives(rules.level(1), 1, r)
+            first2 = list.get_raw(os2, 0) as *Objective
+            spec.assert_eq(first2.kind, rules.OBJ_COINS)
+            os3 = rules.objectives(rules.level(10), 10, r)
+            spec.assert_eq(list.size(os3), 3)
+        }
+        spec.it("no objective asks for what the drop lacks") callback {
+            ok = true
+            k = 0
+            while k < 40 {
+                r = rules.rng(k + 100)
+                l = rules.level(k % 8)
+                os = rules.objectives(l, k % 8, r)
+                j = 0
+                while j < list.size(os) {
+                    o = list.get_raw(os, j) as *Objective
+                    if o.kind == rules.OBJ_DASH || o.kind == rules.OBJ_SLAM || o.kind == rules.OBJ_LINK || o.kind == rules.OBJ_PULSE { ok = false }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a timed mode asks three and never for a gate count or a clean run") callback {
+            r = rules.rng(9)
+            os = rules.objectives(rules.level(20), 20, r)
+            spec.assert_eq(list.size(os), 3)
+            ok = true
+            j = 0
+            while j < 3 {
+                o = list.get_raw(os, j) as *Objective
+                if o.kind == rules.OBJ_GATES || o.kind == rules.OBJ_CLEAN { ok = false }
+                j = j + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the numbers: first drop 34 gates asks 22; coins 10 asks 5") callback {
+            a = rules.level(0)
+            spec.assert_eq(rules.objective_need(rules.OBJ_GATES, a, 0), 22)
+            spec.assert_eq(rules.objective_need(rules.OBJ_COINS, a, 0), 5)
+            spec.assert_eq(rules.objective_need(rules.OBJ_PERFECT, a, 0), 5)
+            spec.assert_eq(rules.objective_need(rules.OBJ_COMBO, a, 0), 8)
+            spec.assert_eq(rules.objective_need(rules.OBJ_PERFECT, a, 19), 18)
+        }
+        spec.it("the end-of-drop ones pay 2,500, the live ones 1,500") callback {
+            a = rules.level(10)
+            spec.assert_eq(rules.mk_objective(rules.OBJ_BULL, a, 10).pts, 2500)
+            spec.assert_eq(rules.mk_objective(rules.OBJ_COINS, a, 10).pts, 1500)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("Dive's rules (dive.rules)")
+    table(fw)
+    pacing(fw)
+    falling(fw)
+    paying(fw)
+    ranks(fw)
+    unlocking(fw)
+    generator(fw)
+    objectives(fw)
+    return spec.run_summary(fw)
+}
