@@ -1,0 +1,2686 @@
+// marble.sim: the game on the plate, with no engine. A board from
+// marble.boards becomes a Sim; sim.step(s, dt, input) tilts the tray, runs
+// every moving part and rolls the marbles at 120 Hz, and leaves what
+// happened in s.events (a gem taken, a wall knocked, a marble dropped) for
+// the picture and the sound to answer. The plate's units: x right, z
+// toward the player, the middle of the plate at 0, 1.1 a cell.
+//
+// The marble's motion is the original's own (it is the game's feel):
+// gravity down the tilt, rolling drag, a brake when the hands are off and
+// the tray is level, circles against boxes, and every part's own push.
+
+import std.list
+import std.intarr
+import marble.boards
+import marble.boards (Board, Part)
+import marble.rules
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern floor(x: float) -> float
+
+const PI = 3.14159265
+
+// A marble's state.
+const ROLL = 0
+const FALL = 1
+const GONE = 2
+const DROP = 3
+const CUP = 4
+
+// The run's state.
+const INTRO = 0
+const PLAYING = 1
+const WON = 2
+
+// What happened, for the picture and the sound (Ev.kind).
+const EV_WALL = 1          // v: how hard
+const EV_BUMPER = 2
+const EV_RUBBER = 3
+const EV_GEM = 4           // n: the chain
+const EV_SKIM = 5          // n: the chain, v: the points
+const EV_FALL = 6
+const EV_CUP = 7
+const EV_WIN = 8
+const EV_CHECK = 9         // n: how many lit
+const EV_KEY = 10          // n: how many turned
+const EV_WAY = 11          // n: how many lit
+const EV_WARP = 12
+const EV_BOOST = 13
+const EV_WARDEN = 14
+const EV_HOUND = 15
+const EV_GROWL = 16
+const EV_SLIP = 17
+const EV_GATE = 18
+const EV_PADDLE = 19
+const EV_FLIP = 20
+const EV_FLICK = 21
+const EV_TWANG = 22
+const EV_TOPPLE = 23
+const EV_DOMINO_DOWN = 24
+const EV_LOFT = 25
+const EV_LAND = 26
+const EV_LEAP = 27
+const EV_THWACK = 28
+const EV_SLAM = 29         // a piston
+const EV_CRUSH = 30
+const EV_CRACK = 31        // a fade
+const EV_RUBBLE = 32
+const EV_MIRROR = 33
+const EV_COIL = 34
+const EV_WHIRL = 35
+const EV_TIME_UP = 36
+const EV_RESPAWN = 37
+const EV_GO = 38
+const EV_SHUTTER = 39      // a shutter came back up
+const EV_WRECK = 40
+const EV_DUST = 41         // v: how much
+const EV_BOUNCE = 42       // a dropped marble lands on the plate
+const EV_GUST = 43
+const EV_VICE = 44
+const EV_RIM = 45          // five skims in a run
+
+struct Ev {
+    kind: int
+    x: float
+    z: float
+    v: float
+    n: int
+}
+
+struct Input {
+    up: bool
+    down: bool
+    left: bool
+    right: bool
+    flip: bool
+    aim: bool              // tilt toward (ax, az), each -1..1, instead of the keys
+    ax: float
+    az: float
+}
+
+struct Ball {
+    idx: int
+    state: int
+    x: float
+    z: float
+    y: float
+    vx: float
+    vz: float
+    vy: float
+    t: float
+    fly: float             // a mortar's or a ramp's flight: its length in seconds
+    fly_t: float
+    fy: float              // height above the plate in flight
+    fx0: float
+    fz0: float
+    tx: float
+    tz: float
+    fh: float
+    warp_cool: float
+    band_cool: float
+    in_field: bool
+    in_whirl: bool
+    pinch: float
+    seesaw: int            // the seesaw under it, or -1
+    seesaw_t: float
+    sx: float              // its start pad
+    sz: float
+}
+
+// A rectangle on the plate (a shelf, a pit, a bridge).
+struct Box {
+    x0: float
+    x1: float
+    z0: float
+    z1: float
+    rubber: bool
+}
+
+// Any part that moves or is touched: what each field holds is the kind's own.
+struct Obj {
+    kind: int
+    x: float
+    z: float
+    vx: float
+    vz: float
+    px: float
+    pz: float
+    hx: float
+    hz: float
+    w: float
+    h: float
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+    t: float
+    ang: float
+    omega: float
+    cool: float
+    k: float
+    state: int
+    on: bool
+    lit: bool
+    flag: bool
+    idx: int
+    seg: int
+    dir: float
+    side: float
+    stun: float
+    alert: float
+    was: bool
+    slip: float
+    wobble: float
+    tt: float
+    word: string
+    x0: float
+    x1: float
+    z0: float
+    z1: float
+    lx0: float
+    lx1: float
+    lz0: float
+    lz1: float
+    pts: ptr               // a warden's path: list of *Obj (x, z)
+}
+
+struct Sim {
+    board: *Board
+    kinds: ptr             // list (by part kind) of lists of *Obj
+    walls: ptr             // list of *Box: the shelves and the rail
+    pits: ptr              // list of *Box
+    bridges: ptr           // list of *Box
+    balls: ptr             // list of *Ball
+    events: ptr            // list of *Ev, since the picture last read them
+    state: int
+    state_t: float
+    tilt_x: float
+    tilt_z: float
+    target_x: float
+    target_z: float
+    swell_t: float
+    mirror_t: float
+    hands_off: bool
+    flip_want: bool
+    timer: float
+    clock: float
+    acc: float
+    hit_stop: float
+    slow_mo: float
+    goal_x: float
+    goal_z: float
+    gems: int
+    gems_got: int
+    ways_done: int
+    keys_got: int
+    checks_lit: int
+    has_check: bool
+    check_x: float
+    check_z: float
+    drops: int
+    combo: int
+    combo_t: float
+    skims: int
+    gem_score: float
+    trick_pts: float
+    win_time: float
+    click_cool: float
+    rubber_cool: float
+    flip_cool: float
+    seed: int
+    lost_t: float
+    resets: int            // the board was put back (a time limit ran out)
+}
+
+// ── Small things ──────────────────────────────────────────────────────
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+hypot(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+fmax(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+// The fraction of v / p in 0..1, for any sign.
+frac(v: float) -> float { return v - floor(v) }
+
+rnd(s: *Sim) -> float {
+    s.seed = (s.seed * 1103515245 + 12345) & 2147483647
+    return (s.seed as float) / 2147483648.0
+}
+
+emit(s: *Sim, kind: int, x: float, z: float, v: float, n: int) {
+    ev = heap.new(Ev)
+    ev.kind = kind
+    ev.x = x
+    ev.z = z
+    ev.v = v
+    ev.n = n
+    list.add_raw(s.events, ev as ptr)
+}
+
+// The events since the last call, handed over: the caller frees them with
+// events_free.
+events_clear(s: *Sim) {
+    i = 0
+    while i < list.size(s.events) {
+        heap.free(list.get_raw(s.events, i) as *Ev)
+        i = i + 1
+    }
+    list.clear(s.events)
+}
+event_count(s: *Sim) -> int { return list.size(s.events) }
+event_at(s: *Sim, i: int) -> *Ev { return list.get_raw(s.events, i) as *Ev }
+count_events(s: *Sim, kind: int) -> int {
+    n = 0
+    i = 0
+    while i < list.size(s.events) {
+        if event_at(s, i).kind == kind { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+hit_stop(s: *Sim, v: float) { s.hit_stop = fmax(s.hit_stop, v) }
+
+of(s: *Sim, kind: int) -> ptr { return list.get_raw(s.kinds, kind) }
+count(s: *Sim, kind: int) -> int { return list.size(of(s, kind)) }
+obj(s: *Sim, kind: int, i: int) -> *Obj { return list.get_raw(of(s, kind), i) as *Obj }
+ball(s: *Sim, i: int) -> *Ball { return list.get_raw(s.balls, i) as *Ball }
+balls(s: *Sim) -> int { return list.size(s.balls) }
+
+new_obj(s: *Sim, kind: int, x: float, z: float) -> *Obj {
+    o = heap.new(Obj)
+    o.kind = kind
+    o.x = x
+    o.z = z
+    o.word = ""
+    o.seg = 0
+    list.add_raw(of(s, kind), o as ptr)
+    return o
+}
+
+new_box(into: ptr, x0: float, z0: float, x1: float, z1: float) -> *Box {
+    b = heap.new(Box)
+    b.x0 = x0
+    b.x1 = x1
+    b.z0 = z0
+    b.z1 = z1
+    list.add_raw(into, b as ptr)
+    return b
+}
+
+box_at(l: ptr, i: int) -> *Box { return list.get_raw(l, i) as *Box }
+
+// A board rectangle in cells as a box on the plate.
+cells_box(into: ptr, x: float, z: float, w: float, h: float) -> *Box {
+    return new_box(into, rules.edge(x), rules.edge(z), rules.edge(x + w), rules.edge(z + h))
+}
+
+// ── Building a board ──────────────────────────────────────────────────
+
+// The shelves merged into as few boxes as cover them, as the original did
+// (so a marble rolling along a shelf never catches a seam): occupied cells
+// grown right, then down.
+merge_cells(s: *Sim, occ: ptr, rub: ptr) {
+    used = intarr.intarr_new_filled_raw(169, 0)
+    z = 0
+    while z < 13 {
+        x = 0
+        while x < 13 {
+            if intarr.intarr_get_raw(occ, z * 13 + x) != 0 && intarr.intarr_get_raw(used, z * 13 + x) == 0 {
+                w = 1
+                while x + w < 13 && intarr.intarr_get_raw(occ, z * 13 + x + w) != 0 && intarr.intarr_get_raw(used, z * 13 + x + w) == 0 { w = w + 1 }
+                h = 1
+                grow = true
+                while grow && z + h < 13 {
+                    k = 0
+                    while k < w {
+                        if intarr.intarr_get_raw(occ, (z + h) * 13 + x + k) == 0 || intarr.intarr_get_raw(used, (z + h) * 13 + x + k) != 0 { grow = false }
+                        k = k + 1
+                    }
+                    if grow { h = h + 1 }
+                }
+                rubber = false
+                dz = 0
+                while dz < h {
+                    dx = 0
+                    while dx < w {
+                        intarr.intarr_set_raw(used, (z + dz) * 13 + x + dx, 1)
+                        if intarr.intarr_get_raw(rub, (z + dz) * 13 + x + dx) != 0 { rubber = true }
+                        dx = dx + 1
+                    }
+                    dz = dz + 1
+                }
+                b = cells_box(s.walls, x as float, z as float, w as float, h as float)
+                b.rubber = rubber
+            }
+            x = x + 1
+        }
+        z = z + 1
+    }
+    intarr.intarr_free(used)
+}
+
+mark(occ: ptr, x: float, z: float, w: float, h: float) {
+    zz = z as int
+    while zz < (z + h) as int {
+        xx = x as int
+        while xx < (x + w) as int {
+            if xx >= 0 && zz >= 0 && xx < 13 && zz < 13 { intarr.intarr_set_raw(occ, zz * 13 + xx, 1) }
+            xx = xx + 1
+        }
+        zz = zz + 1
+    }
+}
+
+new_sim(b: *Board) -> *Sim {
+    s = heap.new(Sim)
+    s.board = b
+    s.kinds = list.new()
+    k = 0
+    while k < boards.KINDS {
+        list.add_raw(s.kinds, list.new())
+        k = k + 1
+    }
+    s.walls = list.new()
+    s.pits = list.new()
+    s.bridges = list.new()
+    s.balls = list.new()
+    s.events = list.new()
+    s.seed = 20261216 + b.number * 977
+    load(s)
+    return s
+}
+
+free_list_of(l: ptr) {
+    i = 0
+    while i < list.size(l) {
+        heap.free(list.get_raw(l, i) as *Box)
+        i = i + 1
+    }
+    list.clear(l)
+}
+
+clear(s: *Sim) {
+    k = 0
+    while k < boards.KINDS {
+        l = of(s, k)
+        i = 0
+        while i < list.size(l) {
+            o = list.get_raw(l, i) as *Obj
+            if o.pts != null {
+                j = 0
+                while j < list.size(o.pts) {
+                    heap.free(list.get_raw(o.pts, j) as *Obj)
+                    j = j + 1
+                }
+                list.free(o.pts)
+            }
+            heap.free(o)
+            i = i + 1
+        }
+        list.clear(l)
+        k = k + 1
+    }
+    free_list_of(s.walls)
+    free_list_of(s.pits)
+    free_list_of(s.bridges)
+    i = 0
+    while i < list.size(s.balls) {
+        heap.free(list.get_raw(s.balls, i) as *Ball)
+        i = i + 1
+    }
+    list.clear(s.balls)
+}
+
+free_sim(s: *Sim) {
+    clear(s)
+    events_clear(s)
+    k = 0
+    while k < boards.KINDS {
+        list.free(of(s, k))
+        k = k + 1
+    }
+    list.free(s.kinds)
+    list.free(s.walls)
+    list.free(s.pits)
+    list.free(s.bridges)
+    list.free(s.balls)
+    list.free(s.events)
+    heap.free(s)
+}
+
+dir_x(d: string) -> float {
+    if d == "e" { return 1.0 }
+    if d == "w" { return 0.0 - 1.0 }
+    return 0.0
+}
+dir_z(d: string) -> float {
+    if d == "s" { return 1.0 }
+    if d == "n" { return 0.0 - 1.0 }
+    return 0.0
+}
+
+// Everything on the plate as the board starts: the parts, the shelves
+// merged, the marbles held above their pads to drop in.
+load(s: *Sim) {
+    clear(s)
+    b = s.board
+    s.state = INTRO
+    s.state_t = 0.0
+    s.goal_x = rules.cell_x(b.goal_x)
+    s.goal_z = rules.cell_z(b.goal_z)
+    s.gems = 0
+    s.gems_got = 0
+    s.ways_done = 0
+    s.keys_got = 0
+    s.checks_lit = 0
+    s.has_check = false
+    s.gem_score = 0.0
+    s.trick_pts = 0.0
+    s.combo = 0
+    s.combo_t = 0.0
+    s.skims = 0
+    s.mirror_t = 0.0
+    s.swell_t = 0.0
+    s.tilt_x = 0.0
+    s.tilt_z = 0.0
+    s.acc = 0.0
+    s.lost_t = 0.0
+    occ = intarr.intarr_new_filled_raw(169, 0)
+    rub = intarr.intarr_new_filled_raw(169, 0)
+    mark(occ, 0.0, 0.0, 13.0, 1.0)
+    mark(occ, 0.0, 12.0, 13.0, 1.0)
+    mark(occ, 0.0, 0.0, 1.0, 13.0)
+    mark(occ, 12.0, 0.0, 1.0, 13.0)
+    n = boards.parts(b)
+    i = 0
+    while i < n {
+        p = boards.part_at(b, i)
+        load_part(s, p, occ, rub)
+        i = i + 1
+    }
+    merge_cells(s, occ, rub)
+    intarr.intarr_free(occ)
+    intarr.intarr_free(rub)
+    // the marbles, dropped in from above their pads
+    k = 0
+    i = 0
+    while i < n {
+        p = boards.part_at(b, i)
+        if p.kind == boards.START {
+            bl = heap.new(Ball)
+            bl.idx = k
+            bl.sx = rules.cell_x(p.x)
+            bl.sz = rules.cell_z(p.z)
+            bl.x = bl.sx
+            bl.z = bl.sz
+            bl.y = rules.MR + 2.5 + (k as float) * 0.5
+            bl.state = DROP
+            bl.seesaw = 0 - 1
+            list.add_raw(s.balls, bl as ptr)
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+load_part(s: *Sim, p: *Part, occ: ptr, rub: ptr) {
+    CELL = rules.CELL
+    cx = rules.cell_x(p.x)
+    cz = rules.cell_z(p.z)
+    k = p.kind
+    if k == boards.WALL { mark(occ, p.x, p.z, p.w, p.h) }
+    else if k == boards.RUBBER {
+        mark(occ, p.x, p.z, p.w, p.h)
+        mark(rub, p.x, p.z, p.w, p.h)
+    }
+    else if k == boards.PIT { _b = cells_box(s.pits, p.x, p.z, p.w, p.h) }
+    else if k == boards.BRIDGE { _b = cells_box(s.bridges, p.x, p.z, p.w, p.h) }
+    else if k == boards.FADE {
+        // a crumbling slab is a pit with a floor that comes and goes
+        o = rect_obj(s, k, p)
+        if !inside_pit(s, o.x0 + 0.01, o.z0 + 0.01) { _b = cells_box(s.pits, p.x, p.z, p.w, p.h) }
+    }
+    else if k == boards.TILES {
+        o = rect_obj(s, k, p)
+        o.a = p.a
+        o.b = p.b
+        o.c = p.c
+        _b = cells_box(s.pits, p.x, p.z, p.w, p.h)
+    }
+    else if k == boards.HOLE { _o = new_obj(s, k, cx, cz) }
+    else if k == boards.GEM {
+        _o = new_obj(s, k, cx, cz)
+        s.gems = s.gems + 1
+    }
+    else if k == boards.CHECK || k == boards.KEY {
+        o = new_obj(s, k, cx, cz)
+        o.idx = count(s, k) - 1
+    }
+    else if k == boards.WAY {
+        o = new_obj(s, k, cx, cz)
+        o.idx = count(s, k) - 1
+    }
+    else if k == boards.BUMPER { _o = new_obj(s, k, cx, cz) }
+    else if k == boards.SHUTTER { _o = rect_obj(s, k, p) }
+    else if k == boards.BLINK {
+        o = rect_obj(s, k, p)
+        o.a = p.a
+        o.b = p.b
+        o.on = true
+    }
+    else if k == boards.ZONE || k == boards.FLOW || k == boards.BELT {
+        o = rect_obj(s, k, p)
+        o.word = p.word
+        o.a = p.a
+        o.b = p.b
+        o.c = p.c
+    }
+    else if k == boards.GATE {
+        o = rect_obj(s, k, p)
+        o.word = p.word
+        // the way it is blocked: +1 blocks travel along +axis, -1 along -axis
+        if p.word == "s" || p.word == "e" { o.dir = 0.0 - 1.0 } else { o.dir = 1.0 }
+    }
+    else if k == boards.MOVER {
+        mover(s, cx, cz, rules.cell_x(p.a), rules.cell_z(p.b), p.w, p.h, p.c, rnd(s) * 3.0, false)
+    }
+    else if k == boards.VICE {
+        along = p.word != "z"
+        sg = 0 - 1
+        while sg <= 1 {
+            f = sg as float
+            ox = 0.0
+            oz = 0.0
+            if along { ox = f } else { oz = f }
+            mover(s, rules.cell_x(p.x + ox * p.a), rules.cell_z(p.z + oz * p.a),
+                  rules.cell_x(p.x + ox * p.b), rules.cell_z(p.z + oz * p.b), p.w, p.h, p.c, p.d, true)
+            sg = sg + 2
+        }
+    }
+    else if k == boards.PADDLE || k == boards.PLANK {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.omega = p.b
+        if k == boards.PADDLE { o.ang = rnd(s) * 6.0 }
+    }
+    else if k == boards.BOOST {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.vx = dir_x(p.word)
+        o.vz = dir_z(p.word)
+        o.word = p.word
+    }
+    else if k == boards.WARP {
+        o = new_obj(s, k, cx, cz)
+        o.hx = rules.cell_x(p.a)
+        o.hz = rules.cell_z(p.b)
+        o.idx = count(s, k) - 1
+    }
+    else if k == boards.WELL {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.b = p.b
+    }
+    else if k == boards.ORBIT {
+        o = new_obj(s, k, 0.0, 0.0)
+        o.a = p.a
+        o.omega = p.b
+        o.ang = 0.0 - PI / 2.0
+        s.goal_x = cos(o.ang) * o.a
+        s.goal_z = sin(o.ang) * o.a
+    }
+    else if k == boards.SLIDE_GOAL {
+        o = new_obj(s, k, cx, cz)
+        o.x0 = cx
+        o.z0 = cz
+        o.x1 = rules.cell_x(p.a)
+        o.z1 = rules.cell_z(p.b)
+        o.c = p.c
+        o.t = p.d
+        s.goal_x = cx
+        s.goal_z = cz
+    }
+    else if k == boards.WARDEN {
+        o = new_obj(s, k, 0.0, 0.0)
+        o.a = p.a
+        o.dir = 1.0
+        o.pts = list.new()
+        j = 0
+        while j < list.size(p.pts) {
+            q = list.get_raw(p.pts, j) as *Part
+            pt = heap.new(Obj)
+            pt.x = rules.cell_x(q.x)
+            pt.z = rules.cell_z(q.z)
+            pt.word = ""
+            list.add_raw(o.pts, pt as ptr)
+            j = j + 1
+        }
+        first = list.get_raw(o.pts, 0) as *Obj
+        o.x = first.x
+        o.z = first.z
+        o.px = o.x
+        o.pz = o.z
+    }
+    else if k == boards.WRECKER {
+        o = new_obj(s, k, cx, cz)
+        o.hx = cx
+        o.hz = cz
+        o.a = p.a
+        o.b = p.b
+        o.c = p.c
+        o.d = p.d
+        o.z = cz + p.a
+    }
+    else if k == boards.SWEEPER {
+        o = new_obj(s, k, 0.0, 0.0)
+        o.word = p.word
+        along = p.word != "x"
+        th = p.e * CELL
+        if along {
+            o.a = rules.cell_z(p.a)
+            o.b = rules.cell_z(p.b)
+            o.w = CELL * 11.0
+            o.h = th
+            o.z = o.a
+        } else {
+            o.a = rules.cell_x(p.a)
+            o.b = rules.cell_x(p.b)
+            o.w = th
+            o.h = CELL * 11.0
+            o.x = o.a
+        }
+        o.c = p.c
+        o.d = p.d
+        sweeper_box(o)
+    }
+    else if k == boards.GUST {
+        o = new_obj(s, k, cx, cz)
+        l = hypot(p.a, p.b)
+        if l < 0.0001 { l = 1.0 }
+        o.vx = p.a / l
+        o.vz = p.b / l
+        o.c = p.c
+        o.d = p.d * CELL
+        o.e = p.e
+        o.t = p.f
+    }
+    else if k == boards.PLUNGER {
+        o = new_obj(s, k, cx, cz)
+        l = hypot(p.a, p.b)
+        if l < 0.0001 { l = 1.0 }
+        o.vx = p.a / l
+        o.vz = p.b / l
+        o.c = p.c
+        o.d = p.d
+        o.t = p.e
+    }
+    else if k == boards.MORTAR {
+        o = new_obj(s, k, cx, cz)
+        o.hx = rules.cell_x(p.a)
+        o.hz = rules.cell_z(p.b)
+        dist = fmax(0.8, hypot(o.hx - cx, o.hz - cz))
+        o.a = clamp(dist / 7.2, 0.5, 1.35)       // the flight's seconds
+        o.b = 0.55 + dist * 0.16                 // its height
+        o.c = p.c
+        o.t = p.d
+        o.on = true
+    }
+    else if k == boards.COIL {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.b = p.b * CELL
+        o.flag = p.word != "push"
+        o.c = p.c
+        o.t = p.d
+        o.on = p.c <= 0.0
+    }
+    else if k == boards.SWELL {
+        o = new_obj(s, k, 0.0, 0.0)
+        o.a = p.a
+        o.b = p.b
+        o.c = p.c
+        o.d = p.d
+        o.e = p.e
+        o.f = p.f
+    }
+    else if k == boards.FLIPPER {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a * CELL * 0.5
+        o.hx = p.b                // at rest
+        o.hz = p.c                // raised
+        o.d = p.d
+        o.e = p.e
+        o.ang = p.b
+    }
+    else if k == boards.SEESAW {
+        x0 = rules.edge(p.x)
+        z0 = rules.edge(p.z)
+        x1 = rules.edge(p.x + p.w)
+        z1 = rules.edge(p.z + p.h)
+        o = new_obj(s, k, (x0 + x1) / 2.0, (z0 + z1) / 2.0)
+        o.flag = p.flag
+        o.on = p.word == "x"
+        if o.on { o.w = x1 - x0 } else { o.w = z1 - z0 }
+        o.x0 = x0 + 0.05
+        o.z0 = z0 + 0.05
+        o.x1 = x1 - 0.05
+        o.z1 = z1 - 0.05
+        o.a = p.a
+        o.b = p.b
+        _b = new_box(s.bridges, o.x0 - 0.12, o.z0 - 0.12, o.x1 + 0.12, o.z1 + 0.12)
+    }
+    else if k == boards.HOUND {
+        o = new_obj(s, k, cx, cz)
+        o.hx = cx
+        o.hz = cz
+        o.px = cx
+        o.pz = cz
+        o.a = p.a
+        o.b = p.b
+        o.flag = p.flag
+        o.side = 1.0
+    }
+    else if k == boards.BAND {
+        o = new_obj(s, k, cx, cz)
+        o.hx = rules.cell_x(p.a)
+        o.hz = rules.cell_z(p.b)
+    }
+    else if k == boards.WHIRL {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.b = p.b
+        o.c = p.c
+    }
+    else if k == boards.DOMINO {
+        o = new_obj(s, k, cx, cz)
+        dir = p.a as int
+        fx = 0.0
+        fz = 0.0
+        if dir == 0 { fx = 1.0 }
+        if dir == 1 { fx = 0.0 - 1.0 }
+        if dir == 2 { fz = 1.0 }
+        if dir == 3 { fz = 0.0 - 1.0 }
+        o.vx = fx
+        o.vz = fz
+        len = p.b * CELL * 0.94
+        o.w = len
+        dom_t = 0.22
+        dom_h = 1.95
+        if fx != 0.0 {
+            o.x0 = cx - dom_t / 2.0
+            o.x1 = cx + dom_t / 2.0
+            o.z0 = cz - len / 2.0
+            o.z1 = cz + len / 2.0
+            o.lx0 = fmin(cx + fx * dom_t / 2.0, cx + fx * (dom_t / 2.0 + dom_h))
+            o.lx1 = fmax(cx + fx * dom_t / 2.0, cx + fx * (dom_t / 2.0 + dom_h))
+            o.lz0 = cz - len / 2.0
+            o.lz1 = cz + len / 2.0
+        } else {
+            o.x0 = cx - len / 2.0
+            o.x1 = cx + len / 2.0
+            o.z0 = cz - dom_t / 2.0
+            o.z1 = cz + dom_t / 2.0
+            o.lx0 = cx - len / 2.0
+            o.lx1 = cx + len / 2.0
+            o.lz0 = fmin(cz + fz * dom_t / 2.0, cz + fz * (dom_t / 2.0 + dom_h))
+            o.lz1 = fmax(cz + fz * dom_t / 2.0, cz + fz * (dom_t / 2.0 + dom_h))
+        }
+    }
+    else if k == boards.PISTON {
+        o = new_obj(s, k, cx, cz)
+        o.a = p.a
+        o.b = p.b
+        o.c = 9.5
+        o.d = 1.5 * CELL
+    }
+    else if k == boards.RAMP {
+        o = new_obj(s, k, cx, cz)
+        l = hypot(p.a, p.b)
+        if l < 0.0001 { l = 1.0 }
+        o.vx = p.a / l
+        o.vz = p.b / l
+        o.c = p.c
+    }
+}
+
+rect_obj(s: *Sim, kind: int, p: *Part) -> *Obj {
+    o = new_obj(s, kind, rules.edge(p.x + p.w / 2.0), rules.edge(p.z + p.h / 2.0))
+    o.x0 = rules.edge(p.x)
+    o.z0 = rules.edge(p.z)
+    o.x1 = rules.edge(p.x + p.w)
+    o.z1 = rules.edge(p.z + p.h)
+    o.w = o.x1 - o.x0
+    o.h = o.z1 - o.z0
+    return o
+}
+
+mover(s: *Sim, sx: float, sz: float, ex: float, ez: float, w: float, h: float, speed: float, t: float, vice: bool) {
+    o = new_obj(s, boards.MOVER, sx, sz)
+    o.hx = sx
+    o.hz = sz
+    o.px = ex
+    o.pz = ez
+    o.w = w
+    o.h = h
+    o.c = speed
+    o.t = t
+    o.flag = vice
+    o.x0 = sx - w / 2.0
+    o.x1 = sx + w / 2.0
+    o.z0 = sz - h / 2.0
+    o.z1 = sz + h / 2.0
+}
+
+sweeper_box(o: *Obj) {
+    o.x0 = o.x - o.w / 2.0
+    o.x1 = o.x + o.w / 2.0
+    o.z0 = o.z - o.h / 2.0
+    o.z1 = o.z + o.h / 2.0
+}
+
+inside_pit(s: *Sim, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(s.pits) {
+        p = box_at(s.pits, i)
+        if x > p.x0 && x < p.x1 && z > p.z0 && z < p.z1 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// ── The run ───────────────────────────────────────────────────────────
+
+// Every gem taken (on a sealed board) and every ring lit, in order.
+cup_open(s: *Sim) -> bool {
+    if count(s, boards.WAY) > 0 && s.ways_done < count(s, boards.WAY) { return false }
+    if s.board.need_gems && s.gems_got < s.gems { return false }
+    return true
+}
+
+// What the plate has paid so far: gems, skims, tricks, less the drops.
+live_score(s: *Sim) -> int {
+    v = s.gem_score + s.trick_pts - (s.drops as float) * 70.0
+    if v < 0.0 { return 0 }
+    return v as int
+}
+
+lead(s: *Sim) -> *Ball {
+    i = 0
+    while i < balls(s) {
+        b = ball(s, i)
+        if b.state == ROLL { return b }
+        i = i + 1
+    }
+    return ball(s, 0)
+}
+
+fastest(s: *Sim) -> float {
+    f = 0.0
+    i = 0
+    while i < balls(s) {
+        b = ball(s, i)
+        if b.state == ROLL { f = fmax(f, hypot(b.vx, b.vz)) }
+        i = i + 1
+    }
+    return f
+}
+
+// One frame of the game: dt seconds of real time (at most 0.05).
+step(s: *Sim, dt0: float, inp: Input) {
+    dt = fmin(dt0, 0.05)
+    tilt(s, dt, inp)
+    s.click_cool = s.click_cool - dt
+    s.rubber_cool = s.rubber_cool - dt
+    s.flip_cool = s.flip_cool - dt
+    if s.hit_stop > 0.0 { s.hit_stop = s.hit_stop - dt }
+    if s.slow_mo > 0.0 { s.slow_mo = s.slow_mo - dt }
+    pdt = dt
+    if s.hit_stop > 0.0 { pdt = dt * 0.05 } else if s.slow_mo > 0.0 { pdt = dt * 0.34 }
+    s.clock = s.clock + pdt
+    s.flip_want = inp.flip
+    kinematics(s, pdt)
+    if s.state != WON {
+        s.acc = s.acc + pdt
+        n = 0
+        while s.acc >= rules.FIXED && n < 14 {
+            i = 0
+            while i < balls(s) {
+                step_ball(s, ball(s, i), rules.FIXED)
+                i = i + 1
+            }
+            s.acc = s.acc - rules.FIXED
+            n = n + 1
+        }
+        if s.acc > rules.FIXED { s.acc = 0.0 }
+        if s.state == PLAYING { s.timer = s.timer + dt }
+        if s.combo_t > 0.0 {
+            s.combo_t = s.combo_t - dt
+            if s.combo_t <= 0.0 { s.combo = 0 }
+        }
+        tl = s.board.time_limit
+        if tl > 0.0 && s.state == PLAYING && s.timer >= tl {
+            // time up: the board is put back, and that counts as a drop
+            s.drops = s.drops + 1
+            s.resets = s.resets + 1
+            emit(s, EV_TIME_UP, 0.0, 0.0, 0.0, 0)
+            load(s)
+            s.state = PLAYING
+            s.timer = 0.0
+        }
+    }
+    update_balls(s, dt)
+}
+
+// The tray's lean: the keys (or an aim) set where it wants to be, the
+// swell rolls it, a mirror pane turns it backwards; it follows quickly.
+tilt(s: *Sim, dt: float, inp: Input) {
+    M = rules.MAX_TILT
+    tx = 0.0
+    tz = 0.0
+    if s.state == PLAYING {
+        if inp.aim {
+            tx = clamp(inp.az, 0.0 - 1.0, 1.0) * M
+            tz = 0.0 - clamp(inp.ax, 0.0 - 1.0, 1.0) * M
+        } else {
+            if inp.down { tx = tx + M }
+            if inp.up { tx = tx - M }
+            if inp.left { tz = tz + M }
+            if inp.right { tz = tz - M }
+        }
+    }
+    s.hands_off = !(inp.up || inp.down || inp.left || inp.right) && !(inp.aim && (fabs(inp.ax) > 0.05 || fabs(inp.az) > 0.05))
+    if count(s, boards.SWELL) > 0 && s.state != WON {
+        sw = obj(s, boards.SWELL, 0)
+        s.swell_t = s.swell_t + dt
+        w = PI * 2.0 / sw.c
+        tx = tx + sw.a * sin(s.swell_t * w + sw.e)
+        tz = tz + sw.b * sin(s.swell_t * w * sw.d + sw.e + sw.f)
+    }
+    k = 1.0 - exp(0.0 - 52.0 * dt)
+    if s.mirror_t > 0.0 { s.mirror_t = s.mirror_t - dt }
+    inv = 1.0
+    if s.mirror_t > 0.0 { inv = 0.0 - 1.0 }
+    s.target_x = tx * inv
+    s.target_z = tz * inv
+    s.tilt_x = lerp(s.tilt_x, tx * inv, k)
+    s.tilt_z = lerp(s.tilt_z, tz * inv, k)
+}
+
+// ── The parts that move on their own ──────────────────────────────────
+
+kinematics(s: *Sim, dt: float) {
+    dt1 = fmax(dt, 0.0001)
+    // dominoes: a struck plank falls over and becomes a bridge
+    i = 0
+    while i < count(s, boards.DOMINO) {
+        dm = obj(s, boards.DOMINO, i)
+        dm.cool = fmax(0.0, dm.cool - dt)
+        if dm.state == 0 {
+            dm.wobble = fmax(0.0, dm.wobble - dt * 3.2)
+        } else if dm.state == 1 {
+            dm.t = dm.t + dt
+            u = clamp(dm.t / 0.42, 0.0, 1.0)
+            dm.ang = u * u * PI / 2.0
+            if u >= 1.0 {
+                dm.state = 2
+                dm.ang = PI / 2.0
+                _b = new_box(s.bridges, dm.lx0, dm.lz0, dm.lx1, dm.lz1)
+                emit(s, EV_DOMINO_DOWN, (dm.lx0 + dm.lx1) / 2.0, (dm.lz0 + dm.lz1) / 2.0, 0.0, 0)
+            }
+        }
+        i = i + 1
+    }
+    // rams and vises: an eased stroke between their two ends
+    i = 0
+    while i < count(s, boards.MOVER) {
+        mv = obj(s, boards.MOVER, i)
+        mv.t = mv.t + dt * mv.c
+        e = 0.5 - 0.5 * cos(mv.t)
+        nx = lerp(mv.hx, mv.px, e)
+        nz = lerp(mv.hz, mv.pz, e)
+        mv.vx = (nx - mv.x) / dt1
+        mv.vz = (nz - mv.z) / dt1
+        mv.x = nx
+        mv.z = nz
+        mv.x0 = nx - mv.w / 2.0
+        mv.x1 = nx + mv.w / 2.0
+        mv.z0 = nz - mv.h / 2.0
+        mv.z1 = nz + mv.h / 2.0
+        if mv.flag {
+            shut = e > 0.965
+            if shut && !mv.was {
+                mv.was = true
+                emit(s, EV_VICE, nx, nz, 1.0, 0)
+            } else if !shut && e < 0.6 { mv.was = false }
+        }
+        i = i + 1
+    }
+    // flippers: a spring, snapped up by Space, falling back slower
+    i = 0
+    while i < count(s, boards.FLIPPER) {
+        fp = obj(s, boards.FLIPPER, i)
+        prev = fp.ang
+        if fp.state == 0 && s.flip_want && s.state == PLAYING {
+            fp.state = 1
+            fp.tt = 0.0
+            emit(s, EV_FLIP, fp.x, fp.z, 0.0, 0)
+        }
+        if fp.state == 1 {
+            fp.tt = fp.tt + dt
+            kk = fmin(1.0, fp.tt / fp.d)
+            fp.ang = lerp(fp.hx, fp.hz, kk * kk * (3.0 - 2.0 * kk))
+            if kk >= 1.0 {
+                fp.state = 2
+                fp.tt = 0.0
+            }
+        } else if fp.state == 2 {
+            fp.tt = fp.tt + dt
+            kk = fmin(1.0, fp.tt / fp.e)
+            fp.ang = lerp(fp.hz, fp.hx, kk * kk)
+            if kk >= 1.0 {
+                fp.state = 0
+                fp.tt = 0.0
+            }
+        }
+        fp.omega = (fp.ang - prev) / dt1
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.PADDLE) {
+        pd = obj(s, boards.PADDLE, i)
+        pd.ang = pd.ang + pd.omega * dt
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.PLANK) {
+        sp = obj(s, boards.PLANK, i)
+        sp.ang = sp.ang + sp.omega * dt
+        i = i + 1
+    }
+    seesaws(s, dt)
+    wardens(s, dt)
+    hounds(s, dt)
+    // wreckers swing on their arms
+    i = 0
+    while i < count(s, boards.WRECKER) {
+        wr = obj(s, boards.WRECKER, i)
+        wr.cool = fmax(0.0, wr.cool - dt)
+        wr.t = wr.t + dt
+        na = sin(wr.t / wr.c * PI * 2.0 + wr.d) * wr.b
+        px = wr.hx + sin(na) * wr.a
+        pz = wr.hz + cos(na) * wr.a
+        wr.vx = (px - wr.x) / dt1
+        wr.vz = (pz - wr.z) / dt1
+        wr.x = px
+        wr.z = pz
+        wr.ang = na
+        i = i + 1
+    }
+    // the sliding cup: an eased stroke with a dwell at each end
+    if count(s, boards.SLIDE_GOAL) > 0 {
+        sg = obj(s, boards.SLIDE_GOAL, 0)
+        sg.t = sg.t + dt * sg.c
+        sn = sin(sg.t * PI * 2.0)
+        e = pow(fabs(sn), 0.72)
+        if sn < 0.0 { e = 0.0 - e }
+        s.goal_x = lerp(sg.x0, sg.x1, (e + 1.0) / 2.0)
+        s.goal_z = lerp(sg.z0, sg.z1, (e + 1.0) / 2.0)
+    }
+    // sweepers: an eased piston stroke across the plate
+    i = 0
+    while i < count(s, boards.SWEEPER) {
+        sw = obj(s, boards.SWEEPER, i)
+        sw.t = sw.t + dt * sw.c
+        e = 0.5 - 0.5 * cos(sw.t + sw.d)
+        na = lerp(sw.a, sw.b, e)
+        sw.vx = 0.0
+        sw.vz = 0.0
+        if sw.word == "x" {
+            sw.vx = (na - sw.x) / dt1
+            sw.x = na
+        } else {
+            sw.vz = (na - sw.z) / dt1
+            sw.z = na
+        }
+        sweeper_box(sw)
+        i = i + 1
+    }
+    // plungers: cocked, then a snap
+    i = 0
+    while i < count(s, boards.PLUNGER) {
+        lc = obj(s, boards.PLUNGER, i)
+        lc.cool = fmax(0.0, lc.cool - dt)
+        lc.t = lc.t + dt
+        ph = frac(lc.t / lc.d)
+        lc.on = ph < 0.62
+        lc.k = fmax(0.0, lc.k - dt * 3.4)
+        i = i + 1
+    }
+    pistons(s, dt)
+    i = 0
+    while i < count(s, boards.RAMP) {
+        rp = obj(s, boards.RAMP, i)
+        rp.cool = fmax(0.0, rp.cool - dt)
+        i = i + 1
+    }
+    // mortars reload
+    i = 0
+    while i < count(s, boards.MORTAR) {
+        mo = obj(s, boards.MORTAR, i)
+        mo.cool = fmax(0.0, mo.cool - dt)
+        mo.on = mo.cool <= 0.0
+        mo.k = fmax(0.0, mo.k - dt * 3.2)
+        i = i + 1
+    }
+    // bellows: open for a third of each period
+    i = 0
+    while i < count(s, boards.GUST) {
+        gu = obj(s, boards.GUST, i)
+        was = gu.on
+        gu.t = gu.t + dt
+        ph = frac(gu.t / gu.e)
+        gu.on = ph < 0.34
+        if gu.on { gu.k = 1.0 - ph / 0.34 } else { gu.k = 0.0 }
+        if gu.on && !was { emit(s, EV_GUST, gu.x, gu.z, 1.0, 0) }
+        i = i + 1
+    }
+    // coils with a period are live for half of it
+    i = 0
+    while i < count(s, boards.COIL) {
+        co = obj(s, boards.COIL, i)
+        if co.c > 0.0 {
+            co.t = co.t + dt
+            ph = frac(co.t / co.c)
+            co.on = ph < 0.5
+        }
+        i = i + 1
+    }
+    // checkpoint pins and the rest pop and settle
+    i = 0
+    while i < count(s, boards.CHECK) {
+        ck = obj(s, boards.CHECK, i)
+        ck.k = fmax(0.0, ck.k - dt * 2.2)
+        i = i + 1
+    }
+    fades(s, dt)
+    blinks(s, dt)
+    shutters(s, dt)
+    if count(s, boards.ORBIT) > 0 {
+        ob = obj(s, boards.ORBIT, 0)
+        ob.ang = ob.ang + ob.omega * dt
+        s.goal_x = cos(ob.ang) * ob.a
+        s.goal_z = sin(ob.ang) * ob.a
+    }
+    i = 0
+    while i < count(s, boards.BUMPER) {
+        bp = obj(s, boards.BUMPER, i)
+        if bp.cool > 0.0 { bp.cool = bp.cool - dt }
+        bp.k = fmax(0.0, bp.k - dt * 5.0)
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.BOOST) {
+        bs = obj(s, boards.BOOST, i)
+        if bs.cool > 0.0 { bs.cool = bs.cool - dt }
+        bs.k = fmax(0.0, bs.k - dt * 3.0)
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.BAND) {
+        bd = obj(s, boards.BAND, i)
+        bd.t = bd.t + dt * 26.0
+        bd.k = fmax(0.0, bd.k - dt * 2.4)
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.WAY) {
+        wp = obj(s, boards.WAY, i)
+        wp.k = fmax(0.0, wp.k - dt * 2.4)
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.WHIRL) {
+        wh = obj(s, boards.WHIRL, i)
+        wh.t = wh.t + dt
+        i = i + 1
+    }
+}
+
+// How far up a pulse-floor tile in column `col` is (1 up, 0 sunk).
+tile_k(s: *Sim, T: *Obj, col: int) -> float {
+    ph = frac(s.clock / T.a + (col as float) * T.b)
+    e_up = 0.06
+    e_down = 0.17
+    up = T.c
+    k = 0.0
+    if ph < e_up { k = ph / e_up }
+    else if ph < up - e_down { k = 1.0 }
+    else if ph < up { k = (up - ph) / e_down }
+    else if ph < up + e_down { k = (up + e_down - ph) / e_down }
+    k = clamp(k, 0.0, 1.0)
+    return k * k * (3.0 - 2.0 * k)
+}
+
+seesaws(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.SEESAW) {
+        ss = obj(s, boards.SEESAW, i)
+        on = 0 - 1
+        j = 0
+        while j < balls(s) {
+            b = ball(s, j)
+            if b.state == ROLL && b.seesaw == i && on < 0 { on = j }
+            j = j + 1
+        }
+        prev = ss.ang
+        if on >= 0 {
+            b = ball(s, on)
+            t = 0.0
+            if ss.on { t = (b.x - ss.x) / (ss.w / 2.0) } else { t = (b.z - ss.z) / (ss.w / 2.0) }
+            ss.t = ss.a * clamp(t, 0.0 - 1.0, 1.0)
+            if ss.flag && fabs(t) < 0.2 { ss.t = 0.0 }
+        } else { ss.t = 0.0 }
+        ss.ang = lerp(ss.ang, ss.t, 1.0 - exp(0.0 - ss.b * dt))
+        ss.omega = (ss.ang - prev) / fmax(dt, 0.0001)
+        ss.cool = fmax(0.0, ss.cool - dt)
+        if on < 0 && fabs(ss.omega) > 1.5 && ss.cool <= 0.0 {
+            ss.cool = 0.45
+            emit(s, EV_WALL, ss.x, ss.z, 1.2, 0)
+        }
+        i = i + 1
+    }
+}
+
+wardens(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.WARDEN) {
+        wd = obj(s, boards.WARDEN, i)
+        wd.cool = fmax(0.0, wd.cool - dt)
+        wd.px = wd.x
+        wd.pz = wd.z
+        n = list.size(wd.pts)
+        if n >= 2 {
+            remaining = wd.a * dt
+            guard = 0
+            while remaining > 0.000001 && guard < 6 {
+                guard = guard + 1
+                ai = wd.seg
+                bi = wd.seg + 1
+                if wd.dir < 0.0 {
+                    ai = wd.seg + 1
+                    bi = wd.seg
+                }
+                pa = list.get_raw(wd.pts, ai) as *Obj
+                pb = list.get_raw(wd.pts, bi) as *Obj
+                dx = pb.x - pa.x
+                dz = pb.z - pa.z
+                len = fmax(hypot(dx, dz), 0.000001)
+                left = hypot(pb.x - wd.x, pb.z - wd.z)
+                if remaining < left {
+                    wd.x = wd.x + dx / len * remaining
+                    wd.z = wd.z + dz / len * remaining
+                    remaining = 0.0
+                } else {
+                    wd.x = pb.x
+                    wd.z = pb.z
+                    remaining = remaining - left
+                    // there and back along the path
+                    if wd.dir > 0.0 {
+                        if wd.seg + 1 >= n - 1 { wd.dir = 0.0 - 1.0 } else { wd.seg = wd.seg + 1 }
+                    } else {
+                        if wd.seg == 0 { wd.dir = 1.0 } else { wd.seg = wd.seg - 1 }
+                    }
+                }
+            }
+        }
+        wd.vx = (wd.x - wd.px) / fmax(dt, 0.0001)
+        wd.vz = (wd.z - wd.pz) / fmax(dt, 0.0001)
+        i = i + 1
+    }
+}
+
+const HOUND_R = 0.44
+const TELE = 0.5
+
+// Can a hound stand here: not on a shelf, a chasm, a hole or past the rail.
+hound_free(s: *Sim, x: float, z: float) -> bool {
+    H = rules.HALF
+    if fabs(x) > H - 0.5 || fabs(z) > H - 0.5 { return false }
+    i = 0
+    while i < list.size(s.walls) {
+        c = box_at(s.walls, i)
+        if x + HOUND_R > c.x0 && x - HOUND_R < c.x1 && z + HOUND_R > c.z0 && z - HOUND_R < c.z1 { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.pits) {
+        p = box_at(s.pits, i)
+        if x + HOUND_R > p.x0 && x - HOUND_R < p.x1 && z + HOUND_R > p.z0 && z - HOUND_R < p.z1 { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.HOLE) {
+        h = obj(s, boards.HOLE, i)
+        if (x - h.x) * (x - h.x) + (z - h.z) * (z - h.z) < 0.62 * 0.62 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// A whisker: straight on, then fanning out, keeping the hand it turned to
+// so it goes round a shelf instead of jittering.
+// The turns a hound tries, in order: straight on, then wider either side.
+whisker(i: int) -> float {
+    w = 0.0
+    if i == 1 || i == 2 { w = 0.45 }
+    if i == 3 || i == 4 { w = 0.95 }
+    if i == 5 || i == 6 { w = 1.5 }
+    if i == 7 || i == 8 { w = 2.2 }
+    if i % 2 == 0 { return 0.0 - w }
+    return w
+}
+
+hound_step(s: *Sim, h: *Obj, ux: float, uz: float, step: float) {
+    base = atan2(uz, ux)
+    sgn = h.side
+    if sgn == 0.0 { sgn = 1.0 }
+    i = 0
+    while i < 9 {
+        o = whisker(i)
+        a = base + o * sgn
+        nx = h.x + cos(a) * step
+        nz = h.z + sin(a) * step
+        if hound_free(s, nx, nz) {
+            if o != 0.0 {
+                if o > 0.0 { h.side = sgn } else { h.side = 0.0 - sgn }
+            }
+            h.x = nx
+            h.z = nz
+            return
+        }
+        i = i + 1
+    }
+}
+
+hounds(s: *Sim, dt: float) {
+    i = 0
+    hunted = false
+    j = 0
+    while j < count(s, boards.HOUND) {
+        if obj(s, boards.HOUND, j).was { hunted = true }
+        j = j + 1
+    }
+    while i < count(s, boards.HOUND) {
+        h = obj(s, boards.HOUND, i)
+        h.cool = fmax(0.0, h.cool - dt)
+        h.stun = fmax(0.0, h.stun - dt)
+        h.alert = fmax(0.0, h.alert - dt)
+        h.px = h.x
+        h.pz = h.z
+        tx = h.hx
+        tz = h.hz
+        hunting = false
+        tgt = ball(s, 0)
+        if s.state == PLAYING && tgt.state == ROLL {
+            dx = tgt.x - h.x
+            dz = tgt.z - h.z
+            d = hypot(dx, dz)
+            if d < h.b && d > 0.001 {
+                tx = tgt.x
+                tz = tgt.z
+                hunting = true
+            }
+            // a cutter heads you off while a pack-mate chases
+            if hunting && h.flag && hunted {
+                tx = tgt.x + tgt.vx * 0.62
+                tz = tgt.z + tgt.vz * 0.62
+            }
+            if hunting && !h.was {
+                h.alert = TELE
+                emit(s, EV_GROWL, h.x, h.z, 0.0, 0)
+            }
+            // the near miss pays
+            if d < 1.35 && h.cool <= 0.0 && h.slip <= 0.0 {
+                h.slip = 1.1
+                s.trick_pts = s.trick_pts + 140.0
+                s.combo = s.combo + 1
+                s.combo_t = 3.2
+                emit(s, EV_SLIP, h.x, h.z, 140.0, s.combo)
+            }
+        }
+        h.slip = fmax(0.0, h.slip - dt)
+        h.was = hunting
+        dx = tx - h.x
+        dz = tz - h.z
+        d = fmax(hypot(dx, dz), 0.000001)
+        lunge = 1.0
+        if hunting && h.alert <= 0.0 && d < 3.4 { lunge = 1.35 }
+        want = h.a * 0.55
+        if h.alert > 0.0 { want = 0.0 }
+        else if hunting {
+            want = h.a * lunge
+            if h.stun > 0.0 { want = want * 0.25 }
+        }
+        step = fmin(want * dt, d)
+        if step > 0.00001 { hound_step(s, h, dx / d, dz / d, step) }
+        // never off the leash
+        rx = h.x - h.hx
+        rz = h.z - h.hz
+        rl = hypot(rx, rz)
+        if rl > h.b {
+            h.x = h.hx + rx / rl * h.b
+            h.z = h.hz + rz / rl * h.b
+        }
+        h.vx = (h.x - h.px) / fmax(dt, 0.0001)
+        h.vz = (h.z - h.pz) / fmax(dt, 0.0001)
+        if hypot(h.vx, h.vz) > 0.05 { h.ang = atan2(h.vx, h.vz) }
+        i = i + 1
+    }
+}
+
+pistons(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.PISTON) {
+        pi = obj(s, boards.PISTON, i)
+        pi.t = pi.t + dt
+        ph = frac(pi.t / pi.a + pi.b)
+        k = 0.0
+        if ph < 0.58 { k = 0.0 }
+        else if ph < 0.665 { k = (ph - 0.58) / 0.085 }
+        else if ph < 0.80 { k = 1.0 }
+        else { k = 1.0 - (ph - 0.80) / 0.20 }
+        was = pi.on
+        pi.k = k
+        pi.on = k > 0.95
+        if pi.on && !was {
+            emit(s, EV_SLAM, pi.x, pi.z, 1.0, 0)
+            j = 0
+            while j < balls(s) {
+                b = ball(s, j)
+                if b.state == ROLL {
+                    ddx = b.x - pi.x
+                    ddz = b.z - pi.z
+                    d = hypot(ddx, ddz)
+                    if d <= pi.d {
+                        f = 1.0 - d / pi.d
+                        ux = ddx
+                        uz = ddz
+                        if d < 0.02 {
+                            ux = cos(pi.t * 3.0)
+                            uz = sin(pi.t * 3.0)
+                        }
+                        l2 = hypot(ux, uz)
+                        if l2 < 0.000001 { l2 = 1.0 }
+                        b.vx = b.vx + ux / l2 * pi.c * f
+                        b.vz = b.vz + uz / l2 * pi.c * f
+                        b.x = b.x + ux / l2 * 0.1 * f
+                        b.z = b.z + uz / l2 * 0.1 * f
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Crumbling slabs: solid, cracking (0.52 s), gone (1.6 s), coming back.
+fades(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.FADE) {
+        f = obj(s, boards.FADE, i)
+        f.t = f.t + dt
+        if f.state == 1 && f.t > 0.52 {
+            f.state = 2
+            f.t = 0.0
+            emit(s, EV_RUBBLE, f.x, f.z, 1.0, 0)
+        } else if f.state == 2 && f.t > 1.6 {
+            f.state = 3
+            f.t = 0.0
+        } else if f.state == 3 && f.t > 0.35 {
+            f.state = 0
+            f.t = 0.0
+        }
+        i = i + 1
+    }
+}
+
+ball_inside(s: *Sim, x0: float, z0: float, x1: float, z1: float) -> bool {
+    MR = rules.MR
+    j = 0
+    while j < balls(s) {
+        b = ball(s, j)
+        if b.state == ROLL && b.x > x0 - MR && b.x < x1 + MR && b.z > z0 - MR && b.z < z1 + MR { return true }
+        j = j + 1
+    }
+    return false
+}
+
+// Phasing walls: solid for 52% of the period; never on with a marble inside.
+blinks(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.BLINK) {
+        bk = obj(s, boards.BLINK, i)
+        bk.t = bk.t + dt
+        ph = frac((bk.t + bk.b) / bk.a)
+        solid = ph < 0.52
+        if solid && !bk.on {
+            if !ball_inside(s, bk.x0, bk.z0, bk.x1, bk.z1) {
+                bk.on = true
+                bk.k = 1.0
+            }
+        } else if !solid && bk.on {
+            bk.on = false
+            bk.k = 1.0
+        }
+        // the warning: the last half second before it slams shut
+        to_change = 0.0
+        if solid { to_change = bk.a - ph * bk.a } else { to_change = bk.a * 0.52 - ph * bk.a + bk.a }
+        bk.flag = !bk.on && to_change < 0.5
+        bk.k = fmax(0.0, bk.k - dt * 4.0)
+        i = i + 1
+    }
+}
+
+// Shutters sink when their key is turned and, on a board with a hold,
+// come back up when it runs out (never on a marble in the doorway).
+shutters(s: *Sim, dt: float) {
+    i = 0
+    while i < count(s, boards.SHUTTER) {
+        sh = obj(s, boards.SHUTTER, i)
+        if sh.on && s.board.hold > 0.0 {
+            sh.t = sh.t - dt
+            if sh.t <= 0.0 {
+                if !ball_inside(s, sh.x0, sh.z0, sh.x1, sh.z1) {
+                    sh.on = false
+                    sh.t = 0.0
+                    emit(s, EV_SHUTTER, sh.x, sh.z, 0.0, 0)
+                } else { sh.t = 0.25 }
+            }
+        }
+        want = 0.0
+        if sh.on { want = 1.0 }
+        rate = 9.0
+        if sh.on { rate = 4.0 }
+        sh.k = clamp(sh.k + (want - sh.k) * fmin(1.0, dt * rate), 0.0, 1.0)
+        i = i + 1
+    }
+}
+
+// ── The marble against things ────────────────────────────────────────
+
+// A circle against a box (moving at bvx, bvz). The speed it hit with.
+circle_box(s: *Sim, b: *Ball, x0: float, z0: float, x1: float, z1: float, bvx: float, bvz: float, rest: float, rubber: bool) -> float {
+    MR = rules.MR
+    cx = clamp(b.x, x0, x1)
+    cz = clamp(b.z, z0, z1)
+    dx = b.x - cx
+    dz = b.z - cz
+    d2 = dx * dx + dz * dz
+    if d2 > MR * MR { return 0.0 }
+    nx = 0.0
+    nz = 0.0
+    d = sqrt(d2)
+    if d > 0.00001 {
+        nx = dx / d
+        nz = dz / d
+        b.x = b.x + nx * (MR - d)
+        b.z = b.z + nz * (MR - d)
+    } else {
+        l = b.x - x0
+        r = x1 - b.x
+        t = b.z - z0
+        bm = z1 - b.z
+        m = fmin(fmin(l, r), fmin(t, bm))
+        if m == l {
+            nx = 0.0 - 1.0
+            b.x = x0 - MR
+        } else if m == r {
+            nx = 1.0
+            b.x = x1 + MR
+        } else if m == t {
+            nz = 0.0 - 1.0
+            b.z = z0 - MR
+        } else {
+            nz = 1.0
+            b.z = z1 + MR
+        }
+    }
+    rvx = b.vx - bvx
+    rvz = b.vz - bvz
+    vn = rvx * nx + rvz * nz
+    if vn >= 0.0 { return 0.0 }
+    e = rest
+    if 0.0 - vn < 0.6 { e = 0.05 } else if rubber { e = 1.42 }
+    rvx = rvx - (1.0 + e) * vn * nx
+    rvz = rvz - (1.0 + e) * vn * nz
+    if rubber {
+        // rubber always throws you back, so a slow tap still pops
+        out = rvx * nx + rvz * nz
+        want = fmax(out, 3.6)
+        rvx = rvx + nx * (want - out)
+        rvz = rvz + nz * (want - out)
+        if s.rubber_cool <= 0.0 {
+            s.rubber_cool = 0.12
+            emit(s, EV_RUBBER, b.x, b.z, 0.0 - vn, 0)
+        }
+    }
+    rvx = rvx * 0.985
+    rvz = rvz * 0.985
+    b.vx = rvx + bvx
+    b.vz = rvz + bvz
+    return 0.0 - vn
+}
+
+// A one-way gate: solid only against travel the wrong way.
+circle_gate(s: *Sim, b: *Ball, g: *Obj) {
+    MR = rules.MR
+    cx = clamp(b.x, g.x0, g.x1)
+    cz = clamp(b.z, g.z0, g.z1)
+    dx = b.x - cx
+    dz = b.z - cz
+    d2 = dx * dx + dz * dz
+    if d2 > MR * MR { return }
+    v = b.vz
+    if g.word == "e" || g.word == "w" { v = b.vx }
+    if v * g.dir < 0.0 - 0.001 { return }
+    h = circle_box(s, b, g.x0, g.z0, g.x1, g.z1, 0.0, 0.0, 0.4, false)
+    if h > 0.5 { emit(s, EV_GATE, b.x, b.z, h, 0) }
+}
+
+// A round thing of radius rr - MR pushing the marble out; the marble's
+// normal speed against it reflected by `bounce`, plus the thing's own push.
+// The normal (into nx, nz of the returned obj) is left in s for the caller.
+push_out(b: *Ball, ox: float, oz: float, rr: float) -> bool {
+    dx = b.x - ox
+    dz = b.z - oz
+    d2 = dx * dx + dz * dz
+    if d2 > rr * rr || d2 < 0.00000001 { return false }
+    d = sqrt(d2)
+    b.x = ox + dx / d * (rr + 0.01)
+    b.z = oz + dz / d * (rr + 0.01)
+    return true
+}
+
+circle_bumper(s: *Sim, b: *Ball, bp: *Obj) {
+    rr = rules.MR + 0.6
+    dx = b.x - bp.x
+    dz = b.z - bp.z
+    if !push_out(b, bp.x, bp.z, rr) { return }
+    d = hypot(dx, dz)
+    nx = dx / d
+    nz = dz / d
+    vn = b.vx * nx + b.vz * nz
+    if vn < 0.0 {
+        b.vx = b.vx - 1.85 * vn * nx
+        b.vz = b.vz - 1.85 * vn * nz
+    }
+    kick = 7.5
+    out = fmax(b.vx * nx + b.vz * nz, 0.0)
+    b.vx = b.vx + nx * (kick - out)
+    b.vz = b.vz + nz * (kick - out)
+    if bp.cool <= 0.0 {
+        bp.cool = 0.2
+        bp.k = 1.0
+        emit(s, EV_BUMPER, b.x, b.z, 1.0, 0)
+    }
+}
+
+// A segment arm turning about (cx, cz): the paddle and the flipper.
+// rad its half thickness, e the bounce; `flip` makes it a flipper's shot.
+circle_arm(s: *Sim, b: *Ball, ax: float, az: float, bx: float, bz: float, px: float, pz: float, omega: float, rad: float, e: float) -> float {
+    abx = bx - ax
+    abz = bz - az
+    l2 = abx * abx + abz * abz
+    if l2 < 0.000001 { return 0.0 }
+    t = clamp(((b.x - ax) * abx + (b.z - az) * abz) / l2, 0.0, 1.0)
+    qx = ax + abx * t
+    qz = az + abz * t
+    dx = b.x - qx
+    dz = b.z - qz
+    rr = rules.MR + rad
+    d2 = dx * dx + dz * dz
+    if d2 > rr * rr { return 0.0 }
+    d = sqrt(d2)
+    nx = 0.0
+    nz = 0.0
+    if d > 0.00001 {
+        nx = dx / d
+        nz = dz / d
+    } else {
+        l = sqrt(l2)
+        nx = 0.0 - abz / l
+        nz = abx / l
+    }
+    b.x = qx + nx * (rr + 0.005)
+    b.z = qz + nz * (rr + 0.005)
+    rx = qx - px
+    rz = qz - pz
+    svx = 0.0 - omega * rz
+    svz = omega * rx
+    rvx = b.vx - svx
+    rvz = b.vz - svz
+    vn = rvx * nx + rvz * nz
+    if vn < 0.0 {
+        b.vx = b.vx - (1.0 + e) * vn * nx
+        b.vz = b.vz - (1.0 + e) * vn * nz
+        return 0.0 - vn
+    }
+    return 0.0
+}
+
+circle_band(s: *Sim, b: *Ball, bd: *Obj) -> float {
+    dx = bd.hx - bd.x
+    dz = bd.hz - bd.z
+    L2 = dx * dx + dz * dz
+    if L2 < 0.000001 { L2 = 1.0 }
+    t = clamp(((b.x - bd.x) * dx + (b.z - bd.z) * dz) / L2, 0.05, 0.95)
+    px = bd.x + dx * t
+    pz = bd.z + dz * t
+    nx = b.x - px
+    nz = b.z - pz
+    d = hypot(nx, nz)
+    R = rules.MR + 0.1
+    if d > R { return 0.0 }
+    if d < 0.0001 {
+        nx = 0.0 - dz
+        nz = dx
+        d = hypot(nx, nz)
+        if d < 0.000001 { d = 1.0 }
+    }
+    nx = nx / d
+    nz = nz / d
+    b.x = b.x + nx * (R - d)
+    b.z = b.z + nz * (R - d)
+    vn = b.vx * nx + b.vz * nz
+    if vn >= 0.0 { return 0.0 }
+    sp = fabs(vn)
+    e = 0.88 + fmin(0.12, sp * 0.018)
+    b.vx = b.vx - (1.0 + e) * vn * nx
+    b.vz = b.vz - (1.0 + e) * vn * nz
+    if b.band_cool <= 0.0 {
+        b.band_cool = 0.18
+        bd.k = fmin(1.4, bd.k + 0.55 + sp * 0.09)
+        bd.hx = bd.hx
+        emit(s, EV_TWANG, px, pz, sp, 0)
+    }
+    return sp
+}
+
+// A heavy moving ball (warden, hound, wrecker): radius rr from the marble's
+// middle, its own velocity carried into the bounce.
+circle_heavy(b: *Ball, o: *Obj, rr: float, bounce: float, carry: float, shove: float) -> bool {
+    dx = b.x - o.x
+    dz = b.z - o.z
+    if !push_out(b, o.x, o.z, rr) { return false }
+    d = hypot(dx, dz)
+    nx = dx / d
+    nz = dz / d
+    rvx = b.vx - o.vx
+    rvz = b.vz - o.vz
+    vn = rvx * nx + rvz * nz
+    if vn < 0.0 {
+        b.vx = b.vx - bounce * vn * nx
+        b.vz = b.vz - bounce * vn * nz
+        b.vx = b.vx + o.vx * carry + nx * shove
+        b.vz = b.vz + o.vz * carry + nz * shove
+    }
+    return true
+}
+
+ball_ball(s: *Sim, a: *Ball, b: *Ball) {
+    if a.state != ROLL || b.state != ROLL { return }
+    dx = b.x - a.x
+    dz = b.z - a.z
+    rr = rules.MR * 2.0
+    d2 = dx * dx + dz * dz
+    if d2 > rr * rr || d2 < 0.00000001 { return }
+    d = sqrt(d2)
+    nx = dx / d
+    nz = dz / d
+    push = (rr - d) / 2.0 + 0.002
+    a.x = a.x - nx * push
+    a.z = a.z - nz * push
+    b.x = b.x + nx * push
+    b.z = b.z + nz * push
+    rvx = b.vx - a.vx
+    rvz = b.vz - a.vz
+    vn = rvx * nx + rvz * nz
+    if vn < 0.0 {
+        imp = 0.0 - 1.85 * vn / 2.0
+        a.vx = a.vx - imp * nx
+        a.vz = a.vz - imp * nz
+        b.vx = b.vx + imp * nx
+        b.vz = b.vz + imp * nz
+        if 0.0 - vn > 0.8 { emit(s, EV_WALL, (a.x + b.x) / 2.0, (a.z + b.z) / 2.0, 0.0 - vn * 0.8, 0) }
+    }
+}
+
+zone_at(s: *Sim, x: float, z: float) -> *Obj {
+    i = 0
+    while i < count(s, boards.ZONE) {
+        zn = obj(s, boards.ZONE, i)
+        if x > zn.x0 && x < zn.x1 && z > zn.z0 && z < zn.z1 { return zn }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.FLOW) {
+        zn = obj(s, boards.FLOW, i)
+        if x > zn.x0 && x < zn.x1 && z > zn.z0 && z < zn.z1 { return zn }
+        i = i + 1
+    }
+    return null
+}
+
+belt_at(s: *Sim, x: float, z: float) -> *Obj {
+    i = 0
+    while i < count(s, boards.BELT) {
+        bl = obj(s, boards.BELT, i)
+        if x > bl.x0 && x < bl.x1 && z > bl.z0 && z < bl.z1 { return bl }
+        i = i + 1
+    }
+    return null
+}
+
+// ── The marble's step ─────────────────────────────────────────────────
+
+step_ball(s: *Sim, b: *Ball, dt: float) {
+    if b.state != ROLL { return }
+    MR = rules.MR
+    CELL = rules.CELL
+    // a mortar's or a ramp's flight owns the marble: a fixed arc
+    if b.fly > 0.0 {
+        b.fly_t = b.fly_t + dt
+        u = clamp(b.fly_t / b.fly, 0.0, 1.0)
+        b.x = lerp(b.fx0, b.tx, u)
+        b.z = lerp(b.fz0, b.tz, u)
+        b.fy = sin(PI * u) * b.fh
+        if u >= 1.0 {
+            b.fly = 0.0
+            b.fy = 0.0
+            b.vx = 0.0
+            b.vz = 0.0
+            emit(s, EV_LAND, b.x, b.z, 1.0, 0)
+        }
+        return
+    }
+    b.warp_cool = fmax(0.0, b.warp_cool - dt)
+    b.band_cool = fmax(0.0, b.band_cool - dt)
+    b.seesaw = 0 - 1
+    b.seesaw_t = 0.0
+    zn = zone_at(s, b.x, b.z)
+    ax = 0.0 - rules.GRAV * sin(s.tilt_z)
+    az = rules.GRAV * sin(s.tilt_x)
+    damp = 0.95
+    damp_mul = 1.0
+    // the brake: a level tray with no hands on it grips
+    if s.hands_off && count(s, boards.SWELL) == 0 && s.mirror_t <= 0.0 && fabs(s.tilt_x) < 0.055 && fabs(s.tilt_z) < 0.055 {
+        sp0 = hypot(b.vx, b.vz)
+        if sp0 > 0.25 { damp = damp + 3.6 * clamp(sp0 / 2.2, 0.0, 1.0) }
+    }
+    if zn != null {
+        if zn.word == "ice" { damp = 0.105 }
+        else if zn.word == "mud" {
+            damp = 6.0
+            ax = ax * 0.45
+            az = az * 0.45
+        } else if zn.word == "mirror" {
+            damp = 0.95
+            if s.mirror_t <= 0.0 { emit(s, EV_MIRROR, b.x, b.z, 0.0, 0) }
+            s.mirror_t = 0.55
+        } else if zn.word == "flow" {
+            damp = 2.6
+            ax = ax + zn.a * 11.5
+            az = az + zn.b * 11.5
+        }
+    }
+    // a conveyor pulls the marble toward its own surface speed
+    bl = belt_at(s, b.x, b.z)
+    if bl != null {
+        grip = 1.0 - exp(0.0 - 1.45 * dt)
+        b.vx = b.vx + (bl.a * bl.c - b.vx) * grip
+        b.vz = b.vz + (bl.b * bl.c - b.vz) * grip
+    }
+    // a bellows blast: strongest at the mouth, only while it blows
+    i = 0
+    while i < count(s, boards.GUST) {
+        gu = obj(s, boards.GUST, i)
+        if gu.on {
+            dd = hypot(b.x - gu.x, b.z - gu.z)
+            if dd <= gu.d {
+                fall = 0.35 + 0.65 * (1.0 - dd / gu.d)
+                ax = ax + gu.vx * gu.c * fall
+                az = az + gu.vz * gu.c * fall
+            }
+        }
+        i = i + 1
+    }
+    // a seesaw's tip is real slope
+    i = 0
+    while i < count(s, boards.SEESAW) {
+        ss = obj(s, boards.SEESAW, i)
+        if b.x >= ss.x0 - 0.1 && b.x <= ss.x1 + 0.1 && b.z >= ss.z0 - 0.1 && b.z <= ss.z1 + 0.1 {
+            t = 0.0
+            if ss.on { t = (b.x - ss.x) / (ss.w / 2.0) } else { t = (b.z - ss.z) / (ss.w / 2.0) }
+            b.seesaw = i
+            b.seesaw_t = clamp(t, 0.0 - 1.4, 1.4)
+            acc = rules.GRAV * sin(ss.ang) * 1.15
+            if ss.on { ax = ax + acc } else { az = az + acc }
+            damp_mul = 0.6
+        }
+        i = i + 1
+    }
+    // a loaded mortar picks the marble up and throws it at its mark
+    i = 0
+    while i < count(s, boards.MORTAR) {
+        mo = obj(s, boards.MORTAR, i)
+        if mo.on && hypot(b.x - mo.x, b.z - mo.z) <= 0.55 {
+            b.fly = mo.a
+            b.fly_t = 0.0
+            b.fx0 = b.x
+            b.fz0 = b.z
+            b.tx = mo.hx
+            b.tz = mo.hz
+            b.fh = mo.b
+            b.vx = 0.0
+            b.vz = 0.0
+            mo.on = false
+            mo.cool = mo.c
+            mo.k = 1.0
+            hit_stop(s, 0.06)
+            emit(s, EV_LOFT, mo.x, mo.z, 1.0, 0)
+            return
+        }
+        i = i + 1
+    }
+    // a ramp answers speed: fast enough and the marble flies along its lane
+    i = 0
+    while i < count(s, boards.RAMP) {
+        rp = obj(s, boards.RAMP, i)
+        sp = hypot(b.vx, b.vz)
+        if rp.cool <= 0.0 && hypot(b.x - rp.x, b.z - rp.z) <= 0.5 && sp >= 2.2 {
+            H = CELL * 5.5 - 0.5
+            dist = clamp(sp * rp.c * CELL, 1.4 * CELL, 5.2 * CELL)
+            tx = clamp(b.x + rp.vx * dist, 0.0 - H, H)
+            tz = clamp(b.z + rp.vz * dist, 0.0 - H, H)
+            // never into a chasm: walk the landing back along the lane
+            tries = 0
+            while tries < 6 && in_pit_wide(s, tx, tz) {
+                dist = dist - 0.55 * CELL
+                tx = clamp(b.x + rp.vx * dist, 0.0 - H, H)
+                tz = clamp(b.z + rp.vz * dist, 0.0 - H, H)
+                tries = tries + 1
+            }
+            b.fly = clamp(dist / (sp * 1.15), 0.34, 0.8)
+            b.fly_t = 0.0
+            b.fx0 = b.x
+            b.fz0 = b.z
+            b.tx = tx
+            b.tz = tz
+            b.fh = 0.55 + dist * 0.09
+            b.vx = 0.0
+            b.vz = 0.0
+            rp.cool = 0.7
+            hit_stop(s, 0.05)
+            emit(s, EV_LEAP, rp.x, rp.z, sp, 0)
+            return
+        }
+        i = i + 1
+    }
+    // a cocked plunger hits
+    i = 0
+    while i < count(s, boards.PLUNGER) {
+        lc = obj(s, boards.PLUNGER, i)
+        if lc.on && lc.cool <= 0.0 && hypot(b.x - lc.x, b.z - lc.z) <= 0.62 {
+            b.vx = lc.vx * lc.c
+            b.vz = lc.vz * lc.c
+            b.x = b.x + lc.vx * 0.14
+            b.z = b.z + lc.vz * 0.14
+            lc.cool = 0.5
+            lc.k = 1.0
+            hit_stop(s, 0.05)
+            emit(s, EV_THWACK, lc.x, lc.z, 1.0, 0)
+            i = count(s, boards.PLUNGER)
+        }
+        i = i + 1
+    }
+    // magnet coils: strongest at the rim, dying at the middle, and a brake
+    in_coil = false
+    i = 0
+    while i < count(s, boards.COIL) {
+        co = obj(s, boards.COIL, i)
+        dx = co.x - b.x
+        dz = co.z - b.z
+        d = hypot(dx, dz)
+        if co.on && d <= co.b && d >= 0.001 {
+            u = d / co.b
+            mag = 0.0
+            if u < 0.18 { mag = co.a * u / 0.18 * 0.55 } else { mag = co.a * pow(1.0 - u, 0.6) * (0.55 + u * 0.8) }
+            sg = 1.0
+            if !co.flag { sg = 0.0 - 1.0 }
+            ax = ax + dx / d * mag * sg
+            az = az + dz / d * mag * sg
+            br = 1.0 - 0.5 * (1.0 - u)
+            // the field brakes too, a share every 120 Hz step
+            b.vx = b.vx * br
+            b.vz = b.vz * br
+            in_coil = true
+        }
+        i = i + 1
+    }
+    if in_coil && !b.in_field { emit(s, EV_COIL, b.x, b.z, 1.0, 0) }
+    b.in_field = in_coil
+    // gravity wells
+    i = 0
+    while i < count(s, boards.WELL) {
+        wl = obj(s, boards.WELL, i)
+        dx = wl.x - b.x
+        dz = wl.z - b.z
+        d = hypot(dx, dz)
+        if d <= wl.b && d >= 0.001 {
+            u = d / wl.b
+            mag = fabs(wl.a) * 4.0 * u * (1.0 - u)
+            sg = 0.0 - 1.0
+            if wl.a < 0.0 { sg = 1.0 }
+            ax = ax + dx / d * mag * sg
+            az = az + dz / d * mag * sg
+        }
+        i = i + 1
+    }
+    // whirls: mostly round, a little inward, dying out at the rim
+    in_whirl = false
+    i = 0
+    while i < count(s, boards.WHIRL) {
+        wh = obj(s, boards.WHIRL, i)
+        dx = wh.x - b.x
+        dz = wh.z - b.z
+        d = hypot(dx, dz)
+        if d <= wh.a && d >= 0.001 {
+            u = d / wh.a
+            mag = wh.b * sin(PI * fmin(1.0, u * 1.15)) * (1.0 - u * 0.35)
+            nx = dx / d
+            nz = dz / d
+            ax = ax + (0.0 - nz * wh.c) * mag + nx * mag * 0.34
+            az = az + (nx * wh.c) * mag + nz * mag * 0.34
+            in_whirl = true
+        }
+        i = i + 1
+    }
+    if in_whirl && !b.in_whirl { emit(s, EV_WHIRL, b.x, b.z, 1.0, 0) }
+    b.in_whirl = in_whirl
+
+    b.vx = b.vx + ax * dt
+    b.vz = b.vz + az * dt
+    dmp = exp(0.0 - damp * damp_mul * dt)
+    b.vx = b.vx * dmp
+    b.vz = b.vz * dmp
+    // the open cup draws a marble in, gently
+    open = cup_open(s)
+    gx = s.goal_x - b.x
+    gz = s.goal_z - b.z
+    gd = hypot(gx, gz)
+    if gd < 0.95 && open && gd > 0.0001 {
+        pull = 8.0 * (1.0 - gd / 0.95)
+        b.vx = b.vx + gx / gd * pull * dt
+        b.vz = b.vz + gz / gd * pull * dt
+    }
+    b.x = b.x + b.vx * dt
+    b.z = b.z + b.vz * dt
+
+    hit = collide(s, b)
+    if hit > 0.7 && s.click_cool <= 0.0 {
+        s.click_cool = 0.06
+        emit(s, EV_WALL, b.x, b.z, hit, 0)
+    }
+    if balls(s) > 1 {
+        i = 0
+        while i < balls(s) {
+            o = ball(s, i)
+            if o.idx != b.idx { ball_ball(s, b, o) }
+            i = i + 1
+        }
+    }
+    // a crusher bar against a shelf has you
+    if pinched(s, b) {
+        b.pinch = b.pinch + dt
+        if b.pinch > 0.1 {
+            b.pinch = 0.0
+            hit_stop(s, 0.07)
+            emit(s, EV_CRUSH, b.x, b.z, 1.0, 0)
+            start_fall(s, b)
+            return
+        }
+    } else { b.pinch = 0.0 }
+
+    // holes: a drop, or a skim round the rim at speed
+    i = 0
+    while i < count(s, boards.HOLE) {
+        h = obj(s, boards.HOLE, i)
+        dx = b.x - h.x
+        dz = b.z - h.z
+        d2 = dx * dx + dz * dz
+        if d2 < rules.FALL_R * rules.FALL_R {
+            b.x = h.x
+            b.z = h.z
+            start_fall(s, b)
+            return
+        }
+        h.cool = fmax(0.0, h.cool - dt)
+        if d2 < rules.SKIM_R * rules.SKIM_R && h.cool <= 0.0 && hypot(b.vx, b.vz) > 2.4 {
+            h.cool = 1.1
+            s.skims = s.skims + 1
+            s.combo = s.combo + 1
+            s.combo_t = 2.8
+            pts = rules.skim_points(s.combo)
+            s.gem_score = s.gem_score + (pts as float)
+            emit(s, EV_SKIM, b.x, b.z, pts as float, s.combo)
+            if s.skims == 5 {
+                s.gem_score = s.gem_score + 275.0
+                emit(s, EV_RIM, b.x, b.z, 275.0, 5)
+            }
+        }
+        i = i + 1
+    }
+    // over a chasm only a bridge, a slab, a risen tile or a plank holds you
+    if inside_pit(s, b.x, b.z) && !held_over_pit(s, b, dt) {
+        start_fall(s, b)
+        return
+    }
+    pickups(s, b, dt)
+    // boost pads fire the marble
+    i = 0
+    while i < count(s, boards.BOOST) {
+        bs = obj(s, boards.BOOST, i)
+        if hypot(b.x - bs.x, b.z - bs.z) < 0.52 && bs.cool <= 0.0 {
+            b.vx = bs.vx * bs.a
+            b.vz = bs.vz * bs.a
+            bs.cool = 0.45
+            bs.k = 1.0
+            emit(s, EV_BOOST, bs.x, bs.z, 1.0, 0)
+            return
+        }
+        i = i + 1
+    }
+    // warps: in one ring, out of the other
+    i = 0
+    while i < count(s, boards.WARP) {
+        wr = obj(s, boards.WARP, i)
+        if b.warp_cool <= 0.0 {
+            tx = 0.0
+            tz = 0.0
+            hit_warp = false
+            if hypot(b.x - wr.x, b.z - wr.z) < 0.44 {
+                tx = wr.hx
+                tz = wr.hz
+                hit_warp = true
+            } else if hypot(b.x - wr.hx, b.z - wr.hz) < 0.44 {
+                tx = wr.x
+                tz = wr.z
+                hit_warp = true
+            }
+            if hit_warp {
+                emit(s, EV_WARP, b.x, b.z, 0.0, wr.idx)
+                b.x = tx
+                b.z = tz
+                b.vx = b.vx * 0.85
+                b.vz = b.vz * 0.85
+                b.warp_cool = 0.9
+                return
+            }
+        }
+        i = i + 1
+    }
+    if open && gd < rules.GOAL_R && hypot(b.vx, b.vz) < 11.0 { start_cup(s, b) }
+}
+
+in_pit_wide(s: *Sim, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(s.pits) {
+        p = box_at(s.pits, i)
+        if x > p.x0 - 0.2 && x < p.x1 + 0.2 && z > p.z0 - 0.2 && z < p.z1 + 0.2 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Everything solid, twice over (a marble pushed out of one box into another
+// is pushed out again). The hardest knock.
+collide(s: *Sim, b: *Ball) -> float {
+    hit = 0.0
+    it = 0
+    while it < 2 {
+        i = 0
+        while i < list.size(s.walls) {
+            c = box_at(s.walls, i)
+            hit = fmax(hit, circle_box(s, b, c.x0, c.z0, c.x1, c.z1, 0.0, 0.0, rules.REST, c.rubber))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.MOVER) {
+            mv = obj(s, boards.MOVER, i)
+            hit = fmax(hit, circle_box(s, b, mv.x0, mv.z0, mv.x1, mv.z1, mv.vx, mv.vz, rules.REST, false))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.SWEEPER) {
+            sw = obj(s, boards.SWEEPER, i)
+            hit = fmax(hit, circle_box(s, b, sw.x0, sw.z0, sw.x1, sw.z1, sw.vx, sw.vz, 0.18, false))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.BLINK) {
+            bk = obj(s, boards.BLINK, i)
+            if bk.on { hit = fmax(hit, circle_box(s, b, bk.x0, bk.z0, bk.x1, bk.z1, 0.0, 0.0, rules.REST, false)) }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.SHUTTER) {
+            sh = obj(s, boards.SHUTTER, i)
+            if !sh.on { hit = fmax(hit, circle_box(s, b, sh.x0, sh.z0, sh.x1, sh.z1, 0.0, 0.0, rules.REST, false)) }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.GATE) {
+            circle_gate(s, b, obj(s, boards.GATE, i))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.BUMPER) {
+            circle_bumper(s, b, obj(s, boards.BUMPER, i))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.PADDLE) {
+            pd = obj(s, boards.PADDLE, i)
+            hx = cos(pd.ang) * pd.a / 2.0
+            hz = sin(pd.ang) * pd.a / 2.0
+            v = circle_arm(s, b, pd.x - hx, pd.z - hz, pd.x + hx, pd.z + hz, pd.x, pd.z, pd.omega, 0.17, 0.55)
+            if v > 0.9 { emit(s, EV_PADDLE, b.x, b.z, v, 0) }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.FLIPPER) {
+            fp = obj(s, boards.FLIPPER, i)
+            ex = fp.x + cos(fp.ang) * fp.a
+            ez = fp.z + sin(fp.ang) * fp.a
+            _v = circle_arm(s, b, fp.x, fp.z, ex, ez, fp.x, fp.z, fp.omega, 0.17, 0.42)
+            sp = hypot(b.vx, b.vz)
+            near = hypot(b.x - fp.x, b.z - fp.z) < fp.a + rules.MR + 0.2
+            if near && fabs(fp.omega) > 2.2 && sp > 3.0 && s.flip_cool <= 0.0 {
+                s.flip_cool = 0.1
+                emit(s, EV_FLICK, b.x, b.z, sp, 0)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.WARDEN) {
+            wd = obj(s, boards.WARDEN, i)
+            if circle_heavy(b, wd, rules.MR + 0.52, 1.75, 0.0, 3.4) && wd.cool <= 0.0 {
+                wd.cool = 0.24
+                hit_stop(s, 0.05)
+                emit(s, EV_WARDEN, b.x, b.z, 1.0, 0)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.WRECKER) {
+            wr = obj(s, boards.WRECKER, i)
+            if circle_heavy(b, wr, rules.MR + 0.44, 1.5, 0.55, 0.0) {
+                dx = b.x - wr.x
+                dz = b.z - wr.z
+                d = fmax(hypot(dx, dz), 0.0001)
+                out = b.vx * dx / d + b.vz * dz / d
+                if out < 4.5 {
+                    b.vx = b.vx + dx / d * (4.5 - out)
+                    b.vz = b.vz + dz / d * (4.5 - out)
+                }
+                if wr.cool <= 0.0 {
+                    wr.cool = 0.22
+                    emit(s, EV_WRECK, b.x, b.z, 1.0, 0)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.HOUND) {
+            hd = obj(s, boards.HOUND, i)
+            if hd.stun <= 0.0 && circle_heavy(b, hd, rules.MR + 0.48, 1.45, 0.7, 1.6) && hd.cool <= 0.0 {
+                hd.cool = 0.5
+                hd.stun = 0.5
+                hit_stop(s, 0.045)
+                emit(s, EV_HOUND, b.x, b.z, 1.0, 0)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.BAND) {
+            hit = fmax(hit, circle_band(s, b, obj(s, boards.BAND, i)))
+            i = i + 1
+        }
+        i = 0
+        while i < count(s, boards.DOMINO) {
+            dm = obj(s, boards.DOMINO, i)
+            if dm.state == 0 {
+                h = circle_box(s, b, dm.x0, dm.z0, dm.x1, dm.z1, 0.0, 0.0, rules.REST, false)
+                if h > rules.DM_NEED {
+                    dm.state = 1
+                    dm.t = 0.0
+                    hard = clamp(hypot(b.vx, b.vz) / 9.0, 0.0, 1.0)
+                    hit_stop(s, 0.045 + hard * 0.035)
+                    s.trick_pts = s.trick_pts + 60.0
+                    emit(s, EV_TOPPLE, b.x, b.z, hard, 0)
+                } else if h > 0.9 && dm.cool <= 0.0 {
+                    dm.cool = 0.14
+                    dm.wobble = 1.0
+                    emit(s, EV_WALL, b.x, b.z, h * 0.6, 0)
+                }
+            }
+            i = i + 1
+        }
+        it = it + 1
+    }
+    return hit
+}
+
+pinched(s: *Sim, b: *Ball) -> bool {
+    MR = rules.MR
+    i = 0
+    while i < count(s, boards.SWEEPER) {
+        sw = obj(s, boards.SWEEPER, i)
+        qx = clamp(b.x, sw.x0, sw.x1)
+        qz = clamp(b.z, sw.z0, sw.z1)
+        if hypot(b.x - qx, b.z - qz) <= MR + 0.04 {
+            j = 0
+            while j < list.size(s.walls) {
+                c = box_at(s.walls, j)
+                px = clamp(b.x, c.x0, c.x1)
+                pz = clamp(b.z, c.z0, c.z1)
+                if hypot(b.x - px, b.z - pz) < MR + 0.04 { return true }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Over a chasm: is anything under the marble?
+held_over_pit(s: *Sim, b: *Ball, dt: float) -> bool {
+    i = 0
+    while i < list.size(s.bridges) {
+        br = box_at(s.bridges, i)
+        if b.x > br.x0 - 0.1 && b.x < br.x1 + 0.1 && b.z > br.z0 - 0.1 && b.z < br.z1 + 0.1 { return true }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.FADE) {
+        f = obj(s, boards.FADE, i)
+        if f.state != 2 && b.x > f.x0 - 0.03 && b.x < f.x1 + 0.03 && b.z > f.z0 - 0.03 && b.z < f.z1 + 0.03 {
+            if f.state == 0 {
+                f.state = 1
+                f.t = 0.0
+                emit(s, EV_CRACK, b.x, b.z, 1.0, 0)
+            }
+            return true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.TILES) {
+        T = obj(s, boards.TILES, i)
+        if b.x >= T.x0 && b.x <= T.x1 && b.z >= T.z0 && b.z <= T.z1 {
+            col = floor((b.x - T.x0) / rules.CELL) as int
+            if tile_k(s, T, col) > 0.5 { return true }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.PLANK) {
+        sp = obj(s, boards.PLANK, i)
+        hx = cos(sp.ang) * sp.a / 2.0
+        hz = sin(sp.ang) * sp.a / 2.0
+        ax = sp.x - hx
+        az = sp.z - hz
+        abx = hx * 2.0
+        abz = hz * 2.0
+        t = clamp(((b.x - ax) * abx + (b.z - az) * abz) / (sp.a * sp.a), 0.0, 1.0)
+        qx = ax + abx * t
+        qz = az + abz * t
+        if hypot(b.x - qx, b.z - qz) < 0.44 {
+            // ride the plank round
+            rx = qx - sp.x
+            rz = qz - sp.z
+            g = fmin(1.0, dt * 5.0)
+            b.vx = b.vx + (0.0 - sp.omega * rz - b.vx) * g
+            b.vz = b.vz + (sp.omega * rx - b.vz) * g
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Gems, rings, keys and pins draw the marble in over the last cell, then
+// are taken.
+draw_in(b: *Ball, x: float, z: float, r: float, f: float, dt: float) {
+    dx = x - b.x
+    dz = z - b.z
+    d = hypot(dx, dz)
+    if d > r || d < 0.0001 { return }
+    g = (1.0 - d / r) * f
+    b.vx = b.vx + dx / d * g * dt
+    b.vz = b.vz + dz / d * g * dt
+}
+
+pickups(s: *Sim, b: *Ball, dt: float) {
+    i = 0
+    while i < count(s, boards.GEM) {
+        gm = obj(s, boards.GEM, i)
+        if !gm.lit {
+            draw_in(b, gm.x, gm.z, 1.30, 9.0, dt)
+            if hypot(b.x - gm.x, b.z - gm.z) < 0.62 {
+                gm.lit = true
+                s.gems_got = s.gems_got + 1
+                s.combo = s.combo + 1
+                s.combo_t = 3.2
+                pts = rules.gem_points(s.combo)
+                s.gem_score = s.gem_score + (pts as float)
+                hit_stop(s, 0.045)
+                emit(s, EV_GEM, gm.x, gm.z, pts as float, s.combo)
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.WAY) {
+        wp = obj(s, boards.WAY, i)
+        if !wp.lit && wp.idx == s.ways_done {
+            draw_in(b, wp.x, wp.z, 1.05, 6.0, dt)
+            if hypot(b.x - wp.x, b.z - wp.z) < 0.62 {
+                wp.lit = true
+                wp.k = 1.0
+                s.ways_done = s.ways_done + 1
+                hit_stop(s, 0.06)
+                emit(s, EV_WAY, wp.x, wp.z, 0.0, s.ways_done)
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.KEY) {
+        kp = obj(s, boards.KEY, i)
+        if !kp.lit {
+            draw_in(b, kp.x, kp.z, 1.05, 6.0, dt)
+            if hypot(b.x - kp.x, b.z - kp.z) < 0.58 {
+                kp.lit = true
+                s.keys_got = s.keys_got + 1
+                hit_stop(s, 0.05)
+                if kp.idx < count(s, boards.SHUTTER) {
+                    sh = obj(s, boards.SHUTTER, kp.idx)
+                    sh.on = true
+                    sh.t = s.board.hold
+                }
+                emit(s, EV_KEY, kp.x, kp.z, 0.0, s.keys_got)
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count(s, boards.CHECK) {
+        ck = obj(s, boards.CHECK, i)
+        if !ck.lit {
+            draw_in(b, ck.x, ck.z, 1.05, 6.0, dt)
+            if hypot(b.x - ck.x, b.z - ck.z) < 0.56 {
+                ck.lit = true
+                ck.k = 1.0
+                s.checks_lit = s.checks_lit + 1
+                s.has_check = true
+                s.check_x = ck.x
+                s.check_z = ck.z
+                emit(s, EV_CHECK, ck.x, ck.z, 0.0, s.checks_lit)
+            }
+        }
+        i = i + 1
+    }
+}
+
+start_fall(s: *Sim, b: *Ball) {
+    if b.state != ROLL { return }
+    b.state = FALL
+    b.t = 0.0
+    b.vy = 0.0 - 0.6
+    b.y = rules.MR
+    hit_stop(s, 0.09)
+    emit(s, EV_FALL, b.x, b.z, 0.0, b.idx)
+}
+
+start_cup(s: *Sim, b: *Ball) {
+    if b.state != ROLL { return }
+    b.state = CUP
+    b.t = 0.0
+    emit(s, EV_CUP, s.goal_x, s.goal_z, 0.0, b.idx)
+    all = true
+    i = 0
+    while i < balls(s) {
+        if ball(s, i).state != CUP { all = false }
+        i = i + 1
+    }
+    if all && s.state != WON {
+        s.state = WON
+        s.state_t = 0.0
+        s.win_time = s.timer
+        s.slow_mo = 1.25
+        hit_stop(s, 0.07)
+        emit(s, EV_WIN, s.goal_x, s.goal_z, s.timer, 0)
+    }
+}
+
+respawn(s: *Sim, b: *Ball) {
+    x = b.sx
+    z = b.sz
+    if s.has_check {
+        x = s.check_x
+        z = s.check_z
+    }
+    b.state = ROLL
+    b.t = 0.0
+    b.x = x
+    b.z = z
+    b.y = rules.MR
+    b.vx = 0.0
+    b.vz = 0.0
+    b.vy = 0.0
+    b.fly = 0.0
+    b.fy = 0.0
+    b.warp_cool = 0.4
+    emit(s, EV_RESPAWN, x, z, 0.0, b.idx)
+}
+
+// The marbles' states, at the frame's pace: a fall, the drop-in at the
+// start, the cup; a lost marble comes back (at the last pin lit, else its
+// pad) once nothing is rolling.
+update_balls(s: *Sim, dt: float) {
+    any_roll = false
+    all_cup = true
+    i = 0
+    while i < balls(s) {
+        b = ball(s, i)
+        if b.state != CUP { all_cup = false }
+        if b.state == ROLL {
+            any_roll = true
+            b.y = rules.MR + b.fy
+        } else if b.state == FALL {
+            b.t = b.t + dt
+            b.vy = b.vy - rules.GRAV * 0.55 * dt
+            b.y = b.y + b.vy * dt
+            b.x = b.x + b.vx * dt * 0.4
+            b.z = b.z + b.vz * dt * 0.4
+            b.vx = b.vx * exp(0.0 - 2.0 * dt)
+            b.vz = b.vz * exp(0.0 - 2.0 * dt)
+            if b.t > 0.75 { b.state = GONE }
+        } else if b.state == DROP {
+            b.t = b.t + dt
+            b.vy = b.vy - rules.GRAV * 0.62 * dt
+            b.y = b.y + b.vy * dt
+            if b.y <= rules.MR {
+                b.y = rules.MR
+                if b.vy < 0.0 - 2.4 {
+                    emit(s, EV_BOUNCE, b.x, b.z, 0.0 - b.vy, b.idx)
+                    b.vy = 0.0 - b.vy * 0.30
+                } else {
+                    b.vy = 0.0
+                    b.state = ROLL
+                }
+            }
+        } else if b.state == CUP {
+            b.t = b.t + dt
+        }
+        i = i + 1
+    }
+    if s.state == PLAYING && !any_roll && !all_cup {
+        s.lost_t = s.lost_t + dt
+        if s.lost_t > 0.85 {
+            s.lost_t = 0.0
+            s.drops = s.drops + 1
+            i = 0
+            while i < balls(s) {
+                b = ball(s, i)
+                if b.state == GONE || b.state == FALL { respawn(s, b) }
+                i = i + 1
+            }
+        }
+    } else { s.lost_t = 0.0 }
+    if s.state == INTRO {
+        dropping = false
+        i = 0
+        while i < balls(s) {
+            if ball(s, i).state == DROP { dropping = true }
+            i = i + 1
+        }
+        if !dropping {
+            s.state = PLAYING
+            s.state_t = 0.0
+            emit(s, EV_GO, 0.0, 0.0, 0.0, 0)
+        }
+    }
+    if s.state == WON { s.state_t = s.state_t + dt }
+}
