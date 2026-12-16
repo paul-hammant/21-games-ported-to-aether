@@ -1,0 +1,173 @@
+// kit.juice: what a game's rules say happened, for the screen and the
+// speakers to act on, and the two feelings every one of these games has:
+// hit-stop and screen shake. Pure: a game's rules write here with no window,
+// and its suites read what was said.
+//
+// The rules say:      juice.banner(j, "CHAIN x4", "FULL SPEED AHEAD")
+//                     juice.toast(j, "Tank is empty", 1.5)
+//                     juice.popup(j, "+500", x, y, z, juice.GOOD)
+//                     juice.sound(j, "chime", 1.0)
+//                     juice.burst(j, "straw", x, y, z, 26.0)
+//                     juice.flash(j)   juice.shake(j, 0.3)   juice.hit_stop(j, 0.06)
+// The frame:          sdt = juice.scaled(j, dt)      // the game's own clock, slowed by a hit
+//                     ... every event drawn or played, then juice.clear(j)
+//                     juice.settle(j, dt)            // the shake dies away
+//                     juice.sway(j)                  // how far to throw the camera now
+
+import std.list
+import std.string
+
+extern exp(x: float) -> float
+
+const BANNER = 1
+const TOAST = 2
+const POPUP = 3
+const FLASH = 4
+const SOUND = 5
+const BURST = 6
+
+const PLAIN = 0
+const GOOD = 1
+const BAD = 2
+
+struct KitEvent {
+    kind: int
+    text: string        // a banner's headline, a toast, a popup, a sound's or a burst's name
+    sub: string         // a banner's second line
+    x: float
+    y: float
+    z: float
+    tone: int           // PLAIN, GOOD, BAD
+    amount: float       // a toast's seconds, a sound's strength, a burst's count
+}
+
+struct KitJuice {
+    events: ptr         // list of *KitEvent, this frame's
+    hit_stop: float     // seconds of near-freeze left
+    time_scale: float   // the game clock's rate now (0.12 in a hit-stop, back to 1 after)
+    shake: float        // the big knocks, squared when used
+    rumble: float       // the steady rumble of work (a header cutting), 0 to 1
+    said: int           // events ever said, for a suite to count
+}
+
+new() -> *KitJuice {
+    j = heap.new(KitJuice)
+    j.events = list.new()
+    j.time_scale = 1.0
+    return j
+}
+
+free(j: *KitJuice) {
+    clear(j)
+    list.free(j.events)
+    heap.free(j)
+}
+
+say(j: *KitJuice, kind: int, text: string, sub: string, x: float, y: float, z: float, tone: int, amount: float) {
+    ev = heap.new(KitEvent)
+    ev.kind = kind
+    ev.text = text
+    ev.sub = sub
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.tone = tone
+    ev.amount = amount
+    list.add_raw(j.events, ev as ptr)
+    j.said = j.said + 1
+}
+
+// The headline across the screen: a chain, a milestone, a delivery.
+banner(j: *KitJuice, text: string, sub: string) { say(j, BANNER, text, sub, 0.0, 0.0, 0.0, PLAIN, 0.0) }
+
+// A line of advice for `seconds`.
+toast(j: *KitJuice, text: string, seconds: float) { say(j, TOAST, text, "", 0.0, 0.0, 0.0, PLAIN, seconds) }
+
+// A floating score or word at a place in the world.
+popup(j: *KitJuice, text: string, x: float, y: float, z: float, tone: int) { say(j, POPUP, text, "", x, y, z, tone, 0.0) }
+
+// The whole screen flashed once.
+flash(j: *KitJuice) { say(j, FLASH, "", "", 0.0, 0.0, 0.0, PLAIN, 0.0) }
+
+// A sound by name, at a strength the game's sounds give meaning to.
+sound(j: *KitJuice, name: string, amount: float) { say(j, SOUND, name, "", 0.0, 0.0, 0.0, PLAIN, amount) }
+
+// A burst of `count` particles of a named kind at a place.
+burst(j: *KitJuice, name: string, x: float, y: float, z: float, count: float) { say(j, BURST, name, "", x, y, z, PLAIN, count) }
+
+count(j: *KitJuice) -> int { return list.size(j.events) }
+
+event(j: *KitJuice, k: int) -> *KitEvent { return list.get_raw(j.events, k) as *KitEvent }
+
+// This frame's events forgotten, once they have been drawn and played.
+clear(j: *KitJuice) {
+    k = 0
+    while k < list.size(j.events) {
+        heap.free(list.get_raw(j.events, k) as *KitEvent)
+        k = k + 1
+    }
+    list.clear(j.events)
+}
+
+// How many of this frame's events are of `kind` with `words` in their text
+// (any text when words is ""): what a suite asks.
+heard(j: *KitJuice, kind: int, words: string) -> int {
+    n = 0
+    k = 0
+    while k < list.size(j.events) {
+        ev = list.get_raw(j.events, k) as *KitEvent
+        if ev.kind == kind && (words == "" || string.contains(ev.text, words) == 1) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The last event of `kind` this frame, or null.
+last(j: *KitJuice, kind: int) -> *KitEvent {
+    k = list.size(j.events) - 1
+    while k >= 0 {
+        ev = list.get_raw(j.events, k) as *KitEvent
+        if ev.kind == kind { return ev }
+        k = k - 1
+    }
+    return null
+}
+
+// A knock: the larger of this and what is still shaking.
+shake(j: *KitJuice, amount: float) {
+    if amount > j.shake { j.shake = amount }
+}
+
+// The steady rumble raised by `add`, to 1 at most.
+rumble(j: *KitJuice, add: float) {
+    j.rumble = j.rumble + add
+    if j.rumble > 1.0 { j.rumble = 1.0 }
+}
+
+// A few frames of near-freeze: the longer of this and what is left.
+hit_stop(j: *KitJuice, seconds: float) {
+    if seconds > j.hit_stop { j.hit_stop = seconds }
+}
+
+// The game's own step for a frame of `dt`: an eighth speed while a hit-stop
+// lasts, then eased back to full.
+scaled(j: *KitJuice, dt: float) -> float {
+    if j.hit_stop > 0.0 {
+        j.hit_stop = j.hit_stop - dt
+        j.time_scale = 0.12
+    } else {
+        j.time_scale = j.time_scale + (1.0 - j.time_scale) * (1.0 - exp(-14.0 * dt))
+    }
+    return dt * j.time_scale
+}
+
+// The shake dying away over a frame.
+settle(j: *KitJuice, dt: float) {
+    j.shake = j.shake - dt * 2.6
+    if j.shake < 0.0 { j.shake = 0.0 }
+    j.rumble = j.rumble - dt * 3.4
+    if j.rumble < 0.0 { j.rumble = 0.0 }
+}
+
+// How far (world units) to throw the camera about this frame.
+sway(j: *KitJuice) -> float { return j.shake * j.shake * 0.55 + j.rumble * 0.09 }
