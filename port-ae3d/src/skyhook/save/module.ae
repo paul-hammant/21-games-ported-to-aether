@@ -1,0 +1,176 @@
+// skyhook.save: the courier's record, as the original's localStorage had it:
+// the stars of each of the eighteen skies, the best time of each, the best
+// score and rank of each, the farthest Sky Run, the suit worn. One small text
+// file. The suits unlock by total stars (6, 14, 22, 32).
+
+import std.fs
+import std.string
+import skyhook.course
+
+extern floor(x: float) -> float
+
+const SKIES = 18
+const SUITS = 5
+
+struct Record {
+    stars: int[18]
+    best: float[18]        // the best time in seconds (0: none)
+    score: int[18]         // the best score
+    rank: int[18]          // 4 S .. 1 C, 0 none
+    run: int               // the farthest Sky Run, metres
+    skin: int
+}
+
+record() -> *Record {
+    r = heap.new(Record)
+    reset(r)
+    return r
+}
+
+reset(r: *Record) {
+    k = 0
+    while k < SKIES {
+        r.stars[k] = 0
+        r.best[k] = 0.0
+        r.score[k] = 0
+        r.rank[k] = 0
+        k = k + 1
+    }
+    r.run = 0
+    r.skin = 0
+}
+
+total_stars(r: *Record) -> int {
+    n = 0
+    k = 0
+    while k < SKIES {
+        n = n + r.stars[k]
+        k = k + 1
+    }
+    return n
+}
+
+// Stars needed for each suit: SKYRUNNER 0, EMBER 6, JADE 14, FROST 22, VOID 32.
+suit_needs(i: int) -> int {
+    if i == 1 { return 6 }
+    if i == 2 { return 14 }
+    if i == 3 { return 22 }
+    if i == 4 { return 32 }
+    return 0
+}
+
+suit_name(i: int) -> string {
+    if i == 1 { return "EMBER" }
+    if i == 2 { return "JADE" }
+    if i == 3 { return "FROST" }
+    if i == 4 { return "VOID" }
+    return "SKYRUNNER"
+}
+
+suit_open(r: *Record, i: int) -> bool { return total_stars(r) >= suit_needs(i) }
+
+// A sky is open when the one before has a star (or all are, or it is the first).
+unlocked(r: *Record, n: int, all: bool) -> bool {
+    if all || n == 0 { return true }
+    return r.stars[n - 1] > 0
+}
+
+// The first sky without a star that is open: where "play" goes.
+next_sky(r: *Record, all: bool) -> int {
+    k = 0
+    while k < SKIES {
+        if r.stars[k] <= 0 && unlocked(r, k, all) { return k }
+        k = k + 1
+    }
+    return SKIES - 1
+}
+
+// What a win does to the record: stars kept at their best, the best time and
+// score, the best rank. True when the score is a new best.
+win(r: *Record, n: int, stars: int, seconds: float, score: int, rank: int) -> bool {
+    if stars > r.stars[n] { r.stars[n] = stars }
+    if r.best[n] <= 0.0 || seconds < r.best[n] { r.best[n] = seconds }
+    if rank > r.rank[n] { r.rank[n] = rank }
+    better = score > r.score[n]
+    if better { r.score[n] = score }
+    return better
+}
+
+// ── The file ───────────────────────────────────────────────────────────
+
+ints(r: *Record, which: int) -> string {
+    out = ""
+    k = 0
+    while k < SKIES {
+        v = 0
+        if which == 0 { v = r.stars[k] }
+        if which == 1 { v = r.score[k] }
+        if which == 2 { v = r.rank[k] }
+        if which == 3 { v = floor(r.best[k] * 10.0 + 0.5) as int }
+        if k > 0 { out = "${out},${v}" } else { out = "${v}" }
+        k = k + 1
+    }
+    return out
+}
+
+text(r: *Record) -> string {
+    return "stars=${ints(r, 0)}\nscore=${ints(r, 1)}\nrank=${ints(r, 2)}\nbest=${ints(r, 3)}\nrun=${r.run}\nskin=${r.skin}\n"
+}
+
+read_ints(r: *Record, which: int, v: string) {
+    parts = string.split(v, ",")
+    n = string.array_size(parts)
+    k = 0
+    while k < n && k < SKIES {
+        x, err = string.to_int(string.array_get(parts, k))
+        if err == "" {
+            if which == 0 { r.stars[k] = x }
+            if which == 1 { r.score[k] = x }
+            if which == 2 { r.rank[k] = x }
+            if which == 3 { r.best[k] = (x as float) / 10.0 }
+        }
+        k = k + 1
+    }
+    string.array_free(parts)
+}
+
+// A record read back from its text (what is missing stays as it was).
+parse(r: *Record, body: string) {
+    lines = string.split(body, "\n")
+    n = string.array_size(lines)
+    k = 0
+    while k < n {
+        line = string.array_get(lines, k)
+        eq = string.index_of(line, "=")
+        if eq > 0 {
+            key = string.substring(line, 0, eq)
+            val = string.substring(line, eq + 1, string.length(line))
+            if key == "stars" { read_ints(r, 0, val) }
+            if key == "score" { read_ints(r, 1, val) }
+            if key == "rank" { read_ints(r, 2, val) }
+            if key == "best" { read_ints(r, 3, val) }
+            if key == "run" {
+                x, err = string.to_int(val)
+                if err == "" { r.run = x }
+            }
+            if key == "skin" {
+                x, err = string.to_int(val)
+                if err == "" { r.skin = x }
+            }
+        }
+        k = k + 1
+    }
+    string.array_free(lines)
+}
+
+save(r: *Record, path: string) -> bool {
+    err = fs.write(path, text(r))
+    return err == ""
+}
+
+load(r: *Record, path: string) -> bool {
+    body, err = fs.read(path)
+    if err != "" { return false }
+    parse(r, body)
+    return true
+}

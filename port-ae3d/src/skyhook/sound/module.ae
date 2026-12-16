@@ -1,0 +1,451 @@
+// skyhook.sound: every sound made as it is heard (ae3d.synth, docs/audio-dsp.md),
+// none from a file, as the original's Web Audio blips were: the hook's
+// square-wave shot, the triangle chimes of a perfect release and a gate, the
+// noise thump of a landing, the saw groan of a hit, the well's sub drone, the
+// lance's crack and its charge, the shard's three bells, the win's and the
+// lose's four-note runs, the wind bed with his speed and the dark
+// pentatonic music whose tempo follows it. Events from skyhook.play are
+// turned into these by `hear`.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.synth
+import ae3d.dsp
+import skyhook.play
+import skyhook.play (Play, Event)
+
+extern sin(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+struct Later {
+    wait: float
+    voice: ptr
+    pitch: float
+    seconds: float
+}
+
+struct Sounds {
+    mixer: ptr
+    player: ptr
+    fire: ptr
+    dry: ptr
+    perfect: ptr
+    perfect2: ptr
+    latch: ptr
+    release: ptr
+    land: ptr
+    orb: ptr
+    cp: ptr
+    fall: ptr
+    rumble: ptr
+    bounce: ptr
+    hurt: ptr
+    storm: ptr
+    tick: ptr
+    gate: ptr
+    mine: ptr
+    charge: ptr
+    lance: ptr
+    ground: ptr
+    shard: ptr
+    clear: ptr
+    win: ptr
+    lose: ptr
+    wind: ptr
+    drone: ptr
+    bass: ptr
+    pad: ptr
+    pluck: ptr
+    pulse: ptr
+    later: ptr          // list of *Later
+    music_t: float
+    music_step: int
+    volume: float
+    on: bool
+    heard: int          // how many triggers so far (a test reads it)
+}
+
+
+sounds(e: *Engine, audible: bool) -> *Sounds {
+    s = heap.new(Sounds)
+    m = synth.mixer(48000) {
+        bus("world") {
+            compressor(0.0 - 14.0, 3.0)
+        }
+        bus("ui") {
+            reverb(0.5, 0.4, 0.15)
+        }
+        bus("music") {
+            reverb(0.8, 0.5, 0.30)
+            delay(0.32, 0.3, 0.2)
+        }
+        bus("ambience") {
+            reverb(0.7, 0.5, 0.2)
+        }
+        master() {
+            limiter(0.0 - 1.0)
+        }
+    }
+    // the hook's shot: a square falling from 340 to 90 and a noise hiss
+    s.fire = synth.voice(m, "world") {
+        square(340.0, 1.0, 0.5)  sweep(0.26, 0.14)
+        white(0.5)
+        bandpass(2000.0, 0.9)
+        adsr(0.002, 0.12, 0.0, 0.05)
+        gain(0.12)
+    } as ptr
+    s.dry = synth.voice(m, "ui") {
+        square(170.0)  sweep(0.7, 0.07)
+        adsr(0.001, 0.06, 0.0, 0.02)
+        gain(0.05)
+    } as ptr
+    // a perfect release: 660 and 990 triangles and a 1480 sine, rising
+    s.perfect = synth.voice(m, "ui") {
+        triangle(660.0)
+        triangle(990.0, 0.9)
+        sine(1480.0, 0.7)
+        adsr(0.002, 0.2, 0.0, 0.1)
+        gain(0.20)
+    } as ptr
+    s.latch = synth.voice(m, "ui") {
+        triangle(880.0)
+        triangle(1320.0, 0.7)
+        adsr(0.002, 0.1, 0.0, 0.05)
+        gain(0.2)
+    } as ptr
+    s.release = synth.voice(m, "world") {
+        white(1.0)
+        lowpass(1400.0)
+        adsr(0.004, 0.16, 0.0, 0.05)
+        gain(0.12)
+    } as ptr
+    s.land = synth.voice(m, "world") {
+        white(1.0)
+        lowpass(500.0)
+        adsr(0.002, 0.1, 0.0, 0.04)
+        gain(0.3)  tag("vol")
+    } as ptr
+    s.orb = synth.voice(m, "ui") {
+        sine(880.0)
+        sine(1760.0, 0.8)
+        adsr(0.002, 0.18, 0.0, 0.1)
+        gain(0.2)
+    } as ptr
+    s.cp = synth.voice(m, "ui") {
+        sine(520.0)
+        sine(780.0, 0.9)
+        adsr(0.002, 0.2, 0.0, 0.1)
+        gain(0.2)
+    } as ptr
+    s.fall = synth.voice(m, "world") {
+        saw(160.0)  sweep(0.31, 0.5)
+        brown(0.6)
+        lowpass(500.0)
+        adsr(0.005, 0.45, 0.0, 0.1)
+        gain(0.22)
+    } as ptr
+    s.rumble = synth.voice(m, "world") {
+        brown(1.0)
+        lowpass(220.0)
+        adsr(0.02, 0.45, 0.0, 0.1)
+        gain(0.4)
+    } as ptr
+    s.bounce = synth.voice(m, "ui") {
+        square(220.0, 0.8, 0.3)  sweep(4.0, 0.1)
+        triangle(660.0, 0.7)  
+        adsr(0.002, 0.22, 0.0, 0.08)
+        gain(0.18)
+    } as ptr
+    s.hurt = synth.voice(m, "world") {
+        saw(180.0)  sweep(0.39, 0.3)
+        square(90.0, 0.6)
+        white(0.4)
+        lowpass(420.0)
+        adsr(0.003, 0.32, 0.0, 0.1)
+        drive(1.8, 0.5)
+        gain(0.26)
+    } as ptr
+    s.storm = synth.voice(m, "ambience") {
+        saw(70.0)  sweep(0.64, 0.7)
+        brown(0.7)
+        lowpass(300.0)
+        adsr(0.02, 0.65, 0.0, 0.2)
+        gain(0.14)
+    } as ptr
+    s.tick = synth.voice(m, "ui") {
+        square(1200.0)
+        adsr(0.001, 0.04, 0.0, 0.01)
+        gain(0.07)
+    } as ptr
+    s.gate = synth.voice(m, "ui") {
+        triangle(587.0)
+        triangle(880.0, 0.9)
+        sine(1318.0, 0.7)
+        white(0.2)
+        highpass(3000.0)
+        adsr(0.002, 0.24, 0.0, 0.1)
+        gain(0.2)
+    } as ptr
+    s.mine = synth.voice(m, "world") {
+        saw(120.0)  sweep(0.33, 0.4)
+        brown(0.9)
+        lowpass(600.0)
+        square(70.0, 0.5)
+        adsr(0.002, 0.42, 0.0, 0.1)
+        drive(2.0, 0.6)
+        gain(0.34)
+    } as ptr
+    s.charge = synth.voice(m, "ambience") {
+        saw(300.0)  sweep(5.0, 0.35)
+        adsr(0.05, 0.3, 0.0, 0.05)
+        gain(0.06)
+    } as ptr
+    s.lance = synth.voice(m, "world") {
+        square(1500.0, 0.8)  sweep(0.2, 0.1)
+        white(0.8)
+        lowpass(4200.0)
+        saw(90.0, 0.7)
+        adsr(0.001, 0.3, 0.0, 0.1)
+        gain(0.2)  tag("vol")
+    } as ptr
+    s.ground = synth.voice(m, "ui") {
+        square(220.0, 0.8)  sweep(0.27, 0.3)
+        triangle(660.0, 0.6)
+        white(0.4)
+        lowpass(900.0)
+        adsr(0.002, 0.3, 0.0, 0.1)
+        gain(0.18)
+    } as ptr
+    s.shard = synth.voice(m, "ui") {
+        sine(1046.0)
+        sine(1568.0, 0.8)
+        sine(2093.0, 0.6)
+        adsr(0.002, 0.3, 0.0, 0.2)
+        gain(0.2)
+    } as ptr
+    s.clear = synth.voice(m, "world") {
+        square(300.0, 0.8)  sweep(3.0, 0.12)
+        white(0.6)
+        lowpass(900.0)
+        sine(1200.0, 0.5)
+        adsr(0.002, 0.25, 0.0, 0.1)
+        gain(0.2)
+    } as ptr
+    s.win = synth.voice(m, "ui") {
+        triangle(523.0)
+        adsr(0.004, 0.35, 0.0, 0.2)
+        gain(0.25)
+    } as ptr
+    s.lose = synth.voice(m, "ui") {
+        saw(400.0)
+        lowpass(1600.0)
+        adsr(0.004, 0.4, 0.0, 0.2)
+        gain(0.15)
+    } as ptr
+    // the wind bed: pink noise through a band, its loudness his speed's
+    s.wind = synth.voice(m, "ambience") {
+        pink(0.8)
+        bandpass(500.0, 0.6)  tag("band")
+        gain(0.0)  tag("gust")
+        glide(0.3)
+    } as ptr
+    // the well's drone: a 38 Hz saw through a low pass, swelling as he nears one
+    s.drone = synth.voice(m, "ambience") {
+        saw(38.0)
+        lowpass(170.0)
+        gain(0.0)  tag("level")
+        glide(0.2)
+    } as ptr
+    // the music: a sine bass, a soft triangle pad and plucks of a dark pentatonic
+    s.bass = synth.voice(m, "music") {
+        sine(82.0)
+        adsr(0.01, 0.5, 0.2, 0.4)
+        gain(0.10)
+    } as ptr
+    s.pad = synth.voice(m, "music") {
+        triangle(247.0)
+        lowpass(2600.0)
+        adsr(0.02, 0.3, 0.0, 0.2)
+        gain(0.035)
+    } as ptr
+    s.pluck = synth.voice(m, "music") {
+        triangle(330.0)
+        lowpass(2600.0)
+        adsr(0.005, 0.2, 0.0, 0.1)
+        gain(0.03)
+    } as ptr
+    s.pulse = synth.voice(m, "music") {
+        square(494.0, 1.0, 0.3)
+        adsr(0.003, 0.12, 0.0, 0.05)
+        gain(0.012)  tag("vol")
+    } as ptr
+    s.later = list.new()
+    s.volume = 1.0
+    s.on = true
+    s.heard = 0
+    s.mixer = m as ptr
+    s.player = null
+    if audible { s.player = synth.play(e, m) as ptr }
+    return s
+}
+
+go(s: *Sounds, v: ptr, pitch: float, seconds: float) {
+    s.heard = s.heard + 1
+    synth.set_pitch(v as *SynthVoice, pitch)
+    synth.trigger(v as *SynthVoice, seconds)
+}
+
+// A voice at a pitch, a moment from now (a run of notes).
+queue(s: *Sounds, delay: float, v: @keep ptr, pitch: float, seconds: float) {
+    l = heap.new(Later)
+    l.wait = delay
+    l.voice = v
+    l.pitch = pitch
+    l.seconds = seconds
+    list.add_raw(s.later, l as ptr)
+}
+
+// The queued notes, a frame on.
+tick(s: *Sounds, delta: float) {
+    k = 0
+    while k < list.size(s.later) {
+        l = list.get_raw(s.later, k) as *Later
+        l.wait = l.wait - delta
+        if l.wait <= 0.0 {
+            go(s, l.voice, l.pitch, l.seconds)
+            heap.free(l)
+            list.remove(s.later, k)
+        } else {
+            k = k + 1
+        }
+    }
+}
+
+// The win's four notes up, the lose's four down (as the original's).
+win(s: *Sounds) {
+    queue(s, 0.0, s.win, 1.0, 0.1)
+    queue(s, 0.13, s.win, 1.26, 0.1)
+    queue(s, 0.26, s.win, 1.5, 0.1)
+    queue(s, 0.39, s.win, 2.0, 0.2)
+}
+
+lose(s: *Sounds) {
+    queue(s, 0.0, s.lose, 1.0, 0.15)
+    queue(s, 0.18, s.lose, 0.825, 0.15)
+    queue(s, 0.36, s.lose, 0.655, 0.15)
+    queue(s, 0.54, s.lose, 0.49, 0.2)
+}
+
+landing(s: *Sounds, n: float) {
+    synth.set(s.land as *SynthVoice, "vol", 0.3 * n / 0.35)
+    go(s, s.land, 1.0, 0.04)
+}
+
+// What a frame's events sound like. `near` the distance past which a trap's voice is quieter.
+hear(s: *Sounds, p: *Play) {
+    if !s.on { return }
+    k = 0
+    while k < list.size(p.events) {
+        e = play.event_at(p, k)
+        kind = e.kind
+        if kind == play.EV_FIRE { go(s, s.fire, 1.0, 0.1) }
+        if kind == play.EV_LATCH { go(s, s.latch, 1.0, 0.08) }
+        if kind == play.EV_RELEASE { go(s, s.release, 1.0, 0.1) }
+        if kind == play.EV_PERFECT {
+            n = e.n
+            go(s, s.perfect, 1.0 + (if_cap(n) * 0.04), 0.14)
+        }
+        if kind == play.EV_LAND { landing(s, e.n) }
+        if kind == play.EV_JUMP { landing(s, 0.12) }
+        if kind == play.EV_ORB { go(s, s.orb, 1.0, 0.14) }
+        if kind == play.EV_GATE { go(s, s.gate, 1.0, 0.16) }
+        if kind == play.EV_MINE_BLAST {
+            go(s, s.mine, 1.0, 0.3)
+            go(s, s.storm, 1.0, 0.3)
+        }
+        if kind == play.EV_MINE_CLEAR { go(s, s.clear, 1.0, 0.2) }
+        if kind == play.EV_HURT || kind == play.EV_WELL_GRAB {
+            go(s, s.hurt, 1.0, 0.2)
+            go(s, s.storm, 1.0, 0.3)
+        }
+        if kind == play.EV_WELL_COLLAPSE { go(s, s.clear, 1.0, 0.2) }
+        if kind == play.EV_LANCE_STRIKE {
+            if e.n < 70.0 { go(s, s.lance, 1.0, 0.18) }
+        }
+        if kind == play.EV_LANCE_CHARGE { go(s, s.charge, 1.0, 0.2) }
+        if kind == play.EV_LANCE_GROUND { go(s, s.ground, 1.0, 0.2) }
+        if kind == play.EV_SHARD { go(s, s.shard, 1.0, 0.25) }
+        if kind == play.EV_CHECKPOINT || kind == play.EV_TARGET { go(s, s.cp, 1.0, 0.15) }
+        if kind == play.EV_BOUNCE { go(s, s.bounce, 1.0, 0.16) }
+        if kind == play.EV_FALL { go(s, s.fall, 1.0, 0.3) }
+        if kind == play.EV_RUMBLE { go(s, s.rumble, 1.0, 0.3) }
+        if kind == play.EV_TICK { go(s, s.tick, 1.0, 0.03) }
+        if kind == play.EV_ZAP {
+            go(s, s.hurt, 1.0, 0.2)
+            go(s, s.storm, 1.0, 0.3)
+        }
+        if kind == play.EV_CLOSE { go(s, s.tick, 1.3, 0.03) }
+        if kind == play.EV_SKATE { go(s, s.tick, 1.8, 0.02) }
+        if kind == play.EV_ARM { go(s, s.tick, 1.0, 0.04) }
+        if kind == play.EV_WIN { win(s) }
+        if kind == play.EV_LOSE { lose(s) }
+        k = k + 1
+    }
+}
+
+if_cap(n: float) -> float {
+    if n > 8.0 { return 8.0 }
+    return n
+}
+
+// Beds that follow the courier: the wind with his speed, the well's drone with
+// how near he is to one.
+beds(s: *Sounds, speed: float, near_well: float) {
+    g = (speed - 9.0) * 0.011
+    if g < 0.0 { g = 0.0 }
+    if g > 0.2 { g = 0.2 }
+    synth.set(s.wind as *SynthVoice, "gust", g)
+    synth.set(s.drone as *SynthVoice, "level", near_well * 0.30)
+    synth.set_pitch(s.drone as *SynthVoice, 1.0 + near_well * 0.68)
+}
+
+// The music a frame on: eighth notes at a tempo that follows his speed.
+music(s: *Sounds, delta: float, speed: float, combo: int) {
+    if !s.on { return }
+    bpm = 94.0 + play.clamp(speed - 8.0, 0.0, 18.0) * 3.4
+    spb = 60.0 / bpm / 2.0
+    s.music_t = s.music_t - delta
+    if s.music_t > 0.0 { return }
+    s.music_t = s.music_t + spb
+    st = s.music_step
+    s.music_step = s.music_step + 1
+    if st % 8 == 0 { go(s, s.bass, 1.0, spb * 7.0) }
+    if st % 8 == 4 { go(s, s.bass, 1.5, spb * 3.0) }
+    if st % 4 == 2 { go(s, s.pad, 1.5, spb * 1.2) }
+    if combo > 0 && st % 2 == 1 { go(s, s.pulse, 1.0, spb * 0.8) }
+    if st % 2 == 0 {
+        n = scale_note((st * 3 + st / 8) % 8)
+        go(s, s.pluck, pow(2.0, (n as float) / 12.0), spb * 1.8)
+    }
+}
+
+scale_note(i: int) -> int {
+    if i == 0 { return 0 }
+    if i == 1 { return 3 }
+    if i == 2 { return 5 }
+    if i == 3 { return 7 }
+    if i == 4 { return 10 }
+    if i == 5 { return 12 }
+    if i == 6 { return 15 }
+    return 19
+}
+
+set_volume(s: *Sounds, v: float) {
+    s.volume = v
+    m = s.mixer as *SynthMixer
+    synth.set_bus_volume(m, "world", v)
+    synth.set_bus_volume(m, "ui", v)
+    synth.set_bus_volume(m, "music", v)
+    synth.set_bus_volume(m, "ambience", v)
+}
