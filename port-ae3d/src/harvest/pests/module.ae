@@ -1,0 +1,702 @@
+// harvest.pests: what eats, tramples and rolls through the crop: crows, a
+// locust swarm, wild hogs (and the air horn that answers them) and
+// tumbleweeds. Pure; each is stepped by harvest.sim.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot)
+import harvest.day
+import harvest.day (Day)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+// ── Crows ──────────────────────────────────────────────────────────────
+
+struct Crow {
+    x: float
+    y: float
+    z: float
+    cell: int
+    flying: bool            // scared off and leaving
+    eat_t: float            // until the next peck
+    phase: float
+    life: float             // a flying crow's seconds left
+    vx: float
+    vy: float
+    vz: float
+    hop: float
+}
+
+crow_at(d: *Day, i: int) -> *Crow { return list.get_raw(d.crows, i) as *Crow }
+crow_count(d: *Day) -> int { return list.size(d.crows) }
+
+// A crow lands on standing crop at least 26 from the machine.
+crow_land(d: *Day) -> bool {
+    p = day.plot_of(d)
+    c = plot.free_cell(p, day.dice_of(d), d.x, d.z, 26.0, 120)
+    if c < 0 { return false }
+    cr = heap.new(Crow)
+    crow_sit(p, cr, c)
+    cr.eat_t = day.rnd(d, 3.2, 7.0)
+    cr.phase = day.rnd(d, 0.0, 6.28)
+    list.add_raw(d.crows, cr as ptr)
+    return true
+}
+
+crow_sit(p: *Plot, cr: *Crow, c: int) {
+    cr.cell = c
+    cr.x = plot.x_of(p, c)
+    cr.z = plot.z_of(p, c)
+    cr.y = day.GROUND_Y + 2.1 * plot.height_of(p, c)
+}
+
+// The flock a field starts with.
+crows_arrive(d: *Day) {
+    n = day.level_of(d).crows
+    i = 0
+    while i < n {
+        if !crow_land(d) { return }
+        i = i + 1
+    }
+}
+
+// What the flock may eat: 3% of the plot (8 cells at least), so it stings
+// and never sinks a field.
+peck_allowance(d: *Day) -> int { return num.most_int(8, num.round((day.plot_of(d).need as float) * 0.03)) }
+
+// A peck: one cell of crop gone, no grain for it.
+peck(d: *Day, cr: *Crow) {
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    if d.crow_eaten >= peck_allowance(d) {
+        cr.eat_t = day.rnd(d, 4.0, 7.0)
+        cr.hop = 1.0
+        return
+    }
+    c = cr.cell
+    if !plot.standing(p, c) { c = plot.free_cell(p, day.dice_of(d), d.x, d.z, 0.0, 40) }
+    if c < 0 {
+        cr.eat_t = 4.0
+        return
+    }
+    crow_sit(p, cr, c)
+    _f = plot.fell(p, c, plot.PECKED, 0.0)
+    d.crow_eaten = d.crow_eaten + 1
+    cr.eat_t = day.rnd(d, 3.6, 6.4)
+    cr.hop = 1.0
+    juice.burst(fx, "peck", cr.x, cr.y, cr.z, 5.0)
+    if day.rnd(d, 0.0, 1.0) < 0.5 { juice.popup(fx, "PECK!", cr.x, cr.y + 1.4, cr.z, juice.BAD) }
+    juice.sound(fx, "chop", 0.5)
+}
+
+// Every sitting crow within 17 of the machine takes off; it pays 60 a bird
+// a chain step, and counts once toward the crow contract.
+scare_crows(d: *Day, cause: *Crow) {
+    fx = day.fx_of(d)
+    n = 0
+    i = 0
+    while i < list.size(d.crows) {
+        c = list.get_raw(d.crows, i) as *Crow
+        i = i + 1
+        if c.flying { continue }
+        if num.hypot(c.x - d.x, c.z - d.z) > 17.0 { continue }
+        c.flying = true
+        c.life = day.rnd(d, 2.6, 4.2)
+        a = atan2(c.x - d.x, c.z - d.z) + day.rnd(d, -0.7, 0.7)
+        sp = day.rnd(d, 9.0, 15.0)
+        c.vx = sin(a) * sp
+        c.vz = cos(a) * sp
+        c.vy = day.rnd(d, 7.0, 12.0)
+        n = n + 1
+        juice.burst(fx, "feathers", c.x, c.y, c.z, 7.0)
+    }
+    if n > 0 {
+        day.ct_hit(d, day.CT_CROW, 1)
+        d.crow_scared = d.crow_scared + n
+        pts = 60 * n * d.mult
+        day.add_score(d, pts)
+        juice.popup(fx, "+${pts}  CROWS OFF!", cause.x, cause.y + 2.4, cause.z, juice.GOOD)
+        juice.sound(fx, "chime", 1.0)
+        juice.sound(fx, "flutter", 1.0)
+        juice.shake(fx, 0.2)
+    }
+}
+
+crows(d: *Day, dt: float) {
+    want = day.level_of(d).crows
+    if want == 0 { return }
+    p = day.plot_of(d)
+    i = 0
+    while i < list.size(d.crows) {
+        c = list.get_raw(d.crows, i) as *Crow
+        if !c.flying {
+            if num.hypot(c.x - d.x, c.z - d.z) < 11.5 {
+                scare_crows(d, c)
+                i = i + 1
+                continue
+            }
+            c.eat_t = c.eat_t - dt
+            c.hop = num.most(0.0, c.hop - dt * 3.2)
+            if c.eat_t <= 0.0 { peck(d, c) }
+            // kept on live crop if the header took its cell
+            if !plot.standing(p, c.cell) {
+                nc = plot.free_cell(p, day.dice_of(d), d.x, d.z, 0.0, 30)
+                if nc >= 0 { crow_sit(p, c, nc) }
+            }
+            i = i + 1
+            continue
+        }
+        c.life = c.life - dt
+        c.vy = c.vy + 2.5 * dt
+        c.x = c.x + c.vx * dt
+        c.y = c.y + c.vy * dt
+        c.z = c.z + c.vz * dt
+        if c.life <= 0.0 || c.y > 42.0 {
+            heap.free(c)
+            list.remove(d.crows, i)
+            continue
+        }
+        i = i + 1
+    }
+    // the flock keeps coming back while there is crop left to eat
+    d.crow_respawn = d.crow_respawn - dt
+    if d.crow_respawn <= 0.0 {
+        d.crow_respawn = day.rnd(d, 4.5, 8.0)
+        if list.size(d.crows) < want { _l = crow_land(d) }
+    }
+}
+
+// ── Locusts ────────────────────────────────────────────────────────────
+
+const SWARM_WAIT = 0
+const SWARM_IN = 1
+const SWARM_FEED = 2
+
+struct Swarm {
+    on: bool
+    stage: int
+    done: int               // swarms that have come and gone
+    total: int
+    warn: bool              // the blot is up: they are on their way
+    t: float
+    x: float
+    y: float
+    z: float
+    tx: float               // the patch they are making for
+    tz: float
+    eaten: int
+    budget: int
+    feed_t: float
+}
+
+swarm_of(d: *Day) -> *Swarm { return d.swarm as *Swarm }
+
+swarm_new(d: *Day) {
+    s = heap.new(Swarm)
+    s.t = 11.0
+    s.total = day.level_of(d).swarm
+    d.swarm = s as ptr
+}
+
+// A patch of standing crop well away from the machine, so the swarm is
+// something to chase.
+swarm_target(d: *Day, s: *Swarm) -> bool {
+    p = day.plot_of(d)
+    c = plot.free_cell(p, day.dice_of(d), d.x, d.z, 26.0, 260)
+    if c < 0 { return false }
+    s.tx = plot.x_of(p, c)
+    s.tz = plot.z_of(p, c)
+    return true
+}
+
+// The header run into the cloud: it scatters, and pays.
+swarm_scatter(d: *Day, s: *Swarm) {
+    fx = day.fx_of(d)
+    saved = num.least_int(s.budget, num.round(s.feed_t * 22.0))
+    s.on = false
+    s.stage = SWARM_WAIT
+    s.t = day.rnd(d, 16.0, 24.0)
+    s.done = s.done + 1
+    pts = num.round((420.0 + (s.eaten as float) * 14.0) * (d.mult as float))
+    day.add_score(d, pts)
+    juice.banner(fx, "SWARM SCATTERED!", "+${pts}")
+    juice.popup(fx, "+${pts}  SWARM OFF!", s.x, 4.0, s.z, juice.GOOD)
+    juice.sound(fx, "chime", 1.0)
+    juice.sound(fx, "flutter", 1.0)
+    juice.shake(fx, 0.34)
+    juice.burst(fx, "locusts", s.x, s.y, s.z, 26.0)
+    if saved > 0 {
+        juice.toast(fx, "Crop saved - the swarm fled", 1.4)
+    } else {
+        juice.toast(fx, "The swarm fled", 1.4)
+    }
+}
+
+locusts(d: *Day, dt: float) {
+    s = swarm_of(d)
+    if s == null || s.total == 0 { return }
+    if !day.running(d) { return }
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    if !s.on {
+        s.t = s.t - dt
+        if s.t <= 2.6 && !s.warn && s.done < s.total {
+            s.warn = true
+            if swarm_target(d, s) {
+                s.x = s.tx
+                s.z = s.tz
+                s.y = 30.0
+                juice.toast(fx, "LOCUSTS INCOMING - watch the blot", 2.2)
+                juice.sound(fx, "alarm", 1.0)
+            }
+        }
+        if s.t <= 0.0 && s.done < s.total {
+            if !swarm_target(d, s) {
+                s.t = 6.0
+                return
+            }
+            s.x = s.tx
+            s.z = s.tz
+            s.y = 30.0
+            s.on = true
+            s.stage = SWARM_IN
+            s.eaten = 0
+            s.feed_t = 0.0
+            s.warn = false
+            s.budget = num.most_int(26, num.round((p.need as float) * 0.022))
+            juice.toast(fx, "LOCUSTS LANDING!", 1.6)
+        }
+        return
+    }
+    if num.hypot(d.x - s.x, d.z - s.z) < 9.5 {
+        swarm_scatter(d, s)
+        return
+    }
+    if s.stage == SWARM_IN {
+        s.y = num.damp(s.y, 3.4, 1.5, dt)
+        s.x = num.damp(s.x, s.tx, 1.6, dt)
+        s.z = num.damp(s.z, s.tz, 1.6, dt)
+        if s.y < 4.2 {
+            s.stage = SWARM_FEED
+            s.feed_t = 0.0
+            juice.shake(fx, 0.18)
+        }
+        return
+    }
+    s.feed_t = s.feed_t + dt
+    s.y = num.damp(s.y, 3.4, 3.0, dt)
+    // outward from the middle, fast: 22 cells a second is a visible wound
+    want = num.least_int(s.budget, num.floor_int(s.feed_t * 22.0))
+    dice = day.dice_of(d)
+    while s.eaten < want {
+        a = rng.unit(dice) * 6.28
+        r = sqrt(rng.unit(dice)) * 6.4
+        px = s.tx + cos(a) * r
+        pz = s.tz + sin(a) * r
+        hit = -1
+        t = 0
+        while t < 26 && hit < 0 {
+            k = rng.below(dice, levels.COUNT)
+            if plot.standing(p, k) && num.abs(plot.x_of(p, k) - px) < 3.2 && num.abs(plot.z_of(p, k) - pz) < 3.2 { hit = k }
+            t = t + 1
+        }
+        if hit < 0 { break }
+        _f = plot.fell(p, hit, plot.STRIPPED, 0.0)
+        d.lost = d.lost + 1
+        s.eaten = s.eaten + 1
+    }
+    if s.eaten >= s.budget || s.feed_t > 7.0 {
+        s.on = false
+        s.stage = SWARM_WAIT
+        s.done = s.done + 1
+        s.t = day.rnd(d, 18.0, 26.0)
+        juice.toast(fx, "${s.eaten} cells stripped - cut them next pass", 1.8)
+        juice.sound(fx, "fail", 0.5)
+    }
+}
+
+// ── Hogs ───────────────────────────────────────────────────────────────
+
+const HOG_MAX = 16
+const HOG_WALLOW = 0
+const HOG_BOLT = 1
+const HOG_CHARGE = 2
+
+struct Hog {
+    x: float
+    z: float
+    dir: float
+    stage: int
+    t: float
+    root_t: float
+    charge_t: float
+    hit_cd: float
+    phase: float
+    speed: float            // what it is doing now, for the picture
+}
+
+hog_at(d: *Day, i: int) -> *Hog { return list.get_raw(d.hogs, i) as *Hog }
+hog_count(d: *Day) -> int { return list.size(d.hogs) }
+
+// What the sounder may ruin: 3.5% of the plot, 12 cells at least.
+hog_allowance(d: *Day) -> int { return num.most_int(12, num.round((day.plot_of(d).need as float) * 0.035)) }
+
+hog_arrive(d: *Day) -> bool {
+    p = day.plot_of(d)
+    c = plot.free_cell(p, day.dice_of(d), d.x, d.z, 30.0, 120)
+    if c < 0 { return false }
+    h = heap.new(Hog)
+    h.x = plot.x_of(p, c)
+    h.z = plot.z_of(p, c)
+    h.dir = day.rnd(d, 0.0, 6.28)
+    h.t = day.rnd(d, 0.4, 1.6)
+    h.root_t = day.rnd(d, 1.5, 3.5)
+    h.charge_t = day.rnd(d, 6.0, 16.0)
+    h.phase = day.rnd(d, 0.0, 6.28)
+    list.add_raw(d.hogs, h as ptr)
+    return true
+}
+
+hogs_arrive(d: *Day) {
+    n = day.level_of(d).hog
+    i = 0
+    while i < n {
+        if !hog_arrive(d) { return }
+        i = i + 1
+    }
+}
+
+// The nearest standing cell within a short walk: a cheap random search.
+hog_target(d: *Day, h: *Hog) -> int {
+    p = day.plot_of(d)
+    best = -1
+    bd = 1000000.0
+    t = 0
+    while t < 26 {
+        t = t + 1
+        a = day.rnd(d, 0.0, 6.28)
+        r = day.rnd(d, 3.0, 26.0)
+        j = num.round((h.z + sin(a) * r + levels.HALF) / levels.S)
+        i = num.round((h.x + cos(a) * r + levels.HALF) / levels.S)
+        if i < 0 || i >= levels.N || j < 0 || j >= levels.N { continue }
+        k = j * levels.N + i
+        if !plot.standing(p, k) { continue }
+        dist = num.hypot(plot.x_of(p, k) - h.x, plot.z_of(p, k) - h.z)
+        if dist < bd {
+            bd = dist
+            best = k
+        }
+    }
+    return best
+}
+
+// A rooted cell: destroyed, not harvested, and a scar of turned soil.
+hog_root(d: *Day, h: *Hog) {
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    if d.hog_ruined >= hog_allowance(d) {
+        h.root_t = day.rnd(d, 3.0, 5.0)
+        return
+    }
+    c = hog_target(d, h)
+    if c < 0 {
+        h.root_t = day.rnd(d, 3.0, 5.0)
+        return
+    }
+    d.hog_ruined = d.hog_ruined + 1
+    if d.hog_ruined >= 40 { day.ct_break(d, day.CT_HOGCLEAN) }
+    _f = plot.fell(p, c, plot.ROOTED, 0.0)
+    h.root_t = day.rnd(d, 2.2, 4.2)
+    juice.burst(fx, "soil", plot.x_of(p, c), 0.6, plot.z_of(p, c), 9.0)
+    if day.rnd(d, 0.0, 1.0) < 0.4 { juice.popup(fx, "ROOTED", plot.x_of(p, c), 2.6, plot.z_of(p, c), juice.BAD) }
+    juice.sound(fx, "chop", 0.5)
+}
+
+hog_flee(d: *Day, h: *Hog, seconds: float) {
+    h.stage = HOG_BOLT
+    h.t = seconds
+    h.dir = atan2(h.x - d.x, h.z - d.z) + day.rnd(d, -0.5, 0.5)
+}
+
+// The air horn: every hog within 45 m bolts, and it pays 140 a hog a chain
+// step. Six seconds to recharge.
+honk(d: *Day) {
+    if !day.active(d) { return }
+    fx = day.fx_of(d)
+    if d.horn_cd > 0.0 {
+        juice.toast(fx, "Horn is recharging", 0.7)
+        return
+    }
+    d.horn_cd = 6.0
+    d.horn_ring = 0.001
+    d.horn_x = d.x
+    d.horn_z = d.z
+    n = 0
+    i = 0
+    while i < list.size(d.hogs) {
+        h = list.get_raw(d.hogs, i) as *Hog
+        i = i + 1
+        if num.hypot(h.x - d.x, h.z - d.z) > 45.0 { continue }
+        n = n + 1
+        hog_flee(d, h, day.rnd(d, 2.8, 4.4))
+        h.charge_t = day.rnd(d, 11.0, 20.0)
+        juice.burst(fx, "soil", h.x, 0.8, h.z, 5.0)
+    }
+    juice.sound(fx, "horn", 1.0)
+    juice.shake(fx, 0.22)
+    if n > 0 {
+        day.ct_hit(d, day.CT_HOG, n)
+        d.hog_scattered = d.hog_scattered + n
+        pts = 140 * n * d.mult
+        day.add_score(d, pts)
+        juice.popup(fx, "+${pts}  HORN  -  ${n} HOGS", d.x, 5.4, d.z, juice.GOOD)
+    } else {
+        juice.popup(fx, "NOBODY NEARBY", d.x, 5.4, d.z, juice.BAD)
+        juice.toast(fx, "No hogs within 45 m - the horn was wasted", 1.5)
+    }
+}
+
+// Run down by a charging hog: five seconds, 300 points and the chain.
+hogged(d: *Day, h: *Hog) {
+    fx = day.fx_of(d)
+    d.left = num.most(0.0, d.left - 5.0)
+    day.add_score(d, -300)
+    day.break_combo(d)
+    hog_flee(d, h, 3.2)
+    h.charge_t = day.rnd(d, 14.0, 22.0)
+    juice.shake(fx, 0.8)
+    juice.hit_stop(fx, 0.11)
+    juice.sound(fx, "thud", 0.09)
+    juice.sound(fx, "alarm", 1.0)
+    juice.popup(fx, "HOGGED!  -5 s", d.x, 5.2, d.z, juice.BAD)
+    juice.flash(fx)
+    juice.burst(fx, "knock", d.x, 1.4, d.z, 22.0)
+}
+
+hogs(d: *Day, dt: float) {
+    want = day.level_of(d).hog
+    d.horn_cd = num.most(0.0, d.horn_cd - dt)
+    if d.horn_ring > 0.0 {
+        d.horn_ring = d.horn_ring + dt
+        if d.horn_ring >= 0.85 { d.horn_ring = 0.0 }
+    }
+    if want == 0 { return }
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    live = day.active(d)
+    lim = day.FENCE - 4.0
+    i = 0
+    while i < list.size(d.hogs) {
+        h = list.get_raw(d.hogs, i) as *Hog
+        i = i + 1
+        dx = d.x - h.x
+        dz = d.z - h.z
+        dist = num.most(0.001, num.hypot(dx, dz))
+        spd = 0.0
+        h.hit_cd = num.most(0.0, h.hit_cd - dt)
+        if !live {
+            spd = 0.0
+        } else if h.stage == HOG_CHARGE {
+            h.t = h.t - dt
+            spd = 18.0
+            if h.t <= 0.0 {
+                h.stage = HOG_WALLOW
+                h.charge_t = day.rnd(d, 9.0, 18.0)
+            }
+            if dist < 4.8 && h.hit_cd <= 0.0 {
+                h.hit_cd = 2.5
+                hogged(d, h)
+            }
+        } else if h.stage == HOG_BOLT {
+            h.t = h.t - dt
+            spd = 9.5
+            if h.t <= 0.0 {
+                h.stage = HOG_WALLOW
+                h.charge_t = day.rnd(d, 8.0, 16.0)
+            }
+        } else {
+            h.charge_t = h.charge_t - dt
+            h.root_t = h.root_t - dt
+            h.t = h.t - dt
+            if dist < 15.0 {
+                hog_flee(d, h, 2.0)
+            } else if h.charge_t <= 0.0 && dist < 56.0 {
+                h.stage = HOG_CHARGE
+                h.t = 1.7
+                h.hit_cd = 0.0
+                h.dir = atan2(dx, dz)
+                juice.sound(fx, "grunt", 1.0)
+                juice.popup(fx, "CHARGE!", h.x, 3.0, h.z, juice.BAD)
+            } else {
+                if h.root_t <= 0.0 { hog_root(d, h) }
+                if h.t <= 0.0 {
+                    h.t = day.rnd(d, 1.1, 2.4)
+                    c = hog_target(d, h)
+                    if c >= 0 { h.dir = atan2(plot.x_of(p, c) - h.x, plot.z_of(p, c) - h.z) }
+                }
+                spd = 2.6
+            }
+        }
+        h.speed = spd
+        h.x = num.clamp(h.x + sin(h.dir) * spd * dt, -lim, lim)
+        h.z = num.clamp(h.z + cos(h.dir) * spd * dt, -lim, lim)
+    }
+    // the sounder keeps coming back while there is crop left to ruin
+    d.hog_respawn = d.hog_respawn - dt
+    if d.hog_respawn <= 0.0 {
+        d.hog_respawn = day.rnd(d, 7.0, 12.0)
+        if list.size(d.hogs) < want && d.hog_ruined < hog_allowance(d) { _a = hog_arrive(d) }
+    }
+}
+
+// ── Tumbleweeds ────────────────────────────────────────────────────────
+
+const WEED_MAX = 10
+
+struct Weed {
+    x: float
+    z: float
+    vx: float
+    vz: float
+    r: float
+    phase: float
+    roll: float
+    cd: float
+    life: float
+}
+
+weed_at(d: *Day, i: int) -> *Weed { return list.get_raw(d.weeds, i) as *Weed }
+weed_count(d: *Day) -> int { return list.size(d.weeds) }
+
+// A weed set rolling: mostly already out on the plot and clear of the
+// machine, or over the fence from downwind.
+weed_roll(d: *Day, w: *Weed) {
+    l = day.level_of(d)
+    hx = levels.box_x(l)
+    hz = levels.box_z(l)
+    x = 0.0
+    z = 0.0
+    if day.rnd(d, 0.0, 1.0) < 0.7 {
+        x = day.rnd(d, -hx + 5.0, hx - 5.0)
+        z = day.rnd(d, -hz + 5.0, hz - 5.0)
+        t = 0
+        while t < 40 && num.hypot(x - d.x, z - d.z) < 30.0 {
+            x = day.rnd(d, -hx + 5.0, hx - 5.0)
+            z = day.rnd(d, -hz + 5.0, hz - 5.0)
+            t = t + 1
+        }
+    } else {
+        side = rng.below(day.dice_of(d), 4)
+        if side == 0 {
+            x = day.rnd(d, -hx, hx)
+            z = -(hz + 20.0)
+        } else if side == 1 {
+            x = day.rnd(d, -hx, hx)
+            z = hz + 20.0
+        } else if side == 2 {
+            x = -(hx + 20.0)
+            z = day.rnd(d, -hz, hz)
+        } else {
+            x = hx + 20.0
+            z = day.rnd(d, -hz, hz)
+        }
+    }
+    a = atan2(-z, -x) + day.rnd(d, -0.9, 0.9)
+    sp = day.rnd(d, 5.5, 11.0)
+    w.x = x
+    w.z = z
+    w.vx = sin(a) * sp
+    w.vz = cos(a) * sp
+    w.r = 1.65
+    w.phase = day.rnd(d, 0.0, 6.28)
+    w.roll = 0.0
+    w.cd = 0.0
+    w.life = day.rnd(d, 26.0, 46.0)
+}
+
+weeds_arrive(d: *Day) {
+    want = num.least_int(WEED_MAX, day.level_of(d).weed)
+    i = 0
+    while i < want {
+        w = heap.new(Weed)
+        weed_roll(d, w)
+        list.add_raw(d.weeds, w as ptr)
+        i = i + 1
+    }
+}
+
+weeds(d: *Day, dt: float) {
+    if list.size(d.weeds) == 0 || !day.active(d) { return }
+    fx = day.fx_of(d)
+    lim = day.FENCE - 4.0
+    i = 0
+    while i < list.size(d.weeds) {
+        w = list.get_raw(d.weeds, i) as *Weed
+        i = i + 1
+        w.life = w.life - dt
+        // a little wander, so they never roll in a perfect line
+        a = atan2(w.vx, w.vz) + sin(d.clock * 0.7 + w.phase) * 0.5 * dt
+        sp = num.hypot(w.vx, w.vz)
+        w.vx = sin(a) * sp
+        w.vz = cos(a) * sp
+        w.x = w.x + w.vx * dt
+        w.z = w.z + w.vz * dt
+        w.roll = w.roll + sp * dt / w.r
+        w.cd = num.most(0.0, w.cd - dt)
+        if num.abs(w.x) > lim {
+            w.x = num.clamp(w.x, -lim, lim)
+            w.vx = -w.vx
+        }
+        if num.abs(w.z) > lim {
+            w.z = num.clamp(w.z, -lim, lim)
+            w.vz = -w.vz
+        }
+        if w.life <= 0.0 {
+            weed_roll(d, w)
+            continue
+        }
+        dist = num.hypot(d.x - w.x, d.z - w.z)
+        if dist >= w.r + 3.3 || w.cd > 0.0 { continue }
+        w.cd = 2.4
+        juice.burst(fx, "straw", w.x, 1.6, w.z, 22.0)
+        if num.abs(d.speed) > 13.5 {
+            // smashed at speed: points, and a little speed lost
+            day.ct_hit(d, day.CT_WEED, 1)
+            pts = 220 * d.mult
+            day.add_score(d, pts)
+            juice.popup(fx, "+${pts}  SMASHED", w.x, 2.6, w.z, juice.GOOD)
+            d.speed = d.speed * 0.9
+            juice.shake(fx, 0.3)
+            juice.sound(fx, "smash", 1.0)
+            weed_roll(d, w)
+        } else {
+            // a slow clip tangles the header: three seconds and the chain
+            d.left = num.most(0.0, d.left - 3.0)
+            if d.mult > 1 { day.break_combo(d) }
+            d.speed = d.speed * 0.55
+            juice.shake(fx, 0.44)
+            juice.hit_stop(fx, 0.06)
+            juice.popup(fx, "-3 s  TANGLED", w.x, 2.6, w.z, juice.BAD)
+            juice.toast(fx, "Tumbleweed in the header! -3 s", 1.5)
+            juice.sound(fx, "fail", 0.5)
+            kx = d.x - w.x
+            kz = d.z - w.z
+            if dist > 0.0 {
+                kx = (w.x - d.x) / dist
+                kz = (w.z - d.z) / dist
+            }
+            w.vx = kx * 13.0
+            w.vz = kz * 13.0
+            w.life = num.most(w.life, 6.0)
+        }
+    }
+}

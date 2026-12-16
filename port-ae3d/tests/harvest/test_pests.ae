@@ -1,0 +1,507 @@
+// harvest.pests: crows, the locust swarm, wild hogs and the horn, and
+// tumbleweeds, each stepped by hand on a real field. Pure.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import harvest.levels
+import harvest.plot
+import harvest.plot (Plot)
+import harvest.day
+import harvest.day (Day, Controls, Contract)
+import harvest.pests
+import harvest.pests (Crow, Swarm, Hog, Weed)
+import harvest.sim
+
+const DT = 0.016666667
+
+going(index: int) -> *Day {
+    d = sim.field(index, 1)
+    d.started = true
+    return d
+}
+
+put(d: *Day, x: float, z: float) {
+    d.x = x
+    d.z = z
+    d.speed = 0.0
+}
+
+crow_tests(fw: @keep ptr) {
+    spec.describe(fw, "crows") {
+        spec.it("Crow Panic starts with its ten, on standing crop 26 m off") callback {
+            d = going(4)
+            spec.assert_eq(pests.crow_count(d), 10)
+            k = 0
+            while k < 10 {
+                c = pests.crow_at(d, k)
+                spec.assert_true(plot.standing(day.plot_of(d), c.cell))
+                spec.assert_true(num.hypot(c.x - d.x, c.z - d.z) >= 26.0)
+                k = k + 1
+            }
+        }
+        spec.it("a field without crows has none, ever") callback {
+            d = going(0)
+            t = 0.0
+            while t < 20.0 {
+                pests.crows(d, 0.1)
+                t = t + 0.1
+            }
+            spec.assert_eq(pests.crow_count(d), 0)
+        }
+        spec.it("a crow pecks a cell when its time comes: gone, with no grain") callback {
+            d = going(4)
+            p = day.plot_of(d)
+            c = pests.crow_at(d, 0)
+            cell = c.cell
+            c.eat_t = 0.05
+            pests.crows(d, 0.1)
+            spec.assert_eq(plot.state_of(p, cell), plot.PECKED)
+            spec.assert_eq(d.crow_eaten, 1)
+            spec.assert_near(d.tank, 0.0, 0.0)
+            spec.assert_true(c.eat_t >= 3.6)
+        }
+        spec.it("the flock eats 3% of the plot at most") callback {
+            d = going(4)
+            spec.assert_eq(pests.peck_allowance(d), num.round((day.plot_of(d).need as float) * 0.03))
+            d.crow_eaten = pests.peck_allowance(d)
+            c = pests.crow_at(d, 0)
+            c.eat_t = 0.01
+            pests.crows(d, 0.1)
+            spec.assert_eq(d.crow_eaten, pests.peck_allowance(d))
+        }
+        spec.it("the machine within 11.5 m scares every crow within 17: 60 each a chain step") callback {
+            d = going(4)
+            a = pests.crow_at(d, 0)
+            b = pests.crow_at(d, 1)
+            b.x = a.x + 12.0
+            b.z = a.z
+            far = pests.crow_at(d, 2)
+            far.x = a.x + 40.0
+            far.z = a.z
+            put(d, a.x - 4.0, a.z)
+            d.mult = 2
+            pests.crows(d, DT)
+            spec.assert_true(a.flying && b.flying)
+            spec.assert_true(!far.flying)
+            spec.assert_eq(d.score, 60 * 2 * 2)
+            spec.assert_eq(d.crow_scared, 2)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.POPUP, "CROWS OFF!"), 1)
+        }
+        spec.it("a scared crow flies up and away, and is gone in under five seconds") callback {
+            d = going(4)
+            a = pests.crow_at(d, 0)
+            put(d, a.x - 4.0, a.z)
+            pests.crows(d, DT)
+            y0 = a.y
+            pests.crows(d, 0.5)
+            spec.assert_true(a.y > y0 + 3.0)
+            spec.assert_true(a.x > d.x, "away from the machine")
+            put(d, -200.0, -200.0)
+            t = 0.0
+            while t < 5.0 {
+                pests.crows(d, 0.1)
+                t = t + 0.1
+            }
+            k = 0
+            while k < pests.crow_count(d) {
+                spec.assert_true(!pests.crow_at(d, k).flying)
+                k = k + 1
+            }
+        }
+        spec.it("the flock comes back, to no more than the field's number") callback {
+            d = going(4)
+            put(d, -200.0, -200.0)
+            while pests.crow_count(d) > 4 {
+                heap.free(pests.crow_at(d, 0))
+                list.remove(d.crows, 0)
+            }
+            t = 0.0
+            while t < 120.0 {
+                k = 0
+                while k < pests.crow_count(d) {
+                    pests.crow_at(d, k).eat_t = 99.0
+                    k = k + 1
+                }
+                pests.crows(d, 0.25)
+                t = t + 0.25
+            }
+            spec.assert_eq(pests.crow_count(d), 10)
+        }
+        spec.it("six scatterings meet the crow contract of Sunset Ridge") callback {
+            d = going(7)
+            c = day.has_contract(d, day.CT_CROW)
+            spec.assert_true(c != null)
+            n = 0
+            while n < 6 {
+                // every crow left that is sitting, visited in turn
+                k = 0
+                found = false
+                while k < pests.crow_count(d) && !found {
+                    cr = pests.crow_at(d, k)
+                    if !cr.flying {
+                        put(d, cr.x + 3.0, cr.z)
+                        found = true
+                    }
+                    k = k + 1
+                }
+                spec.assert_true(found)
+                pests.crows(d, DT)
+                n = n + 1
+            }
+            spec.assert_true(c.done)
+        }
+    }
+}
+
+locust_tests(fw: @keep ptr) {
+    spec.describe(fw, "locusts") {
+        spec.it("the first swarm is warned of at 8.4 s and lands at 11") callback {
+            d = going(14)
+            s = pests.swarm_of(d)
+            spec.assert_eq(s.total, 3)
+            fx = day.fx_of(d)
+            t = 0.0
+            while t < 8.0 {
+                pests.locusts(d, 0.1)
+                t = t + 0.1
+            }
+            spec.assert_true(!s.warn)
+            while t < 9.0 {
+                pests.locusts(d, 0.1)
+                t = t + 0.1
+            }
+            spec.assert_true(s.warn && !s.on)
+            spec.assert_eq(juice.heard(fx, juice.TOAST, "LOCUSTS INCOMING"), 1)
+            spec.assert_true(num.hypot(s.tx - d.x, s.tz - d.z) >= 26.0)
+            while t < 11.3 {
+                pests.locusts(d, 0.1)
+                t = t + 0.1
+            }
+            spec.assert_true(s.on)
+            spec.assert_eq(s.stage, pests.SWARM_IN)
+            spec.assert_true(s.y > 12.0 && s.y < 30.0, "coming down: ${s.y}")
+        }
+        spec.it("left alone it comes down, strips its budget at 22 cells a second, and goes") callback {
+            d = going(14)
+            p = day.plot_of(d)
+            s = pests.swarm_of(d)
+            before = plot.standing_count(p)
+            t = 0.0
+            while t < 11.2 {
+                pests.locusts(d, 0.1)
+                t = t + 0.1
+            }
+            while s.on && t < 40.0 {
+                pests.locusts(d, DT)
+                t = t + DT
+            }
+            budget = num.most_int(26, num.round((p.need as float) * 0.022))
+            spec.assert_true(!s.on)
+            spec.assert_eq(s.done, 1)
+            spec.assert_true(s.eaten > budget / 2 && s.eaten <= budget, "ate ${s.eaten} of ${budget}")
+            spec.assert_eq(d.lost, s.eaten)
+            spec.assert_eq(plot.standing_count(p), before - s.eaten)
+            spec.assert_true(s.t >= 18.0, "the next is 18 to 26 s off")
+        }
+        spec.it("the header run into the cloud scatters it: 420 and 14 a cell eaten, a chain step") callback {
+            d = going(14)
+            s = pests.swarm_of(d)
+            t = 0.0
+            while t < 11.2 {
+                pests.locusts(d, 0.1)
+                t = t + 0.1
+            }
+            while s.stage != pests.SWARM_FEED {
+                pests.locusts(d, DT)
+            }
+            // (the original's search finds a cell about one frame in sixteen,
+            // so a swarm eats nearer four cells a second than its 22)
+            fed = 0.0
+            while fed < 3.0 {
+                pests.locusts(d, DT)
+                fed = fed + DT
+            }
+            eaten = s.eaten
+            spec.assert_true(eaten > 3, "eaten ${eaten}")
+            put(d, s.x + 6.0, s.z)
+            d.mult = 2
+            pests.locusts(d, DT)
+            spec.assert_true(!s.on, "scattered")
+            spec.assert_eq(d.score, num.round((420.0 + (eaten as float) * 14.0) * 2.0))
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "SWARM SCATTERED!"), 1)
+        }
+        spec.it("a field's swarms come no more than its number") callback {
+            d = going(5)
+            s = pests.swarm_of(d)
+            put(d, -200.0, -200.0)
+            t = 0.0
+            while t < 300.0 {
+                pests.locusts(d, 0.05)
+                t = t + 0.05
+            }
+            spec.assert_eq(s.done, 1)
+            spec.assert_true(!s.on)
+        }
+    }
+}
+
+hog_tests(fw: @keep ptr) {
+    spec.describe(fw, "hogs and the horn") {
+        spec.it("Sounder starts with seven, 30 m from the machine") callback {
+            d = going(30)
+            spec.assert_eq(pests.hog_count(d), 7)
+            k = 0
+            while k < 7 {
+                h = pests.hog_at(d, k)
+                spec.assert_true(num.hypot(h.x - d.x, h.z - d.z) >= 29.0)
+                k = k + 1
+            }
+        }
+        spec.it("a hog roots up a cell: destroyed, not harvested") callback {
+            d = going(30)
+            d.intro = 0.0
+            p = day.plot_of(d)
+            before = plot.standing_count(p)
+            h = pests.hog_at(d, 0)
+            h.root_t = 0.01
+            h.charge_t = 99.0
+            put(d, h.x + 100.0, h.z + 100.0)
+            pests.hogs(d, 0.05)
+            spec.assert_eq(d.hog_ruined, 1)
+            spec.assert_eq(plot.standing_count(p), before - 1)
+            spec.assert_near(d.tank, 0.0, 0.0)
+        }
+        spec.it("the sounder ruins 3.5% of the plot at most") callback {
+            d = going(30)
+            spec.assert_eq(pests.hog_allowance(d), num.round((day.plot_of(d).need as float) * 0.035))
+            d.hog_ruined = pests.hog_allowance(d)
+            h = pests.hog_at(d, 0)
+            h.root_t = 0.01
+            h.charge_t = 99.0
+            put(d, h.x + 100.0, h.z + 100.0)
+            pests.hogs(d, 0.05)
+            spec.assert_eq(d.hog_ruined, pests.hog_allowance(d))
+        }
+        spec.it("forty cells lost breaks the hog-clean contract") callback {
+            d = going(30)
+            c = day.contract_at(d, 0)
+            c.id = day.CT_HOGCLEAN
+            c.need = 1
+            d.hog_ruined = 39
+            h = pests.hog_at(d, 0)
+            h.root_t = 0.01
+            h.charge_t = 99.0
+            put(d, h.x + 100.0, h.z + 100.0)
+            pests.hogs(d, 0.05)
+            spec.assert_eq(d.hog_ruined, 40)
+            spec.assert_true(c.dead)
+        }
+        spec.it("a hog backs off from the machine at 15 m, at 9.5 m/s") callback {
+            d = going(30)
+            h = pests.hog_at(d, 0)
+            h.charge_t = 99.0
+            put(d, h.x - 12.0, h.z)
+            pests.hogs(d, DT)
+            spec.assert_eq(h.stage, pests.HOG_BOLT)
+            x0 = h.x
+            pests.hogs(d, 1.0)
+            spec.assert_true(h.x > x0 + 5.0, "away: ${h.x - x0}")
+            spec.assert_near(h.speed, 9.5, 0.0)
+        }
+        spec.it("a hog charges at 18 m/s when its time comes, and hits: -5 s, -300, the chain") callback {
+            d = going(30)
+            h = pests.hog_at(d, 0)
+            put(d, h.x - 30.0, h.z)
+            h.charge_t = 0.01
+            d.mult = 3
+            d.combo = 200
+            d.score = 1000
+            left = d.left
+            fx = day.fx_of(d)
+            pests.hogs(d, 0.02)
+            spec.assert_eq(h.stage, pests.HOG_CHARGE)
+            spec.assert_eq(juice.heard(fx, juice.POPUP, "CHARGE!"), 1)
+            t = 0.0
+            while t < 1.7 && juice.heard(fx, juice.POPUP, "HOGGED") == 0 {
+                pests.hogs(d, DT)
+                t = t + DT
+            }
+            spec.assert_eq(juice.heard(fx, juice.POPUP, "HOGGED"), 1)
+            spec.assert_near(t, (30.0 - 4.8) / 18.0, 0.1)
+            spec.assert_near(d.left, left - 5.0, 0.0001)
+            spec.assert_eq(d.score, 700)
+            spec.assert_eq(d.mult, 1)
+            spec.assert_eq(h.stage, pests.HOG_BOLT)
+        }
+        spec.it("a charge dodged is over in 1.7 s") callback {
+            d = going(30)
+            h = pests.hog_at(d, 0)
+            put(d, h.x - 30.0, h.z)
+            h.charge_t = 0.01
+            pests.hogs(d, 0.02)
+            put(d, h.x, h.z + 40.0)
+            t = 0.0
+            while t < 1.8 {
+                pests.hogs(d, DT)
+                t = t + DT
+            }
+            spec.assert_eq(h.stage, pests.HOG_WALLOW)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.POPUP, "HOGGED"), 0)
+        }
+        spec.it("the horn: every hog within 45 m bolts, 140 each a chain step, six seconds to recharge") callback {
+            d = going(30)
+            k = 0
+            while k < 7 {
+                h = pests.hog_at(d, k)
+                h.x = 20.0 + (k as float) * 5.0
+                h.z = 0.0
+                k = k + 1
+            }
+            put(d, 0.0, 0.0)
+            d.mult = 2
+            pests.honk(d)
+            // at 20, 25, 30, 35, 40, 45: six within reach; the one at 50 is not
+            spec.assert_eq(d.hog_scattered, 6)
+            spec.assert_eq(d.score, 140 * 6 * 2)
+            spec.assert_eq(pests.hog_at(d, 0).stage, pests.HOG_BOLT)
+            spec.assert_eq(pests.hog_at(d, 6).stage, pests.HOG_WALLOW)
+            spec.assert_near(d.horn_cd, 6.0, 0.0)
+            pests.honk(d)
+            spec.assert_eq(d.score, 140 * 6 * 2)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "recharging"), 1)
+            pests.hogs(d, 6.1)
+            spec.assert_near(d.horn_cd, 0.0, 0.0)
+        }
+        spec.it("the horn with nobody near is wasted") callback {
+            d = going(30)
+            put(d, 0.0, -140.0)
+            pests.honk(d)
+            spec.assert_eq(d.score, 0)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.POPUP, "NOBODY NEARBY"), 1)
+            spec.assert_near(d.horn_cd, 6.0, 0.0)
+        }
+        spec.it("eight hogs horned meet the contract of Market Day") callback {
+            d = going(31)
+            c = day.has_contract(d, day.CT_HOG)
+            spec.assert_true(c != null)
+            k = 0
+            while k < pests.hog_count(d) {
+                pests.hog_at(d, k).x = 10.0
+                pests.hog_at(d, k).z = 0.0
+                k = k + 1
+            }
+            put(d, 0.0, 0.0)
+            pests.honk(d)
+            spec.assert_true(c.done)
+        }
+        spec.it("hogs stay inside the fence") callback {
+            d = going(30)
+            h = pests.hog_at(d, 0)
+            h.x = 65.0
+            h.dir = num.PI * 0.5
+            h.charge_t = 99.0
+            put(d, h.x - 12.0, h.z)
+            t = 0.0
+            while t < 3.0 {
+                pests.hogs(d, DT)
+                t = t + DT
+            }
+            spec.assert_true(h.x <= 66.0)
+        }
+    }
+}
+
+weed_tests(fw: @keep ptr) {
+    spec.describe(fw, "tumbleweeds") {
+        spec.it("Weed Run has five, rolling at 5.5 to 11 m/s") callback {
+            d = going(16)
+            spec.assert_eq(pests.weed_count(d), 5)
+            k = 0
+            while k < 5 {
+                w = pests.weed_at(d, k)
+                sp = num.hypot(w.vx, w.vz)
+                spec.assert_true(sp >= 5.5 && sp <= 11.0)
+                k = k + 1
+            }
+        }
+        spec.it("they roll, and turn back at the fence") callback {
+            d = going(16)
+            w = pests.weed_at(d, 0)
+            w.x = 60.0
+            w.z = 0.0
+            w.vx = 10.0
+            w.vz = 0.0
+            w.life = 40.0
+            put(d, -60.0, -60.0)
+            t = 0.0
+            while t < 1.5 {
+                pests.weeds(d, DT)
+                t = t + DT
+            }
+            spec.assert_true(w.x <= 66.0)
+            spec.assert_true(w.vx < 0.0)
+            spec.assert_true(w.roll > 5.0)
+        }
+        spec.it("hit at speed it is smashed: 220 a chain step, a tenth of the speed") callback {
+            d = going(16)
+            w = pests.weed_at(d, 0)
+            w.x = 0.0
+            w.z = 0.0
+            put(d, w.x + 3.0, w.z)
+            d.speed = 15.0
+            d.mult = 2
+            pests.weeds(d, DT)
+            spec.assert_eq(d.score, 440)
+            spec.assert_near(d.speed, 13.5, 0.0001)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.POPUP, "SMASHED"), 1)
+        }
+        spec.it("clipped slowly it tangles: three seconds, the chain, half the speed") callback {
+            d = going(16)
+            w = pests.weed_at(d, 0)
+            w.x = 0.0
+            w.z = 0.0
+            put(d, w.x + 3.0, w.z)
+            d.speed = 10.0
+            d.mult = 3
+            left = d.left
+            pests.weeds(d, DT)
+            spec.assert_near(d.left, left - 3.0, 0.01)
+            spec.assert_eq(d.mult, 1)
+            spec.assert_near(d.speed, 5.5, 0.0001)
+            spec.assert_true(w.vx < 0.0, "knocked away from the machine")
+            // and not again for 2.4 s
+            put(d, w.x + 3.0, w.z)
+            pests.weeds(d, DT)
+            spec.assert_near(d.left, left - 3.0, 0.05)
+        }
+        spec.it("four smashed meet the contract of Night Drop") callback {
+            d = going(23)
+            c = day.has_contract(d, day.CT_WEED)
+            spec.assert_true(c != null)
+            n = 0
+            while n < 4 {
+                w = pests.weed_at(d, 0)
+                w.x = 0.0
+                w.z = 0.0
+                put(d, w.x + 3.0, w.z)
+                d.speed = 15.0
+                pests.weeds(d, DT)
+                n = n + 1
+            }
+            spec.assert_true(c.done)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("harvest.pests")
+    crow_tests(fw)
+    locust_tests(fw)
+    hog_tests(fw)
+    weed_tests(fw)
+    return spec.run_summary(fw)
+}

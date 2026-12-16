@@ -1,0 +1,165 @@
+// harvest.plot: a field's crop grows from its level and a seed, its props
+// are scattered clear of each other, and cells fall and lodge as the rules
+// say. Pure.
+
+import std.spec
+import std.list
+import kit.num
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot, Obstacle, Mud, Sheaf, Crate)
+
+growing(fw: @keep ptr) {
+    spec.describe(fw, "a field grown") {
+        p = plot.grow(levels.get(0), 1)
+        spec.it("the first field is a 104 m square: about 2,704 cells to cut") callback {
+            spec.assert_true(p.need > 2600 && p.need < 2800, "need ${p.need}")
+            spec.assert_eq(plot.standing_count(p), p.need)
+        }
+        spec.it("a cell outside the plot is not crop") callback {
+            spec.assert_true(!plot.is_crop(p, 0))
+            spec.assert_true(plot.is_crop(p, 32 * 64 + 32))
+        }
+        spec.it("plants stand within 0.7 of their grid place, 0.6 to 1.0 tall") callback {
+            k = 0
+            while k < levels.COUNT {
+                spec.assert_true(num.abs(plot.x_of(p, k) - levels.cell_x(k % 64)) <= 0.7001)
+                spec.assert_true(num.abs(plot.z_of(p, k) - levels.cell_x(k / 64)) <= 0.7001)
+                spec.assert_true(plot.height_of(p, k) >= 0.6 && plot.height_of(p, k) <= 1.0)
+                k = k + 1
+            }
+        }
+        spec.it("it has its two golden sheaves and nothing else") callback {
+            spec.assert_eq(list.size(p.sheaves), 2)
+            spec.assert_eq(list.size(p.obstacles), 0)
+            spec.assert_eq(list.size(p.muds), 0)
+            spec.assert_eq(list.size(p.crates), 0)
+        }
+        spec.it("the same seed grows the same field, another seed another") callback {
+            again = plot.grow(levels.get(0), 1)
+            other = plot.grow(levels.get(0), 2)
+            spec.assert_near(plot.x_of(again, 2080), plot.x_of(p, 2080), 0.0)
+            spec.assert_true(num.abs(plot.x_of(other, 2080) - plot.x_of(p, 2080)) > 0.000001)
+            plot.release(again)
+            plot.release(other)
+        }
+        spec.it("the nearest cell to a point is its grid cell") callback {
+            spec.assert_eq(plot.cell_near(-63.0, -63.0), 0)
+            spec.assert_eq(plot.cell_near(63.0, -63.0), 63)
+            spec.assert_eq(plot.cell_near(900.0, 900.0), 4095)
+            spec.assert_eq(plot.cell_near(1.0, 1.0), 32 * 64 + 32)
+        }
+    }
+}
+
+scattered(fw: @keep ptr) {
+    spec.describe(fw, "what is scattered in a field") {
+        // Supply Drop: 10 boulders, 3 bales, 3 mud hollows, 5 sheaves, 8 crates
+        l = levels.get(21)
+        p = plot.grow(l, 1)
+        spec.it("boulders and bales are solid, and of their kinds") callback {
+            spec.assert_eq(list.size(p.obstacles), 13)
+            rocks = 0
+            k = 0
+            while k < list.size(p.obstacles) {
+                o = list.get_raw(p.obstacles, k) as *Obstacle
+                if o.kind == plot.ROCK {
+                    rocks = rocks + 1
+                    spec.assert_true(o.r >= 1.25 * 1.05 + 0.7 && o.r <= 2.0 * 1.05 + 0.7)
+                } else {
+                    spec.assert_near(o.r, 3.3, 0.0)
+                }
+                k = k + 1
+            }
+            spec.assert_eq(rocks, 10)
+        }
+        spec.it("no crop stands under a boulder") callback {
+            o = list.get_raw(p.obstacles, 0) as *Obstacle
+            spec.assert_true(!plot.is_crop(p, plot.cell_near(o.x, o.z)))
+        }
+        spec.it("what can be cut is the plot less what is under things") callback {
+            in_plot = 0
+            k = 0
+            while k < levels.COUNT {
+                if (p.in_field as int[])[k] != 0 { in_plot = in_plot + 1 }
+                k = k + 1
+            }
+            spec.assert_true(p.need < in_plot)
+            spec.assert_true(p.need > in_plot - 13 * 16)
+        }
+        spec.it("crates come one of each kind in turn") callback {
+            spec.assert_eq(list.size(p.crates), 8)
+            spec.assert_eq((list.get_raw(p.crates, 0) as *Crate).kind, plot.TURBO)
+            spec.assert_eq((list.get_raw(p.crates, 1) as *Crate).kind, plot.MAGNET)
+            spec.assert_eq((list.get_raw(p.crates, 2) as *Crate).kind, plot.GRAIN)
+            spec.assert_eq((list.get_raw(p.crates, 3) as *Crate).kind, plot.TURBO)
+            spec.assert_eq(plot.crates_left(p), 8)
+        }
+        spec.it("boulders keep 13 m apart") callback {
+            a = 0
+            while a < 10 {
+                oa = list.get_raw(p.obstacles, a) as *Obstacle
+                b = a + 1
+                while b < 10 {
+                    ob = list.get_raw(p.obstacles, b) as *Obstacle
+                    spec.assert_true(num.hypot(oa.x - ob.x, oa.z - ob.z) >= 13.0)
+                    b = b + 1
+                }
+                a = a + 1
+            }
+        }
+        spec.it("a mud hollow is mud at its middle and not 9 m away") callback {
+            m = list.get_raw(p.muds, 0) as *Mud
+            spec.assert_true(plot.in_mud(p, m.x, m.z))
+            spec.assert_true(!plot.in_mud(p, m.x + 9.0, m.z))
+            spec.assert_true(plot.in_mud(p, m.x + m.r * 0.9, m.z))
+            spec.assert_true(!plot.in_mud(p, m.x, m.z + m.r * 0.9))
+        }
+    }
+}
+
+falling(fw: @keep ptr) {
+    spec.describe(fw, "cells falling") {
+        p = plot.grow(levels.get(0), 1)
+        k = 32 * 64 + 32
+        spec.it("a standing cell falls once") callback {
+            spec.assert_true(plot.standing(p, k))
+            spec.assert_true(plot.fell(p, k, plot.CUT, 1.5))
+            spec.assert_true(!plot.standing(p, k))
+            spec.assert_eq(plot.state_of(p, k), plot.CUT)
+            spec.assert_true(!plot.fell(p, k, plot.PECKED, 0.0))
+            spec.assert_eq(plot.state_of(p, k), plot.CUT)
+            spec.assert_eq(plot.standing_count(p), p.need - 1)
+        }
+        spec.it("a cell outside the plot never falls") callback { spec.assert_true(!plot.fell(p, 0, plot.CUT, 0.0)) }
+        spec.it("the picture is told once of each changed cell, until it has drawn them") callback {
+            spec.assert_eq(plot.changed_count(p), 1)
+            spec.assert_eq(plot.changed_at(p, 0), k)
+            _f = plot.fell(p, k + 1, plot.ROOTED, 0.0)
+            _g = plot.lodge(p, k + 2)
+            _h = plot.lodge(p, k + 2)
+            spec.assert_eq(plot.changed_count(p), 3)
+            plot.changed_clear(p)
+            spec.assert_eq(plot.changed_count(p), 0)
+            _i = plot.fell(p, k + 2, plot.CUT, 0.0)
+            spec.assert_eq(plot.changed_count(p), 1)
+        }
+        spec.it("standing crop lodges once; cut crop does not") callback {
+            spec.assert_eq(p.lodged_n, 1)
+            spec.assert_true(plot.is_lodged(p, k + 2))
+            spec.assert_true(!plot.lodge(p, k))
+            spec.assert_true(plot.lodge(p, k + 3))
+            spec.assert_eq(p.lodged_n, 2)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("harvest.plot")
+    growing(fw)
+    scattered(fw)
+    falling(fw)
+    return spec.run_summary(fw)
+}

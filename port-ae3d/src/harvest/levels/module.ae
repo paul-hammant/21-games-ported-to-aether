@@ -1,0 +1,618 @@
+// harvest.levels: the 34 fields of Harvest Day as one table, and what each
+// asks: its plot's shape, its goal in tonnes, its daylight, and what lives
+// in it. Pure.
+//
+// A field is a block: its sky, its plot's shape (in world units; the grid is
+// 64 by 64 cells two units apart), its crop (the share of the plot that makes
+// the goal, the tank's size in cells, how generous the clock is, the share to
+// cut for the third star), what is scattered in it (boulders, bales, mud
+// hollows, golden sheaves), and its hazards.
+
+import std.list
+import kit.num
+
+extern atan2(y: float, x: float) -> float
+
+const N = 64                    // wheat cells a side
+const S = 2.0                   // a cell's spacing
+const HALF = 63.0               // (N - 1) * S / 2
+const COUNT = 4096
+const TPC = 0.02                // tonnes a cell
+
+const DAY = 0
+const SUNSET = 1
+const NIGHT = 2
+
+const RECT = 0
+const CIRCLE = 1
+const CROSS = 2
+const RING = 3
+const ELL = 4
+const TRIANGLE = 5
+const WHOLE = 6
+const DIAMOND = 7
+const HEXAGON = 8
+const SPIRAL = 9
+
+struct Level {
+    id: int
+    name: string
+    words: string
+    sky: int
+    shape: int
+    a: float                    // the shape's numbers, as each shape reads them
+    b: float
+    c: float
+    d: float
+    fill: float                 // the share of the plot's grain that is the goal
+    tank: int                   // cells of grain the tank holds
+    diff: float                 // the clock's generosity
+    third: float                // the share of the plot to cut for the third star
+    rocks: int
+    bales: int
+    mud: int
+    sheaves: int
+    crows: int
+    swarm: int                  // locust swarms over the day
+    weed: int                   // tumbleweeds at once
+    rival: bool
+    crate: int
+    blitz: float                // a blitz field's seconds (0: not one)
+    storm: bool
+    hog: int
+    truck: bool
+    truck_wait: float           // how long the truck waits at a stop
+    // planned from the above
+    cells: int                  // crop cells that count
+    target: float               // tonnes to deliver
+    time: float                 // seconds of daylight
+    goal2: int                  // a blitz field's two score medals
+    goal3: int
+}
+
+struct Skin {
+    name: string
+    body: int
+    dark: int
+    trim: int
+    stars: int                  // stars that unlock it
+}
+
+var g_levels: ptr = null
+var g_skins: ptr = null
+
+// Every field, in order (a list of *Level), built once.
+all() -> ptr {
+    if g_levels == null {
+        g_levels = table()
+        k = 0
+        while k < list.size(g_levels) {
+            plan(list.get_raw(g_levels, k) as *Level)
+            k = k + 1
+        }
+    }
+    return g_levels
+}
+
+count() -> int { return list.size(all()) }
+
+// Field i (0 the first), held inside the table.
+get(i: int) -> *Level {
+    n = count()
+    return list.get_raw(all(), num.clamp_int(i, 0, n - 1)) as *Level
+}
+
+table() -> ptr {
+    return fields() {
+        field("First Furrow", "Cut a row, empty the tank at the barn") {
+            day()
+            rect(104.0, 104.0)
+            crop(0.42, 520, 1.62, 0.8)
+            scatter(0, 0, 0, 2)
+        }
+        field("The Long Row", "A long strip - keep the chain going") {
+            day()
+            rect(112.0, 52.0)
+            crop(0.5, 560, 1.72, 0.8)
+            scatter(0, 2, 0, 2)
+        }
+        field("Boulder Patch", "Stones in the wheat - do not hit them") {
+            day()
+            circle(62.0)
+            crop(0.42, 620, 1.28, 0.8)
+            scatter(16, 0, 0, 3)
+        }
+        field("Mud Season", "Boggy hollows eat your speed") {
+            day()
+            rect(100.0, 100.0)
+            crop(0.44, 640, 1.31, 0.8)
+            scatter(6, 2, 5, 3)
+            crows(3)
+        }
+        field("Crow Panic", "Crows are eating the crop - drive them off") {
+            day()
+            rect(108.0, 84.0)
+            crop(0.44, 640, 1.36, 0.8)
+            scatter(4, 2, 2, 3)
+            crows(10)
+        }
+        field("The Cross", "Four arms and one tank") {
+            sunset()
+            cross(120.0, 34.0)
+            crop(0.62, 700, 2.1, 0.8)
+            scatter(10, 2, 3, 4)
+            crows(8)
+            locusts(1)
+        }
+        field("Farmer's Lot", "A crooked plot by the pond") {
+            day()
+            ell(104.0, 72.0, 40.0, 30.0)
+            crop(0.55, 720, 2.0, 0.8)
+            scatter(14, 3, 4, 4)
+            crows(8)
+        }
+        field("Sunset Ridge", "Golden light, tight clock") {
+            sunset()
+            circle(62.0)
+            crop(0.55, 760, 1.19, 0.8)
+            scatter(18, 3, 4, 4)
+            crows(9)
+        }
+        field("Night Shift", "Headlights on - harvest by moonlight") {
+            night()
+            rect(96.0, 96.0)
+            crop(0.5, 800, 1.34, 0.85)
+            scatter(10, 3, 4, 5)
+            crows(10)
+        }
+        field("The Triangle", "A pointed headland, crows included") {
+            sunset()
+            triangle(116.0)
+            crop(0.55, 860, 1.9, 0.85)
+            scatter(16, 3, 4, 5)
+            crows(12)
+            locusts(1)
+        }
+        field("The Big Field", "The whole 64 x 64 block") {
+            day()
+            whole()
+            crop(0.55, 1100, 1.28, 0.85)
+            scatter(16, 4, 5, 6)
+            crows(8)
+        }
+        field("Golden Hour", "Long shadows, big harvest") {
+            sunset()
+            whole()
+            crop(0.62, 1200, 1.23, 0.85)
+            scatter(22, 4, 6, 8)
+            crows(10)
+        }
+        field("Midnight Master", "Night, mud, boulders and a hungry flock") {
+            night()
+            whole()
+            crop(0.62, 1200, 1.3, 0.85)
+            scatter(22, 4, 6, 8)
+            crows(16)
+        }
+        field("Harvest Master", "A ring around the old silo field") {
+            sunset()
+            ring(104.0, 40.0)
+            crop(0.6, 1200, 2.05, 0.85)
+            scatter(26, 5, 7, 8)
+            crows(14)
+            locusts(2)
+        }
+        field("Locust Season", "Three swarms - run them down before they eat the plot") {
+            day()
+            diamond(116.0)
+            crop(0.5, 900, 1.5, 0.8)
+            scatter(14, 3, 4, 6)
+            crows(8)
+            locusts(3)
+        }
+        field("The Spiral", "One long spiral - no straight rows to hide in") {
+            night()
+            spiral(116.0, 14.0, 2.4)
+            crop(0.5, 900, 1.75, 0.8)
+            scatter(12, 3, 5, 7)
+            crows(10)
+            locusts(2)
+        }
+        field("Weed Run", "Tumbleweeds roll the plot - swerve or lose seconds") {
+            day()
+            rect(104.0, 104.0)
+            crop(0.44, 700, 1.5, 0.8)
+            scatter(6, 2, 2, 4)
+            tumbleweeds(5)
+        }
+        field("Rival Farm", "The farm down the road is racing you to the barn") {
+            day()
+            circle(64.0)
+            crop(0.46, 760, 1.42, 0.8)
+            scatter(12, 3, 3, 4)
+            crows(4)
+            rival()
+        }
+        field("Weed Storm", "A gale, eight weeds and crows in the cross") {
+            sunset()
+            cross(124.0, 36.0)
+            crop(0.58, 820, 1.95, 0.8)
+            scatter(12, 3, 4, 5)
+            crows(8)
+            tumbleweeds(8)
+        }
+        field("Night Derby", "Headlights, tumbleweeds and a rival that never stops") {
+            night()
+            ring(108.0, 42.0)
+            crop(0.55, 880, 1.9, 0.85)
+            scatter(16, 4, 5, 6)
+            crows(10)
+            tumbleweeds(6)
+            rival()
+        }
+        field("Harvest Derby", "Everything the valley has: rival, weeds, locusts") {
+            sunset()
+            whole()
+            crop(0.6, 1150, 1.3, 0.85)
+            scatter(20, 4, 6, 8)
+            crows(12)
+            locusts(2)
+            tumbleweeds(7)
+            rival()
+        }
+        field("Supply Drop", "Crates of parts, magnets and spare grain are scattered in the plot") {
+            day()
+            hexagon(118.0)
+            crop(0.5, 820, 1.35, 0.8)
+            scatter(10, 3, 3, 5)
+            crows(6)
+            crates(8)
+        }
+        field("Blitz Furrow", "BLITZ - no barn runs, just cut for score before the clock dies") {
+            day()
+            rect(100.0, 84.0)
+            crop(0.6, 3000, 1.0, 0.5)
+            scatter(8, 2, 0, 4)
+            crows(4)
+            crates(5)
+            blitz(80.0)
+        }
+        field("Night Drop", "Headlights, tumbleweeds and supply crates in the dark") {
+            night()
+            circle(66.0)
+            crop(0.52, 860, 1.4, 0.8)
+            scatter(14, 3, 4, 5)
+            crows(10)
+            tumbleweeds(5)
+            crates(7)
+        }
+        field("Blitz Cross", "BLITZ - four arms, ninety five seconds, maximum chain") {
+            sunset()
+            cross(122.0, 36.0)
+            crop(0.6, 3000, 1.0, 0.5)
+            scatter(10, 2, 2, 4)
+            crows(6)
+            tumbleweeds(4)
+            crates(5)
+            blitz(95.0)
+        }
+        field("Harvest Finale", "The last field in the valley: rival, weeds, locusts and crates") {
+            sunset()
+            hexagon(124.0)
+            crop(0.58, 1150, 1.32, 0.85)
+            scatter(22, 4, 6, 8)
+            crows(14)
+            locusts(2)
+            tumbleweeds(6)
+            rival()
+            crates(9)
+        }
+        field("Rain Chase", "A rain cell is crossing the valley - beat it and keep the grain dry") {
+            day()
+            rect(104.0, 96.0)
+            crop(0.5, 820, 1.34, 0.8)
+            scatter(10, 3, 3, 5)
+            crows(6)
+            crates(5)
+            storm()
+        }
+        field("Squall Line", "Sunset, weeds and a squall line running the length of the plot") {
+            sunset()
+            circle(66.0)
+            crop(0.5, 880, 1.36, 0.8)
+            scatter(16, 3, 4, 6)
+            crows(10)
+            tumbleweeds(5)
+            crates(6)
+            storm()
+        }
+        field("Tempest", "The last field: night, a rival, tumbleweeds and the storm of the season") {
+            night()
+            hexagon(122.0)
+            crop(0.54, 1000, 1.34, 0.85)
+            scatter(18, 4, 5, 7)
+            crows(12)
+            locusts(2)
+            tumbleweeds(6)
+            rival()
+            crates(8)
+            storm()
+        }
+        field("Road Crew", "A grain truck runs the ring road - catch its stop for a road load") {
+            day()
+            circle(64.0)
+            crop(0.46, 700, 1.42, 0.8)
+            scatter(10, 3, 3, 5)
+            crows(4)
+            truck(16.0)
+        }
+        field("Sounder", "Feral hogs are rooting up the plot - sound the horn (H)") {
+            day()
+            rect(100.0, 100.0)
+            crop(0.48, 760, 1.46, 0.8)
+            scatter(10, 3, 3, 5)
+            crows(4)
+            hogs(7)
+        }
+        field("Market Day", "Hogs in the crop and a truck waiting on the ring road") {
+            sunset()
+            cross(118.0, 34.0)
+            crop(0.58, 820, 1.9, 0.85)
+            scatter(14, 3, 4, 6)
+            crows(8)
+            hogs(8)
+            truck(15.0)
+        }
+        field("Hog Wild", "A big sounder, tumbleweeds and a rival - honk or lose the yield") {
+            day()
+            hexagon(120.0)
+            crop(0.54, 880, 1.4, 0.85)
+            scatter(16, 4, 5, 6)
+            crows(8)
+            tumbleweeds(6)
+            rival()
+            hogs(11)
+        }
+        field("The Long Haul", "The last field: hogs, a rival, a storm and the night truck") {
+            night()
+            whole()
+            crop(0.58, 1050, 1.32, 0.85)
+            scatter(20, 4, 6, 8)
+            crows(12)
+            locusts(2)
+            rival()
+            crates(7)
+            storm()
+            hogs(10)
+            truck(15.0)
+        }
+    }
+}
+
+// ── The table's words ──────────────────────────────────────────────────
+
+fields() -> ptr { return list.new() }
+
+// A field: added to the table, and the context of its own block.
+field(_ctx: @into ptr, name: string, words: string) -> ptr {
+    l = heap.new(Level)
+    l.id = list.size(_ctx)
+    l.name = name
+    l.words = words
+    l.shape = WHOLE
+    l.third = 0.8
+    l.truck_wait = 14.0
+    list.add_raw(_ctx, l as ptr)
+    return l as ptr
+}
+
+day(_ctx: ptr) { (_ctx as *Level).sky = DAY }
+sunset(_ctx: ptr) { (_ctx as *Level).sky = SUNSET }
+night(_ctx: ptr) { (_ctx as *Level).sky = NIGHT }
+
+shaped(_ctx: ptr, kind: int, a: float, b: float, c: float, d: float) {
+    l = _ctx as *Level
+    l.shape = kind
+    l.a = a
+    l.b = b
+    l.c = c
+    l.d = d
+}
+
+// w wide (x) by h deep (z), centred.
+rect(_ctx: ptr, w: float, h: float) { shaped(_ctx, RECT, w, h, 0.0, 0.0) }
+// Of radius r.
+circle(_ctx: ptr, r: float) { shaped(_ctx, CIRCLE, r, 0.0, 0.0, 0.0) }
+// Two bars `arm` long and `width` wide, crossed.
+cross(_ctx: ptr, arm: float, width: float) { shaped(_ctx, CROSS, arm, width, 0.0, 0.0) }
+// Between two circles, given as diameters.
+ring(_ctx: ptr, outer: float, inner: float) { shaped(_ctx, RING, outer, inner, 0.0, 0.0) }
+// An L in a w by h box: an upright `c` wide down the west side and a foot `d` deep along the south.
+ell(_ctx: ptr, w: float, h: float, c: float, d: float) { shaped(_ctx, ELL, w, h, c, d) }
+// A headland triangle `a` across: its point to the north, its base to the south.
+triangle(_ctx: ptr, a: float) { shaped(_ctx, TRIANGLE, a, 0.0, 0.0, 0.0) }
+// The whole 64 by 64 block.
+whole(_ctx: ptr) { shaped(_ctx, WHOLE, 0.0, 0.0, 0.0, 0.0) }
+diamond(_ctx: ptr, a: float) { shaped(_ctx, DIAMOND, a, 0.0, 0.0, 0.0) }
+// Flat top and bottom, points east and west, `a` from point to point.
+hexagon(_ctx: ptr, a: float) { shaped(_ctx, HEXAGON, a, 0.0, 0.0, 0.0) }
+// One arm wound out from radius r0 to a/2 over `turns` turns.
+spiral(_ctx: ptr, a: float, r0: float, turns: float) { shaped(_ctx, SPIRAL, a, r0, turns, 0.0) }
+
+crop(_ctx: ptr, fill: float, tank: int, diff: float, third: float) {
+    l = _ctx as *Level
+    l.fill = fill
+    l.tank = tank
+    l.diff = diff
+    l.third = third
+}
+
+scatter(_ctx: ptr, rocks: int, bales: int, mud: int, sheaves: int) {
+    l = _ctx as *Level
+    l.rocks = rocks
+    l.bales = bales
+    l.mud = mud
+    l.sheaves = sheaves
+}
+
+crows(_ctx: ptr, n: int) { (_ctx as *Level).crows = n }
+locusts(_ctx: ptr, swarms: int) { (_ctx as *Level).swarm = swarms }
+tumbleweeds(_ctx: ptr, n: int) { (_ctx as *Level).weed = n }
+rival(_ctx: ptr) { (_ctx as *Level).rival = true }
+crates(_ctx: ptr, n: int) { (_ctx as *Level).crate = n }
+blitz(_ctx: ptr, seconds: float) { (_ctx as *Level).blitz = seconds }
+storm(_ctx: ptr) { (_ctx as *Level).storm = true }
+hogs(_ctx: ptr, n: int) { (_ctx as *Level).hog = n }
+truck(_ctx: ptr, wait: float) {
+    l = _ctx as *Level
+    l.truck = true
+    l.truck_wait = wait
+}
+
+// ── Shapes ─────────────────────────────────────────────────────────────
+
+// Whether the world point (x, z) is part of the field's plot.
+in_shape(l: *Level, x: float, z: float) -> bool {
+    a = l.a
+    b = l.b
+    match l.shape {
+        0 -> { return num.abs(x) <= a / 2.0 && num.abs(z) <= b / 2.0 }
+        1 -> { return x * x + z * z <= a * a }
+        2 -> {
+            arm = a / 2.0
+            hw = b / 2.0
+            return (num.abs(x) <= arm && num.abs(z) <= arm) && (num.abs(x) <= hw || num.abs(z) <= hw)
+        }
+        3 -> {
+            r = num.hypot(x, z)
+            return r <= a / 2.0 && r >= b / 2.0
+        }
+        4 -> {
+            x0 = -a / 2.0
+            in_v = x >= x0 && x <= x0 + l.c && z >= -b / 2.0 && z <= b / 2.0
+            in_h = x >= x0 && x <= x0 + a && z >= b / 2.0 - l.d && z <= b / 2.0
+            return in_v || in_h
+        }
+        5 -> {
+            r = a / 2.0
+            if z < -r || z > r { return false }
+            half_w = r * 0.95 * (z + r) / (2.0 * r)
+            return num.abs(x) <= half_w
+        }
+        7 -> { return num.abs(x) + num.abs(z) <= a / 2.0 }
+        8 -> {
+            ap = a / 2.0 * 0.866
+            return num.abs(z) <= ap && num.abs(x * 0.866 + z * 0.5) <= ap && num.abs(x * 0.866 - z * 0.5) <= ap
+        }
+        9 -> { return in_spiral(a / 2.0, b, l.c, x, z) }
+        _ -> { return true }
+    }
+}
+
+// A spiral band: a point is in the plot when its radius is that of the arm
+// passing through its angle.
+in_spiral(big: float, r0: float, turns: float, x: float, z: float) -> bool {
+    r = num.hypot(x, z)
+    if r < r0 || r > big { return false }
+    th = atan2(z, x)
+    if th < 0.0 { th = th + num.TAU }
+    turn = num.round((r - r0) / (big - r0) * turns - th / num.TAU)
+    if turn < 0 { return false }
+    ang = th + (turn as float) * num.TAU
+    if ang > turns * num.TAU { return false }
+    rc = r0 + (big - r0) * ang / (turns * num.TAU)
+    return num.abs(r - rc) < (big - r0) / turns * 0.46
+}
+
+// Half the plot's extent along x and along z: its dirt bed, the minimap,
+// where the machine starts.
+box_x(l: *Level) -> float {
+    match l.shape {
+        0 -> { return l.a / 2.0 + 1.0 }
+        1 -> { return l.a + 1.0 }
+        4 -> { return l.a / 2.0 + 1.0 }
+        5 -> { return l.a * 0.48 }
+        6 -> { return HALF }
+        9 -> { return l.a / 2.0 }
+        _ -> { return l.a / 2.0 + 1.0 }
+    }
+}
+
+box_z(l: *Level) -> float {
+    match l.shape {
+        0 -> { return l.b / 2.0 + 1.0 }
+        1 -> { return l.a + 1.0 }
+        4 -> { return l.b / 2.0 + 1.0 }
+        6 -> { return HALF }
+        8 -> { return l.a * 0.433 + 1.0 }
+        9 -> { return l.a / 2.0 }
+        _ -> { return l.a / 2.0 + 1.0 }
+    }
+}
+
+// A cell's own place on the grid, before any scatter.
+cell_x(i: int) -> float { return ((i as float) - 31.5) * S }
+
+// How many grid cells a shape covers.
+count_shape(l: *Level) -> int {
+    n = 0
+    j = 0
+    while j < N {
+        i = 0
+        while i < N {
+            if in_shape(l, cell_x(i), cell_x(j)) { n = n + 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return n
+}
+
+// A field's goal and clock, from its own size.
+plan(l: *Level) {
+    cells = num.most_int(60, count_shape(l) - l.rocks * 3 - l.bales * 4)
+    l.cells = cells
+    grain = (cells as float) * l.fill
+    // a storm field lodges up to a fifth of the plot and damp grain weighs
+    // 45%, so its goal is discounted: the storm costs time, never the day
+    wet = 1.0
+    if l.storm { wet = 0.87 }
+    l.target = (num.round(grain * TPC * wet * 10.0) as float) / 10.0
+    loads = num.most_int(1, num.ceil_int(grain / (l.tank as float)))
+    raw = (grain / 15.0 + (loads as float) * 18.0 + 12.0) * l.diff
+    l.time = num.clamp(num.round(raw) as float, 90.0, 420.0)
+    // a blitz: score against a short clock, the barn out of the loop
+    if l.blitz > 0.0 {
+        l.time = l.blitz
+        l.target = 999.0
+        l.goal2 = num.round(grain * 20.0 / 100.0) * 100
+        l.goal3 = num.round((l.goal2 as float) * 1.45 / 100.0) * 100
+    }
+}
+
+// ── Paint ──────────────────────────────────────────────────────────────
+
+skins() -> ptr {
+    if g_skins == null {
+        g_skins = list.new()
+        skin("Field Green", 0x2e9422, 0x1c6315, 0xf6c92e, 0)
+        skin("Red Rocket", 0xe04a2a, 0x9c2a12, 0xfff0a8, 4)
+        skin("Blue Ridge", 0x2f7ad6, 0x1b4d94, 0xffd23e, 10)
+        skin("Gold Rush", 0xe8b21e, 0xa87a06, 0x2f2a18, 18)
+    }
+    return g_skins
+}
+
+skin(name: string, body: int, dark: int, trim: int, stars: int) {
+    s = heap.new(Skin)
+    s.name = name
+    s.body = body
+    s.dark = dark
+    s.trim = trim
+    s.stars = stars
+    list.add_raw(g_skins, s as ptr)
+}
+
+skin_count() -> int { return list.size(skins()) }
+
+skin_at(i: int) -> *Skin { return list.get_raw(skins(), num.clamp_int(i, 0, skin_count() - 1)) as *Skin }

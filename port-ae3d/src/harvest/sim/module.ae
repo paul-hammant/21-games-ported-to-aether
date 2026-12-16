@@ -1,0 +1,486 @@
+// harvest.sim: a whole day of Harvest Day stepped a frame at a time, with no
+// window: what the game, its suites and its demos all run.
+//
+//     d = sim.field(4, 1)            // field 5, seed 1: crop, pests, truck, rival, storm
+//     sim.begin(d)                   // the banner, the half-second opening
+//     sim.step(d, controls, dt)      // one frame; what happened is in day.fx_of(d)
+//
+// The auto driver (the original's "Watch auto drive") is here too: it plays
+// the demos and the long suites.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot, Obstacle)
+import harvest.day
+import harvest.day (Day, Controls)
+import harvest.work
+import harvest.pests
+import harvest.pests (Hog)
+import harvest.valley
+import harvest.valley (Truck)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// Field `index` (0 the first) on the morning of its day.
+field(index: int, seed: int) -> *Day {
+    d = day.dawn(index, seed)
+    pests.swarm_new(d)
+    valley.storm_new(d)
+    pests.crows_arrive(d)
+    pests.weeds_arrive(d)
+    pests.hogs_arrive(d)
+    valley.truck_new(d)
+    valley.rival_new(d)
+    return d
+}
+
+// The harvest begins: the level's banner, and a half-second opening in
+// which the machine can already be driven.
+begin(d: *Day) {
+    if d.started { return }
+    l = day.level_of(d)
+    fx = day.fx_of(d)
+    d.started = true
+    d.intro = 0.55
+    if l.blitz > 0.0 {
+        juice.banner(fx, "LEVEL ${l.id + 1}  ${l.name}", "BLITZ  -  ${num.thousands(l.goal2)} pts  -  ${num.clock(l.time)}")
+    } else {
+        juice.banner(fx, "LEVEL ${l.id + 1}  ${l.name}", "DELIVER ${num.fixed(l.target, 1)} t  -  ${num.clock(l.time)} of daylight")
+    }
+    juice.sound(fx, "chime", 1.0)
+}
+
+// The threats named once each, a few seconds in, when the banner has gone.
+tell(d: *Day, bit: int, at: float, words: string, seconds: float) {
+    if (d.told & bit) != 0 || d.used < at { return }
+    d.told = d.told | bit
+    juice.toast(day.fx_of(d), words, seconds)
+}
+
+opening_words(d: *Day) {
+    l = day.level_of(d)
+    if l.crows > 0 { tell(d, 1, 4.2, "${l.crows} CROWS IN THE CROP", 1.5) }
+    if l.rival { tell(d, 2, 5.2, "RIVAL FARM is hauling to the same barn - beat it", 2.2) }
+    if l.weed > 0 { tell(d, 4, 6.2, "${l.weed} TUMBLEWEEDS ON THE PLOT - swerve or smash them", 2.2) }
+    if l.hog > 0 { tell(d, 8, 4.2, "${l.hog} WILD HOGS IN THE CROP - sound the horn with H", 2.4) }
+    if l.truck { tell(d, 16, 5.2, "GRAIN TRUCK on the ring road - catch its stop for a road load", 2.6) }
+}
+
+// One frame of `dt` real seconds. The game's own time runs slower through a
+// hit-stop; what the frame said is left in the day's juice for the caller
+// to draw and clear.
+step(d: *Day, c: *Controls, dt: float) {
+    fx = day.fx_of(d)
+    l = day.level_of(d)
+    sdt = juice.scaled(fx, dt)
+    d.clock = d.clock + sdt
+    if d.intro > 0.0 {
+        d.intro = d.intro - dt
+        if d.intro <= 0.0 {
+            d.intro = 0.0
+            // the green light: the machine is alive on its first frame
+            juice.flash(fx)
+            juice.shake(fx, 0.55)
+            juice.hit_stop(fx, 0.09)
+            juice.burst(fx, "go", d.x, day.GROUND_Y + 1.0, d.z, 30.0)
+            juice.sound(fx, "go", 1.0)
+        }
+    }
+    if day.active(d) {
+        d.used = d.used + sdt
+        d.left = d.left - sdt
+        if d.left <= 0.0 {
+            d.left = 0.0
+            if l.blitz > 0.0 {
+                day.end_day(d, day.END_BLITZ)
+            } else {
+                day.end_day(d, day.END_DAY)
+            }
+        }
+        if d.combo_t > 0.0 {
+            d.combo_t = d.combo_t - sdt
+            if d.combo_t <= 0.0 && d.mult > 1 { day.break_combo(d) }
+        }
+        opening_words(d)
+    }
+    if c.unload {
+        t = valley.truck_of(d)
+        truck_on = t != null && t.on
+        truck_near = truck_on && t.waiting && num.hypot(d.x - t.x, d.z - t.z) < 20.0
+        work.try_unload(d, truck_on, truck_near)
+    }
+    if c.horn { pests.honk(d) }
+    work.drive(d, c, sdt, valley.wetness(d), valley.wind(d))
+    _n = work.harvest(d)
+    pests.crows(d, sdt)
+    pests.locusts(d, sdt)
+    pests.weeds(d, sdt)
+    valley.rival(d, sdt)
+    work.crates(d)
+    valley.storm(d, sdt)
+    pests.hogs(d, sdt)
+    valley.truck(d, c, sdt)
+    if d.turbo > 0.0 { d.turbo = num.most(0.0, d.turbo - sdt) }
+    if d.magnet > 0.0 { d.magnet = num.most(0.0, d.magnet - sdt) }
+    work.sheaves(d, sdt)
+    work.unload(d, sdt, valley.rival_behind(d))
+    // a blitz field's contract is read off the live score
+    if l.blitz > 0.0 && d.score >= l.goal2 { day.ct_hit(d, day.CT_BLITZ, 1) }
+}
+
+// ── The auto driver ────────────────────────────────────────────────────
+
+const ROW_STEP = 7.7            // rows one header apart
+const TURN_R = 3.9
+const REACH = 58.0              // how near the fence the path goes
+const GATE_X = -4.0             // the north gate's mouth, on the way to the pad
+const GATE_Z = -60.0
+
+struct AutoDrive {
+    on: bool
+    path_x: ptr                 // float[]
+    path_z: ptr
+    count: int
+    idx: int
+    to_barn: bool
+    stuck: float
+    rev: float
+    save_idx: int
+    wander: float
+    last_cut: int
+    idle: float
+    out: ptr                    // *Controls, what it asks this frame
+}
+
+path_x(a: *AutoDrive, i: int) -> float { return (a.path_x as float[])[i] }
+path_z(a: *AutoDrive, i: int) -> float { return (a.path_z as float[])[i] }
+
+// A point of the path, kept far enough inside the fence that the header
+// never has to be pressed against it.
+add_point(a: *AutoDrive, px: float, pz: float) {
+    if a.count >= 8000 { return }
+    x = num.clamp(px, -REACH, REACH)
+    z = num.clamp(pz, -REACH, REACH)
+    (a.path_x as float[])[a.count] = x
+    (a.path_z as float[])[a.count] = z
+    a.count = a.count + 1
+}
+
+// The serpentine: rows a header apart, joined by U-turns in the headland.
+auto_new(d: *Day) -> *AutoDrive {
+    a = heap.new(AutoDrive)
+    a.path_x = calloc(8000, 8)
+    a.path_z = calloc(8000, 8)
+    a.out = heap.new(Controls) as ptr
+    a.last_cut = -1
+    a.wander = 1.0
+    l = day.level_of(d)
+    p = day.plot_of(d)
+    bz = levels.box_z(l)
+    // from the south edge, where the machine starts, northward to the barn's end
+    dir = 1.0
+    z = bz - 1.0
+    while z >= -bz + 1.0 {
+        j = num.clamp_int(num.round((z + levels.HALF) / levels.S), 0, levels.N - 1)
+        x0 = 1000000.0
+        x1 = -1000000.0
+        i = 0
+        while i < levels.N {
+            k = j * levels.N + i
+            if plot.is_crop(p, k) {
+                x0 = num.least(x0, plot.x_of(p, k))
+                x1 = num.most(x1, plot.x_of(p, k))
+            }
+            i = i + 1
+        }
+        if x1 >= x0 {
+            from = x0
+            to = x1
+            if dir < 0.0 {
+                from = x1
+                to = x0
+            }
+            x = from
+            while (dir > 0.0 && x <= to) || (dir < 0.0 && x >= to) {
+                add_point(a, x, z)
+                x = x + dir * 3.85
+            }
+            add_point(a, to, z)
+            t = 1
+            while t <= 7 {
+                th = (t as float) / 7.0 * num.PI
+                add_point(a, to + dir * TURN_R * sin(th), z - TURN_R + TURN_R * cos(th))
+                t = t + 1
+            }
+            dir = -dir
+        }
+        z = z - ROW_STEP
+    }
+    if a.count < 3 {
+        a.count = 0
+        add_point(a, 0.0, 0.0)
+        add_point(a, 1.0, 0.0)
+    }
+    auto_start(a, d)
+    return a
+}
+
+auto_free(a: *AutoDrive) {
+    free(a.path_x)
+    free(a.path_z)
+    heap.free(a.out as *Controls)
+    heap.free(a)
+}
+
+nearest_point(a: *AutoDrive, x: float, z: float) -> int {
+    best = 0
+    bd = 1000000000.0
+    i = 0
+    while i < a.count {
+        dist = num.hypot(path_x(a, i) - x, path_z(a, i) - z)
+        if dist < bd {
+            bd = dist
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// Taken up from the path's point nearest the machine, and ahead of it.
+auto_start(a: *AutoDrive, d: *Day) {
+    a.to_barn = false
+    a.rev = 0.0
+    a.stuck = 0.0
+    best = nearest_point(a, d.x, d.z)
+    ahead = sin(d.heading) * (path_x(a, best) - d.x) + cos(d.heading) * (path_z(a, best) - d.z)
+    if ahead < 0.0 { best = (best + 1) % a.count }
+    a.idx = best
+}
+
+// The serpentine is done: on to the row that still has the most wheat.
+auto_resume(a: *AutoDrive, d: *Day) {
+    p = day.plot_of(d)
+    best_j = -1
+    best_n = 0
+    j = 0
+    while j < levels.N {
+        n = 0
+        i = 0
+        while i < levels.N {
+            if plot.standing(p, j * levels.N + i) { n = n + 1 }
+            i = i + 1
+        }
+        if n > best_n {
+            best_n = n
+            best_j = j
+        }
+        j = j + 1
+    }
+    if best_j < 0 {
+        auto_start(a, d)
+        return
+    }
+    tx = 0.0
+    tz = 0.0
+    i = 0
+    found = false
+    while i < levels.N && !found {
+        k = best_j * levels.N + i
+        if plot.standing(p, k) {
+            tx = plot.x_of(p, k)
+            tz = plot.z_of(p, k)
+            found = true
+        }
+        i = i + 1
+    }
+    a.idx = nearest_point(a, tx, tz)
+}
+
+// Whether a hog is within `reach` of the machine.
+near_hog(d: *Day, reach: float) -> bool {
+    i = 0
+    while i < pests.hog_count(d) {
+        h = pests.hog_at(d, i)
+        if num.hypot(h.x - d.x, h.z - d.z) < reach { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// What the auto driver asks of the machine this frame: pure pursuit of its
+// path, round boulders and bales, to the barn when the tank is full.
+auto_drive(a: *AutoDrive, d: *Day, dt: float) -> *Controls {
+    out = a.out as *Controls
+    out.thr = 0.0
+    out.steer = 0.0
+    out.brake = false
+    out.unload = false
+    out.hold = false
+    out.horn = false
+    if !a.on || !day.active(d) { return out }
+    l = day.level_of(d)
+    p = day.plot_of(d)
+    if !a.to_barn && d.tank >= d.tank_cap - 0.5 && !d.unloading && l.blitz <= 0.0 {
+        a.save_idx = a.idx
+        a.to_barn = true
+        juice.toast(day.fx_of(d), "Tank full - off to the barn", 1.6)
+    }
+    tx = d.x
+    tz = d.z
+    slow = false
+    barn_dist = day.dist_to(d, day.UNLOAD_X, day.UNLOAD_Z)
+    if a.to_barn {
+        if d.unloading {
+            out.thr = -0.3
+            return out
+        }
+        // out by the north gate: to its mouth first, then to the pad
+        tx = day.UNLOAD_X
+        tz = day.UNLOAD_Z
+        if d.z > GATE_Z + 2.0 && num.hypot(d.x - GATE_X, d.z - GATE_Z) > 6.0 {
+            tx = GATE_X
+            tz = GATE_Z
+        }
+        if barn_dist < 12.0 { out.unload = true }
+        if !d.unloading && d.tank <= 0.01 && barn_dist < 22.0 {
+            a.to_barn = false
+            a.idx = a.save_idx
+            juice.toast(day.fx_of(d), "Back to the rows", 1.2)
+        }
+    } else {
+        if a.idx >= a.count - 2 { auto_resume(a, d) }
+        // points reached, and points passed close by, are done with
+        moving = true
+        while a.idx < a.count - 1 && moving {
+            px = path_x(a, a.idx) - d.x
+            pz = path_z(a, a.idx) - d.z
+            near = num.hypot(px, pz)
+            behind = px * sin(d.heading) + pz * cos(d.heading) < 0.0
+            if near < 5.0 || (behind && near < 9.0) {
+                a.idx = a.idx + 1
+            } else {
+                moving = false
+            }
+        }
+        la = 9.0 + num.abs(d.speed) * 0.35
+        acc = 0.0
+        i = a.idx
+        last = num.least_int(a.count, a.idx + 26)
+        looking = true
+        while i < last && looking {
+            qx = path_x(a, i)
+            qz = path_z(a, i)
+            dist = num.hypot(qx - d.x, qz - d.z)
+            if acc + dist > la {
+                t = (la - acc) / num.most(dist, 0.001)
+                tx = d.x + (qx - d.x) * t
+                tz = d.z + (qz - d.z) * t
+                looking = false
+            } else {
+                acc = acc + dist
+                tx = qx
+                tz = qz
+            }
+            i = i + 1
+        }
+        // back in from the yard by the gate
+        if d.z < GATE_Z - 6.0 {
+            tx = GATE_X
+            tz = GATE_Z + 4.0
+        }
+    }
+    // round boulders and bales, not into them (the original steered round
+    // them only on the rows, and sat against one on its way to the barn)
+    fx = sin(d.heading)
+    fz = cos(d.heading)
+    rx = fz
+    rz = -fx
+    k = 0
+    while k < list.size(p.obstacles) && !slow {
+        o = list.get_raw(p.obstacles, k) as *Obstacle
+        k = k + 1
+        dx = o.x - d.x
+        dz = o.z - d.z
+        fwd = dx * fx + dz * fz
+        if fwd < -2.0 || fwd > 15.0 { continue }
+        lat = dx * rx + dz * rz
+        if num.abs(lat) < o.r + 5.5 {
+            slow = true
+            side = 1.0
+            if lat > 0.0 { side = -1.0 }
+            tx = tx + rx * side * 12.0
+            tz = tz + rz * side * 12.0
+        }
+    }
+    // the horn when a hog is near, the truck when it is in reach
+    out.hold = valley.truck_in_reach(d)
+    if d.horn_cd <= 0.0 && near_hog(d, 40.0) { out.horn = true }
+    // nothing cut for five seconds with room in the tank: re-aim at standing wheat
+    if !a.to_barn && !d.unloading {
+        if d.cut != a.last_cut {
+            a.last_cut = d.cut
+            a.idle = 0.0
+        } else {
+            a.idle = a.idle + dt
+            if a.idle > 5.0 {
+                a.idle = 0.0
+                auto_resume(a, d)
+            }
+        }
+    } else {
+        a.idle = 0.0
+    }
+    want = atan2(tx - d.x, tz - d.z)
+    diff = num.wrap_angle(want - d.heading)
+    steer = num.clamp(diff * 3.1, -1.0, 1.0)
+    ad = num.abs(diff)
+    want_spd = 3.6
+    if ad < 0.22 {
+        want_spd = 19.0
+    } else if ad < 0.5 {
+        want_spd = 14.0
+    } else if ad < 1.0 {
+        want_spd = 8.0
+    }
+    if slow { want_spd = num.least(want_spd, 4.5) }
+    if a.to_barn {
+        far = 11.0
+        if num.hypot(tx - d.x, tz - d.z) < 18.0 { far = 4.5 }
+        want_spd = num.least(want_spd, far)
+    }
+    if plot.in_mud(p, d.x, d.z) { want_spd = num.least(want_spd, 5.0) }
+    thr = num.clamp((want_spd - d.speed) * 0.55, -1.0, 1.0)
+    // not moving: back off and hop to a later point of the path
+    if num.abs(d.speed) < 1.6 {
+        a.stuck = a.stuck + dt
+    } else {
+        a.stuck = 0.0
+    }
+    if a.stuck > 1.1 {
+        a.rev = 0.85
+        a.wander = 0.9
+        if rng.chance(day.dice_of(d), 0.5) { a.wander = -0.9 }
+        a.stuck = 0.0
+        if !a.to_barn { a.idx = num.least_int(a.idx + 6, a.count - 1) }
+    }
+    if a.rev > 0.0 {
+        a.rev = a.rev - dt
+        out.thr = -0.7
+        out.steer = num.clamp(-steer + a.wander, -1.0, 1.0)
+        return out
+    }
+    out.thr = thr
+    out.steer = steer
+    return out
+}

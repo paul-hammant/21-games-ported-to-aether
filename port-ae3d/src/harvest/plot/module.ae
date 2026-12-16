@@ -1,0 +1,450 @@
+// harvest.plot: a field's crop as a grid of 64 by 64 cells, and what is
+// scattered in it: boulders, bales, mud hollows, golden sheaves and supply
+// crates. Pure; the picture is harvest.field's.
+//
+// A cell is standing, or gone one of four ways: cut by the header (its grain
+// in the tank), pecked by a crow, rooted up by a hog, stripped by locusts.
+// Standing crop the storm has passed over is lodged: flattened and damp.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import harvest.levels
+import harvest.levels (Level)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const STANDING = 0
+const CUT = 1               // by the header: stubble and a windrow
+const PECKED = 2            // by a crow
+const ROOTED = 3            // by a hog: turned soil
+const STRIPPED = 4          // by locusts: black ground
+
+const ROCK = 1
+const BALE = 2
+
+const TURBO = 0
+const MAGNET = 1
+const GRAIN = 2
+
+struct Obstacle {
+    x: float
+    z: float
+    r: float
+    kind: int               // ROCK or BALE (0: part of the yard)
+    size: float             // a boulder's own size
+    turn: float
+}
+
+struct Mud {
+    x: float
+    z: float
+    r: float
+    squash: float           // its depth (z) as a share of its width
+}
+
+struct Sheaf {
+    x: float
+    z: float
+    taken: bool
+    phase: float
+}
+
+struct Crate {
+    x: float
+    z: float
+    kind: int               // TURBO, MAGNET or GRAIN
+    taken: bool
+    phase: float
+}
+
+struct Plot {
+    level: ptr              // *Level
+    wx: ptr                 // float[COUNT]: each plant's place, scattered off the grid
+    wz: ptr
+    wh: ptr                 // its height, 0.6 to 1.0
+    turn: ptr               // its turn about y
+    in_field: ptr           // int[COUNT]
+    blocked: ptr            // under a boulder or a bale
+    was: ptr                // STANDING .. STRIPPED
+    lodged: ptr             // flattened by the storm
+    dir: ptr                // float: the heading it was cut along
+    need: int               // cells that can be cut
+    lodged_n: int
+    obstacles: ptr          // list of *Obstacle
+    muds: ptr               // list of *Mud
+    sheaves: ptr            // list of *Sheaf
+    crates: ptr             // list of *Crate
+    changed: ptr            // int[COUNT]: cells whose look changed, for the picture to redraw
+    changed_n: int
+    changed_flag: ptr       // int[COUNT]
+}
+
+
+// The field's crop grown and its props scattered, from the level and a seed.
+grow(l: *Level, seed: int) -> *Plot {
+    p = heap.new(Plot)
+    p.level = l as ptr
+    n = levels.COUNT
+    p.wx = calloc(n, 8)
+    p.wz = calloc(n, 8)
+    p.wh = calloc(n, 8)
+    p.turn = calloc(n, 8)
+    p.dir = calloc(n, 8)
+    p.in_field = calloc(n, 4)
+    p.blocked = calloc(n, 4)
+    p.was = calloc(n, 4)
+    p.lodged = calloc(n, 4)
+    p.changed = calloc(n, 4)
+    p.changed_flag = calloc(n, 4)
+    p.obstacles = list.new()
+    p.muds = list.new()
+    p.sheaves = list.new()
+    p.crates = list.new()
+    r = rng.seeded(seed * 7919 + l.id * 131 + 17)
+    wx = p.wx as float[]
+    wz = p.wz as float[]
+    wh = p.wh as float[]
+    turn = p.turn as float[]
+    inf = p.in_field as int[]
+    j = 0
+    while j < levels.N {
+        i = 0
+        while i < levels.N {
+            k = j * levels.N + i
+            wx[k] = levels.cell_x(i) + rng.between(r, -0.7, 0.7)
+            wz[k] = levels.cell_x(j) + rng.between(r, -0.7, 0.7)
+            fi = i as float
+            fj = j as float
+            patch = 0.5 + 0.5 * sin(fi * 0.13) * cos(fj * 0.11)
+            // drill rows: a slow ripple across the columns, so the rows read
+            rowv = sin(fi * 0.52)
+            wh[k] = num.clamp(0.74 + 0.15 * patch + 0.05 * sin(fj * 0.8 + fi * 0.13) + rowv * 0.085 + rng.between(r, -0.03, 0.03), 0.6, 1.0)
+            turn[k] = rng.between(r, -0.4, 0.4)
+            if levels.in_shape(l, wx[k], wz[k]) { inf[k] = 1 }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    scatter(p, l, r)
+    blk = p.blocked as int[]
+    k = 0
+    while k < n {
+        if inf[k] != 0 && blk[k] == 0 { p.need = p.need + 1 }
+        k = k + 1
+    }
+    heap.free(r)
+    return p
+}
+
+release(p: *Plot) {
+    free(p.wx)
+    free(p.wz)
+    free(p.wh)
+    free(p.turn)
+    free(p.dir)
+    free(p.in_field)
+    free(p.blocked)
+    free(p.was)
+    free(p.lodged)
+    free(p.changed)
+    free(p.changed_flag)
+    k = 0
+    while k < list.size(p.obstacles) {
+        heap.free(list.get_raw(p.obstacles, k) as *Obstacle)
+        k = k + 1
+    }
+    list.free(p.obstacles)
+    k = 0
+    while k < list.size(p.muds) {
+        heap.free(list.get_raw(p.muds, k) as *Mud)
+        k = k + 1
+    }
+    list.free(p.muds)
+    k = 0
+    while k < list.size(p.sheaves) {
+        heap.free(list.get_raw(p.sheaves, k) as *Sheaf)
+        k = k + 1
+    }
+    list.free(p.sheaves)
+    k = 0
+    while k < list.size(p.crates) {
+        heap.free(list.get_raw(p.crates, k) as *Crate)
+        k = k + 1
+    }
+    list.free(p.crates)
+    heap.free(p)
+}
+
+// ── Scattering ─────────────────────────────────────────────────────────
+
+struct PlotPlaced {
+    x: ptr                  // float[]: where things already are
+    z: ptr
+    n: int
+}
+
+// A free cell at least d from everything placed and `margin` inside the
+// plot's box, or -1 after 90 tries.
+pick(p: *Plot, l: *Level, r: *KitRng, placed: *PlotPlaced, d: float, margin: float) -> int {
+    wx = p.wx as float[]
+    wz = p.wz as float[]
+    inf = p.in_field as int[]
+    blk = p.blocked as int[]
+    px = placed.x as float[]
+    pz = placed.z as float[]
+    bx = levels.box_x(l)
+    bz = levels.box_z(l)
+    t = 0
+    while t < 90 {
+        t = t + 1
+        k = rng.below(r, levels.COUNT)
+        if inf[k] == 0 || blk[k] != 0 { continue }
+        x = wx[k]
+        z = wz[k]
+        if num.abs(x) > bx - margin || num.abs(z) > bz - margin { continue }
+        near = false
+        q = 0
+        while q < placed.n {
+            if num.hypot(px[q] - x, pz[q] - z) < d { near = true }
+            q = q + 1
+        }
+        if near { continue }
+        return k
+    }
+    return -1
+}
+
+place(placed: *PlotPlaced, x: float, z: float) {
+    (placed.x as float[])[placed.n] = x
+    (placed.z as float[])[placed.n] = z
+    placed.n = placed.n + 1
+}
+
+// Every cell within r of (x, z), each way, is under something: no crop.
+block_cells(p: *Plot, x: float, z: float, r: float) {
+    wx = p.wx as float[]
+    wz = p.wz as float[]
+    inf = p.in_field as int[]
+    blk = p.blocked as int[]
+    k = 0
+    while k < levels.COUNT {
+        if inf[k] != 0 && blk[k] == 0 && num.abs(wx[k] - x) < r && num.abs(wz[k] - z) < r { blk[k] = 1 }
+        k = k + 1
+    }
+}
+
+scatter(p: *Plot, l: *Level, r: *KitRng) {
+    wx = p.wx as float[]
+    wz = p.wz as float[]
+    placed = heap.new(PlotPlaced)
+    placed.x = calloc(256, 8)
+    placed.z = calloc(256, 8)
+    // boulders
+    i = 0
+    while i < l.rocks {
+        i = i + 1
+        k = pick(p, l, r, placed, 13.0, 5.0)
+        if k < 0 { continue }
+        s = rng.between(r, 1.25, 2.0)
+        o = heap.new(Obstacle)
+        o.x = wx[k]
+        o.z = wz[k]
+        o.r = s * 1.05 + 0.7
+        o.kind = ROCK
+        o.size = s
+        o.turn = rng.between(r, 0.0, 6.28)
+        list.add_raw(p.obstacles, o as ptr)
+        place(placed, o.x, o.z)
+        block_cells(p, o.x, o.z, s + 0.2)
+    }
+    // hay bales standing in the plot
+    i = 0
+    while i < l.bales {
+        i = i + 1
+        k = pick(p, l, r, placed, 10.0, 6.0)
+        if k < 0 { continue }
+        o = heap.new(Obstacle)
+        o.x = wx[k]
+        o.z = wz[k]
+        o.r = 3.3
+        o.kind = BALE
+        o.size = rng.between(r, 0.9, 1.1)
+        o.turn = rng.between(r, 0.0, 6.28)
+        list.add_raw(p.obstacles, o as ptr)
+        place(placed, o.x, o.z)
+        block_cells(p, o.x, o.z, 2.6)
+    }
+    // mud hollows
+    i = 0
+    while i < l.mud {
+        i = i + 1
+        k = pick(p, l, r, placed, 12.0, 7.0)
+        if k < 0 { continue }
+        m = heap.new(Mud)
+        m.x = wx[k]
+        m.z = wz[k]
+        m.r = rng.between(r, 4.5, 7.5)
+        m.squash = rng.between(r, 0.7, 1.0)
+        list.add_raw(p.muds, m as ptr)
+        place(placed, m.x, m.z)
+    }
+    // golden sheaves
+    i = 0
+    while i < l.sheaves {
+        i = i + 1
+        k = pick(p, l, r, placed, 11.0, 5.0)
+        if k < 0 { continue }
+        sh = heap.new(Sheaf)
+        sh.x = wx[k]
+        sh.z = wz[k]
+        sh.phase = rng.between(r, 0.0, 6.28)
+        list.add_raw(p.sheaves, sh as ptr)
+        place(placed, sh.x, sh.z)
+    }
+    // supply crates: the kind cycles, so a field has one of each
+    i = 0
+    while i < l.crate {
+        k = pick(p, l, r, placed, 9.0, 4.0)
+        if k >= 0 {
+            c = heap.new(Crate)
+            c.x = wx[k]
+            c.z = wz[k]
+            c.kind = i % 3
+            c.phase = rng.between(r, 0.0, 6.28)
+            list.add_raw(p.crates, c as ptr)
+            place(placed, c.x, c.z)
+        }
+        i = i + 1
+    }
+    free(placed.x)
+    free(placed.z)
+    heap.free(placed)
+}
+
+// ── Asking and changing ────────────────────────────────────────────────
+
+x_of(p: *Plot, k: int) -> float { return (p.wx as float[])[k] }
+z_of(p: *Plot, k: int) -> float { return (p.wz as float[])[k] }
+height_of(p: *Plot, k: int) -> float { return (p.wh as float[])[k] }
+state_of(p: *Plot, k: int) -> int { return (p.was as int[])[k] }
+is_lodged(p: *Plot, k: int) -> bool { return (p.lodged as int[])[k] != 0 }
+
+// A cell of the plot with nothing on it (standing or not).
+is_crop(p: *Plot, k: int) -> bool { return (p.in_field as int[])[k] != 0 && (p.blocked as int[])[k] == 0 }
+
+// Crop still standing in cell k.
+standing(p: *Plot, k: int) -> bool {
+    return (p.in_field as int[])[k] != 0 && (p.blocked as int[])[k] == 0 && (p.was as int[])[k] == STANDING
+}
+
+// The grid cell nearest a world point, clamped onto the grid.
+cell_near(x: float, z: float) -> int {
+    i = num.clamp_int(num.round((x + levels.HALF) / levels.S), 0, levels.N - 1)
+    j = num.clamp_int(num.round((z + levels.HALF) / levels.S), 0, levels.N - 1)
+    return j * levels.N + i
+}
+
+touch(p: *Plot, k: int) {
+    flag = p.changed_flag as int[]
+    if flag[k] != 0 { return }
+    flag[k] = 1
+    (p.changed as int[])[p.changed_n] = k
+    p.changed_n = p.changed_n + 1
+}
+
+// The cells changed since the picture last asked: taken, and forgotten.
+changed_count(p: *Plot) -> int { return p.changed_n }
+changed_at(p: *Plot, i: int) -> int { return (p.changed as int[])[i] }
+changed_clear(p: *Plot) {
+    flag = p.changed_flag as int[]
+    ch = p.changed as int[]
+    i = 0
+    while i < p.changed_n {
+        flag[ch[i]] = 0
+        i = i + 1
+    }
+    p.changed_n = 0
+}
+
+// Cell k's crop gone in the way given (CUT along `heading`, PECKED, ...).
+// False if it was not standing.
+fell(p: *Plot, k: int, how: int, heading: float) -> bool {
+    if !standing(p, k) { return false }
+    (p.was as int[])[k] = how
+    (p.dir as float[])[k] = heading
+    touch(p, k)
+    return true
+}
+
+// Cell k flattened by the storm. False if it is not standing or already is.
+lodge(p: *Plot, k: int) -> bool {
+    if !standing(p, k) || is_lodged(p, k) { return false }
+    (p.lodged as int[])[k] = 1
+    p.lodged_n = p.lodged_n + 1
+    touch(p, k)
+    return true
+}
+
+// How many cells are still standing.
+standing_count(p: *Plot) -> int {
+    n = 0
+    k = 0
+    while k < levels.COUNT {
+        if standing(p, k) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// A random standing cell at least `far` from (x, z), or -1 after `tries`.
+free_cell(p: *Plot, r: *KitRng, x: float, z: float, far: float, tries: int) -> int {
+    wx = p.wx as float[]
+    wz = p.wz as float[]
+    t = 0
+    while t < tries {
+        t = t + 1
+        k = rng.below(r, levels.COUNT)
+        if !standing(p, k) { continue }
+        if num.hypot(wx[k] - x, wz[k] - z) < far { continue }
+        return k
+    }
+    return -1
+}
+
+// Whether (x, z) is in a mud hollow.
+in_mud(p: *Plot, x: float, z: float) -> bool {
+    k = 0
+    while k < list.size(p.muds) {
+        m = list.get_raw(p.muds, k) as *Mud
+        dx = (x - m.x) / m.r
+        dz = (z - m.z) / (m.r * 0.85)
+        if dx * dx + dz * dz < 1.0 { return true }
+        k = k + 1
+    }
+    return false
+}
+
+sheaves_left(p: *Plot) -> int {
+    n = 0
+    k = 0
+    while k < list.size(p.sheaves) {
+        if !(list.get_raw(p.sheaves, k) as *Sheaf).taken { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+crates_left(p: *Plot) -> int {
+    n = 0
+    k = 0
+    while k < list.size(p.crates) {
+        if !(list.get_raw(p.crates, k) as *Crate).taken { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}

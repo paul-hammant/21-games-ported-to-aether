@@ -1,0 +1,676 @@
+// harvest.day and harvest.work: the machine's motion as numbers from the
+// original, what stops it, what the header cuts and how it scores, the
+// pickups, and the pour at the barn. Pure: a day stepped by hand.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot, Obstacle, Mud, Sheaf, Crate)
+import harvest.day
+import harvest.day (Day, Controls, Contract)
+import harvest.work
+import harvest.sim
+
+const DT = 0.016666667
+
+// A day already under way, its opening over.
+going(index: int) -> *Day {
+    d = sim.field(index, 1)
+    d.started = true
+    return d
+}
+
+keys() -> *Controls { return heap.new(Controls) }
+
+// The machine driven for `seconds` with the throttle and wheel held.
+run(d: *Day, thr: float, steer: float, seconds: float) {
+    c = keys()
+    c.thr = thr
+    c.steer = steer
+    t = 0.0
+    while t < seconds {
+        work.drive(d, c, DT, 0.0, 0.0)
+        t = t + DT
+    }
+    heap.free(c)
+}
+
+// The machine set down at (x, z) facing `heading`, at rest.
+put(d: *Day, x: float, z: float, heading: float) {
+    d.x = x
+    d.z = z
+    d.heading = heading
+    d.speed = 0.0
+    d.steer = 0.0
+}
+
+driving(fw: @keep ptr) {
+    spec.describe(fw, "driving") {
+        spec.it("starts at the plot's south edge facing north") callback {
+            d = sim.field(0, 1)
+            spec.assert_near(d.x, 0.0, 0.0)
+            spec.assert_near(d.z, 50.0, 0.0001)
+            spec.assert_near(d.heading, num.PI, 0.0)
+        }
+        spec.it("does not move before the day has begun") callback {
+            d = sim.field(0, 1)
+            run(d, 1.0, 0.0, 1.0)
+            spec.assert_near(d.speed, 0.0, 0.0)
+            spec.assert_near(d.z, 50.0, 0.0001)
+        }
+        spec.it("pulls away at 16.5 m/s2 and tops out at 22") callback {
+            d = going(0)
+            run(d, 1.0, 0.0, 0.5)
+            spec.assert_near(d.speed, 8.25, 0.3)
+            run(d, 1.0, 0.0, 3.0)
+            spec.assert_near(d.speed, 22.0, 0.001)
+            spec.assert_true(d.z < 0.0, "it went north")
+        }
+        spec.it("reverses at four fifths the pull, to 9") callback {
+            d = going(0)
+            put(d, 0.0, 0.0, num.PI)
+            run(d, -1.0, 0.0, 0.25)
+            spec.assert_near(d.speed, -3.3, 0.2)
+            run(d, -1.0, 0.0, 2.0)
+            spec.assert_near(d.speed, -9.0, 0.001)
+        }
+        spec.it("rolls to a stop with the throttle let go") callback {
+            d = going(0)
+            run(d, 1.0, 0.0, 1.0)
+            fast = d.speed
+            run(d, 0.0, 0.0, 1.0)
+            spec.assert_near(d.speed, fast * 0.0743, 0.15)
+        }
+        spec.it("the brake takes 30 m/s2 off and stops dead") callback {
+            d = going(0)
+            put(d, 0.0, 40.0, num.PI)
+            d.speed = 15.0
+            c = keys()
+            c.brake = true
+            work.drive(d, c, 0.1, 0.0, 0.0)
+            spec.assert_true(d.speed < 15.0 - 3.0 && d.speed > 15.0 - 3.0 - 4.0 - 0.5, "speed ${d.speed}")
+            k = 0
+            while k < 60 {
+                work.drive(d, c, DT, 0.0, 0.0)
+                k = k + 1
+            }
+            spec.assert_near(d.speed, 0.0, 0.0001)
+        }
+        spec.it("A turns it left (its heading rises), D right") callback {
+            d = going(0)
+            put(d, 0.0, 30.0, num.PI)
+            d.speed = 10.0
+            run(d, 1.0, 1.0, 0.5)
+            spec.assert_true(d.heading > num.PI + 0.5, "heading ${d.heading}")
+            put(d, 0.0, 30.0, num.PI)
+            d.speed = 10.0
+            run(d, 1.0, -1.0, 0.5)
+            spec.assert_true(d.heading < num.PI - 0.5)
+        }
+        spec.it("turns slower at speed than at a walk") callback {
+            slow = going(0)
+            put(slow, 0.0, 0.0, 0.0)
+            slow.speed = 4.0
+            slow.steer = 1.0
+            c = keys()
+            c.steer = 1.0
+            c.thr = 0.3
+            work.drive(slow, c, DT, 0.0, 0.0)
+            fast = going(0)
+            put(fast, 0.0, 0.0, 0.0)
+            fast.speed = 20.0
+            fast.steer = 1.0
+            work.drive(fast, c, DT, 0.0, 0.0)
+            spec.assert_true(slow.heading > fast.heading * 1.3)
+            // at 20 m/s: 1.18 x 2.55 x (1 - 0.42 x 20/22) a second
+            spec.assert_near(fast.heading / DT, 1.18 * 2.55 * (1.0 - 0.42 * 20.0 / 22.0), 0.08)
+        }
+        spec.it("mud holds it to under 12 m/s and is gone 3 m on") callback {
+            d = going(3)
+            m = list.get_raw(day.plot_of(d).muds, 0) as *Mud
+            put(d, m.x, m.z, num.PI)
+            c = keys()
+            c.thr = 1.0
+            k = 0
+            while k < 30 {
+                // held in the hollow
+                d.x = m.x
+                d.z = m.z
+                work.drive(d, c, DT, 0.0, 0.0)
+                k = k + 1
+            }
+            spec.assert_true(d.mud > 0.95)
+            spec.assert_true(d.speed < 22.0 * (0.45 + 0.55 * 0.45) + 0.01, "speed ${d.speed}")
+        }
+        spec.it("rough ground beyond the headland drags; the barn road does not") callback {
+            d = going(0)
+            put(d, 90.0, 0.0, 0.0)
+            d.speed = 10.0
+            run(d, 0.0, 0.0, 0.2)
+            rough = d.speed
+            spec.assert_true(d.off > 0.5)
+            r = going(0)
+            put(r, 0.0, -85.0, 0.0)
+            r.speed = 10.0
+            run(r, 0.0, 0.0, 0.2)
+            spec.assert_true(r.off < 0.01)
+            spec.assert_true(rough < r.speed - 1.5, "rough ${rough} road ${r.speed}")
+        }
+        spec.it("the storm's wet takes grip, and its wind turns the machine") callback {
+            d = going(0)
+            put(d, 0.0, 0.0, 0.0)
+            d.speed = 10.0
+            c = keys()
+            c.thr = 1.0
+            work.drive(d, c, 0.5, 1.0, 1.0)
+            spec.assert_near(d.heading, 0.34 * 0.5, 0.0001)
+            spec.assert_true(d.speed <= 22.0 * (0.45 + 0.55 * 0.7) + 0.0001)
+        }
+        spec.it("a turbo kit: 1.6 times the pull and 33 m/s") callback {
+            d = going(0)
+            put(d, 0.0, 55.0, num.PI)
+            d.turbo = 9.0
+            run(d, 1.0, 0.0, 0.25)
+            spec.assert_near(d.speed, 16.5 * 1.6 * 0.25, 0.5)
+            run(d, 1.0, 0.0, 2.0)
+            spec.assert_near(d.speed, 33.0, 0.001)
+        }
+    }
+}
+
+stopping(fw: @keep ptr) {
+    spec.describe(fw, "what stops it") {
+        spec.it("the south fence holds the header") callback {
+            d = going(0)
+            put(d, 30.0, 55.0, 0.0)
+            run(d, 1.0, 0.0, 3.0)
+            // the header's circle (4.3 ahead, 3.9 round) against the rail at 70 - 0.9
+            spec.assert_true(d.z < 70.0 - 0.9 - 3.9 - 4.3 + 0.5, "z ${d.z}")
+            spec.assert_true(d.z > 58.0)
+        }
+        spec.it("the north gate is open: 13 m either side of the middle") callback {
+            d = going(0)
+            put(d, 0.0, -50.0, num.PI)
+            run(d, 0.6, 0.0, 4.0)
+            spec.assert_true(d.z < -75.0, "through the gate: z ${d.z}")
+            w = going(0)
+            put(w, 30.0, -50.0, num.PI)
+            run(w, 0.6, 0.0, 4.0)
+            spec.assert_true(w.z > -63.0, "held by the fence: z ${w.z}")
+        }
+        spec.it("the barn is solid") callback {
+            d = going(0)
+            put(d, 0.0, -75.0, num.PI)
+            run(d, 0.5, 0.0, 4.0)
+            spec.assert_true(d.z > -100.0 + 9.5, "z ${d.z}")
+        }
+        spec.it("a boulder at speed: CRUNCH, the chain lost, the clean contract dead") callback {
+            d = going(2)
+            p = day.plot_of(d)
+            o = list.get_raw(p.obstacles, 0) as *Obstacle
+            spec.assert_eq(o.kind, plot.ROCK)
+            // the "clean" contract, as if this field carried it
+            c = day.contract_at(d, 0)
+            c.id = day.CT_CLEAN
+            c.need = 1
+            c.have = 0
+            put(d, o.x, o.z + 14.0, num.PI)
+            d.speed = 14.0
+            d.mult = 3
+            d.combo = 200
+            fx = day.fx_of(d)
+            ahead = keys()
+            ahead.thr = 1.0
+            k = 0
+            while k < 90 && juice.heard(fx, juice.POPUP, "CRUNCH") == 0 {
+                work.drive(d, ahead, DT, 0.0, 0.0)
+                k = k + 1
+            }
+            spec.assert_eq(juice.heard(fx, juice.POPUP, "CRUNCH"), 1)
+            spec.assert_eq(d.mult, 1)
+            spec.assert_true(c.dead)
+            spec.assert_true(d.speed < 0.0, "thrown back: ${d.speed}")
+            spec.assert_true(fx.hit_stop > 0.05)
+        }
+        spec.it("a gentle touch on a bale breaks nothing") callback {
+            d = going(1)
+            p = day.plot_of(d)
+            o = list.get_raw(p.obstacles, 0) as *Obstacle
+            spec.assert_eq(o.kind, plot.BALE)
+            put(d, o.x, o.z + 11.0, num.PI)
+            d.speed = 3.0
+            d.mult = 3
+            run(d, 0.0, 0.0, 1.5)
+            spec.assert_eq(d.mult, 3)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.POPUP, "BONK"), 0)
+        }
+    }
+}
+
+cutting(fw: @keep ptr) {
+    spec.describe(fw, "cutting") {
+        spec.it("nothing is cut before the day begins") callback {
+            d = sim.field(0, 1)
+            put(d, 0.0, 0.0, num.PI)
+            spec.assert_eq(work.harvest(d), 0)
+        }
+        spec.it("the header takes what is under it: about 7.8 m by 2.9 m of crop") callback {
+            d = going(0)
+            put(d, 0.0, 0.0, num.PI)
+            n = work.harvest(d)
+            spec.assert_true(n >= 4 && n <= 10, "cut ${n}")
+            spec.assert_eq(d.cut, n)
+            spec.assert_near(d.tank, n as float, 0.0001)
+            spec.assert_eq(d.combo, n)
+            spec.assert_eq(d.score, n * 10)
+            // ahead of the machine (north of it), not behind
+            p = day.plot_of(d)
+            spec.assert_eq(plot.state_of(p, plot.cell_near(0.0, -4.3)), plot.CUT)
+            spec.assert_true(plot.standing(p, plot.cell_near(0.0, 4.3)))
+            spec.assert_true(plot.standing(p, plot.cell_near(8.0, -4.3)))
+            spec.assert_eq(work.harvest(d), 0)
+        }
+        spec.it("a row driven is a swath a header wide") callback {
+            d = going(0)
+            put(d, 0.0, 40.0, num.PI)
+            c = keys()
+            c.thr = 1.0
+            k = 0
+            while k < 180 {
+                work.drive(d, c, DT, 0.0, 0.0)
+                _n = work.harvest(d)
+                k = k + 1
+            }
+            gone = 0.0 - (d.z - 40.0)
+            // four cells across (7.8 m at 2 m a cell), one every 2 m along
+            spec.assert_near(d.cut as float, gone / 2.0 * 4.0, gone / 2.0 * 0.6)
+        }
+        spec.it("the chain steps every 90 cells to x6, and scores 10 a cell a step") callback {
+            spec.assert_eq(day.mult_for(0), 1)
+            spec.assert_eq(day.mult_for(89), 1)
+            spec.assert_eq(day.mult_for(90), 2)
+            spec.assert_eq(day.mult_for(449), 5)
+            spec.assert_eq(day.mult_for(450), 6)
+            spec.assert_eq(day.mult_for(5000), 6)
+            d = going(0)
+            put(d, 0.0, 0.0, num.PI)
+            d.combo = 269
+            d.mult = 3
+            n = work.harvest(d)
+            spec.assert_eq(d.mult, 4)
+            spec.assert_eq(d.score, n * 40)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "CHAIN x4"), 1)
+            spec.assert_near(d.combo_t, 2.6, 0.0)
+        }
+        spec.it("a quarter of the plot cut pays 400, once") callback {
+            d = going(0)
+            p = day.plot_of(d)
+            d.cut = p.need / 4 - 2
+            put(d, 0.0, 0.0, num.PI)
+            n = work.harvest(d)
+            spec.assert_eq(d.score, n * 10 + 400)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "QUARTER FIELD!"), 1)
+            juice.clear(day.fx_of(d))
+            put(d, 20.0, 0.0, num.PI)
+            m = work.harvest(d)
+            spec.assert_eq(d.score, (n + m) * 10 + 400)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, ""), 0)
+        }
+        spec.it("lodged crop is damp: 45% in the tank and three quarters the score") callback {
+            d = going(0)
+            p = day.plot_of(d)
+            k = 0
+            while k < levels.COUNT {
+                _l = plot.lodge(p, k)
+                k = k + 1
+            }
+            put(d, 0.0, 0.0, num.PI)
+            n = work.harvest(d)
+            spec.assert_near(d.tank, (n as float) * 0.45, 0.0001)
+            spec.assert_eq(d.score, num.round((n as float) * 10.0 * 0.725))
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "LODGED CROP"), 1)
+        }
+        spec.it("the tank stops at its size and says so once") callback {
+            d = going(0)
+            d.tank = d.tank_cap - 2.0
+            put(d, 0.0, 0.0, num.PI)
+            _n = work.harvest(d)
+            spec.assert_near(d.tank, 520.0, 0.0)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "TANK FULL"), 1)
+            juice.clear(day.fx_of(d))
+            put(d, 20.0, 0.0, num.PI)
+            _m = work.harvest(d)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "TANK FULL"), 0)
+        }
+        spec.it("the last cell cut ends the day: PLOT STRIPPED") callback {
+            d = going(0)
+            p = day.plot_of(d)
+            put(d, 0.0, 0.0, num.PI)
+            d.cut = p.need - 1
+            d.left = 100.0
+            _n = work.harvest(d)
+            spec.assert_true(d.finished)
+            spec.assert_eq(d.ending, day.END_FULL)
+            spec.assert_str_eq(day.end_title(d), "PERFECT HARVEST!")
+        }
+    }
+}
+
+pickups(fw: @keep ptr) {
+    spec.describe(fw, "golden sheaves and supply crates") {
+        spec.it("a sheaf is eight seconds and 500 a chain step") callback {
+            d = going(0)
+            p = day.plot_of(d)
+            s = list.get_raw(p.sheaves, 0) as *Sheaf
+            put(d, s.x + 4.0, s.z, 0.0)
+            d.mult = 3
+            left = d.left
+            work.sheaves(d, DT)
+            spec.assert_true(s.taken)
+            spec.assert_near(d.left, left + 8.0, 0.0001)
+            spec.assert_eq(d.score, 1500)
+            spec.assert_eq(plot.sheaves_left(p), 1)
+            work.sheaves(d, DT)
+            spec.assert_eq(d.score, 1500)
+        }
+        spec.it("a sheaf 5 m off is not taken") callback {
+            d = going(0)
+            s = list.get_raw(day.plot_of(d).sheaves, 0) as *Sheaf
+            put(d, s.x + 5.0, s.z, 0.0)
+            work.sheaves(d, DT)
+            spec.assert_true(!s.taken)
+        }
+        spec.it("every sheaf taken meets the sheaf contract") callback {
+            d = going(0)
+            p = day.plot_of(d)
+            c = day.has_contract(d, day.CT_SHEAF)
+            spec.assert_true(c != null)
+            k = 0
+            while k < list.size(p.sheaves) {
+                s = list.get_raw(p.sheaves, k) as *Sheaf
+                put(d, s.x, s.z, 0.0)
+                work.sheaves(d, DT)
+                k = k + 1
+            }
+            spec.assert_true(c.done)
+            spec.assert_eq(d.score, 500 * 2 + 900)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "CONTRACT DONE"), 1)
+        }
+        spec.it("the magnet drags a sheaf in: 20 m in about a second and a half") callback {
+            d = going(0)
+            s = list.get_raw(day.plot_of(d).sheaves, 0) as *Sheaf
+            put(d, s.x + 20.0, s.z, 0.0)
+            d.magnet = 14.0
+            t = 0.0
+            while t < 2.0 && !s.taken {
+                work.sheaves(d, DT)
+                t = t + DT
+            }
+            spec.assert_true(s.taken)
+            spec.assert_true(t > 0.8 && t < 1.8, "took ${t} s")
+        }
+        spec.it("a turbo crate: nine seconds, and the magnet let go") callback {
+            d = going(21)
+            c = list.get_raw(day.plot_of(d).crates, 0) as *Crate
+            put(d, c.x, c.z + 4.0, 0.0)
+            d.magnet = 5.0
+            work.crates(d)
+            spec.assert_true(c.taken)
+            spec.assert_near(d.turbo, 9.0, 0.0)
+            spec.assert_near(d.magnet, 0.0, 0.0)
+            spec.assert_eq(d.turbos_used, 1)
+        }
+        spec.it("a grain crate: three tenths of a tank, or what fits, and 700 a chain step") callback {
+            d = going(21)
+            c = list.get_raw(day.plot_of(d).crates, 2) as *Crate
+            spec.assert_eq(c.kind, plot.GRAIN)
+            put(d, c.x, c.z, 0.0)
+            d.tank = 700.0
+            d.mult = 2
+            work.crates(d)
+            spec.assert_near(d.tank, 820.0, 0.0001)
+            spec.assert_eq(d.score, 1400)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "SPARE GRAIN"), 1)
+            spec.assert_str_eq(juice.last(day.fx_of(d), juice.BANNER).sub, "+2.4 t IN THE HOPPER")
+        }
+        spec.it("crates are not taken during the opening") callback {
+            d = going(21)
+            d.intro = 0.3
+            c = list.get_raw(day.plot_of(d).crates, 0) as *Crate
+            put(d, c.x, c.z, 0.0)
+            work.crates(d)
+            spec.assert_true(!c.taken)
+        }
+    }
+}
+
+barn(fw: @keep ptr) {
+    spec.describe(fw, "the barn") {
+        spec.it("an empty tank will not pour") callback {
+            d = going(0)
+            put(d, day.UNLOAD_X, day.UNLOAD_Z, 0.0)
+            d.tank = 20.0
+            work.try_unload(d, false, false)
+            spec.assert_true(!d.unloading)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "Tank is empty"), 1)
+        }
+        spec.it("18 m from the pad is too far") callback {
+            d = going(0)
+            put(d, day.UNLOAD_X + 18.0, day.UNLOAD_Z, 0.0)
+            d.tank = 300.0
+            work.try_unload(d, false, false)
+            spec.assert_true(!d.unloading)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "Drive up to the barn"), 1)
+            juice.clear(day.fx_of(d))
+            work.try_unload(d, true, true)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "Hold E alongside the truck"), 1)
+        }
+        spec.it("a full tank pours in 2.4 s: 0.02 t a cell, 120 points a tonne") callback {
+            d = going(0)
+            put(d, day.UNLOAD_X + 10.0, day.UNLOAD_Z, 0.0)
+            d.tank = 520.0
+            work.try_unload(d, false, false)
+            spec.assert_true(d.unloading)
+            t = 0.0
+            while d.unloading && t < 5.0 {
+                work.unload(d, DT, false)
+                t = t + DT
+            }
+            spec.assert_near(t, 2.4, 0.05)
+            spec.assert_near(d.delivered, 10.4, 0.0001)
+            spec.assert_eq(d.loads, 1)
+            spec.assert_eq(d.score, 1248)
+            spec.assert_str_eq(juice.last(day.fx_of(d), juice.BANNER).text, "+10.4 t")
+            spec.assert_true(!d.finished)
+        }
+        spec.it("the load that meets the goal wins the day") callback {
+            d = going(0)
+            put(d, day.UNLOAD_X, day.UNLOAD_Z, 0.0)
+            d.delivered = 22.0
+            d.tank = 100.0
+            d.left = 100.0
+            work.try_unload(d, false, false)
+            k = 0
+            while k < 200 {
+                work.unload(d, DT, false)
+                k = k + 1
+            }
+            spec.assert_true(d.finished)
+            spec.assert_eq(d.ending, day.END_WIN)
+            // a win, daylight to spare (100 of 230), the plot not cut: two stars
+            spec.assert_eq(d.stars, 2)
+            spec.assert_eq(d.score, 240 + 2500)
+            spec.assert_str_eq(day.end_title(d), "LEVEL COMPLETE!")
+        }
+        spec.it("an early first load meets the load contract; a late one does not") callback {
+            d = going(1)
+            c = day.has_contract(d, day.CT_LOAD)
+            spec.assert_true(c != null)
+            put(d, day.UNLOAD_X, day.UNLOAD_Z, 0.0)
+            d.tank = 100.0
+            d.left = 166.0 * 0.58 - 1.0
+            work.try_unload(d, false, false)
+            k = 0
+            while k < 200 {
+                work.unload(d, DT, false)
+                k = k + 1
+            }
+            spec.assert_true(!c.done)
+            d.tank = 100.0
+            d.left = 166.0 * 0.58 + 1.0
+            work.try_unload(d, false, false)
+            k = 0
+            while k < 200 {
+                work.unload(d, DT, false)
+                k = k + 1
+            }
+            spec.assert_true(c.done)
+        }
+    }
+}
+
+ending(fw: @keep ptr) {
+    spec.describe(fw, "how a day is scored") {
+        spec.it("stars: a win, 22% of the daylight left, the third's share cut") callback {
+            l = levels.get(0)
+            spec.assert_eq(day.stars_for(l, 0.0, 0, 0), 1)
+            spec.assert_eq(day.stars_for(l, 230.0 * 0.22, 0, 0), 2)
+            spec.assert_eq(day.stars_for(l, 230.0 * 0.22 - 0.1, 0, 80), 2)
+            spec.assert_eq(day.stars_for(l, 230.0 * 0.22, 0, 80), 3)
+            spec.assert_eq(day.stars_for(l, 230.0, 0, 79), 2)
+        }
+        spec.it("a blitz field's second star is its score medal, its third half the plot") callback {
+            l = levels.get(22)
+            spec.assert_eq(day.stars_for(l, 0.0, 24799, 10), 1)
+            spec.assert_eq(day.stars_for(l, 0.0, 24800, 10), 2)
+            spec.assert_eq(day.stars_for(l, 0.0, 24800, 50), 3)
+        }
+        spec.it("daylight left is 25 a second; a stripped plot 1,500 more") callback {
+            d = going(0)
+            d.left = 40.0
+            day.end_day(d, day.END_FULL)
+            spec.assert_eq(d.score, 1000 + 1500)
+        }
+        spec.it("losing scores nothing more and gives no stars") callback {
+            d = going(0)
+            d.score = 700
+            d.left = 0.0
+            day.end_day(d, day.END_DAY)
+            spec.assert_true(d.over && !d.finished)
+            spec.assert_eq(d.stars, 0)
+            spec.assert_eq(d.score, 700)
+            spec.assert_str_eq(day.end_title(d), "DAYLIGHT RAN OUT")
+            day.end_day(d, day.END_WIN)
+            spec.assert_true(!d.finished, "a day ends once")
+        }
+        spec.it("a contract met pays when met and again at the end; one kept pays at the end") callback {
+            d = going(2)
+            // field 3: the sheaves and the chain to x5
+            day.ct_hit(d, day.CT_CHAIN, 5)
+            spec.assert_eq(d.score, 1000)
+            // a second, kept contract in place of the sheaves
+            c = day.contract_at(d, 0)
+            c.id = day.CT_CLEAN
+            c.need = 1
+            c.have = 0
+            d.left = 0.0
+            day.end_day(d, day.END_WIN)
+            spec.assert_eq(d.contracts_done, 2)
+            spec.assert_eq(d.contract_bonus, 2400)
+            spec.assert_eq(d.score, 1000 + 2400)
+        }
+        spec.it("a broken contract is not kept") callback {
+            d = going(2)
+            c = day.contract_at(d, 0)
+            c.id = day.CT_CLEAN
+            c.need = 1
+            day.ct_break(d, day.CT_CLEAN)
+            d.left = 0.0
+            day.end_day(d, day.END_WIN)
+            spec.assert_eq(d.contracts_done, 0)
+            spec.assert_eq(d.score, 0)
+        }
+        spec.it("the score never goes below nothing") callback {
+            d = going(0)
+            day.add_score(d, -500)
+            spec.assert_eq(d.score, 0)
+        }
+    }
+}
+
+// The original's own pick for every field (ids in its CONTRACTS order),
+// from running its pickContracts.
+picked(index: int, first: int, second: int) {
+    d = sim.field(index, 1)
+    spec.assert_eq(day.contract_at(d, 0).id, first, "field ${index + 1}'s first")
+    spec.assert_eq(day.contract_at(d, 1).id, second, "field ${index + 1}'s second")
+}
+
+contracts(fw: @keep ptr) {
+    spec.describe(fw, "contracts") {
+        spec.it("each field has the same two the original gives it") callback {
+            picked(0, 0, 1)
+            picked(1, 7, 0)
+            picked(3, 1, 0)
+            picked(6, 4, 0)
+            picked(7, 3, 0)
+            picked(16, 4, 0)
+            picked(17, 0, 4)
+            picked(22, 4, 3)
+            picked(23, 9, 2)
+            picked(25, 8, 0)
+            picked(28, 4, 9)
+            picked(29, 7, 4)
+            picked(31, 11, 4)
+            picked(32, 2, 0)
+            picked(33, 5, 11)
+        }
+        spec.it("what they ask is sized to the field") callback {
+            d = sim.field(33, 1)
+            spec.assert_eq(day.contract_at(d, 0).need, 4)
+            spec.assert_eq(day.contract_at(d, 1).need, 8)
+            spec.assert_str_eq(day.ct_label(day.CT_HOG, levels.get(33), 8), "Sound the horn on 8 hogs")
+            spec.assert_str_eq(day.ct_label(day.CT_LOAD, levels.get(0), 1), "First load in before 1:36 has gone")
+            spec.assert_str_eq(day.ct_label(day.CT_BLITZ, levels.get(22), 1), "Score 24,800 in the blitz")
+            spec.assert_eq(day.ct_need(day.CT_CHAIN, levels.get(1), 0), 4)
+            spec.assert_eq(day.ct_need(day.CT_TRUCK, levels.get(29), 0), 2)
+            spec.assert_eq(day.ct_need(day.CT_TRUCK, levels.get(31), 0), 1)
+        }
+        spec.it("a contract counts to what it needs and no further") callback {
+            d = going(33)
+            c = day.contract_at(d, 1)
+            day.ct_hit(d, day.CT_HOG, 5)
+            spec.assert_eq(c.have, 5)
+            spec.assert_true(!c.done)
+            day.ct_hit(d, day.CT_HOG, 5)
+            spec.assert_eq(c.have, 8)
+            spec.assert_true(c.done)
+            spec.assert_eq(d.score, 1200)
+            day.ct_hit(d, day.CT_HOG, 5)
+            spec.assert_eq(d.score, 1200)
+        }
+        spec.it("nothing counts before the day begins") callback {
+            d = sim.field(33, 1)
+            day.ct_hit(d, day.CT_HOG, 8)
+            spec.assert_eq(day.contract_at(d, 1).have, 0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("harvest.day, harvest.work")
+    driving(fw)
+    stopping(fw)
+    cutting(fw)
+    pickups(fw)
+    barn(fw)
+    ending(fw)
+    contracts(fw)
+    return spec.run_summary(fw)
+}

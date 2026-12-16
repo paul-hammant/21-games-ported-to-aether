@@ -1,0 +1,513 @@
+// harvest.valley and harvest.sim: the grain truck, the rival farm, the
+// storm, and whole days stepped from the banner to the end panel. Pure.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot)
+import harvest.day
+import harvest.day (Day, Controls, Contract)
+import harvest.valley
+import harvest.valley (Truck, Rival, Storm)
+import harvest.sim
+import harvest.sim (AutoDrive)
+
+const DT = 0.016666667
+
+going(index: int) -> *Day {
+    d = sim.field(index, 1)
+    d.started = true
+    return d
+}
+
+keys() -> *Controls { return heap.new(Controls) }
+
+put(d: *Day, x: float, z: float) {
+    d.x = x
+    d.z = z
+    d.speed = 0.0
+}
+
+truck_tests(fw: @keep ptr) {
+    spec.describe(fw, "the grain truck") {
+        spec.it("starts parked before the barn's gate, three quarters of a stop left") callback {
+            d = going(29)
+            t = valley.truck_of(d)
+            spec.assert_true(t.on && t.waiting)
+            spec.assert_near(t.x, 0.0, 0.0)
+            spec.assert_near(t.z, -75.0, 0.0)
+            spec.assert_near(t.t, 12.0, 0.0001)
+        }
+        spec.it("a field without one has none on the road") callback {
+            d = going(0)
+            spec.assert_true(!valley.truck_of(d).on)
+            spec.assert_true(!valley.truck_in_reach(d))
+        }
+        spec.it("it runs the ring road and stops at the four middles for the field's wait") callback {
+            d = going(29)
+            t = valley.truck_of(d)
+            put(d, 0.0, 0.0)
+            c = keys()
+            stops = 0
+            was = true
+            time = 0.0
+            while time < 200.0 && stops < 4 {
+                valley.truck(d, c, DT)
+                if t.waiting && !was {
+                    stops = stops + 1
+                    spec.assert_near(t.t, 16.0, 0.02)
+                    spec.assert_true(num.abs(t.x) < 2.0 || num.abs(t.z) < 2.0, "a side's middle: ${t.x}, ${t.z}")
+                    spec.assert_near(num.most(num.abs(t.x), num.abs(t.z)), 75.0, 1.5)
+                }
+                was = t.waiting
+                time = time + DT
+            }
+            spec.assert_eq(stops, 4)
+            // back where it began: east, south, west, then the barn's gate
+            spec.assert_near(t.z, -75.0, 1.5)
+        }
+        spec.it("E held alongside pours the tank across in 1.7 s") callback {
+            d = going(29)
+            t = valley.truck_of(d)
+            put(d, 8.0, -66.0)
+            d.tank = 700.0
+            spec.assert_true(valley.truck_in_reach(d))
+            c = keys()
+            c.hold = true
+            time = 0.0
+            while d.tank > 0.05 && time < 4.0 {
+                valley.truck(d, c, DT)
+                time = time + DT
+            }
+            spec.assert_near(time, 1.7, 0.06)
+        }
+        spec.it("a road load banks at 1.35 times the barn's rate and gives six seconds") callback {
+            d = going(29)
+            put(d, 8.0, -66.0)
+            d.tank = 500.0
+            left = d.left
+            c = keys()
+            c.hold = true
+            k = 0
+            while k < 150 {
+                valley.truck(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_near(d.delivered, 10.0, 0.01)
+            spec.assert_eq(d.loads, 1)
+            spec.assert_eq(valley.truck_of(d).loads, 1)
+            spec.assert_near(d.left, left + 6.0, 0.0001)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "+10.0 t"), 1)
+            // 10 t x 120 x 1.35, and the early-load contract's 1100
+            spec.assert_eq(d.score, 1620 + 1100)
+        }
+        spec.it("letting go of E banks what has gone across") callback {
+            d = going(29)
+            put(d, 8.0, -66.0)
+            d.tank = 700.0
+            c = keys()
+            c.hold = true
+            k = 0
+            while k < 30 {
+                valley.truck(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_eq(d.loads, 0)
+            c.hold = false
+            valley.truck(d, c, DT)
+            spec.assert_eq(d.loads, 1)
+            spec.assert_near(d.delivered, (700.0 - d.tank) * 0.02, 0.0001)
+        }
+        spec.it("not from 19 m off, not at speed, not while the truck is moving") callback {
+            d = going(29)
+            t = valley.truck_of(d)
+            d.tank = 500.0
+            put(d, 19.0, -75.0)
+            spec.assert_true(!valley.truck_in_reach(d))
+            put(d, 8.0, -66.0)
+            d.speed = 10.0
+            spec.assert_true(!valley.truck_in_reach(d))
+            d.speed = 0.0
+            t.waiting = false
+            spec.assert_true(!valley.truck_in_reach(d))
+        }
+        spec.it("two road loads meet the contract where the truck waits 16 s") callback {
+            d = going(29)
+            c = day.contract_at(d, 1)
+            c.id = day.CT_TRUCK
+            c.need = day.ct_need(day.CT_TRUCK, levels.get(29), 0)
+            spec.assert_eq(c.need, 2)
+            k = keys()
+            n = 0
+            while n < 2 {
+                put(d, 8.0, -66.0)
+                d.tank = 100.0
+                k.hold = true
+                i = 0
+                while i < 30 {
+                    valley.truck(d, k, DT)
+                    i = i + 1
+                }
+                n = n + 1
+            }
+            spec.assert_true(c.done)
+        }
+    }
+}
+
+rival_tests(fw: @keep ptr) {
+    spec.describe(fw, "the rival farm") {
+        spec.it("gathers the player's own goal in 84% of the daylight, in four loads") callback {
+            d = going(17)
+            r = valley.rival_of(d)
+            l = levels.get(17)
+            spec.assert_true(r.on)
+            spec.assert_near(r.total, l.target, 0.0)
+            spec.assert_near(r.cap, l.target / 4.0, 0.0001)
+            spec.assert_near(r.rate * l.time * 0.84, l.target, 0.0001)
+        }
+        spec.it("left to it, it finishes first and the day is lost: OUT-HARVESTED") callback {
+            d = going(17)
+            r = valley.rival_of(d)
+            put(d, 0.0, 0.0)
+            time = 0.0
+            while !d.over && time < 400.0 {
+                valley.rival(d, DT)
+                time = time + DT
+            }
+            spec.assert_true(d.over)
+            spec.assert_eq(d.ending, day.END_RIVAL)
+            spec.assert_str_eq(day.end_title(d), "OUT-HARVESTED")
+            l = levels.get(17)
+            spec.assert_true(time > l.time * 0.84 && time < l.time * 0.84 + 40.0, "it took ${time} of ${l.time}")
+            spec.assert_near(r.delivered, r.total, 0.0001)
+        }
+        spec.it("its loads land one at a time") callback {
+            d = going(17)
+            r = valley.rival_of(d)
+            time = 0.0
+            while r.delivered <= 0.0 && time < 200.0 {
+                valley.rival(d, DT)
+                time = time + DT
+            }
+            spec.assert_near(r.delivered, r.cap, 0.0001)
+            spec.assert_true(valley.rival_behind(d) == false)
+        }
+        spec.it("passing its banked tonnage is an OVERTAKE: 700 a chain step, once") callback {
+            d = going(17)
+            r = valley.rival_of(d)
+            r.delivered = 5.0
+            d.delivered = 6.0
+            d.mult = 2
+            valley.rival(d, DT)
+            spec.assert_eq(d.score, 1400)
+            valley.rival(d, DT)
+            spec.assert_eq(d.score, 1400)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "OVERTAKE!"), 1)
+        }
+        spec.it("a field without a rival has none") callback {
+            d = going(0)
+            valley.rival(d, 500.0)
+            spec.assert_true(!d.over)
+            spec.assert_true(!valley.rival_behind(d))
+        }
+    }
+}
+
+storm_tests(fw: @keep ptr) {
+    spec.describe(fw, "the storm") {
+        spec.it("waits 13% of the clock west of the plot, then crosses in 72% of it") callback {
+            d = going(26)
+            s = valley.storm_of(d)
+            l = levels.get(26)
+            spec.assert_true(s.on)
+            spec.assert_near(s.x, -141.0, 0.0)
+            spec.assert_near(s.lead, l.time * 0.13, 0.0001)
+            put(d, 0.0, 60.0)
+            time = 0.0
+            while time < s.lead {
+                valley.storm(d, DT)
+                time = time + DT
+            }
+            spec.assert_near(s.x, -141.0, 0.1)
+            while !s.passed && time < 400.0 {
+                valley.storm(d, DT)
+                time = time + DT
+            }
+            spec.assert_true(s.passed)
+            spec.assert_near(time - s.lead, l.time * 0.72 * 274.0 / 282.0, 0.5)
+        }
+        spec.it("it lodges standing crop under it, never more than a fifth of the plot") callback {
+            d = going(26)
+            s = valley.storm_of(d)
+            p = day.plot_of(d)
+            put(d, 0.0, 60.0)
+            time = 0.0
+            while !s.passed && time < 400.0 {
+                valley.storm(d, DT)
+                time = time + DT
+            }
+            spec.assert_true(p.lodged_n > p.need / 20, "lodged ${p.lodged_n} of ${p.need}")
+            spec.assert_true((p.lodged_n as float) <= (p.need as float) * 0.20 + 26.0)
+            spec.assert_eq(p.lodged_n, s.lodged)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.BANNER, "THE RAIN HAS PASSED"), 1)
+        }
+        spec.it("under the cell the machine is wet; far from it, dry") callback {
+            d = going(26)
+            s = valley.storm_of(d)
+            s.x = 0.0
+            s.z = 0.0
+            s.t = 0.0
+            s.lead = 999.0
+            put(d, 0.0, 0.0)
+            k = 0
+            while k < 240 {
+                valley.storm(d, DT)
+                k = k + 1
+            }
+            spec.assert_true(valley.wetness(d) > 0.9, "wet ${valley.wetness(d)}")
+            put(d, 0.0, 60.0)
+            k = 0
+            while k < 240 {
+                valley.storm(d, DT)
+                k = k + 1
+            }
+            spec.assert_true(valley.wetness(d) < 0.01)
+        }
+        spec.it("too much lodged breaks the storm contract: 12% of a big plot") callback {
+            d = going(26)
+            c = day.contract_at(d, 0)
+            c.id = day.CT_LODGED
+            c.need = 1
+            spec.assert_eq(day.lodged_limit(levels.get(26)), 12)
+            s = valley.storm_of(d)
+            put(d, 0.0, 60.0)
+            time = 0.0
+            while !s.passed && time < 400.0 {
+                valley.storm(d, DT)
+                if day.lodged_percent(d) < 0.11 { spec.assert_true(!c.dead) }
+                time = time + DT
+            }
+            spec.assert_true(day.lodged_percent(d) >= 0.12)
+            spec.assert_true(c.dead)
+        }
+        spec.it("a field without a storm stays dry") callback {
+            d = going(0)
+            valley.storm(d, 100.0)
+            spec.assert_near(valley.wetness(d), 0.0, 0.0)
+            spec.assert_eq(day.plot_of(d).lodged_n, 0)
+        }
+    }
+}
+
+// A whole day played by the auto driver, to its end or `limit` seconds.
+play(d: *Day, limit: float) -> float {
+    a = sim.auto_new(d)
+    a.on = true
+    sim.begin(d)
+    fx = day.fx_of(d)
+    time = 0.0
+    while !d.finished && !d.over && time < limit {
+        sim.step(d, sim.auto_drive(a, d, DT), DT)
+        juice.clear(fx)
+        time = time + DT
+    }
+    sim.auto_free(a)
+    return time
+}
+
+days(fw: @keep ptr) {
+    spec.describe(fw, "whole days") {
+        spec.it("beginning says the field's name and goal, and the clock waits half a second") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            fx = day.fx_of(d)
+            spec.assert_str_eq(juice.last(fx, juice.BANNER).text, "LEVEL 1  First Furrow")
+            spec.assert_str_eq(juice.last(fx, juice.BANNER).sub, "DELIVER 22.7 t  -  3:50 of daylight")
+            c = keys()
+            k = 0
+            while k < 30 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_near(d.left, 230.0, 0.0)
+            k = 0
+            while k < 60 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_true(d.left < 229.5 && d.left > 228.9, "left ${d.left}")
+        }
+        spec.it("the machine can be driven during the opening") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            c = keys()
+            c.thr = 1.0
+            k = 0
+            while k < 20 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_true(d.speed > 2.0)
+            spec.assert_true(d.intro > 0.0)
+        }
+        spec.it("a chain not fed for 2.6 s is lost") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            d.intro = 0.0
+            put(d, 0.0, 60.0)
+            d.mult = 3
+            d.combo = 200
+            d.combo_t = 2.6
+            c = keys()
+            time = 0.0
+            while time < 2.5 {
+                sim.step(d, c, DT)
+                time = time + DT
+            }
+            spec.assert_eq(d.mult, 3)
+            while time < 2.8 {
+                sim.step(d, c, DT)
+                time = time + DT
+            }
+            spec.assert_eq(d.mult, 1)
+        }
+        spec.it("the day ends when the daylight does: DAYLIGHT RAN OUT") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            d.left = 0.8
+            c = keys()
+            k = 0
+            while k < 120 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_true(d.over)
+            spec.assert_eq(d.ending, day.END_DAY)
+            spec.assert_near(d.left, 0.0, 0.0)
+        }
+        spec.it("a blitz field's clock running out is its win") callback {
+            d = sim.field(22, 1)
+            sim.begin(d)
+            d.left = 0.8
+            d.score = 30000
+            c = keys()
+            k = 0
+            while k < 120 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_true(d.finished)
+            spec.assert_eq(d.ending, day.END_BLITZ)
+            spec.assert_eq(d.stars, 2)
+            spec.assert_str_eq(day.end_title(d), "TIME UP!")
+        }
+        spec.it("a hit-stop slows the game's clock, not the opening") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            d.intro = 0.0
+            put(d, 0.0, 60.0)
+            juice.hit_stop(day.fx_of(d), 0.5)
+            c = keys()
+            k = 0
+            while k < 30 {
+                sim.step(d, c, DT)
+                k = k + 1
+            }
+            spec.assert_near(d.left, 230.0 - 0.5 * 0.12, 0.003)
+        }
+        spec.it("the threats are named a few seconds in, once") callback {
+            d = sim.field(30, 1)
+            sim.begin(d)
+            put(d, 0.0, -150.0)
+            c = keys()
+            said = 0
+            time = 0.0
+            while time < 8.0 {
+                sim.step(d, c, DT)
+                said = said + juice.heard(day.fx_of(d), juice.TOAST, "WILD HOGS IN THE CROP")
+                if time < 4.0 { spec.assert_eq(said, 0) }
+                juice.clear(day.fx_of(d))
+                time = time + DT
+            }
+            spec.assert_eq(said, 1)
+        }
+        spec.it("E away from the barn only gives advice; H sounds the horn") callback {
+            d = sim.field(30, 1)
+            sim.begin(d)
+            d.intro = 0.0
+            d.tank = 300.0
+            c = keys()
+            c.unload = true
+            c.horn = true
+            sim.step(d, c, DT)
+            spec.assert_true(!d.unloading)
+            spec.assert_eq(juice.heard(day.fx_of(d), juice.TOAST, "Drive up to the barn"), 1)
+            spec.assert_near(d.horn_cd, 6.0, 0.02)
+        }
+        spec.it("the auto driver's rows cover the plot, a header apart") callback {
+            d = sim.field(0, 1)
+            a = sim.auto_new(d)
+            spec.assert_true(a.count > 150, "points ${a.count}")
+            // it starts on the southmost row, by the machine
+            spec.assert_true(num.hypot(sim.path_x(a, a.idx) - d.x, sim.path_z(a, a.idx) - d.z) < 12.0)
+            k = 0
+            while k < a.count {
+                spec.assert_true(num.abs(sim.path_x(a, k)) <= 58.0 && num.abs(sim.path_z(a, k)) <= 58.0)
+                k = k + 1
+            }
+        }
+        spec.it("the auto driver wins the first field with two stars or more, as the original's does") callback {
+            d = sim.field(0, 1)
+            time = play(d, 400.0)
+            spec.assert_true(d.finished, "won")
+            spec.assert_eq(d.ending, day.END_WIN)
+            spec.assert_true(d.stars >= 2)
+            spec.assert_true(d.delivered >= 22.7)
+            spec.assert_true(d.loads >= 3)
+            spec.assert_true(time < 200.0, "in ${time} s")
+            spec.assert_true(d.best_mult >= 5)
+        }
+        spec.it("the same seed plays the same day twice") callback {
+            a = sim.field(4, 3)
+            b = sim.field(4, 3)
+            ta = play(a, 90.0)
+            tb = play(b, 90.0)
+            spec.assert_near(ta, tb, 0.0)
+            spec.assert_eq(a.score, b.score)
+            spec.assert_eq(a.cut, b.cut)
+            spec.assert_near(a.x, b.x, 0.0)
+        }
+        spec.it("the last field plays for a minute with everything in it at once") callback {
+            d = sim.field(33, 1)
+            _t = play(d, 60.0)
+            spec.assert_true(d.cut > 200, "cut ${d.cut}")
+            spec.assert_true(valley.truck_of(d).on && valley.rival_of(d).on && valley.storm_of(d).on)
+            spec.assert_true(d.score > 0)
+        }
+        spec.it("every field can be played for twenty seconds") callback {
+            i = 0
+            while i < levels.count() {
+                d = sim.field(i, 1)
+                _t = play(d, 20.0)
+                spec.assert_true(d.cut > 20, "field ${i + 1} cut ${d.cut}")
+                i = i + 1
+            }
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("harvest.valley, harvest.sim")
+    truck_tests(fw)
+    rival_tests(fw)
+    storm_tests(fw)
+    days(fw)
+    return spec.run_summary(fw)
+}

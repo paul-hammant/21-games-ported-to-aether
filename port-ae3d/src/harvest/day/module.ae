@@ -1,0 +1,494 @@
+// harvest.day: one day's harvest as numbers: the machine, the tank, the
+// clock, the score and its chain, the two contracts, and how the day ends.
+// Pure: no window, no engine. harvest.work, harvest.pests and harvest.valley
+// move it on; harvest.sim steps them in order.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot)
+
+extern fmod(x: float, y: float) -> float
+extern floor(x: float) -> float
+
+// The yard, in world units (x east, z south; the barn is to the north).
+const FENCE = 70.0              // the fence's half size
+const GATE = 13.0               // a gate's half width
+const BARN_Z = -100.0
+const UNLOAD_X = -8.0           // the barn's pad
+const UNLOAD_Z = -77.0
+const GROUND_Y = 0.06
+const DIRT_HALF = 65.0          // the tilled ground's outer edge: (N S + 5) / 2 - 1.5
+const MAXF = 22.0               // top speed forward, and in reverse
+const MAXR = 9.0
+const HEADER_HW = 3.9           // the header's half width
+const HEADER_Z = 4.3            // its middle, ahead of the machine's
+const POND_X = -98.0
+const POND_Z = -80.0
+const POND_HW = 15.0
+const POND_HD = 11.0
+
+// How a day ends.
+const END_NONE = 0
+const END_WIN = 1               // the goal delivered
+const END_FULL = 2              // every cell cut
+const END_BLITZ = 3             // a blitz field's clock ran out (a win)
+const END_DAY = 4               // daylight ran out
+const END_RIVAL = 5             // the rival farm finished first
+
+// The contracts, in the order the original draws from.
+const CT_SHEAF = 0
+const CT_CHAIN = 1
+const CT_WEED = 2
+const CT_CROW = 3
+const CT_CLEAN = 4
+const CT_CRATE = 5
+const CT_BLITZ = 6
+const CT_LOAD = 7
+const CT_RIVAL = 8
+const CT_TURBO = 9
+const CT_LODGED = 10
+const CT_HOG = 11
+const CT_TRUCK = 12
+const CT_HOGCLEAN = 13
+const CT_KINDS = 14
+
+struct Contract {
+    id: int
+    need: int
+    have: int
+    done: bool
+    dead: bool
+}
+
+// What the player (or the auto driver, or a demo) asks of the machine.
+struct Controls {
+    thr: float                  // -1 back .. 1 ahead
+    steer: float                // 1 left .. -1 right
+    brake: bool
+    unload: bool                // E pressed this frame: unload at the barn
+    hold: bool                  // E held: hand the load to the truck
+    horn: bool                  // H pressed this frame
+}
+
+struct Day {
+    level: ptr                  // *Level
+    plot: ptr                   // *Plot
+    dice: ptr                   // *KitRng
+    fx: ptr                     // *KitJuice
+    // the machine
+    x: float
+    z: float
+    heading: float              // 0 faces south (+z), pi north
+    speed: float
+    steer: float
+    thr: float
+    brake: bool
+    mud: float                  // 0..1, eased
+    off: float                  // 0..1 on rough ground beyond the headland
+    last_hit: float             // how deep the last collision was
+    bump_kind: int              // what was hit: plot.ROCK, plot.BALE or 0
+    last_bump: float
+    last_off: float
+    // the day
+    clock: float                // seconds of game time since the field was made
+    started: bool
+    finished: bool              // won
+    over: bool                  // lost
+    ending: int                 // END_*
+    stars: int
+    intro: float
+    left: float                 // daylight left
+    used: float
+    // grain and score
+    cut: int
+    tank: float                 // cells of grain aboard
+    tank_cap: float
+    loads: int
+    tonnes: float
+    delivered: float
+    score: int
+    combo: int
+    combo_t: float
+    mult: int
+    best_mult: int
+    lost: int                   // cells stripped by locusts
+    miles: int                  // milestones passed, a bit each
+    warned: bool                // the tank-full warning is up
+    lod_warned: bool
+    lod_t: float
+    told: int                   // the opening toasts given, a bit each
+    turbo: float                // seconds of each power-up left
+    magnet: float
+    turbos_used: int
+    contracts: ptr              // list of *Contract (two)
+    contract_bonus: int         // points the contracts paid at the end
+    contracts_done: int
+    // unloading at the barn
+    unloading: bool
+    unload_amt: float
+    unload_hold: float
+    pour_t: float
+    // crows
+    crows: ptr                  // list of *Crow (harvest.pests)
+    crow_eaten: int
+    crow_scared: int
+    crow_respawn: float
+    // locusts
+    swarm: ptr                  // *Swarm
+    // hogs
+    hogs: ptr                   // list of *Hog
+    hog_ruined: int
+    hog_scattered: int
+    horn_cd: float
+    horn_ring: float            // the horn's ring, seconds since it sounded (0: none)
+    horn_x: float
+    horn_z: float
+    hog_respawn: float
+    // tumbleweeds
+    weeds: ptr                  // list of *Weed
+    // the valley
+    truck: ptr                  // *Truck (harvest.valley)
+    rival: ptr                  // *Rival
+    storm: ptr                  // *Storm
+}
+
+level_of(d: *Day) -> *Level { return d.level as *Level }
+plot_of(d: *Day) -> *Plot { return d.plot as *Plot }
+dice_of(d: *Day) -> *KitRng { return d.dice as *KitRng }
+fx_of(d: *Day) -> *KitJuice { return d.fx as *KitJuice }
+
+// The day in play: started, past its opening, not yet ended.
+active(d: *Day) -> bool { return d.started && !d.finished && !d.over && d.intro <= 0.0 }
+
+// Started and not ended (the opening counts).
+running(d: *Day) -> bool { return d.started && !d.finished && !d.over }
+
+rnd(d: *Day, a: float, b: float) -> float { return rng.between(d.dice as *KitRng, a, b) }
+
+// Field `index`'s day, about to begin: the crop grown from `seed`, the
+// machine at the south edge facing north into the wheat.
+dawn(index: int, seed: int) -> *Day {
+    l = levels.get(index)
+    d = heap.new(Day)
+    d.level = l as ptr
+    d.plot = plot.grow(l, seed) as ptr
+    d.dice = rng.seeded(seed * 31 + l.id) as ptr
+    d.fx = juice.new() as ptr
+    d.tank_cap = l.tank as float
+    d.left = l.time
+    d.mult = 1
+    d.best_mult = 1
+    d.x = 0.0
+    d.z = num.least(levels.box_z(l) - 3.0, levels.HALF - 4.0)
+    d.heading = num.PI
+    d.last_bump = -9.0
+    d.last_off = -9.0
+    d.contracts = pick_contracts(l, plot_of(d))
+    d.crows = list.new()
+    d.hogs = list.new()
+    d.weeds = list.new()
+    d.crow_respawn = 6.0
+    d.hog_respawn = 6.0
+    return d
+}
+
+// ── Score and chain ────────────────────────────────────────────────────
+
+add_score(d: *Day, points: int) {
+    d.score = d.score + points
+    if d.score < 0 { d.score = 0 }
+}
+
+break_combo(d: *Day) {
+    if d.mult > 1 { juice.popup(fx_of(d), "CHAIN LOST", d.x, 5.0, d.z, juice.BAD) }
+    d.combo = 0
+    d.mult = 1
+    d.combo_t = 0.0
+}
+
+// The chain for a run of `combo` cells: a step every 90, to x6.
+mult_for(combo: int) -> int { return num.clamp_int(1 + combo / 90, 1, 6) }
+
+// ── Contracts ──────────────────────────────────────────────────────────
+
+// Whether a field offers a contract, with the count of sheaves that really
+// grew (placing one can fail on a tight plot).
+ct_avail(id: int, l: *Level, sheaves: int) -> bool {
+    match id {
+        0 -> { return sheaves > 0 }
+        1 -> { return true }
+        2 -> { return l.weed > 0 }
+        3 -> { return l.crows > 0 }
+        4 -> { return l.rocks >= 6 }
+        5 -> { return l.crate > 0 }
+        6 -> { return l.blitz > 0.0 }
+        7 -> { return l.blitz <= 0.0 }
+        8 -> { return l.rival }
+        9 -> { return l.crate > 0 }
+        10 -> { return l.storm }
+        11 -> { return l.hog > 0 }
+        12 -> { return l.truck }
+        _ -> { return l.hog > 0 }
+    }
+}
+
+ct_need(id: int, l: *Level, sheaves: int) -> int {
+    match id {
+        0 -> { return sheaves }
+        1 -> { if l.cells > 1800 { return 5 } return 4 }
+        2 -> { return num.least_int(4, l.weed) }
+        3 -> { return num.least_int(6, l.crows) }
+        5 -> { return num.least_int(4, l.crate) }
+        9 -> { return 3 }
+        11 -> { return num.least_int(8, l.hog) }
+        12 -> { if l.truck_wait > 15.0 { return 2 } return 1 }
+        _ -> { return 1 }
+    }
+}
+
+ct_points(id: int) -> int {
+    match id {
+        0 -> { return 900 }
+        1 -> { return 1000 }
+        2 -> { return 1200 }
+        3 -> { return 900 }
+        4 -> { return 1400 }
+        5 -> { return 1100 }
+        6 -> { return 1500 }
+        7 -> { return 1100 }
+        8 -> { return 1300 }
+        9 -> { return 900 }
+        10 -> { return 1400 }
+        11 -> { return 1200 }
+        12 -> { return 1500 }
+        _ -> { return 1300 }
+    }
+}
+
+// The share of the plot the storm may lodge before the contract dies.
+lodged_limit(l: *Level) -> int {
+    if l.cells > 1800 { return 12 }
+    return 9
+}
+
+// What a contract asks, in words.
+ct_label(id: int, l: *Level, need: int) -> string {
+    match id {
+        0 -> { return "Grab all ${need} golden sheaves" }
+        1 -> { return "Push the chain to x${need}" }
+        2 -> { return "Smash ${need} tumbleweeds" }
+        3 -> { return "Scatter ${need} crow flocks" }
+        4 -> { return "Finish without hitting a boulder" }
+        5 -> { return "Collect ${need} supply crates" }
+        6 -> { return "Score ${num.thousands(l.goal2)} in the blitz" }
+        7 -> { return "First load in before ${num.clock(l.time * 0.42)} has gone" }
+        8 -> { return "Bank the first load before the rival" }
+        9 -> { return "Use 3 turbo kits in one run" }
+        10 -> { return "Lodge less than ${lodged_limit(l)}% of the plot" }
+        11 -> { return "Sound the horn on ${need} hogs" }
+        12 -> {
+            if need > 1 { return "Take ${need} road loads from the truck" }
+            return "Take 1 road load from the truck"
+        }
+        _ -> { return "Lose fewer than 40 cells to the hogs" }
+    }
+}
+
+// A field's two contracts, the same two every time: drawn from those it
+// offers by the original's own generator, seeded off the field's number.
+pick_contracts(l: *Level, p: *Plot) -> ptr {
+    out = list.new()
+    sheaves = list.size(p.sheaves)
+    pool = list.new()
+    id = 0
+    while id < CT_KINDS {
+        if ct_avail(id, l, sheaves) { list.add_raw(pool, heap_id(id)) }
+        id = id + 1
+    }
+    // (id * 2654435761) >>> 8, then s = (s * 1103515245 + 12345) >>> 0, in
+    // the doubles JavaScript did it in (the products pass 2^53 and round)
+    two32 = 4294967296.0
+    s = floor(fmod((l.id as float) * 2654435761.0, two32) / 256.0)
+    i = 0
+    while i < 2 && list.size(pool) > 0 {
+        s = fmod(s * 1103515245.0 + 12345.0, two32)
+        k = fmod(s, list.size(pool) as float) as int
+        chosen = list.get_raw(pool, k) as *Contract
+        chosen.need = ct_need(chosen.id, l, sheaves)
+        list.add_raw(out, chosen as ptr)
+        list.remove(pool, k)
+        i = i + 1
+    }
+    k = 0
+    while k < list.size(pool) {
+        heap.free(list.get_raw(pool, k) as *Contract)
+        k = k + 1
+    }
+    list.free(pool)
+    return out
+}
+
+heap_id(id: int) -> ptr {
+    c = heap.new(Contract)
+    c.id = id
+    return c as ptr
+}
+
+contract_count(d: *Day) -> int { return list.size(d.contracts) }
+contract_at(d: *Day, i: int) -> *Contract { return list.get_raw(d.contracts, i) as *Contract }
+
+// Whether the day carries contract `id`.
+has_contract(d: *Day, id: int) -> *Contract {
+    i = 0
+    while i < list.size(d.contracts) {
+        c = list.get_raw(d.contracts, i) as *Contract
+        if c.id == id { return c }
+        i = i + 1
+    }
+    return null
+}
+
+// Something that counts toward contract `id` happened n times. The contract
+// done pays at once, with a banner.
+ct_hit(d: *Day, id: int, n: int) {
+    if !d.started { return }
+    c = has_contract(d, id)
+    if c == null || c.done || c.dead { return }
+    c.have = num.least_int(c.need, c.have + n)
+    if c.have >= c.need {
+        c.done = true
+        pts = ct_points(id)
+        add_score(d, pts)
+        fx = fx_of(d)
+        juice.banner(fx, "CONTRACT DONE", ct_label(id, level_of(d), c.need))
+        juice.popup(fx, "+${pts}  CONTRACT", d.x, 5.2, d.z, juice.GOOD)
+        juice.sound(fx, "chime", 1.0)
+        juice.sound(fx, "pickup", 1.0)
+        juice.shake(fx, 0.3)
+        juice.flash(fx)
+        juice.burst(fx, "contract", d.x, 2.5, d.z, 26.0)
+    }
+}
+
+// Contract `id` can no longer be met today.
+ct_break(d: *Day, id: int) {
+    c = has_contract(d, id)
+    if c != null && !c.done { c.dead = true }
+}
+
+// ── The end of the day ─────────────────────────────────────────────────
+
+// The share of the plot cut, 0 to 100.
+cut_percent(d: *Day) -> int {
+    need = num.most_int(1, plot_of(d).need)
+    return num.least_int(100, num.round((d.cut as float) / (need as float) * 100.0))
+}
+
+goal_percent(d: *Day) -> int {
+    return num.least_int(100, num.round(d.delivered / level_of(d).target * 100.0))
+}
+
+lodged_percent(d: *Day) -> float {
+    p = plot_of(d)
+    return (p.lodged_n as float) / (num.most_int(1, p.need) as float)
+}
+
+// The stars a win earns: one for winning, one for daylight to spare (or a
+// blitz field's second medal), one for cutting enough of the plot.
+stars_for(l: *Level, left: float, score: int, cut_pct: int) -> int {
+    stars = 1
+    if l.blitz > 0.0 {
+        if score >= l.goal2 { stars = stars + 1 }
+    } else if left >= l.time * 0.22 {
+        stars = stars + 1
+    }
+    if cut_pct >= num.round(l.third * 100.0) { stars = stars + 1 }
+    return stars
+}
+
+// The day ends, one of the END_ ways. A win is scored: the stars, 25 a
+// second of daylight left, 1500 for a stripped plot, and the contracts.
+end_day(d: *Day, how: int) {
+    if d.finished || d.over { return }
+    l = level_of(d)
+    fx = fx_of(d)
+    d.ending = how
+    won = how == END_WIN || how == END_FULL || how == END_BLITZ
+    if !won {
+        d.over = true
+        d.stars = 0
+        juice.sound(fx, "fail", 1.0)
+        return
+    }
+    d.stars = stars_for(l, d.left, d.score, cut_percent(d))
+    add_score(d, num.round(d.left * 25.0))
+    if how == END_FULL { add_score(d, 1500) }
+    // the contracts that are kept, not counted, are settled now
+    keep(d, CT_CLEAN)
+    keep(d, CT_LODGED)
+    keep(d, CT_HOGCLEAN)
+    n = 0
+    pts = 0
+    i = 0
+    while i < list.size(d.contracts) {
+        c = list.get_raw(d.contracts, i) as *Contract
+        if c.done && !c.dead {
+            n = n + 1
+            pts = pts + ct_points(c.id)
+        }
+        i = i + 1
+    }
+    add_score(d, pts)
+    d.contracts_done = n
+    d.contract_bonus = pts
+    d.finished = true
+    juice.sound(fx, "fanfare", d.stars as float)
+    juice.burst(fx, "confetti", d.x, 10.0, d.z, 90.0)
+    juice.shake(fx, 0.5)
+    if d.stars >= 3 { juice.shake(fx, 0.7) }
+    juice.hit_stop(fx, 0.12)
+}
+
+// A contract that asks for something not to happen is done at a win, if it
+// did not.
+keep(d: *Day, id: int) {
+    c = has_contract(d, id)
+    if c == null || c.dead || c.done { return }
+    c.have = c.need
+    c.done = true
+}
+
+// The end panel's headline.
+end_title(d: *Day) -> string {
+    l = level_of(d)
+    match d.ending {
+        4 -> { return "DAYLIGHT RAN OUT" }
+        5 -> { return "OUT-HARVESTED" }
+        0 -> { return "" }
+        _ -> {
+            if l.blitz > 0.0 {
+                if d.stars >= 3 { return "BLITZ RECORD!" }
+                return "TIME UP!"
+            }
+            if d.stars >= 3 { return "PERFECT HARVEST!" }
+            if d.ending == END_FULL { return "PLOT STRIPPED!" }
+            return "LEVEL COMPLETE!"
+        }
+    }
+}
+
+// Whether a point is in the pond beyond the fence.
+in_pond(x: float, z: float) -> bool {
+    dx = (x - POND_X) / (POND_HW + 2.0)
+    dz = (z - POND_Z) / (POND_HD + 2.0)
+    return dx * dx + dz * dz < 1.0
+}
+
+dist_to(d: *Day, x: float, z: float) -> float { return num.hypot(d.x - x, d.z - z) }

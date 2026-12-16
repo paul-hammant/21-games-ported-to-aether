@@ -1,0 +1,643 @@
+// harvest.work: the combine at work, as numbers: how it drives, what stops
+// it, what its header cuts, what it picks up, and the pour at the barn.
+// Pure. Feel numbers are the original's.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot, Obstacle, Sheaf, Crate)
+import harvest.day
+import harvest.day (Day, Controls)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+// ── The yard's solid things ────────────────────────────────────────────
+
+const YARD_BALES = 10
+const YARD_TREES = 17
+
+// Bale k of the yard and the pasture: where it stands.
+bale_x(k: int) -> float {
+    match k {
+        0 -> { return -26.0 }
+        1 -> { return -37.0 }
+        2 -> { return 30.0 }
+        3 -> { return 41.0 }
+        4 -> { return -59.0 }
+        5 -> { return 63.0 }
+        6 -> { return 34.0 }
+        7 -> { return -38.0 }
+        8 -> { return 92.0 }
+        _ -> { return -93.0 }
+    }
+}
+
+bale_z(k: int) -> float {
+    match k {
+        0 -> { return -88.0 }
+        1 -> { return -97.0 }
+        2 -> { return -88.0 }
+        3 -> { return -99.0 }
+        4 -> { return -95.0 }
+        5 -> { return -92.0 }
+        6 -> { return 88.0 }
+        7 -> { return 91.0 }
+        8 -> { return 26.0 }
+        _ -> { return 34.0 }
+    }
+}
+
+// Tree k: x, z and its size.
+tree_x(k: int) -> float {
+    match k {
+        0 -> { return -88.0 }
+        1 -> { return -97.0 }
+        2 -> { return -86.0 }
+        3 -> { return 92.0 }
+        4 -> { return 98.0 }
+        5 -> { return 86.0 }
+        6 -> { return -40.0 }
+        7 -> { return 44.0 }
+        8 -> { return 10.0 }
+        9 -> { return -70.0 }
+        10 -> { return 78.0 }
+        11 -> { return -114.0 }
+        12 -> { return 114.0 }
+        13 -> { return 122.0 }
+        14 -> { return -124.0 }
+        15 -> { return 62.0 }
+        _ -> { return -64.0 }
+    }
+}
+
+tree_z(k: int) -> float {
+    match k {
+        0 -> { return -30.0 }
+        1 -> { return 10.0 }
+        2 -> { return 52.0 }
+        3 -> { return 40.0 }
+        4 -> { return -10.0 }
+        5 -> { return -58.0 }
+        6 -> { return 93.0 }
+        7 -> { return 97.0 }
+        8 -> { return 101.0 }
+        9 -> { return 97.0 }
+        10 -> { return 93.0 }
+        11 -> { return 70.0 }
+        12 -> { return 74.0 }
+        13 -> { return -92.0 }
+        14 -> { return -112.0 }
+        15 -> { return -124.0 }
+        _ -> { return -126.0 }
+    }
+}
+
+tree_size(k: int) -> float {
+    match k {
+        0 -> { return 1.1 }
+        1 -> { return 0.95 }
+        2 -> { return 1.05 }
+        3 -> { return 1.1 }
+        4 -> { return 0.9 }
+        6 -> { return 1.05 }
+        7 -> { return 0.95 }
+        8 -> { return 1.1 }
+        9 -> { return 0.9 }
+        12 -> { return 0.95 }
+        _ -> { return 1.0 }
+    }
+}
+
+// One of the machine's two circles (its body, its header) pushed out of a
+// circle at (ox, oz) of radius r. How far it was pushed.
+push_circle(d: *Day, cx: float, cz: float, r: float, ox: float, oz: float, o_r: float) -> float {
+    dx = cx - ox
+    dz = cz - oz
+    dist = num.hypot(dx, dz)
+    least = r + o_r
+    if dist >= least { return 0.0 }
+    if dist < 0.001 {
+        dx = 1.0
+        dz = 0.0
+        dist = 1.0
+    }
+    push = least - dist
+    d.x = d.x + dx / dist * push
+    d.z = d.z + dz / dist * push
+    return push
+}
+
+// The same out of a box x0..x1 by z0..z1.
+push_box(d: *Day, cx: float, cz: float, r: float, x0: float, z0: float, x1: float, z1: float) -> float {
+    nx = num.clamp(cx, x0, x1)
+    nz = num.clamp(cz, z0, z1)
+    dx = cx - nx
+    dz = cz - nz
+    dist = num.hypot(dx, dz)
+    if dist >= r { return 0.0 }
+    if dist < 0.001 {
+        // inside the box: out along the shallowest way
+        left = cx - x0
+        right = x1 - cx
+        up = cz - z0
+        down = z1 - cz
+        m = num.least(num.least(left, right), num.least(up, down))
+        if m == left {
+            d.x = d.x - (r + m)
+        } else if m == right {
+            d.x = d.x + (r + m)
+        } else if m == up {
+            d.z = d.z - (r + m)
+        } else {
+            d.z = d.z + (r + m)
+        }
+        return r
+    }
+    push = r - dist
+    d.x = d.x + dx / dist * push
+    d.z = d.z + dz / dist * push
+    return push
+}
+
+// The machine against everything solid: pushed out, its speed thrown back,
+// and a hard knock felt and paid for.
+collide(d: *Day) {
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    sn = sin(d.heading)
+    cs = cos(d.heading)
+    hit = 0.0
+    part = 0
+    while part < 2 {
+        // the body, a little behind the middle, then the header
+        ahead = -0.6
+        r = 3.3
+        if part == 1 {
+            ahead = day.HEADER_Z
+            r = 3.9
+        }
+        cx = d.x + sn * ahead
+        cz = d.z + cs * ahead
+        // the silo, two stacks and the unloading tower
+        hit = hit_more(d, hit, push_circle(d, cx, cz, r, 18.0, day.BARN_Z - 3.0, 4.6), 0)
+        hit = hit_more(d, hit, push_circle(d, cx, cz, r, -38.0, -86.0, 3.8), 0)
+        hit = hit_more(d, hit, push_circle(d, cx, cz, r, 34.0, -95.0, 3.4), 0)
+        hit = hit_more(d, hit, push_circle(d, cx, cz, r, -13.0, -84.0, 4.3), 0)
+        k = 0
+        while k < YARD_BALES {
+            hit = hit_more(d, hit, push_circle(d, cx, cz, r, bale_x(k), bale_z(k), 2.5), 0)
+            k = k + 1
+        }
+        k = 0
+        while k < YARD_TREES {
+            hit = hit_more(d, hit, push_circle(d, cx, cz, r, tree_x(k), tree_z(k), 1.6 * tree_size(k)), 0)
+            k = k + 1
+        }
+        k = 0
+        while k < list.size(p.obstacles) {
+            o = list.get_raw(p.obstacles, k) as *Obstacle
+            hit = hit_more(d, hit, push_circle(d, cx, cz, r, o.x, o.z, o.r), o.kind)
+            k = k + 1
+        }
+        // the barn and its lean-to
+        bz = day.BARN_Z
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, -12.5, bz - 9.5, 12.5, bz + 9.5), 0)
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, 13.5, bz - 7.5, 22.5, bz + 1.5), 0)
+        // the fence: four sides, the north one open at its gate
+        f = day.FENCE
+        g = day.GATE
+        t = 0.9
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, -f - t, f - t, f + t, f + t), 0)
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, -f - t, -f - t, -g + t, -f + t), 0)
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, g - t, -f - t, f + t, -f + t), 0)
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, f - t, -f - t, f + t, f + t), 0)
+        hit = hit_more(d, hit, push_box(d, cx, cz, r, -f - t, -f - t, -f + t, f + t), 0)
+        part = part + 1
+    }
+    d.last_hit = hit
+    if hit > 0.001 {
+        impact = num.abs(d.speed)
+        d.speed = d.speed * -0.18
+        if impact > 3.2 && d.clock - d.last_bump > 0.22 {
+            d.last_bump = d.clock
+            hard = d.bump_kind == plot.ROCK || d.bump_kind == plot.BALE
+            if hard {
+                juice.shake(fx, num.least(1.1, impact / 9.0))
+                juice.hit_stop(fx, 0.09)
+            } else {
+                juice.shake(fx, num.least(1.1, impact / 14.0))
+                juice.hit_stop(fx, 0.045)
+            }
+            juice.sound(fx, "thud", impact * 0.035)
+            juice.burst(fx, "bump", d.x, 1.2, d.z, 8.0)
+            if hard {
+                if d.bump_kind == plot.ROCK { day.ct_break(d, day.CT_CLEAN) }
+                juice.burst(fx, "knock", d.x, 1.4, d.z, 14.0)
+                if impact > 6.0 {
+                    if d.bump_kind == plot.BALE {
+                        juice.popup(fx, "BONK!", d.x, 4.5, d.z, juice.BAD)
+                    } else {
+                        juice.popup(fx, "CRUNCH!", d.x, 4.5, d.z, juice.BAD)
+                    }
+                    day.break_combo(d)
+                }
+            }
+        }
+    }
+    d.x = num.clamp(d.x, -150.0, 150.0)
+    d.z = num.clamp(d.z, -150.0, 150.0)
+}
+
+// The deeper of two pushes, remembering what gave the last one.
+hit_more(d: *Day, hit: float, push: float, kind: int) -> float {
+    if push <= 0.0 { return hit }
+    d.bump_kind = kind
+    if push > hit { return push }
+    return hit
+}
+
+// ── Driving ────────────────────────────────────────────────────────────
+
+// The machine driven for dt by `c` (already the player's and the auto
+// driver's, summed and clamped). `wetness` is the storm's on the machine
+// (0..1) and `wind` the way it shoves.
+drive(d: *Day, c: *Controls, dt: float, wetness: float, wind: float) {
+    l = day.level_of(d)
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    live = day.running(d)
+    thr = 0.0
+    steer = 0.0
+    brake = false
+    if live {
+        thr = num.clamp(c.thr, -1.0, 1.0)
+        steer = num.clamp(c.steer, -1.0, 1.0)
+        brake = c.brake
+    }
+    d.thr = thr
+    d.brake = brake
+    // rough ground beyond the tilled headland bogs the machine down; the
+    // road up to the barn does not
+    on_road = num.abs(d.x) < 22.0 && d.z < -levels.box_z(l)
+    off = live && !on_road && (num.abs(d.x) > day.DIRT_HALF || num.abs(d.z) > day.DIRT_HALF)
+    off_to = 0.0
+    if off { off_to = 1.0 }
+    d.off = num.damp(d.off, off_to, 7.0, dt)
+    if off {
+        d.speed = d.speed - d.speed * 2.2 * dt
+        if d.clock - d.last_off > 6.0 {
+            d.last_off = d.clock
+            juice.toast(fx, "Rough ground beyond the headland", 1.4)
+        }
+    }
+    in_mud = live && (day.in_pond(d.x, d.z) || plot.in_mud(p, d.x, d.z))
+    mud_to = 0.0
+    if in_mud { mud_to = 1.0 }
+    d.mud = num.damp(d.mud, mud_to, 9.0, dt)
+    grip = 1.0 - 0.55 * d.mud - 0.30 * wetness
+    if wetness > 0.05 && live {
+        d.heading = d.heading + wind * wetness * 0.34 * dt * num.clamp(num.abs(d.speed) / 6.0, 0.0, 1.0)
+    }
+    turbo = d.turbo > 0.0
+    acc = 16.5
+    top = day.MAXF * (0.45 + 0.55 * grip)
+    if turbo {
+        acc = acc * 1.6
+        top = top * 1.5
+    }
+    if thr > 0.0 {
+        d.speed = d.speed + thr * acc * grip * dt
+    } else if thr < 0.0 {
+        d.speed = d.speed + thr * acc * 0.8 * grip * dt
+    } else {
+        d.speed = d.speed - d.speed * 2.6 * dt
+    }
+    if brake { d.speed = d.speed - num.sign(d.speed) * num.least(num.abs(d.speed), 30.0 * dt) }
+    d.speed = d.speed - d.speed * 1.7 * d.mud * dt
+    d.speed = num.clamp(d.speed, -day.MAXR, top)
+
+    // the wheel winds on fast and comes off faster
+    wind_rate = 22.0
+    if steer != 0.0 { wind_rate = 17.0 }
+    d.steer = num.damp(d.steer, steer, wind_rate, dt)
+    d.speed = d.speed - d.speed * num.abs(d.steer) * 0.3 * dt
+
+    // a little authority at a crawl, a calmer rate at speed
+    way = num.sign(d.speed)
+    if way == 0.0 { way = 1.0 }
+    auth = num.clamp(0.2 + num.abs(d.speed) / 3.2, 0.0, 1.18) * way
+    rate = 2.55 * (1.0 - 0.42 * num.abs(d.speed) / day.MAXF)
+    d.heading = d.heading + d.steer * auth * rate * dt
+
+    d.x = d.x + sin(d.heading) * d.speed * dt
+    d.z = d.z + cos(d.heading) * d.speed * dt
+    collide(d)
+}
+
+// ── Cutting ────────────────────────────────────────────────────────────
+
+// The milestone bonuses: a quarter, a half, three quarters, all of it.
+mile_share(i: int) -> float {
+    match i {
+        0 -> { return 0.25 }
+        1 -> { return 0.5 }
+        2 -> { return 0.75 }
+        _ -> { return 0.999 }
+    }
+}
+
+mile_bonus(i: int) -> int {
+    match i {
+        0 -> { return 400 }
+        1 -> { return 900 }
+        2 -> { return 1400 }
+        _ -> { return 2500 }
+    }
+}
+
+mile_words(i: int) -> string {
+    match i {
+        0 -> { return "QUARTER FIELD!" }
+        1 -> { return "HALF AWAY!" }
+        2 -> { return "THREE QUARTERS!" }
+        _ -> { return "FIELD STRIPPED!" }
+    }
+}
+
+// What the header takes this frame: every standing cell under it is cut,
+// its grain goes in the tank, the chain grows. How many cells were cut.
+harvest(d: *Day) -> int {
+    if !day.running(d) { return 0 }
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    h = d.heading
+    cs = cos(h)
+    sn = sin(h)
+    // the header's box on the grid
+    min_x = 1000000.0
+    max_x = -1000000.0
+    min_z = 1000000.0
+    max_z = -1000000.0
+    corner = 0
+    while corner < 4 {
+        sx = day.HEADER_HW
+        if corner % 2 == 0 { sx = -day.HEADER_HW }
+        sz = day.HEADER_Z + 1.4
+        if corner < 2 { sz = day.HEADER_Z - 1.4 }
+        wx = d.x + sx * cs + sz * sn
+        wz = d.z - sx * sn + sz * cs
+        min_x = num.least(min_x, wx)
+        max_x = num.most(max_x, wx)
+        min_z = num.least(min_z, wz)
+        max_z = num.most(max_z, wz)
+        corner = corner + 1
+    }
+    last = levels.N - 1
+    i0 = num.clamp_int(num.floor_int((min_x + levels.HALF) / levels.S), 0, last)
+    i1 = num.clamp_int(num.ceil_int((max_x + levels.HALF) / levels.S), 0, last)
+    j0 = num.clamp_int(num.floor_int((min_z + levels.HALF) / levels.S), 0, last)
+    j1 = num.clamp_int(num.ceil_int((max_z + levels.HALF) / levels.S), 0, last)
+    n = 0
+    lodged = 0
+    j = j0
+    while j <= j1 {
+        i = i0
+        while i <= i1 {
+            k = j * levels.N + i
+            if plot.standing(p, k) {
+                dx = plot.x_of(p, k) - d.x
+                dz = plot.z_of(p, k) - d.z
+                lx = dx * cs - dz * sn
+                lz = dx * sn + dz * cs
+                if num.abs(lx) <= day.HEADER_HW + 0.2 && lz >= day.HEADER_Z - 1.45 && lz <= day.HEADER_Z + 1.45 {
+                    if plot.is_lodged(p, k) { lodged = lodged + 1 }
+                    _f = plot.fell(p, k, plot.CUT, h)
+                    n = n + 1
+                }
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    if n == 0 { return 0 }
+    juice.burst(fx, "chaff", d.x, day.GROUND_Y, d.z, n as float)
+    juice.rumble(fx, 0.24 + (n as float) * 0.06)
+    d.cut = d.cut + n
+    need = num.most_int(1, p.need)
+    share = (d.cut as float) / (need as float)
+    m = 0
+    while m < 4 {
+        bit = 1 << m
+        if share >= mile_share(m) && (d.miles & bit) == 0 {
+            d.miles = d.miles | bit
+            juice.banner(fx, mile_words(m), "${num.round(share * 100.0)}% CUT")
+            juice.sound(fx, "chime", 1.0)
+            juice.shake(fx, 0.3)
+            juice.hit_stop(fx, 0.05)
+            day.add_score(d, mile_bonus(m))
+            juice.burst(fx, "cheer", d.x, day.GROUND_Y + 2.0, d.z, 26.0)
+        }
+        m = m + 1
+    }
+    // lodged grain is damp: it weighs less than half in the tank
+    yield = 1.0 - 0.55 * (lodged as float) / (n as float)
+    if lodged > 0 {
+        if lodged >= n && !d.lod_warned {
+            d.lod_warned = true
+            juice.toast(fx, "LODGED CROP - damp grain fills the tank slower", 2.0)
+            juice.sound(fx, "alarm", 1.0)
+        }
+        if d.clock - d.lod_t > 1.6 {
+            d.lod_t = d.clock
+            juice.popup(fx, "-${num.round((1.0 - yield) * 100.0)}% DAMP", d.x, day.GROUND_Y + 3.4, d.z, juice.BAD)
+        }
+        juice.burst(fx, "damp", d.x, day.GROUND_Y + 1.0, d.z, 6.0)
+    }
+    d.tank = num.least(d.tank_cap, d.tank + (n as float) * yield)
+    d.combo = d.combo + n
+    d.combo_t = 2.6
+    mult = day.mult_for(d.combo)
+    if mult > d.mult {
+        d.mult = mult
+        if mult > d.best_mult { d.best_mult = mult }
+        day.ct_hit(d, day.CT_CHAIN, 1)
+        // only the two chains that change the run get the banner
+        if mult >= 6 {
+            juice.banner(fx, "CHAIN x${mult}", "UNSTOPPABLE")
+        } else if mult >= 4 {
+            juice.banner(fx, "CHAIN x${mult}", "FULL SPEED AHEAD")
+        }
+        juice.sound(fx, "tick", mult as float)
+        juice.shake(fx, 0.22)
+    }
+    day.add_score(d, num.round((n as float) * 10.0 * (mult as float) * (0.5 + 0.5 * yield)))
+    juice.sound(fx, "chop", 1.0)
+    if d.tank >= d.tank_cap - 0.5 && !d.warned {
+        d.warned = true
+        if day.level_of(d).blitz <= 0.0 {
+            juice.toast(fx, "TANK FULL - unload at the barn", 2.2)
+            juice.sound(fx, "alarm", 1.0)
+            juice.flash(fx)
+        }
+    }
+    if d.tank < d.tank_cap * 0.9 { d.warned = false }
+    if d.cut >= p.need { day.end_day(d, day.END_FULL) }
+    return n
+}
+
+// ── Picking things up ──────────────────────────────────────────────────
+
+// Golden sheaves: eight seconds and 500 a chain step each, and the magnet
+// crate drags every one left toward the machine.
+sheaves(d: *Day, dt: float) {
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    k = 0
+    while k < list.size(p.sheaves) {
+        s = list.get_raw(p.sheaves, k) as *Sheaf
+        k = k + 1
+        if s.taken { continue }
+        dx = d.x - s.x
+        dz = d.z - s.z
+        dist = num.hypot(dx, dz)
+        if d.magnet > 0.0 && dist >= 1.5 && dist <= 90.0 {
+            // the original's 0.1 + d 0.006 a frame at 60 a second, 0.42 at most
+            v = num.least(0.42, 0.1 + dist * 0.006) * 60.0 * dt
+            s.x = s.x + dx / dist * v
+            s.z = s.z + dz / dist * v
+            dx = d.x - s.x
+            dz = d.z - s.z
+        }
+        if !day.running(d) { continue }
+        if dx * dx + dz * dz > 20.0 { continue }
+        s.taken = true
+        day.ct_hit(d, day.CT_SHEAF, 1)
+        d.left = d.left + 8.0
+        pts = 500 * d.mult
+        day.add_score(d, pts)
+        juice.popup(fx, "+8 s   +${pts}", s.x, 3.4, s.z, juice.GOOD)
+        juice.sound(fx, "pickup", 1.0)
+        juice.shake(fx, 0.3)
+        juice.hit_stop(fx, 0.06)
+        juice.burst(fx, "gold", s.x, 1.5, s.z, 34.0)
+    }
+}
+
+// Supply crates: a turbo kit, a magnet coil or spare grain.
+crates(d: *Day) {
+    if !day.active(d) { return }
+    p = day.plot_of(d)
+    fx = day.fx_of(d)
+    k = 0
+    while k < list.size(p.crates) {
+        c = list.get_raw(p.crates, k) as *Crate
+        k = k + 1
+        if c.taken { continue }
+        dx = d.x - c.x
+        dz = d.z - c.z
+        if dx * dx + dz * dz >= 21.0 { continue }
+        c.taken = true
+        day.ct_hit(d, day.CT_CRATE, 1)
+        juice.sound(fx, "pickup", 1.0)
+        juice.shake(fx, 0.26)
+        juice.hit_stop(fx, 0.05)
+        juice.burst(fx, "crate", c.x, 1.6, c.z, 30.0)
+        if c.kind == plot.TURBO {
+            d.turbo = 9.0
+            d.magnet = 0.0
+            d.turbos_used = d.turbos_used + 1
+            day.ct_hit(d, day.CT_TURBO, 1)
+            juice.banner(fx, "TURBO", "FULL THROTTLE - 9 s")
+            juice.popup(fx, "TURBO", c.x, 4.0, c.z, juice.GOOD)
+            juice.toast(fx, "Turbo kit fitted - the engine screams for 9 s", 2.0)
+            juice.sound(fx, "turbo", 1.0)
+        } else if c.kind == plot.MAGNET {
+            d.magnet = 14.0
+            d.turbo = 0.0
+            juice.banner(fx, "MAGNET", "SHEAVES FLY TO YOU - 14 s")
+            juice.popup(fx, "MAGNET", c.x, 4.0, c.z, juice.GOOD)
+            left = plot.sheaves_left(p)
+            if left > 0 {
+                juice.toast(fx, "${left} sheaves are being pulled in", 1.8)
+            } else {
+                juice.toast(fx, "No sheaves left to pull", 1.8)
+            }
+            juice.sound(fx, "magnet", 1.0)
+        } else {
+            add = num.least(d.tank_cap - d.tank, d.tank_cap * 0.3)
+            d.tank = d.tank + add
+            day.add_score(d, 700 * d.mult)
+            tonnes = num.fixed(add * levels.TPC, 1)
+            juice.banner(fx, "SPARE GRAIN", "+${tonnes} t IN THE HOPPER")
+            juice.popup(fx, "+${tonnes} t", c.x, 4.0, c.z, juice.GOOD)
+            juice.burst(fx, "grain", c.x, 2.0, c.z, 26.0)
+        }
+    }
+}
+
+// ── The barn ───────────────────────────────────────────────────────────
+
+// E at the barn: the pour begins, if the machine is on the pad with grain
+// aboard. `truck_waiting` (the truck's distance, or a negative number when
+// none is waiting) only chooses the advice.
+try_unload(d: *Day, truck_on: bool, truck_near: bool) {
+    if d.unloading || !day.running(d) { return }
+    fx = day.fx_of(d)
+    if d.tank < d.tank_cap * 0.06 {
+        juice.toast(fx, "Tank is empty", 1.5)
+        return
+    }
+    if day.dist_to(d, day.UNLOAD_X, day.UNLOAD_Z) > 17.0 {
+        if truck_near {
+            juice.toast(fx, "Hold E alongside the truck to hand over the load", 1.8)
+        } else if truck_on {
+            juice.toast(fx, "No barn here - catch the grain truck or drive to the barn", 1.5)
+        } else {
+            juice.toast(fx, "Drive up to the barn", 1.5)
+        }
+        return
+    }
+    d.unload_amt = d.tank
+    d.unloading = true
+    juice.toast(fx, "Unloading grain", 1.2)
+}
+
+// The pour: the tank empties in 2.4 seconds, then the load is banked.
+// `rival_behind` is true while a rival is racing and has not finished.
+unload(d: *Day, dt: float, rival_behind: bool) {
+    if d.unload_hold > 0.0 { d.unload_hold = d.unload_hold - dt }
+    if !d.unloading { return }
+    l = day.level_of(d)
+    fx = day.fx_of(d)
+    rate = d.tank_cap / 2.4
+    d.tank = num.most(0.0, d.tank - rate * dt)
+    d.pour_t = d.pour_t - dt
+    if d.pour_t <= 0.0 {
+        d.pour_t = 0.16
+        juice.sound(fx, "pour", 1.0)
+    }
+    if d.tank > 0.01 { return }
+    d.unloading = false
+    d.loads = d.loads + 1
+    if d.left >= l.time * 0.58 { day.ct_hit(d, day.CT_LOAD, 1) }
+    if rival_behind { day.ct_hit(d, day.CT_RIVAL, 1) }
+    t = d.unload_amt * levels.TPC
+    d.tonnes = d.tonnes + t
+    d.delivered = d.delivered + t
+    day.add_score(d, num.round(t * 120.0))
+    juice.banner(fx, "+${num.fixed(t, 1)} t", "GRAIN DELIVERED")
+    juice.sound(fx, "chime", 1.0)
+    // the delivery's camera holds a beat after the last kernel
+    d.unload_hold = 1.6
+    juice.shake(fx, 0.45)
+    juice.hit_stop(fx, 0.06)
+    juice.burst(fx, "delivered", -13.0, 11.6, -84.0, 48.0)
+    if d.delivered >= l.target && !d.finished { day.end_day(d, day.END_WIN) }
+}
