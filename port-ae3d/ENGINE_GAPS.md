@@ -19,8 +19,8 @@ A model with instancing on (`core.model_enable_instancing`) and a parent set
 them in the world: the parent's turn is not applied. Marble Labyrinth hangs
 the whole plate under one pivot that the tilt turns; the shelves, drawn as
 one instanced cube, stayed level while the plate tipped through them (seen
-in `shots/marble/p3-board3` before the change). Smallest program: a pivot
-model turned 10 degrees about x, an instanced cube with two instances parented
-to it, and a plain cube parented beside them; the plain cube turns, the
-instances do not. The port draws a model a shelf instead (a board has 4 to
+in `shots/marble/p3-board3` before the change, while the plain models
+parented beside them, the bumpers, turned). The smallest program would be a
+pivot turned 10 degrees about x with an instanced cube and a plain cube both
+parented to it; it has not been written as a standalone file. The port draws a model a shelf instead (a board has 4 to
 about 20 merged shelves), so the count stays small.
