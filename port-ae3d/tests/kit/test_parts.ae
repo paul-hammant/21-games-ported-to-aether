@@ -1,0 +1,131 @@
+// kit.parts: a model described in a block is instances of four meshes, each
+// part where it was put; a group turns and moves about its pivot; the whole
+// is placed as one. Built with no engine (null): nothing is added or drawn.
+
+import std.spec
+import std.list
+import ae3d.core
+import kit.parts
+import kit.parts (KitModel, KitPart, KitGroup)
+
+near3(a: Vec3, x: float, y: float, z: float) {
+    spec.assert_near(a.x, x, 0.0001)
+    spec.assert_near(a.y, y, 0.0001)
+    spec.assert_near(a.z, z, 0.0001)
+}
+
+cart() -> *KitModel {
+    return parts.model(null, "Cart") {
+        box(0.0, 1.0, 0.0, 2.0, 0.5, 4.0, 0xff0000)
+        block(0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0x00ff00)
+        cyl_x(1.2, 0.5, 1.5, 0.5, 0.3, 0x202020)
+        cone(0.0, 3.5, 0.0, 0.5, 1.0, 0x0000ff)
+        ball(0.0, 5.0, 0.0, 0.25, 0xffffff)
+        group("arm", 0.0, 2.0, -2.0) {
+            box(0.0, 0.0, -1.0, 0.2, 0.2, 2.0, 0x808080)
+            ball(0.0, 0.0, -2.0, 0.3, 0x808080)
+        }
+        box(3.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0xff0000)
+    }
+}
+
+building(fw: @keep ptr) {
+    spec.describe(fw, "a model built") {
+        m = cart()
+        spec.it("has every part, each an instance of its kind's mesh") callback {
+            spec.assert_eq(parts.part_count(m), 8)
+            spec.assert_eq(core.model_instance_count(parts.mesh_of(m, parts.KIND_BOX)), 4)
+            spec.assert_eq(core.model_instance_count(parts.mesh_of(m, parts.KIND_CYL)), 1)
+            spec.assert_eq(core.model_instance_count(parts.mesh_of(m, parts.KIND_CONE)), 1)
+            spec.assert_eq(core.model_instance_count(parts.mesh_of(m, parts.KIND_BALL)), 2)
+        }
+        spec.it("a box is centred where it was put; a block stands on its y") callback {
+            near3(parts.part_position(m, 0), 0.0, 1.0, 0.0)
+            near3(parts.part_position(m, 1), 0.0, 2.5, 1.0)
+        }
+        spec.it("a group's parts hang from its pivot") callback {
+            near3(parts.part_position(m, 5), 0.0, 2.0, -3.0)
+            near3(parts.part_position(m, 6), 0.0, 2.0, -4.0)
+        }
+        spec.it("a part after a group's block is the body's again") callback {
+            p = list.get_raw(m.parts, 7) as *KitPart
+            spec.assert_eq(p.group, -1)
+            near3(parts.part_position(m, 7), 3.0, 0.0, 0.0)
+        }
+        spec.it("a hex colour is linear light: mid grey is 0.22") callback {
+            p = list.get_raw(m.parts, 5) as *KitPart
+            spec.assert_near(p.r, 0.2195, 0.001)
+            red = list.get_raw(m.parts, 0) as *KitPart
+            spec.assert_near(red.r, 1.0, 0.0001)
+            spec.assert_near(red.g, 0.0, 0.0001)
+        }
+        spec.it("a model with nothing of a kind has no mesh for it") callback {
+            only = parts.model(null, "Only") { box(0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0xffffff) }
+            spec.assert_true(parts.mesh_of(only, parts.KIND_BALL) == null)
+            spec.assert_true(parts.mesh_of(only, parts.KIND_BOX) != null)
+        }
+    }
+}
+
+moving(fw: @keep ptr) {
+    spec.describe(fw, "a model moved") {
+        spec.it("placed, every part goes with it and turns about its origin") callback {
+            m = cart()
+            // a quarter turn about y: the model's -z is the world's -x
+            parts.place(m, core.vec3(10.0, 0.0, 20.0), core.quat_rotate(1.5707963, core.vec3(0.0, 1.0, 0.0)))
+            near3(parts.part_position(m, 0), 10.0, 1.0, 20.0)
+            near3(parts.part_position(m, 5), 7.0, 2.0, 20.0)
+            near3(parts.part_position(m, 7), 10.0, 0.0, 17.0)
+        }
+        spec.it("a group turned swings its parts about the pivot, and nothing else") callback {
+            m = cart()
+            // the arm lifted a quarter turn about x: what pointed along -z points up
+            parts.turn(m, "arm", core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+            parts.place(m, m.at, m.facing)
+            near3(parts.part_position(m, 6), 0.0, 4.0, -2.0)
+            near3(parts.part_position(m, 0), 0.0, 1.0, 0.0)
+        }
+        spec.it("a group shifted moves from its pivot") callback {
+            m = cart()
+            parts.shift(m, "arm", 0.0, 0.5, 0.0)
+            near3(parts.part_position(m, 5), 0.0, 2.5, -3.0)
+        }
+        spec.it("a point on a group is found in the world: a pipe's mouth") callback {
+            m = cart()
+            parts.turn(m, "arm", core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+            parts.place(m, core.vec3(1.0, 0.0, 0.0), m.facing)
+            near3(parts.point(m, "arm", 0.0, 0.0, -2.0), 1.0, 4.0, -2.0)
+            near3(parts.point(m, "", 0.0, 1.0, 0.0), 1.0, 1.0, 0.0)
+        }
+        spec.it("resized, it grows about its own origin") callback {
+            m = cart()
+            parts.resize(m, 2.0)
+            near3(parts.part_position(m, 6), 0.0, 4.0, -8.0)
+        }
+        spec.it("repainting changes the parts of one colour and no others") callback {
+            m = cart()
+            parts.repaint(m, 0xff0000, 0x0000ff)
+            a = list.get_raw(m.parts, 0) as *KitPart
+            b = list.get_raw(m.parts, 7) as *KitPart
+            g = list.get_raw(m.parts, 1) as *KitPart
+            spec.assert_near(a.b, 1.0, 0.0001)
+            spec.assert_near(a.r, 0.0, 0.0001)
+            spec.assert_near(b.b, 1.0, 0.0001)
+            spec.assert_near(g.g, 1.0, 0.0001)
+            spec.assert_near(g.b, 0.0, 0.0001)
+        }
+        spec.it("an unknown group is ignored") callback {
+            m = cart()
+            parts.turn(m, "wing", core.quat_rotate(1.0, core.vec3(1.0, 0.0, 0.0)))
+            near3(parts.part_position(m, 5), 0.0, 2.0, -3.0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kit.parts")
+    building(fw)
+    moving(fw)
+    return spec.run_summary(fw)
+}

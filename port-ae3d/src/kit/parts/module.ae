@@ -1,0 +1,464 @@
+// kit.parts: a model made of simple coloured solids, described in a block:
+// every vehicle, creature, building and prop of these games (a THREE.Group
+// of boxes and cylinders with a material each, in the originals). After
+// Amberwick's farm.vox.
+//
+// Each kind of solid is one instanced mesh: a part is an instance with its
+// own transform and colour, so a model is a few draws on Vulkan and OpenGL
+// alike. Colours are sRGB hex, as three.js takes them.
+//
+//     barn = parts.model(e, "Barn") {
+//         box(0.0, 6.0, 0.0, 22.0, 12.0, 16.0, 0xa8342a)     // centre, then w, h, d
+//         block(14.0, 0.0, -11.0, 2.0, 4.0, 2.0, 0x7d251e)   // standing on y = 0
+//         box_turned(x, y, z, w, h, d, 0x6b4a3a, rx, ry, rz) // turned about x, then y, then z
+//         cyl(x, y, z, r, h, 0x9a958a)                       // upright; cyl_x and cyl_z lie down
+//         taper(x, y, z, top_r, bottom_r, h, 0x8a7a5a)       // a tapered post
+//         cone(x, y, z, r, h, 0x3f7a35)   ball(x, y, z, r, 0x2e6a2a)
+//         jitter(0.06)                                       // the colour spread of what follows
+//         group("reel", 0.0, 2.1, 5.2) {                     // a part that moves: a pivot,
+//             box(0.0, 0.9, 0.0, 7.4, 0.12, 0.3, 0xd8a020)   // and its solids about the pivot
+//         }
+//     }
+//     parts.turn(barn, "reel", core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0)))
+//     parts.place(barn, at, facing)        // the whole model moved; its groups keep their turns
+//
+// A model with no groups that is never placed costs nothing after it is built.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+
+extern pow(x: float, y: float) -> float
+
+const KIND_BOX = 0
+const KIND_CYL = 1
+const KIND_CONE = 2
+const KIND_BALL = 3
+const KINDS = 4
+
+struct KitPart {
+    kind: int
+    group: int              // -1: the model's own body
+    pos: Vec3
+    size: Vec3
+    q: Quat
+    r: float
+    g: float
+    b: float
+    slot: int               // its instance in its kind's mesh
+}
+
+struct KitGroup {
+    name: string
+    pivot: Vec3             // where it hangs on the model
+    offset: Vec3            // moved from there (parts.shift)
+    q: Quat                 // turned about the pivot (parts.turn)
+    hidden: bool
+}
+
+struct KitPartsPlan {
+    parts: ptr              // list of *KitPart
+    groups: ptr             // list of *KitGroup
+    jitter: float
+    seed: int
+}
+
+// What a block describes: the model's body (group -1) or one of its groups.
+struct KitPartsScope {
+    plan: ptr               // *KitPartsPlan
+    group: int
+}
+
+struct KitModel {
+    meshes: ptr             // *Model[KINDS], null where the model has none of a kind
+    counts: ptr             // int[KINDS]
+    parts: ptr              // list of *KitPart
+    groups: ptr             // list of *KitGroup
+    at: Vec3
+    facing: Quat
+    scale: float
+    count: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+plan_new() -> ptr {
+    p = heap.new(KitPartsPlan)
+    p.parts = list.new()
+    p.groups = list.new()
+    p.jitter = 0.0
+    p.seed = 20261216
+    scope = heap.new(KitPartsScope)
+    scope.plan = p as ptr
+    scope.group = -1
+    return scope as ptr
+}
+
+plan_of(_ctx: ptr) -> *KitPartsPlan { return (_ctx as *KitPartsScope).plan as *KitPartsPlan }
+
+plan_rnd(p: *KitPartsPlan) -> float {
+    p.seed = (p.seed * 1103515245 + 12345) & 2147483647
+    return ((p.seed >> 7) & 16777215) as float / 16777216.0
+}
+
+// An sRGB hex colour's channel as linear light.
+channel(hex: int, shift: int) -> float {
+    v = ((hex >> shift) & 255) as float / 255.0
+    return pow(v, 2.2)
+}
+
+upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+// Turned about x, then y, then z (three.js's default Euler order).
+euler(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qz, core.quat_mul(qy, qx))
+}
+
+add(_ctx: ptr, kind: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    plan = plan_of(_ctx)
+    p = heap.new(KitPart)
+    p.kind = kind
+    p.group = (_ctx as *KitPartsScope).group
+    p.pos = core.vec3(x, y, z)
+    p.size = core.vec3(sx, sy, sz)
+    p.q = q
+    k = 1.0 + (plan_rnd(plan) - 0.5) * plan.jitter
+    p.r = channel(hex, 16) * k
+    p.g = channel(hex, 8) * k
+    p.b = channel(hex, 0) * k
+    list.add_raw(plan.parts, p as ptr)
+}
+
+// ── In the block ───────────────────────────────────────────────────────
+
+// The colour spread of the solids after it: a share either way (0 at first).
+jitter(_ctx: ptr, share: float) { plan_of(_ctx).jitter = share }
+
+// A box centred on (x, y, z), w by h by d.
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) {
+    add(_ctx, KIND_BOX, x, y, z, w, h, d, upright(), hex)
+}
+
+// A box standing on y: (x, z) its middle, h tall.
+block(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) {
+    add(_ctx, KIND_BOX, x, y + h * 0.5, z, w, h, d, upright(), hex)
+}
+
+// A centred box turned about x, then y, then z (radians).
+box_turned(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, rx: float, ry: float, rz: float) {
+    add(_ctx, KIND_BOX, x, y, z, w, h, d, euler(rx, ry, rz), hex)
+}
+
+// An upright cylinder centred on (x, y, z), r round and h tall.
+cyl(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    add(_ctx, KIND_CYL, x, y, z, r * 2.0, h, r * 2.0, upright(), hex)
+}
+
+// A cylinder lying along x: a wheel on its axle, a hay bale.
+cyl_x(_ctx: ptr, x: float, y: float, z: float, r: float, length: float, hex: int) {
+    add(_ctx, KIND_CYL, x, y, z, r * 2.0, length, r * 2.0, core.quat_rotate(1.5707963, core.vec3(0.0, 0.0, 1.0)), hex)
+}
+
+// A cylinder lying along z.
+cyl_z(_ctx: ptr, x: float, y: float, z: float, r: float, length: float, hex: int) {
+    add(_ctx, KIND_CYL, x, y, z, r * 2.0, length, r * 2.0, core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)), hex)
+}
+
+// A centred cylinder turned about x, then y, then z.
+cyl_turned(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) {
+    add(_ctx, KIND_CYL, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex)
+}
+
+// A cone centred on (x, y, z): its base r round at y - h/2, its point up.
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    add(_ctx, KIND_CONE, x, y, z, r * 2.0, h, r * 2.0, upright(), hex)
+}
+
+cone_turned(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) {
+    add(_ctx, KIND_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex)
+}
+
+// A ball of radius r.
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) {
+    add(_ctx, KIND_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, upright(), hex)
+}
+
+// A ball squashed or stretched: its three radii.
+blob(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) {
+    add(_ctx, KIND_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, upright(), hex)
+}
+
+// A part of the model that moves on its own: its pivot on the model, and in
+// its block its solids, placed about the pivot.
+group(_ctx: @into ptr, name: string, x: float, y: float, z: float) -> ptr {
+    plan = plan_of(_ctx)
+    g = heap.new(KitGroup)
+    g.name = name
+    g.pivot = core.vec3(x, y, z)
+    g.offset = core.vec3(0.0, 0.0, 0.0)
+    g.q = upright()
+    list.add_raw(plan.groups, g as ptr)
+    scope = heap.new(KitPartsScope)
+    scope.plan = plan as ptr
+    scope.group = list.size(plan.groups) - 1
+    return scope as ptr
+}
+
+// ── Building ───────────────────────────────────────────────────────────
+
+mesh_for(kind: int) -> *Model {
+    match kind {
+        0 -> { return loader.cube(1.0) }
+        1 -> { return shapes.frustum(0.5, 0.5, 1.0, 14) }
+        2 -> { return shapes.cone(0.5, 1.0, 14) }
+        _ -> { return loader.sphere(0.5, 14, 10) }
+    }
+}
+
+// The solids its block laid, as instanced models in the engine.
+builder model(e: *Engine, name: string) with plan_new -> *KitModel {
+    m = heap.new(KitModel)
+    m.meshes = calloc(KINDS, 8)
+    m.counts = calloc(KINDS, 4)
+    m.at = core.vec3(0.0, 0.0, 0.0)
+    m.facing = upright()
+    m.scale = 1.0
+    if _builder == null {
+        m.parts = list.new()
+        m.groups = list.new()
+        return m
+    }
+    plan = plan_of(_builder)
+    m.parts = plan.parts
+    m.groups = plan.groups
+    m.count = list.size(plan.parts)
+    counts = m.counts as int[]
+    k = 0
+    while k < m.count {
+        p = list.get_raw(m.parts, k) as *KitPart
+        p.slot = counts[p.kind]
+        counts[p.kind] = counts[p.kind] + 1
+        k = k + 1
+    }
+    kind = 0
+    while kind < KINDS {
+        if counts[kind] > 0 {
+            mesh = mesh_for(kind)
+            core.model_set_name(mesh, "${name} ${kind}")
+            core.model_matte(mesh, 1.0, 1.0, 1.0)
+            _ok = core.model_enable_instancing(mesh, counts[kind])
+            _c = core.model_enable_instance_colors(mesh)
+            (m.meshes as ptr[])[kind] = mesh as ptr
+        }
+        kind = kind + 1
+    }
+    k = 0
+    while k < m.count {
+        p = list.get_raw(m.parts, k) as *KitPart
+        mesh = (m.meshes as ptr[])[p.kind] as *Model
+        core.model_set_instance_color(mesh, p.slot, p.r, p.g, p.b)
+        k = k + 1
+    }
+    place(m, m.at, m.facing)
+    // added once instanced: OpenGL does not see instancing turned on after
+    kind = 0
+    while kind < KINDS {
+        mesh = (m.meshes as ptr[])[kind] as *Model
+        if mesh != null && e != null { engine.engine_add_model(e, mesh) }
+        kind = kind + 1
+    }
+    heap.free(plan)
+    heap.free(_builder as *KitPartsScope)
+    return m
+}
+
+mesh_of(m: *KitModel, kind: int) -> *Model { return (m.meshes as ptr[])[kind] as *Model }
+
+group_index(m: *KitModel, name: string) -> int {
+    k = 0
+    while k < list.size(m.groups) {
+        if (list.get_raw(m.groups, k) as *KitGroup).name == name { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+group_of(m: *KitModel, name: string) -> *KitGroup {
+    k = group_index(m, name)
+    if k < 0 { return null }
+    return list.get_raw(m.groups, k) as *KitGroup
+}
+
+// A group turned about its pivot (in the model's own axes). Seen at the
+// next place().
+turn(m: *KitModel, name: string, q: Quat) {
+    g = group_of(m, name)
+    if g != null { g.q = q }
+}
+
+// A group moved from its pivot by (x, y, z).
+shift(m: *KitModel, name: string, x: float, y: float, z: float) {
+    g = group_of(m, name)
+    if g != null { g.offset = core.vec3(x, y, z) }
+}
+
+// A group hidden or shown.
+conceal(m: *KitModel, name: string, hidden: bool) {
+    g = group_of(m, name)
+    if g != null { g.hidden = hidden }
+}
+
+// The model's size, about its own origin (1 at first).
+resize(m: *KitModel, scale: float) { m.scale = scale }
+
+// Where part k is in the world, with the model at `at` facing `facing`.
+part_position(m: *KitModel, k: int) -> Vec3 {
+    p = list.get_raw(m.parts, k) as *KitPart
+    local = p.pos
+    if p.group >= 0 {
+        g = list.get_raw(m.groups, p.group) as *KitGroup
+        local = core.v3_add(core.v3_add(g.pivot, g.offset), core.quat_apply(g.q, p.pos))
+    }
+    return core.v3_add(m.at, core.quat_apply(m.facing, core.v3_mul(local, m.scale)))
+}
+
+// A point given in the model's own axes (or a group's, about its pivot), in
+// the world: where a pipe's mouth is, an exhaust's tip.
+point(m: *KitModel, name: string, x: float, y: float, z: float) -> Vec3 {
+    local = core.vec3(x, y, z)
+    g = group_of(m, name)
+    if g != null { local = core.v3_add(core.v3_add(g.pivot, g.offset), core.quat_apply(g.q, local)) }
+    return core.v3_add(m.at, core.quat_apply(m.facing, core.v3_mul(local, m.scale)))
+}
+
+// The whole model at `at`, facing `facing`: every instance written afresh
+// (an instance carries its whole transform).
+place(m: *KitModel, at: Vec3, facing: Quat) {
+    m.at = at
+    m.facing = facing
+    k = 0
+    while k < m.count {
+        p = list.get_raw(m.parts, k) as *KitPart
+        mesh = (m.meshes as ptr[])[p.kind] as *Model
+        local = p.pos
+        q = p.q
+        size = core.v3_mul(p.size, m.scale)
+        if p.group >= 0 {
+            g = list.get_raw(m.groups, p.group) as *KitGroup
+            local = core.v3_add(core.v3_add(g.pivot, g.offset), core.quat_apply(g.q, p.pos))
+            q = core.quat_mul(g.q, p.q)
+            if g.hidden { size = core.vec3(0.0, 0.0, 0.0) }
+        }
+        core.model_set_instance_transform(mesh, p.slot, core.v3_add(at, core.quat_apply(facing, core.v3_mul(local, m.scale))), size, core.quat_mul(facing, q))
+        k = k + 1
+    }
+}
+
+// The whole model out of sight (every instance shrunk to nothing) or back.
+show(m: *KitModel, on: bool) {
+    if on {
+        place(m, m.at, m.facing)
+        return
+    }
+    k = 0
+    while k < m.count {
+        p = list.get_raw(m.parts, k) as *KitPart
+        mesh = (m.meshes as ptr[])[p.kind] as *Model
+        core.model_set_instance_transform(mesh, p.slot, m.at, core.vec3(0.0, 0.0, 0.0), m.facing)
+        k = k + 1
+    }
+}
+
+// Every part painted `from` (an sRGB hex, as it was given) repainted `to`:
+// a skin. Exact colours only, so paint what is to change with no jitter.
+repaint(m: *KitModel, from: int, to: int) {
+    fr = channel(from, 16)
+    fg = channel(from, 8)
+    fb = channel(from, 0)
+    k = 0
+    while k < m.count {
+        p = list.get_raw(m.parts, k) as *KitPart
+        if p.r == fr && p.g == fg && p.b == fb {
+            p.r = channel(to, 16)
+            p.g = channel(to, 8)
+            p.b = channel(to, 0)
+            core.model_set_instance_color(mesh_of(m, p.kind), p.slot, p.r, p.g, p.b)
+        }
+        k = k + 1
+    }
+}
+
+part_count(m: *KitModel) -> int { return m.count }
+
+// ── Pools: many of one thing, coming and going ─────────────────────────
+
+// One mesh drawn up to `most` times, each copy put somewhere or hidden: a
+// flock's bodies, a level's boulders, pickups. (An InstancedMesh with its
+// count changed every frame, in the originals.)
+struct KitPool {
+    mesh: ptr               // *Model
+    most: int
+}
+
+// `mesh` (a kit.shapes or loader model, the pool's from now on) instanced
+// `most` times, all hidden, coloured white: tint each with put's colour.
+pool(e: *Engine, name: string, mesh: *Model, most: int) -> *KitPool {
+    p = heap.new(KitPool)
+    p.mesh = mesh as ptr
+    p.most = most
+    core.model_set_name(mesh, name)
+    core.model_matte(mesh, 1.0, 1.0, 1.0)
+    _ok = core.model_enable_instancing(mesh, most)
+    _c = core.model_enable_instance_colors(mesh)
+    k = 0
+    while k < most {
+        core.model_set_instance_transform(mesh, k, core.vec3(0.0, -1000.0, 0.0), core.vec3(0.0, 0.0, 0.0), upright())
+        core.model_set_instance_color(mesh, k, 1.0, 1.0, 1.0)
+        k = k + 1
+    }
+    if e != null { engine.engine_add_model(e, mesh) }
+    return p
+}
+
+pool_mesh(p: *KitPool) -> *Model { return p.mesh as *Model }
+
+// Copy k at a place, of a size, turned, in an sRGB hex colour.
+put(p: *KitPool, k: int, at: Vec3, size: Vec3, q: Quat, hex: int) {
+    if k < 0 || k >= p.most { return }
+    mesh = p.mesh as *Model
+    core.model_set_instance_transform(mesh, k, at, size, q)
+    core.model_set_instance_color(mesh, k, channel(hex, 16), channel(hex, 8), channel(hex, 0))
+}
+
+// Copy k moved, its colour as it was.
+move(p: *KitPool, k: int, at: Vec3, size: Vec3, q: Quat) {
+    if k < 0 || k >= p.most { return }
+    core.model_set_instance_transform(p.mesh as *Model, k, at, size, q)
+}
+
+// Copy k in linear light (r, g, b), for a colour worked out, not named.
+tint(p: *KitPool, k: int, r: float, g: float, b: float) {
+    if k < 0 || k >= p.most { return }
+    core.model_set_instance_color(p.mesh as *Model, k, r, g, b)
+}
+
+// Copy k out of sight.
+drop(p: *KitPool, k: int) {
+    if k < 0 || k >= p.most { return }
+    core.model_set_instance_transform(p.mesh as *Model, k, core.vec3(0.0, -1000.0, 0.0), core.vec3(0.0, 0.0, 0.0), upright())
+}
+
+// Every copy from `from` on out of sight: after putting the first `from`.
+drop_from(p: *KitPool, from: int) {
+    k = from
+    while k < p.most {
+        drop(p, k)
+        k = k + 1
+    }
+}

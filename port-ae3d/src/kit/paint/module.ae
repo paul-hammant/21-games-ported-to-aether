@@ -1,0 +1,367 @@
+// kit.paint: pictures painted in code and handed to the engine by name (the
+// originals drew theirs on a 2D canvas for CanvasTexture). A picture is a
+// block of strokes laid one over the last; colours are sRGB hex.
+//
+//     name = paint.picture("harvest://soil", 256, 256) {
+//         fill(0x6b4a2a)
+//         gradient(0xe8c050, 0x7a5c1e)             // top to bottom
+//         speckle(0.10, 7)                         // light and dark grains: share, seed
+//         stripes(12, 0.35, 0x4e3620, 0.6)         // rows across: count, width share, colour, strength
+//         blotches(40, 0.08, 0x8a6a3a, 0.5, 3)     // soft discs: count, radius share, colour, strength, seed
+//         glow(0xffffff, 1.0, 0.0)                 // a round glow: colour, alpha at the middle, at the rim
+//         ring(0.6, 0.9, 0xffcf40, 1.0)            // a ring: inner and outer share of the half width
+//         checker(8, 0xffffff, 0x202020)
+//     }
+//     core.model_set_texture(m, name)
+//
+// What is painted is tested as numbers (paint.at) with no engine.
+
+import std.list
+import ae3d.core
+import ae3d.picture
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+struct KitCanvas {
+    name: string
+    w: int
+    h: int
+    px: ptr                 // float[w * h * 4], 0..1, sRGB as given
+}
+
+chan(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// A small generator of the canvas's own, by seed.
+hash(seed: int, i: int) -> float {
+    s = (seed * 374761393 + i * 668265263) & 2147483647
+    s = ((s ^ (s >> 13)) * 1274126177) & 2147483647
+    return ((s >> 7) & 65535) as float / 65536.0
+}
+
+
+// Pixel (x, y) blended toward a colour by `amount`; its alpha untouched.
+blend(c: *KitCanvas, x: int, y: int, r: float, g: float, b: float, amount: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    px = c.px as float[]
+    o = (y * c.w + x) * 4
+    px[o] = px[o] + (r - px[o]) * amount
+    px[o + 1] = px[o + 1] + (g - px[o + 1]) * amount
+    px[o + 2] = px[o + 2] + (b - px[o + 2]) * amount
+}
+
+// ── Strokes ────────────────────────────────────────────────────────────
+
+// The whole picture one colour, opaque.
+p_fill(c: *KitCanvas, hex: int) {
+    px = c.px as float[]
+    i = 0
+    while i < c.w * c.h {
+        px[i * 4] = chan(hex, 16)
+        px[i * 4 + 1] = chan(hex, 8)
+        px[i * 4 + 2] = chan(hex, 0)
+        px[i * 4 + 3] = 1.0
+        i = i + 1
+    }
+}
+
+// The whole picture clear (alpha 0), of a colour for its edges to blend to.
+p_clear(c: *KitCanvas, hex: int) {
+    p_fill(c, hex)
+    px = c.px as float[]
+    i = 0
+    while i < c.w * c.h {
+        px[i * 4 + 3] = 0.0
+        i = i + 1
+    }
+}
+
+// From `top` on the first row to `bottom` on the last, opaque.
+p_gradient(c: *KitCanvas, top: int, bottom: int) {
+    px = c.px as float[]
+    y = 0
+    while y < c.h {
+        t = 0.0
+        if c.h > 1 { t = (y as float) / ((c.h - 1) as float) }
+        x = 0
+        while x < c.w {
+            o = (y * c.w + x) * 4
+            px[o] = chan(top, 16) + (chan(bottom, 16) - chan(top, 16)) * t
+            px[o + 1] = chan(top, 8) + (chan(bottom, 8) - chan(top, 8)) * t
+            px[o + 2] = chan(top, 0) + (chan(bottom, 0) - chan(top, 0)) * t
+            px[o + 3] = 1.0
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// Every pixel a little lighter or darker, by up to `share`.
+p_speckle(c: *KitCanvas, share: float, seed: int) {
+    px = c.px as float[]
+    i = 0
+    while i < c.w * c.h {
+        k = 1.0 + (hash(seed, i) - 0.5) * 2.0 * share
+        px[i * 4] = px[i * 4] * k
+        px[i * 4 + 1] = px[i * 4 + 1] * k
+        px[i * 4 + 2] = px[i * 4 + 2] * k
+        i = i + 1
+    }
+}
+
+// `count` bands across (running along x), each `width` of its row's share,
+// blended in by `strength`: furrows, planks.
+p_stripes(c: *KitCanvas, count: int, width: float, hex: int, strength: float) {
+    y = 0
+    while y < c.h {
+        along = (y as float) * (count as float) / (c.h as float)
+        part = along - ((along as int) as float)
+        if part < width {
+            x = 0
+            while x < c.w {
+                blend(c, x, y, chan(hex, 16), chan(hex, 8), chan(hex, 0), strength)
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+}
+
+// `count` soft discs scattered by `seed`, each `radius` of the width, fading
+// to their edge.
+p_blotches(c: *KitCanvas, count: int, radius: float, hex: int, strength: float, seed: int) {
+    r = radius * (c.w as float)
+    k = 0
+    while k < count {
+        cx = hash(seed, k * 3) * (c.w as float)
+        cy = hash(seed, k * 3 + 1) * (c.h as float)
+        rr = r * (0.5 + hash(seed, k * 3 + 2))
+        y = (cy - rr) as int
+        while (y as float) <= cy + rr {
+            x = (cx - rr) as int
+            while (x as float) <= cx + rr {
+                dx = (x as float) - cx
+                dy = (y as float) - cy
+                d = sqrt(dx * dx + dy * dy) / rr
+                if d < 1.0 {
+                    // wrapped, so the picture tiles
+                    blend(c, (x + c.w) % c.w, (y + c.h) % c.h, chan(hex, 16), chan(hex, 8), chan(hex, 0), strength * (1.0 - d * d))
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        k = k + 1
+    }
+}
+
+// A round glow filling the picture: a colour whose alpha runs from `middle`
+// at the centre to `rim` at the edge, clear outside.
+p_glow(c: *KitCanvas, hex: int, middle: float, rim: float) {
+    px = c.px as float[]
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            dx = ((x as float) + 0.5) / (c.w as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (c.h as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            o = (y * c.w + x) * 4
+            px[o] = chan(hex, 16)
+            px[o + 1] = chan(hex, 8)
+            px[o + 2] = chan(hex, 0)
+            a = 0.0
+            if d < 1.0 { a = middle + (rim - middle) * d }
+            px[o + 3] = a
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A ring between `inner` and `outer` (shares of the half width), opaque by
+// `alpha`, over whatever is there.
+p_ring(c: *KitCanvas, inner: float, outer: float, hex: int, alpha: float) {
+    px = c.px as float[]
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            dx = ((x as float) + 0.5) / (c.w as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (c.h as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            if d >= inner && d <= outer {
+                o = (y * c.w + x) * 4
+                px[o] = chan(hex, 16)
+                px[o + 1] = chan(hex, 8)
+                px[o + 2] = chan(hex, 0)
+                px[o + 3] = alpha
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// Squares of two colours, `count` across.
+p_checker(c: *KitCanvas, count: int, a: int, b: int) {
+    px = c.px as float[]
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            hex = a
+            if ((x * count / c.w) + (y * count / c.h)) % 2 == 1 { hex = b }
+            o = (y * c.w + x) * 4
+            px[o] = chan(hex, 16)
+            px[o + 1] = chan(hex, 8)
+            px[o + 2] = chan(hex, 0)
+            px[o + 3] = 1.0
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A filled box from (x0, y0) to (x1, y1), in shares of the picture.
+p_rect(c: *KitCanvas, x0: float, y0: float, x1: float, y1: float, hex: int, strength: float) {
+    y = (y0 * (c.h as float)) as int
+    while (y as float) < y1 * (c.h as float) {
+        x = (x0 * (c.w as float)) as int
+        while (x as float) < x1 * (c.w as float) {
+            blend(c, x, y, chan(hex, 16), chan(hex, 8), chan(hex, 0), strength)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// ── The block's words: each stroke is noted, and painted when the block
+// ends and the picture's size is known ─────────────────────────────────
+
+struct KitStroke {
+    kind: int
+    f0: float
+    f1: float
+    f2: float
+    f3: float
+    i0: int
+    i1: int
+    i2: int
+}
+
+struct KitStrokes {
+    list: ptr
+}
+
+strokes_new() -> ptr {
+    s = heap.new(KitStrokes)
+    s.list = list.new()
+    return s as ptr
+}
+
+note(_ctx: ptr, kind: int, f0: float, f1: float, f2: float, f3: float, i0: int, i1: int, i2: int) {
+    st = heap.new(KitStroke)
+    st.kind = kind
+    st.f0 = f0
+    st.f1 = f1
+    st.f2 = f2
+    st.f3 = f3
+    st.i0 = i0
+    st.i1 = i1
+    st.i2 = i2
+    list.add_raw((_ctx as *KitStrokes).list, st as ptr)
+}
+
+fill(_ctx: ptr, hex: int) { note(_ctx, 0, 0.0, 0.0, 0.0, 0.0, hex, 0, 0) }
+clear(_ctx: ptr, hex: int) { note(_ctx, 1, 0.0, 0.0, 0.0, 0.0, hex, 0, 0) }
+gradient(_ctx: ptr, top: int, bottom: int) { note(_ctx, 2, 0.0, 0.0, 0.0, 0.0, top, bottom, 0) }
+speckle(_ctx: ptr, share: float, seed: int) { note(_ctx, 3, share, 0.0, 0.0, 0.0, seed, 0, 0) }
+stripes(_ctx: ptr, count: int, width: float, hex: int, strength: float) { note(_ctx, 4, width, strength, 0.0, 0.0, count, hex, 0) }
+blotches(_ctx: ptr, count: int, radius: float, hex: int, strength: float, seed: int) { note(_ctx, 5, radius, strength, 0.0, 0.0, count, hex, seed) }
+glow(_ctx: ptr, hex: int, middle: float, rim: float) { note(_ctx, 6, middle, rim, 0.0, 0.0, hex, 0, 0) }
+ring(_ctx: ptr, inner: float, outer: float, hex: int, alpha: float) { note(_ctx, 7, inner, outer, alpha, 0.0, hex, 0, 0) }
+checker(_ctx: ptr, count: int, a: int, b: int) { note(_ctx, 8, 0.0, 0.0, 0.0, 0.0, count, a, b) }
+rect(_ctx: ptr, x0: float, y0: float, x1: float, y1: float, hex: int, strength: float) { note(_ctx, 9, x0, y0, x1, y1, hex, num_of(strength), 0) }
+
+// A strength kept in an int slot, in thousandths.
+num_of(v: float) -> int { return (v * 1000.0 + 0.5) as int }
+
+// The strokes painted on a new canvas w by h, and forgotten.
+painted(_builder: ptr, w: int, h: int) -> *KitCanvas {
+    c = heap.new(KitCanvas)
+    c.w = w
+    c.h = h
+    c.px = calloc(w * h * 4, 8)
+    if _builder == null { return c }
+    strokes = _builder as *KitStrokes
+    k = 0
+    while k < list.size(strokes.list) {
+        st = list.get_raw(strokes.list, k) as *KitStroke
+        match st.kind {
+            0 -> { p_fill(c, st.i0) }
+            1 -> { p_clear(c, st.i0) }
+            2 -> { p_gradient(c, st.i0, st.i1) }
+            3 -> { p_speckle(c, st.f0, st.i0) }
+            4 -> { p_stripes(c, st.i0, st.f0, st.i1, st.f1) }
+            5 -> { p_blotches(c, st.i0, st.f0, st.i1, st.f1, st.i2) }
+            6 -> { p_glow(c, st.i0, st.f0, st.f1) }
+            7 -> { p_ring(c, st.f0, st.f1, st.i0, st.f2) }
+            8 -> { p_checker(c, st.i0, st.i1, st.i2) }
+            _ -> { p_rect(c, st.f0, st.f1, st.f2, st.f3, st.i0, (st.i1 as float) / 1000.0) }
+        }
+        heap.free(st)
+        k = k + 1
+    }
+    list.free(strokes.list)
+    heap.free(strokes)
+    return c
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+byte_of(v: float) -> int {
+    i = (v * 255.0 + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+// The strokes of its block painted and the picture registered with the
+// engine under `name`, which it answers (for core.model_set_texture).
+builder picture(name: string, w: int, h: int) with strokes_new -> string {
+    c = painted(_builder, w, h)
+    register(c, name)
+    free(c.px)
+    heap.free(c)
+    return name
+}
+
+// The same picture kept as numbers and not handed to the engine: for a
+// suite (free it with paint.discard).
+builder draft(w: int, h: int) with strokes_new -> *KitCanvas {
+    return painted(_builder, w, h)
+}
+
+discard(c: *KitCanvas) {
+    free(c.px)
+    heap.free(c)
+}
+
+register(c: *KitCanvas, name: string) {
+    bytes = calloc(c.w * c.h, 4)
+    out = bytes as byte[]
+    px = c.px as float[]
+    i = 0
+    while i < c.w * c.h * 4 {
+        out[i] = byte_of(px[i])
+        i = i + 1
+    }
+    _r = picture.register_rgba(name, bytes, c.w, c.h)
+    free(bytes)
+}
+
+// Channel k (0 red .. 3 alpha) of a draft's pixel, 0..1.
+at(c: *KitCanvas, x: int, y: int, k: int) -> float { return (c.px as float[])[(y * c.w + x) * 4 + k] }
