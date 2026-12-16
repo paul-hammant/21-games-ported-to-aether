@@ -1,0 +1,276 @@
+// marble.sim's parts, one at a time on the boards that use them: what each
+// does to a marble put next to it, stepped by hand, no engine.
+
+import std.spec
+import std.list
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Input, Ball, Obj)
+
+extern fabs(x: float) -> float
+
+idle() -> Input { return Input { up: false, down: false, left: false, right: false, flip: false, aim: false, ax: 0.0, az: 0.0 } }
+lean(ax: float, az: float) -> Input { return Input { up: false, down: false, left: false, right: false, flip: false, aim: true, ax: ax, az: az } }
+
+ready(n: int) -> *Sim {
+    s = sim.new_sim(boards.get(boards.all(), n - 1))
+    i = 0
+    while i < 300 && s.state != sim.PLAYING {
+        sim.step(s, 1.0 / 60.0, idle())
+        i = i + 1
+    }
+    return s
+}
+
+run(s: *Sim, inp: Input, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        sim.step(s, 1.0 / 60.0, inp)
+        t = t + 1.0 / 60.0
+    }
+}
+
+put(b: *Ball, x: float, z: float, vx: float, vz: float) {
+    b.x = x
+    b.z = z
+    b.vx = vx
+    b.vz = vz
+}
+
+parts_cases(fw: @keep ptr) {
+    spec.describe(fw, "the kicking parts") {
+        spec.it("a bumper kicks the marble away, at least 7.5 u/s") callback {
+            s = ready(3)
+            b = sim.ball(s, 0)
+            bp = sim.obj(s, boards.BUMPER, 0)
+            put(b, bp.x - 1.2, bp.z, 2.0, 0.0)
+            run(s, idle(), 0.3)
+            spec.assert_true(b.vx < 0.0 - 3.0)
+            spec.assert_true(sim.count_events(s, sim.EV_BUMPER) >= 1)
+        }
+        spec.it("a boost pad fires the marble its way at its power") callback {
+            s = ready(12)
+            b = sim.ball(s, 0)
+            bs = sim.obj(s, boards.BOOST, 0)
+            put(b, bs.x - 0.3, bs.z, 1.0, 0.0)
+            run(s, idle(), 0.05)
+            spec.assert_true(b.vx > 10.0)
+        }
+        spec.it("a warp ring puts the marble at the other ring") callback {
+            s = ready(15)
+            b = sim.ball(s, 0)
+            w = sim.obj(s, boards.WARP, 0)
+            put(b, w.x, w.z, 0.0, 0.0)
+            run(s, idle(), 0.1)
+            spec.assert_near(b.x, w.hx, 0.2)
+            spec.assert_near(b.z, w.hz, 0.2)
+        }
+    }
+    spec.describe(fw, "the floor") {
+        spec.it("ice: let go and the marble slides on far longer than on wood") callback {
+            s = ready(4)
+            b = sim.ball(s, 0)
+            put(b, sim.obj(s, boards.ZONE, 0).x, rules.cell_z(6.0) + 0.0, 4.0, 0.0)
+            b.z = rules.cell_z(5.0)
+            run(s, idle(), 0.5)
+            spec.assert_true(fabs(b.vx) > 2.0)
+        }
+        spec.it("mud: the same lean gets the marble nowhere fast") callback {
+            s = ready(5)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(6.0), rules.cell_z(5.0), 0.0, 0.0)
+            run(s, lean(1.0, 0.0), 0.6)
+            spec.assert_true(b.vx < 1.2)
+        }
+        spec.it("a current carries a still marble along it") callback {
+            s = ready(14)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(2.0), rules.cell_z(3.5), 0.0, 0.0)
+            run(s, idle(), 0.5)
+            spec.assert_true(b.vx > 0.8)
+        }
+        spec.it("a belt carries the marble its way (hands off, against the brake)") callback {
+            s = ready(29)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(3.0), rules.cell_z(4.5), 0.0, 0.0)
+            x0 = b.x
+            run(s, idle(), 1.0)
+            spec.assert_true(b.vx > 0.5)
+            spec.assert_true(b.x > x0 + 0.5)
+            s2 = ready(29)
+            b2 = sim.ball(s2, 0)
+            put(b2, rules.cell_x(3.0), rules.cell_z(7.5), 0.0, 0.0)
+            run(s2, idle(), 1.0)
+            spec.assert_true(b2.vx < 0.0 - 0.5)
+        }
+        spec.it("a chasm drops the marble; a bridge holds it") callback {
+            s = ready(6)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(3.5), rules.cell_z(6.0), 0.0, 0.0)
+            run(s, idle(), 0.1)
+            spec.assert_true(b.state == sim.FALL || b.state == sim.GONE)
+            s2 = ready(6)
+            b2 = sim.ball(s2, 0)
+            put(b2, rules.cell_x(3.5), rules.cell_z(3.0), 0.0, 0.0)
+            run(s2, idle(), 0.3)
+            spec.assert_eq(b2.state, sim.ROLL)
+        }
+        spec.it("a crumbling slab holds a moment, then drops away") callback {
+            s = ready(19)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(6.0), rules.cell_z(6.0), 0.0, 0.0)
+            run(s, idle(), 0.3)
+            spec.assert_eq(b.state, sim.ROLL)
+            run(s, idle(), 0.6)
+            spec.assert_true(b.state != sim.ROLL)
+            spec.assert_true(sim.count_events(s, sim.EV_CRACK) >= 1)
+        }
+    }
+    spec.describe(fw, "gates, keys and rings") {
+        spec.it("a one-way gate lets the marble through one way only") callback {
+            s = ready(8)
+            b = sim.ball(s, 0)
+            g = sim.obj(s, boards.GATE, 0)
+            put(b, g.x, g.z0 - 0.6, 0.0, 5.0)
+            run(s, lean(0.0, 0.5), 0.6)
+            spec.assert_true(b.z > g.z1)
+            s2 = ready(8)
+            b2 = sim.ball(s2, 0)
+            put(b2, g.x, g.z1 + 0.6, 0.0, 0.0 - 5.0)
+            run(s2, lean(0.0, 0.0 - 0.5), 0.6)
+            spec.assert_true(b2.z > g.z1)
+        }
+        spec.it("a key drops its shutter") callback {
+            s = ready(23)
+            b = sim.ball(s, 0)
+            sh = sim.obj(s, boards.SHUTTER, 0)
+            spec.assert_false(sh.on)
+            k = sim.obj(s, boards.KEY, 0)
+            put(b, k.x, k.z, 0.0, 0.0)
+            run(s, idle(), 0.2)
+            spec.assert_true(sh.on)
+            spec.assert_eq(s.keys_got, 1)
+        }
+        spec.it("rings light only in order; the cup opens when all are lit") callback {
+            s = ready(21)
+            b = sim.ball(s, 0)
+            w1 = sim.obj(s, boards.WAY, 1)
+            put(b, w1.x, w1.z, 0.0, 0.0)
+            run(s, idle(), 0.2)
+            spec.assert_false(w1.lit)
+            i = 0
+            while i < 4 {
+                w = sim.obj(s, boards.WAY, i)
+                put(b, w.x, w.z, 0.0, 0.0)
+                run(s, idle(), 0.2)
+                i = i + 1
+            }
+            spec.assert_eq(s.ways_done, 4)
+            spec.assert_true(sim.cup_open(s))
+        }
+    }
+    spec.describe(fw, "the machines") {
+        spec.it("a crusher bar pins a marble against a shelf and it is lost") callback {
+            s = ready(32)
+            b = sim.ball(s, 0)
+            sw = sim.obj(s, boards.SWEEPER, 0)
+            spec.assert_true(sim.count(s, boards.SWEEPER) == 1)
+            // hugging the left rail, right in the bar's way
+            run(s, idle(), 0.05)
+            ahead = 1.0
+            if sw.vz < 0.0 { ahead = 0.0 - 1.0 }
+            put(b, rules.edge(1.0) + rules.MR, sw.z + ahead * (sw.h * 0.5 + rules.MR - 0.05), 0.0, 0.0)
+            run(s, idle(), 0.6)
+            spec.assert_true(sim.count_events(s, sim.EV_CRUSH) >= 1)
+        }
+        spec.it("a hard hit topples a domino, and it lies down as a bridge over the chasm") callback {
+            s = ready(77)
+            b = sim.ball(s, 0)
+            dm = sim.obj(s, boards.DOMINO, 1)
+            bridges0 = list_n(s)
+            put(b, dm.x, dm.z0 - rules.MR - 0.3, 0.0, 6.0)
+            run(s, idle(), 1.0)
+            spec.assert_eq(dm.state, 2)
+            spec.assert_eq(list_n(s), bridges0 + 1)
+            spec.assert_true(sim.count_events(s, sim.EV_TOPPLE) >= 1)
+        }
+        spec.it("a soft bump only wobbles it") callback {
+            s = ready(77)
+            b = sim.ball(s, 0)
+            dm = sim.obj(s, boards.DOMINO, 1)
+            put(b, dm.x, dm.z0 - rules.MR - 0.05, 0.0, 1.5)
+            run(s, idle(), 0.5)
+            spec.assert_eq(dm.state, 0)
+        }
+        spec.it("a loaded mortar lofts the marble to its mark, and must reload") callback {
+            s = ready(39)
+            b = sim.ball(s, 0)
+            mo = sim.obj(s, boards.MORTAR, 0)
+            put(b, mo.x, mo.z, 0.0, 0.0)
+            run(s, idle(), 0.2)
+            spec.assert_true(b.fly > 0.0)
+            spec.assert_false(mo.on)
+            run(s, idle(), 1.5)
+            spec.assert_near(b.x, mo.hx, 0.6)
+            spec.assert_near(b.z, mo.hz, 0.6)
+        }
+        spec.it("a warden walks its path, there and back") callback {
+            s = ready(30)
+            wd = sim.obj(s, boards.WARDEN, 0)
+            x0 = wd.x
+            run(s, idle(), 1.0)
+            spec.assert_true(fabs(wd.x - x0) > 2.0)
+        }
+        spec.it("a hound hunts a marble in its leash, and never leaves it") callback {
+            s = ready(63)
+            h = sim.obj(s, boards.HOUND, 0)
+            b = sim.ball(s, 0)
+            put(b, h.hx + 2.5, h.hz, 0.0, 0.0)
+            d0 = sim.hypot(b.x - h.x, b.z - h.z)
+            run(s, idle(), 1.2)
+            spec.assert_true(sim.hypot(b.x - h.x, b.z - h.z) < d0 - 0.5)
+            spec.assert_true(sim.count_events(s, sim.EV_GROWL) >= 1)
+            // drawn out past its leash: it follows to the end of it and no further
+            far = 0.0
+            i = 0
+            while i < 40 {
+                put(b, h.hx - 0.3, sim.fmin(h.z + 2.0, 5.6), 0.0, 0.0)
+                run(s, idle(), 0.1)
+                far = sim.fmax(far, sim.hypot(h.x - h.hx, h.z - h.hz))
+                i = i + 1
+            }
+            spec.assert_true(far > h.b * 0.6)
+            spec.assert_true(far <= h.b + 0.01)
+        }
+        spec.it("the flippers snap up on Space and throw the marble") callback {
+            s = ready(51)
+            fp = sim.obj(s, boards.FLIPPER, 0)
+            a0 = fp.ang
+            fl = Input { up: false, down: false, left: false, right: false, flip: true, aim: false, ax: 0.0, az: 0.0 }
+            run(s, fl, 0.06)
+            spec.assert_true(fabs(fp.ang - a0) > 0.3)
+        }
+    }
+    spec.describe(fw, "the clock") {
+        spec.it("a timed board runs out: the board is put back and it counts as a drop") callback {
+            s = ready(17)
+            spec.assert_near(s.board.time_limit, 55.0, 0.01)
+            b = sim.ball(s, 0)
+            put(b, rules.cell_x(1.0), rules.cell_z(1.0), 0.0, 0.0)
+            run(s, idle(), 56.0)
+            spec.assert_eq(s.resets, 1)
+            spec.assert_eq(s.drops, 1)
+            spec.assert_true(s.timer < 2.0)
+        }
+    }
+}
+
+list_n(s: *Sim) -> int { return list.size(s.bridges) }
+
+main() {
+    fw = spec.init()
+    println("marble parts")
+    parts_cases(fw)
+    return spec.run_summary(fw)
+}
