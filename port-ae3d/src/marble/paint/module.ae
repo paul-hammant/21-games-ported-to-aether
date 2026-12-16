@@ -1,0 +1,237 @@
+// marble.paint: the game's pictures, painted in code and registered with
+// ae3d.picture (no image files): the woods (a pale maple plate, walnut
+// shelves, the darker tray and the desk), the leather blotter under the
+// tray, and the painted rings and chevrons on the plate.
+//
+//     paint.wood("marble://plate", 512, 0xc6a26c, 0x9b7442, 7, 18.0)
+//
+// Each picture is painted once into a buffer of rgba bytes and handed to the
+// engine by name; a model takes it with core.model_set_texture(m, name).
+
+import ae3d.picture
+
+extern calloc(count: int, size: int) -> ptr
+extern free(block: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PLATE = "marble://plate"
+const WALL = "marble://wall"
+const FRAME = "marble://frame"
+const DESK = "marble://desk"
+const PAD = "marble://pad"
+const PIT = "marble://pit"
+const ICE = "marble://ice"
+const MUD = "marble://mud"
+const FLOW = "marble://flow"
+const MIRROR = "marble://mirror"
+const BELT = "marble://belt"
+const TILE = "marble://tile"
+const RING = "marble://ring"
+const CHEVRON = "marble://chevron"
+
+// ── Arithmetic ────────────────────────────────────────────────────────
+
+byte_of(v: float) -> int {
+    i = (v * 255.0 + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+mix(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// The channel of an sRGB hex colour, 0..1, as painted (not linear: a
+// picture holds sRGB).
+chan(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// A lattice hash, 0..1.
+hash(x: int, y: int, seed: int) -> float {
+    h = x * 374761393 + y * 668265263 + seed * 1274126177
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    return ((h & 65535) as float) / 65535.0
+}
+
+smooth(t: float) -> float { return t * t * (3.0 - 2.0 * t) }
+
+// Value noise, tiling every `period` lattice steps.
+noise(x: float, y: float, period: int, seed: int) -> float {
+    xi = floor(x) as int
+    yi = floor(y) as int
+    fx = smooth(x - floor(x))
+    fy = smooth(y - floor(y))
+    x0 = ((xi % period) + period) % period
+    y0 = ((yi % period) + period) % period
+    x1 = (x0 + 1) % period
+    y1 = (y0 + 1) % period
+    a = hash(x0, y0, seed)
+    b = hash(x1, y0, seed)
+    c = hash(x0, y1, seed)
+    d = hash(x1, y1, seed)
+    return mix(mix(a, b, fx), mix(c, d, fx), fy)
+}
+
+// Two octaves.
+fbm(x: float, y: float, period: int, seed: int) -> float {
+    return noise(x, y, period, seed) * 0.65 + noise(x * 2.0, y * 2.0, period * 2, seed + 7) * 0.35
+}
+
+put(out: byte[], o: int, r: float, g: float, b: float, a: float) {
+    out[o] = byte_of(r)
+    out[o + 1] = byte_of(g)
+    out[o + 2] = byte_of(b)
+    out[o + 3] = byte_of(a)
+}
+
+// ── Pictures ──────────────────────────────────────────────────────────
+
+// Wood: long grain along u, the rings warped by noise, a few darker
+// streaks; `light` and `dark` the two ends of the grain, `lines` how many
+// grain lines cross the picture. Tiles both ways.
+wood(name: string, n: int, light: int, dark: int, seed: int, lines: float) {
+    pixels = calloc(n * n, 4)
+    out = pixels as byte[]
+    lr = chan(light, 16)
+    lg = chan(light, 8)
+    lb = chan(light, 0)
+    dr = chan(dark, 16)
+    dg = chan(dark, 8)
+    db = chan(dark, 0)
+    y = 0
+    while y < n {
+        v = (y as float) / (n as float)
+        x = 0
+        while x < n {
+            u = (x as float) / (n as float)
+            warp = fbm(u * 3.0, v * 6.0, 3, seed) * 2.2
+            g = sin((v * lines + warp) * 6.2831853)
+            g = (g * 0.5 + 0.5)
+            g = pow(g, 2.4)
+            fleck = noise(u * 96.0, v * 12.0, 96, seed + 3)
+            streak = noise(u * 2.0, v * 40.0, 2, seed + 11)
+            t = clampf(g * 0.55 + fleck * 0.18 + streak * 0.22, 0.0, 1.0)
+            put(out, (y * n + x) * 4, mix(lr, dr, t), mix(lg, dg, t), mix(lb, db, t), 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, pixels, n, n)
+    free(pixels)
+}
+
+// Leather: a fine pebble of noise over one colour, a soft vignette.
+leather(name: string, n: int, hex: int, seed: int) {
+    pixels = calloc(n * n, 4)
+    out = pixels as byte[]
+    r = chan(hex, 16)
+    g = chan(hex, 8)
+    b = chan(hex, 0)
+    y = 0
+    while y < n {
+        v = (y as float) / (n as float)
+        x = 0
+        while x < n {
+            u = (x as float) / (n as float)
+            p = noise(u * 64.0, v * 64.0, 64, seed) * 0.7 + noise(u * 160.0, v * 160.0, 160, seed + 5) * 0.3
+            dx = u - 0.5
+            dy = v - 0.5
+            vig = 1.0 - clampf((dx * dx + dy * dy) * 1.6, 0.0, 0.42)
+            k = (0.82 + p * 0.3) * vig
+            put(out, (y * n + x) * 4, r * k, g * k, b * k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, pixels, n, n)
+    free(pixels)
+}
+
+// A surface patch on the plate: ice (pale, scratched), mud (dark, lumpy),
+// a current (pale blue bands), a mirror pane (violet glass with a sheen).
+surface(name: string, n: int, kind: int, seed: int) {
+    pixels = calloc(n * n, 4)
+    out = pixels as byte[]
+    y = 0
+    while y < n {
+        v = (y as float) / (n as float)
+        x = 0
+        while x < n {
+            u = (x as float) / (n as float)
+            o = (y * n + x) * 4
+            if kind == 0 {
+                // ice: blue-white with scratches
+                s = noise(u * 8.0 + v * 40.0, v * 3.0, 48, seed)
+                sc = 0.0
+                if s > 0.82 { sc = 0.25 }
+                f = noise(u * 24.0, v * 24.0, 24, seed + 1)
+                put(out, o, 0.72 + f * 0.12 + sc, 0.86 + f * 0.08 + sc, 0.96, 1.0)
+            } else if kind == 1 {
+                // mud: lumps and wet sheen
+                f = fbm(u * 10.0, v * 10.0, 10, seed)
+                w = 0.0
+                if f > 0.62 { w = 0.12 }
+                put(out, o, 0.26 + f * 0.12 + w, 0.17 + f * 0.08 + w, 0.08 + f * 0.04 + w, 1.0)
+            } else if kind == 2 {
+                // a current: bands across the flow
+                band = sin((u * 6.0 + noise(u * 4.0, v * 4.0, 4, seed) * 0.6) * 6.2831853) * 0.5 + 0.5
+                put(out, o, 0.48 + band * 0.18, 0.70 + band * 0.14, 0.84 + band * 0.1, 1.0)
+            } else {
+                // a mirror pane
+                sheen = clampf(1.0 - (u - v + 0.2) * (u - v + 0.2) * 30.0, 0.0, 1.0)
+                put(out, o, 0.42 + sheen * 0.4, 0.34 + sheen * 0.4, 0.62 + sheen * 0.3, 1.0)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, pixels, n, n)
+    free(pixels)
+}
+
+// Brass slats across a belt, for the conveyors (scrolled by moving the model).
+slats(name: string, n: int) {
+    pixels = calloc(n * n, 4)
+    out = pixels as byte[]
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            u = (x as float) / (n as float)
+            s = frac4(u * 4.0)
+            k = 0.55
+            if s > 0.1 && s < 0.9 { k = 0.85 + 0.15 * sin(s * 3.14159) }
+            put(out, (y * n + x) * 4, 0.62 * k, 0.48 * k, 0.26 * k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, pixels, n, n)
+    free(pixels)
+}
+
+frac4(v: float) -> float { return v - floor(v) }
+
+// Every picture the game uses, painted once.
+paint_all() {
+    wood(PLATE, 512, 0xece2cf, 0xc4ad8a, 7, 14.0)
+    wood(WALL, 256, 0x7a4c26, 0x3e2410, 19, 9.0)
+    wood(FRAME, 256, 0x5a3a1e, 0x2a1709, 23, 7.0)
+    wood(DESK, 512, 0x4a3220, 0x1e130b, 31, 10.0)
+    wood(TILE, 128, 0x9a9482, 0x6a6656, 41, 3.0)
+    leather(PAD, 256, 0x7a8a6e, 5)
+    surface(ICE, 128, 0, 3)
+    surface(MUD, 128, 1, 4)
+    surface(FLOW, 128, 2, 6)
+    surface(MIRROR, 128, 3, 8)
+    slats(BELT, 64)
+}

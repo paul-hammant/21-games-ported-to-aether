@@ -1,0 +1,112 @@
+// Marble Labyrinth on ae3d. A wooden tilting labyrinth on a desk under a
+// lamp: tilt the tray (W/A/S/D or the arrows), roll the chrome marble past
+// the holes to the brass cup. Space works the flippers.
+//
+//     ./build.sh marble && ./shoot.sh marble <name> [MARBLE_...=...]
+//
+// Debug start (marble.debug): MARBLE_LEVEL=n (the board, 1 to 94),
+// MARBLE_DEMO=n (the table in marble.demos), MARBLE_TILT=x,z (held),
+// MARBLE_MENU=1 (the level select), MARBLE_LOG=1.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Input, Ball)
+import marble.paint
+import marble.tray
+import marble.tray (Tray)
+import marble.look
+import marble.things
+import marble.things (Things)
+
+struct Game {
+    level: int
+    s: ptr                  // *Sim
+    t: ptr                  // *Tray
+    th: ptr                 // *Things
+    time: float
+}
+
+var g_game: ptr = null
+
+open_board(g: *Game, e: *Engine, n: int) {
+    if g.th != null { things.free_things(g.th as *Things) }
+    if g.t != null { tray.free_tray(g.t as *Tray) }
+    if g.s != null { sim.free_sim(g.s as *Sim) }
+    g.level = n
+    s = sim.new_sim(boards.get(boards.all(), n - 1))
+    g.s = s as ptr
+    t = tray.build(e, s)
+    g.t = t as ptr
+    g.th = things.build(e, s, t) as ptr
+    look.board(e, s, t)
+}
+
+// The keys: the tray tilted by W/A/S/D or the arrows, Space or F for the
+// flippers, Escape or P to pause, Enter to choose.
+controls(e: *Engine) {
+    i = engine.engine_input(e)
+    input.unbind(i, "forward")
+    input.unbind(i, "strafe")
+    input.unbind(i, "rise")
+    input.unbind(i, "look")
+    input.bind_key(i, "tilt_up", platform.KEY_W)
+    input.bind_key(i, "tilt_up", platform.KEY_UP)
+    input.bind_key(i, "tilt_down", platform.KEY_S)
+    input.bind_key(i, "tilt_down", platform.KEY_DOWN)
+    input.bind_key(i, "tilt_left", platform.KEY_A)
+    input.bind_key(i, "tilt_left", platform.KEY_LEFT)
+    input.bind_key(i, "tilt_right", platform.KEY_D)
+    input.bind_key(i, "tilt_right", platform.KEY_RIGHT)
+    input.bind_key(i, "flip", platform.KEY_SPACE)
+    input.bind_key(i, "flip", platform.KEY_F)
+    input.bind_key(i, "pause", platform.KEY_ESCAPE)
+    input.bind_key(i, "pause", platform.KEY_P)
+    input.bind_key(i, "choose", platform.KEY_ENTER)
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    controls(e)
+    paint.paint_all()
+    look.room(e)
+    open_board(g, e, g.level)
+}
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    s = g.s as *Sim
+    g.time = g.time + delta
+    keys = engine.engine_input(e)
+    inp = Input { up: input.held(keys, "tilt_up"), down: input.held(keys, "tilt_down"), left: input.held(keys, "tilt_left"), right: input.held(keys, "tilt_right"), flip: input.held(keys, "flip"), aim: false, ax: 0.0, az: 0.0 }
+    held = look.env_tilt()
+    if held.aim { inp = held }
+    sim.step(s, delta, inp)
+    tray.lean(g.t as *Tray, s.tilt_x, s.tilt_z)
+    things.frame(g.th as *Things, s, delta)
+    look.camera(e, s, delta)
+    sim.events_clear(s)
+}
+
+main() {
+    g = heap.new(Game)
+    g.level = core.env_int("MARBLE_LEVEL", 1)
+    if g.level < 1 { g.level = 1 }
+    if g.level > 94 { g.level = 94 }
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Marble Labyrinth")
+    engine.engine_set_camera_input(e, false)
+    holder = engine.object(e, "Marble", null)
+    engine.script(holder, "marble", null, start, update)
+    engine.engine_run(e)
+    engine.engine_free(e)
+}

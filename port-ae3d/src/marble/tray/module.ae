@@ -1,0 +1,414 @@
+// marble.tray: the toy a board is played on, made for one board: the desk
+// and the leather blotter, the walnut tray that leans a little with the
+// plate, the pale maple plate with its holes and chasms cut out of it, the
+// walnut shelves capped in brass, the brass collars round the holes, the
+// planks and bridges, the painted surfaces (ice, mud, a current, a belt)
+// and the cup. Everything that tilts hangs under `board`, a pivot the
+// frame turns by the sim's tilt; the tray under `cradle`, which leans 0.62
+// as far.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import marble.boards
+import marble.boards (Board, Part)
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Obj, Box)
+import marble.paint
+import marble.props
+import marble.props (Prop)
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+
+const TRAY_IN = 7.06
+const TRAY_OUT = 8.02
+const TRAY_TOP = 0.46
+const TRAY_BOT = 0.0 - 2.02
+const PIT_DEPTH = 1.1
+const SHAFT = 1.6
+
+struct Palette {
+    sky: int
+    board: int
+    wall: int
+    desk: int
+    pad: int
+    key: int
+    rim: int
+}
+
+struct Tray {
+    e: ptr
+    board: ptr             // *Model: the tilting pivot
+    cradle: ptr            // *Model: the tray's pivot
+    models: ptr            // list of *Model: everything static, to remove
+    props: ptr             // list of *Prop
+    pal: Palette
+}
+
+palette(name: string) -> Palette {
+    if name == "cool" { return Palette { sky: 0x070c12, board: 0xb0a57c, wall: 0x4c4327, desk: 0x111316, pad: 0x22303c, key: 0xeaf0fb, rim: 0x4fd6ff } }
+    if name == "moss" { return Palette { sky: 0x090d07, board: 0xad9f63, wall: 0x4a451d, desk: 0x12110a, pad: 0x2b3520, key: 0xf9ecbc, rim: 0x79dd9c } }
+    if name == "rust" { return Palette { sky: 0x110804, board: 0xc39668, wall: 0x633316, desk: 0x150d06, pad: 0x3d1d17, key: 0xffc99c, rim: 0xff8a5c } }
+    if name == "void" { return Palette { sky: 0x07070e, board: 0xa89778, wall: 0x4c3c2d, desk: 0x100e16, pad: 0x1e1f33, key: 0xe2def0, rim: 0x9a8cff } }
+    if name == "ink" { return Palette { sky: 0x040507, board: 0xa3916a, wall: 0x493a23, desk: 0x0d0b09, pad: 0x1c1c20, key: 0xffe4b8, rim: 0x7f92ff } }
+    return Palette { sky: 0x0b0705, board: 0xc6a26c, wall: 0x5f3a1c, desk: 0x150f0a, pad: 0x27563f, key: 0xffe2b6, rim: 0x7fa9ff }
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+srgb(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// A colour lifted or darkened by k, as the original's multiplyScalar.
+scaled(hex: int, k: float) -> int {
+    r = (srgb(hex, 16) * k * 255.0) as int
+    g = (srgb(hex, 8) * k * 255.0) as int
+    b = (srgb(hex, 0) * k * 255.0) as int
+    if r > 255 { r = 255 }
+    if g > 255 { g = 255 }
+    if b > 255 { b = 255 }
+    return (r << 16) | (g << 8) | b
+}
+
+// A colour moved toward its own grey by `k`: the lamp brings the warmth.
+paler(hex: int, k: float) -> int {
+    r = srgb(hex, 16)
+    g = srgb(hex, 8)
+    b = srgb(hex, 0)
+    y = r * 0.3 + g * 0.59 + b * 0.11
+    rr = ((r + (y - r) * k) * 255.0) as int
+    gg = ((g + (y - g) * k) * 255.0) as int
+    bb = ((b + (y - b) * k) * 255.0) as int
+    return (rr << 16) | (gg << 8) | bb
+}
+
+keep(t: *Tray, m: *Model, parent: ptr) -> *Model {
+    if parent != null { _ok = core.model_set_parent(m, parent as *Model) }
+    engine.engine_add_model(t.e as *Engine, m)
+    list.add_raw(t.models, m as ptr)
+    return m
+}
+
+// A textured slab, tinted, centred on (x, y, z).
+slab(t: *Tray, parent: ptr, name: string, x: float, y: float, z: float, w: float, h: float, d: float, tex: string, tint: int, rough: float) -> *Model {
+    m = loader.cube(1.0)
+    core.model_set_name(m, name)
+    if tex != "" { core.model_set_texture(m, tex) }
+    core.model_plastic(m, lin(tint, 16), lin(tint, 8), lin(tint, 0), rough)
+    core.model_set_transform(m, core.vec3(x, y, z), props.level(), core.vec3(w, h, d))
+    return keep(t, m, parent)
+}
+
+// ── The plate ─────────────────────────────────────────────────────────
+
+in_rects(l: ptr, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(l) {
+        b = list.get_raw(l, i) as *Box
+        if x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+v(x: float, y: float, z: float) -> Vec3 { return core.vec3(x, y, z) }
+
+// The plate's top, cell by cell: a whole square; a square with a round
+// hole in it (the hole's mouth meeting the square's edge on 16 rays, two of
+// them through the corners); or nothing over a chasm. Then the hole's shaft
+// and the chasms' walls going down into the dark.
+plate_mesh(s: *Sim) -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    C = rules.CELL
+    H = rules.HALF
+    up = v(0.0, 1.0, 0.0)
+    uvk = 1.0 / (C * 13.0)
+    cz = 0
+    while cz < 13 {
+        cx = 0
+        while cx < 13 {
+            x0 = (cx as float) * C - H
+            z0 = (cz as float) * C - H
+            mx = x0 + C * 0.5
+            mz = z0 + C * 0.5
+            if !in_rects(s.pits, mx, mz) {
+                hole = false
+                i = 0
+                while i < sim.count(s, boards.HOLE) {
+                    h = sim.obj(s, boards.HOLE, i)
+                    if fabs(h.x - mx) < 0.01 && fabs(h.z - mz) < 0.01 { hole = true }
+                    i = i + 1
+                }
+                if !hole {
+                    a = core.mesh_push_vertex(mesh, v(x0, 0.0, z0), (x0 + H) * uvk, (z0 + H) * uvk, up)
+                    b = core.mesh_push_vertex(mesh, v(x0 + C, 0.0, z0), (x0 + C + H) * uvk, (z0 + H) * uvk, up)
+                    c = core.mesh_push_vertex(mesh, v(x0 + C, 0.0, z0 + C), (x0 + C + H) * uvk, (z0 + C + H) * uvk, up)
+                    d = core.mesh_push_vertex(mesh, v(x0, 0.0, z0 + C), (x0 + H) * uvk, (z0 + C + H) * uvk, up)
+                    core.mesh_push_triangle(mesh, a, c, b)
+                    core.mesh_push_triangle(mesh, a, d, c)
+                } else {
+                    holed_cell(mesh, mx, mz, C * 0.5, rules.HOLE_R, uvk, H)
+                }
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+    return shapes.finish(m)
+}
+
+holed_cell(mesh: ptr, mx: float, mz: float, half: float, r: float, uvk: float, H: float) {
+    up = v(0.0, 1.0, 0.0)
+    n = 16
+    first = core.mesh_vertex_count(mesh)
+    k = 0
+    while k <= n {
+        a = 6.2831853 * (k as float) / (n as float)
+        ca = cos(a)
+        sa = sin(a)
+        // the ray to the square's edge
+        m = fabs(ca)
+        if fabs(sa) > m { m = fabs(sa) }
+        ex = mx + ca / m * half
+        ez = mz + sa / m * half
+        ix = mx + ca * r
+        iz = mz + sa * r
+        _a = core.mesh_push_vertex(mesh, v(ix, 0.0, iz), (ix + H) * uvk, (iz + H) * uvk, up)
+        _b = core.mesh_push_vertex(mesh, v(ex, 0.0, ez), (ex + H) * uvk, (ez + H) * uvk, up)
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        i0 = first + k * 2
+        o0 = i0 + 1
+        i1 = i0 + 2
+        o1 = i0 + 3
+        core.mesh_push_triangle(mesh, i0, i1, o1)
+        core.mesh_push_triangle(mesh, i0, o1, o0)
+        k = k + 1
+    }
+}
+
+// The chasms' walls: a face down from every edge of a chasm cell that meets
+// solid plate, and the chasm's floor far below.
+pit_mesh(s: *Sim) -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    C = rules.CELL
+    H = rules.HALF
+    y1 = 0.0 - PIT_DEPTH
+    cz = 0
+    while cz < 13 {
+        cx = 0
+        while cx < 13 {
+            x0 = (cx as float) * C - H
+            z0 = (cz as float) * C - H
+            mx = x0 + C * 0.5
+            mz = z0 + C * 0.5
+            if in_rects(s.pits, mx, mz) {
+                // the floor
+                face(mesh, v(x0, y1, z0), v(x0, y1, z0 + C), v(x0 + C, y1, z0 + C), v(x0 + C, y1, z0))
+                // walls where the neighbour is solid, facing into the chasm
+                if !in_rects(s.pits, mx - C, mz) { face(mesh, v(x0, 0.0, z0), v(x0, 0.0, z0 + C), v(x0, y1, z0 + C), v(x0, y1, z0)) }
+                if !in_rects(s.pits, mx + C, mz) { face(mesh, v(x0 + C, 0.0, z0 + C), v(x0 + C, 0.0, z0), v(x0 + C, y1, z0), v(x0 + C, y1, z0 + C)) }
+                if !in_rects(s.pits, mx, mz - C) { face(mesh, v(x0 + C, 0.0, z0), v(x0, 0.0, z0), v(x0, y1, z0), v(x0 + C, y1, z0)) }
+                if !in_rects(s.pits, mx, mz + C) { face(mesh, v(x0, 0.0, z0 + C), v(x0 + C, 0.0, z0 + C), v(x0 + C, y1, z0 + C), v(x0, y1, z0 + C)) }
+            }
+            cx = cx + 1
+        }
+        cz = cz + 1
+    }
+    return shapes.finish(m)
+}
+
+// A quad a, b, c, d (its front the side they turn clockwise from, as the
+// plate's own faces are wound).
+face(mesh: ptr, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
+    n = core.v3_normalize(core.v3_cross(core.v3_sub(d, a), core.v3_sub(b, a)))
+    i = core.mesh_push_vertex(mesh, a, 0.0, 0.0, n)
+    _b = core.mesh_push_vertex(mesh, b, 1.0, 0.0, n)
+    _c = core.mesh_push_vertex(mesh, c, 1.0, 1.0, n)
+    _d = core.mesh_push_vertex(mesh, d, 0.0, 1.0, n)
+    core.mesh_push_triangle(mesh, i, i + 1, i + 2)
+    core.mesh_push_triangle(mesh, i, i + 2, i + 3)
+}
+
+// ── Making it ─────────────────────────────────────────────────────────
+
+build(e: *Engine, s: *Sim) -> *Tray {
+    t = heap.new(Tray)
+    t.e = e as ptr
+    t.models = list.new()
+    t.props = list.new()
+    b = s.board
+    t.pal = palette(b.pal)
+    P = t.pal
+    cradle = core.model_new()
+    core.model_set_name(cradle, "Cradle")
+    t.cradle = cradle as ptr
+    root = core.model_new()
+    core.model_set_name(root, "Board")
+    t.board = root as ptr
+    rp = t.board
+    cp = t.cradle
+
+    // the desk and the blotter
+    _d = slab(t, null, "Desk", 0.0, TRAY_BOT - 0.5, 0.0, 70.0, 1.0, 50.0, paint.DESK, scaled(P.desk, 4.5), 0.7)
+    _p = slab(t, null, "Pad", 0.0, TRAY_BOT + 0.02, 0.0, 23.0, 0.04, 19.0, paint.PAD, scaled(P.pad, 2.6), 0.9)
+
+    // the tray: four walnut rails round the plate and a floor under it
+    fr = scaled(P.wall, 0.95)
+    mid = (TRAY_IN + TRAY_OUT) * 0.5
+    th = TRAY_OUT - TRAY_IN
+    hy = (TRAY_TOP + TRAY_BOT) * 0.5
+    hh = TRAY_TOP - TRAY_BOT
+    _a = slab(t, cp, "Rail", 0.0, hy, 0.0 - mid, TRAY_OUT * 2.0, hh, th, paint.FRAME, fr, 0.45)
+    _b = slab(t, cp, "Rail", 0.0, hy, mid, TRAY_OUT * 2.0, hh, th, paint.FRAME, fr, 0.45)
+    _c = slab(t, cp, "Rail", 0.0 - mid, hy, 0.0, th, hh, TRAY_IN * 2.0, paint.FRAME, fr, 0.45)
+    _e = slab(t, cp, "Rail", mid, hy, 0.0, th, hh, TRAY_IN * 2.0, paint.FRAME, fr, 0.45)
+    _f = slab(t, cp, "Tray floor", 0.0, TRAY_BOT + 0.2, 0.0, TRAY_IN * 2.0, 0.4, TRAY_IN * 2.0, paint.FRAME, scaled(P.wall, 0.4), 0.8)
+    // brass caps on the rails' corners
+    corner = props.prop(e, cp as *Model, "Caps") {
+        cyl(0.0 - mid, TRAY_TOP, 0.0 - mid, 0.62, 0.08, 0xcb9c55, props.BRASS)
+        cyl(mid, TRAY_TOP, 0.0 - mid, 0.62, 0.08, 0xcb9c55, props.BRASS)
+        cyl(0.0 - mid, TRAY_TOP, mid, 0.62, 0.08, 0xcb9c55, props.BRASS)
+        cyl(mid, TRAY_TOP, mid, 0.62, 0.08, 0xcb9c55, props.BRASS)
+    }
+    list.add_raw(t.props, corner)
+
+    // the plate, its holes and its chasms
+    pm = plate_mesh(s)
+    core.model_set_name(pm, "Plate")
+    core.model_set_texture(pm, paint.PLATE)
+    tint = paler(scaled(P.board, 1.12), 0.45)
+    core.model_plastic(pm, lin(tint, 16), lin(tint, 8), lin(tint, 0), 0.42)
+    _pm = keep(t, pm, rp)
+    under = slab(t, rp, "Plate body", 0.0, 0.0 - rules.BOARD_T * 0.5 - 0.02, 0.0, rules.HALF * 2.0 - 0.02, rules.BOARD_T, rules.HALF * 2.0 - 0.02, "", scaled(P.board, 0.5), 0.8)
+    core.model_set_casts_shadow(under, false)
+    under.visible = list.size(s.pits) == 0
+    if list.size(s.pits) > 0 {
+        pit = pit_mesh(s)
+        core.model_set_name(pit, "Chasm")
+        core.model_matte(pit, 0.03, 0.022, 0.016)
+        core.model_set_double_sided(pit, true)
+        core.model_set_casts_shadow(pit, false)
+        _pt = keep(t, pit, rp)
+    }
+    i = 0
+    while i < sim.count(s, boards.HOLE) {
+        h = sim.obj(s, boards.HOLE, i)
+        hp = props.prop(e, rp as *Model, "Hole") {
+            post(0.0, 0.0 - SHAFT, 0.0, rules.HOLE_R, rules.HOLE_R, SHAFT, 0x0a0705, props.DARK)
+            torus(0.0, 0.03, 0.0, rules.HOLE_R + 0.03, 0.045, 0xe8bb70, props.BRASS)
+            ring(0.0, 0.006, 0.0, rules.HOLE_R + 0.06, rules.HOLE_R + 0.2, 0x2a1d0f, props.MATTE)
+        }
+        props.place(hp as *Prop, h.x, 0.0, h.z)
+        list.add_raw(t.props, hp)
+        i = i + 1
+    }
+
+    // the shelves: walnut, merged, brass on top. One model a shelf (an
+    // instanced model does not follow its parent's turn: ENGINE_GAPS.md).
+    wt = scaled(P.wall, 1.25)
+    n = list.size(s.walls)
+    i = 0
+    while i < n {
+        w = list.get_raw(s.walls, i) as *Box
+        ww = w.x1 - w.x0
+        wd = w.z1 - w.z0
+        cxw = (w.x0 + w.x1) * 0.5
+        czw = (w.z0 + w.z1) * 0.5
+        tint = wt
+        if w.rubber { tint = 0x2a7a4a }
+        _w = slab(t, rp, "Shelf", cxw, rules.WALL_H * 0.5 - 0.01, czw, ww + 0.004, rules.WALL_H, wd + 0.004, paint.WALL, tint, 0.5)
+        cw = ww - 0.12
+        cd = wd - 0.12
+        if ww >= wd { cd = fmin(0.36, wd - 0.14) } else { cw = fmin(0.36, ww - 0.14) }
+        cap = slab(t, rp, "Coping", cxw, rules.WALL_H + 0.018, czw, cw, 0.055, cd, "", 0xcf9f56, 0.4)
+        core.model_set_pbr(cap, 0.5, 0.4)
+        i = i + 1
+    }
+
+    // painted surfaces: ice, mud, a current, a mirror pane, a belt
+    i = 0
+    while i < sim.count(s, boards.ZONE) {
+        z = sim.obj(s, boards.ZONE, i)
+        tex = paint.ICE
+        if z.word == "mud" { tex = paint.MUD }
+        if z.word == "mirror" { tex = paint.MIRROR }
+        _z = slab(t, rp, "Zone", z.x, 0.006, z.z, z.w, 0.012, z.h, tex, 0xffffff, 0.2)
+        i = i + 1
+    }
+    i = 0
+    while i < sim.count(s, boards.FLOW) {
+        z = sim.obj(s, boards.FLOW, i)
+        _z = slab(t, rp, "Current", z.x, 0.006, z.z, z.w, 0.012, z.h, paint.FLOW, 0xffffff, 0.15)
+        i = i + 1
+    }
+    // bridges: planks over the chasm
+    i = 0
+    while i < list.size(s.bridges) {
+        br = list.get_raw(s.bridges, i) as *Box
+        is_seesaw = false
+        j = 0
+        while j < sim.count(s, boards.SEESAW) {
+            ss = sim.obj(s, boards.SEESAW, j)
+            if fabs(ss.x0 - 0.12 - br.x0) < 0.01 && fabs(ss.z0 - 0.12 - br.z0) < 0.01 { is_seesaw = true }
+            j = j + 1
+        }
+        if !is_seesaw {
+            _br = slab(t, rp, "Bridge", (br.x0 + br.x1) * 0.5, 0.0 - 0.09, (br.z0 + br.z1) * 0.5, br.x1 - br.x0, 0.18, br.z1 - br.z0, paint.PLATE, scaled(P.board, 0.8), 0.5)
+        }
+        i = i + 1
+    }
+    return t
+}
+
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// The pivots set from the sim's tilt: the plate by all of it, the tray
+// by 0.62 of it (so the seam between them stays closed).
+lean(t: *Tray, tilt_x: float, tilt_z: float) {
+    q = core.quat_mul(core.quat_rotate(tilt_x, v(1.0, 0.0, 0.0)), core.quat_rotate(tilt_z, v(0.0, 0.0, 1.0)))
+    b = t.board as *Model
+    core.model_set_rotation(b, q)
+    q2 = core.quat_mul(core.quat_rotate(tilt_x * 0.62, v(1.0, 0.0, 0.0)), core.quat_rotate(tilt_z * 0.62, v(0.0, 0.0, 1.0)))
+    core.model_set_rotation(t.cradle as *Model, q2)
+}
+
+root(t: *Tray) -> *Model { return t.board as *Model }
+
+// Everything out of the engine and freed.
+free_tray(t: *Tray) {
+    e = t.e as *Engine
+    i = 0
+    while i < list.size(t.props) {
+        props.drop(list.get_raw(t.props, i) as *Prop)
+        i = i + 1
+    }
+    list.free(t.props)
+    i = 0
+    while i < list.size(t.models) {
+        engine.engine_remove_model(e, list.get_raw(t.models, i) as *Model)
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(t.models) {
+        core.model_free(list.get_raw(t.models, i) as *Model)
+        i = i + 1
+    }
+    list.free(t.models)
+    core.model_free(t.board as *Model)
+    core.model_free(t.cradle as *Model)
+    heap.free(t)
+}

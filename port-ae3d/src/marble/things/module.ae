@@ -1,0 +1,534 @@
+// marble.things: everything on the plate that moves or changes, drawn
+// from the sim each frame: the marbles, the cup, and a prop for every part
+// (gems, pins, bumpers, wardens, hounds, flippers...). Each kind's look is
+// a props builder block below; its frame reads the part's state.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Obj, Ball)
+import marble.tray
+import marble.tray (Tray)
+import marble.props
+import marble.props (Prop)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265
+
+// A prop drawn for a part: which kind, which one.
+struct Thing {
+    kind: int
+    idx: int
+    p: ptr                 // *Prop
+}
+
+struct Things {
+    e: ptr
+    root: ptr              // *Model: the tilting board
+    list: ptr              // list of *Thing
+    marbles: ptr           // list of *Prop, one a marble
+    spins: ptr             // list of Quat-holding Ball spins (*Spin)
+    cup: ptr               // *Prop
+    time: float
+}
+
+struct Spin {
+    q: Quat
+}
+
+add(th: *Things, kind: int, idx: int, p: @keep ptr) {
+    t = heap.new(Thing)
+    t.kind = kind
+    t.idx = idx
+    t.p = p
+    list.add_raw(th.list, t as ptr)
+}
+
+// ── The looks ─────────────────────────────────────────────────────────
+
+look(e: *Engine, root: *Model, kind: int, o: *Obj) -> ptr {
+    k = kind
+    if k == boards.GEM {
+        return props.prop(e, root, "Gem") {
+            gem(0.0, 0.5, 0.0, 0.4, 0x4fb8ff, props.GLOW)
+            ring(0.0, 0.01, 0.0, 0.24, 0.34, 0x9fdcff, props.ADD)
+        }
+    }
+    if k == boards.CHECK {
+        return props.prop(e, root, "Pin") {
+            cyl(0.0, 0.0, 0.0, 0.4, 0.05, 0x93702f, props.BRASS)
+            torus(0.0, 0.07, 0.0, 0.3, 0.035, 0xcb9c55, props.BRASS)
+            cyl(0.0, 0.0, 0.0, 0.06, 0.5, 0xcb9c55, props.BRASS)
+            ball(0.0, 0.55, 0.0, 0.1, 0xe8c07a, props.GLOW)
+        }
+    }
+    if k == boards.WAY {
+        return props.prop(e, root, "Ring") {
+            cyl(0.0, 0.0, 0.0, 0.42, 0.04, 0x5a4020, props.MATTE)
+            torus(0.0, 0.08, 0.0, 0.42, 0.06, 0xcb9c55, props.BRASS)
+            disc(0.0, 0.05, 0.0, 0.34, 0xffd08a, props.ADD)
+        }
+    }
+    if k == boards.KEY {
+        return props.prop(e, root, "Key") {
+            cyl(0.0, 0.0, 0.0, 0.48, 0.09, 0xcb9c55, props.BRASS)
+            cyl(0.0, 0.0, 0.0, 0.34, 0.11, 0x2b1d10, props.MATTE)
+            box(0.0, 0.16, 0.0, 0.5, 0.05, 0.1, 0xffd08a, props.GLOW)
+            torus(0.0 - 0.27, 0.16, 0.0, 0.1, 0.03, 0xffd08a, props.GLOW)
+        }
+    }
+    if k == boards.BUMPER {
+        return props.prop(e, root, "Bumper") {
+            cyl(0.0, 0.0, 0.0, 0.66, 0.06, 0x93702f, props.BRASS)
+            egg(0.0, 0.06, 0.0, 0.56, 0.42, 0.56, 0xa3261c, props.LACQUER)
+            torus(0.0, 0.2, 0.0, 0.5, 0.05, 0xf1e2c0, props.LACQUER)
+            ball(0.0, 0.5, 0.0, 0.1, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.SHUTTER {
+        return props.prop(e, root, "Shutter") {
+            box(0.0, rules.WALL_H * 0.5, 0.0, o.w - 0.06, rules.WALL_H, o.h - 0.06, 0x3a3f48, props.IRON)
+            box(0.0, rules.WALL_H + 0.02, 0.0, o.w, 0.06, o.h, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.BLINK {
+        return props.prop(e, root, "Blink") {
+            box(0.0, rules.WALL_H * 0.5, 0.0, o.w - 0.06, rules.WALL_H, o.h - 0.06, 0x7d5ad0, props.GLOW)
+            box(0.0, 0.01, 0.0, o.w, 0.02, o.h, 0x3a2a60, props.MATTE)
+        }
+    }
+    if k == boards.MOVER {
+        return props.prop(e, root, "Ram") {
+            box(0.0, 0.39, 0.0, o.w, 0.78, o.h, 0x2b2f36, props.IRON)
+            box(0.0, 0.84, 0.0, o.w + 0.14, 0.12, o.h + 0.14, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.GATE {
+        dir = 0.0
+        if o.word == "e" { dir = 0.0 }
+        if o.word == "w" { dir = PI }
+        if o.word == "s" { dir = PI / 2.0 }
+        if o.word == "n" { dir = 0.0 - PI / 2.0 }
+        return props.prop(e, root, "Gate") {
+            box(0.0, 0.2, 0.0, o.w - 0.1, 0.4, o.h - 0.1, 0xcb9c55, props.BRASS)
+            arrow(0.0, 0.5, 0.0, 0.26, 0.6, dir, 0x9cf0b8, props.GLOW)
+        }
+    }
+    if k == boards.PADDLE {
+        return props.prop(e, root, "Paddle") {
+            box(0.0, 0.3, 0.0, o.a, 0.26, 0.3, 0xcb9c55, props.BRASS)
+            cyl(0.0, 0.0, 0.0, 0.2, 0.6, 0x93702f, props.BRASS)
+        }
+    }
+    if k == boards.PLANK {
+        return props.prop(e, root, "Plank") {
+            box(0.0, 0.0 - 0.1, 0.0, o.a, 0.2, 0.8, 0xa9743f, props.MATTE)
+            cyl(0.0, 0.0 - 0.6, 0.0, 0.2, 0.6, 0x93702f, props.BRASS)
+        }
+    }
+    if k == boards.BOOST {
+        dir = atan2(o.vz, o.vx)
+        return props.prop(e, root, "Boost") {
+            cyl(0.0, 0.0, 0.0, 0.52, 0.03, 0x60300c, props.MATTE)
+            arrow(0.0, 0.08, 0.0, 0.34, 0.7, dir, 0xffa040, props.GLOW)
+        }
+    }
+    if k == boards.WARP {
+        hexc = 0x7ce0ff
+        if o.idx % 2 == 1 { hexc = 0xff8ce8 }
+        return props.prop(e, root, "Warp") {
+            disc(0.0, 0.01, 0.0, 0.52, hexc, props.ADD)
+            torus(0.0, 0.06, 0.0, 0.55, 0.045, hexc, props.GLOW)
+            disc(o.hx - o.x, 0.01, o.hz - o.z, 0.52, hexc, props.ADD)
+            torus(o.hx - o.x, 0.06, o.hz - o.z, 0.55, 0.045, hexc, props.GLOW)
+        }
+    }
+    if k == boards.WELL {
+        hexc = 0x6a4cff
+        if o.a > 0.0 { hexc = 0xff7a3a }
+        return props.prop(e, root, "Well") {
+            disc(0.0, 0.008, 0.0, o.b, hexc, props.ADD)
+            torus(0.0, 0.02, 0.0, o.b, 0.03, hexc, props.GLOW)
+            cyl(0.0, 0.0, 0.0, 0.3, 0.05, 0x1a1020, props.DARK)
+        }
+    }
+    if k == boards.COIL {
+        hexc = 0xff9a3a
+        if !o.flag { hexc = 0x5ab8ff }
+        return props.prop(e, root, "Coil") {
+            torus(0.0, 0.08, 0.0, 0.4, 0.09, 0xb8692a, props.BRASS)
+            torus(0.0, 0.2, 0.0, 0.36, 0.09, 0xb8692a, props.BRASS)
+            cyl(0.0, 0.0, 0.0, 0.2, 0.32, 0x6d7684, props.STEEL)
+            torus(0.0, 0.015, 0.0, o.b, 0.025, hexc, props.ADD)
+        }
+    }
+    if k == boards.WARDEN {
+        return props.prop(e, root, "Warden") {
+            ball(0.0, 0.52, 0.0, 0.52, 0xa8b0bc, props.STEEL)
+            torus(0.0, 0.52, 0.0, 0.53, 0.055, 0xcb9c55, props.BRASS)
+            disc(0.0, 0.012, 0.0, 0.8, 0xff5a2c, props.ADD)
+        }
+    }
+    if k == boards.WRECKER {
+        return props.prop(e, root, "Wrecker") {
+            ball(0.0, 0.48, 0.0, 0.46, 0x2b2f36, props.IRON)
+            torus(0.0, 0.48, 0.0, 0.47, 0.05, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.SWEEPER {
+        return props.prop(e, root, "Sweeper") {
+            box(0.0, 0.32, 0.0, o.w, 0.64, o.h, 0x2b2f36, props.IRON)
+            box(0.0, 0.66, 0.0, o.w + 0.05, 0.06, o.h + 0.05, 0xff8a3a, props.GLOW)
+        }
+    }
+    if k == boards.GUST {
+        dir = atan2(o.vz, o.vx)
+        return props.prop(e, root, "Bellows") {
+            box(0.0, 0.25, 0.0, 0.7, 0.5, 0.7, 0x5a3a1e, props.MATTE)
+            arrow(0.0, 0.62, 0.0, 0.25, 0.7, dir, 0xd8f0ff, props.GLOW)
+            disc(o.vx * o.d * 0.5, 0.01, o.vz * o.d * 0.5, o.d * 0.5, 0x9fd8ff, props.ADD)
+        }
+    }
+    if k == boards.PLUNGER {
+        dir = atan2(o.vz, o.vx)
+        return props.prop(e, root, "Plunger") {
+            cyl(0.0, 0.0, 0.0, 0.5, 0.05, 0x2b2f36, props.IRON)
+            cyl(0.0, 0.0, 0.0, 0.36, 0.14, 0xffb066, props.GLOW)
+            arrow(0.0, 0.2, 0.0, 0.2, 0.6, dir, 0xffd08a, props.GLOW)
+        }
+    }
+    if k == boards.MORTAR {
+        return props.prop(e, root, "Mortar") {
+            cyl(0.0, 0.0, 0.0, 0.54, 0.16, 0x2b2f36, props.IRON)
+            post(0.0, 0.16, 0.0, 0.26, 0.34, 0.5, 0xcb9c55, props.BRASS)
+            torus(o.hx - o.x, 0.02, o.hz - o.z, 0.45, 0.04, 0xffc070, props.GLOW)
+        }
+    }
+    if k == boards.FLIPPER {
+        return props.prop(e, root, "Flipper") {
+            box(o.a * 0.5, 0.3, 0.0, o.a, 0.3, 0.34, 0xcb9c55, props.BRASS)
+            box(o.a * 0.5, 0.3, 0.18, o.a * 0.9, 0.24, 0.04, 0x8a1f16, props.RUBBER)
+            cyl(0.0, 0.0, 0.0, 0.24, 0.62, 0x93702f, props.BRASS)
+            ball(o.a, 0.3, 0.0, 0.2, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.SEESAW {
+        len = o.w
+        wid = 0.0
+        if o.on { wid = o.z1 - o.z0 } else { wid = o.x1 - o.x0 }
+        bw = len
+        bd = wid * 0.92
+        if !o.on {
+            bw = wid * 0.92
+            bd = len
+        }
+        return props.prop(e, root, "Seesaw") {
+            box(0.0, 0.0 - 0.11, 0.0, bw, 0.24, bd, 0x7a4c26, props.MATTE)
+            ball(0.0, 0.0 - 0.25, 0.0, 0.2, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.HOUND {
+        eye = 0xffd35a
+        if o.flag { eye = 0xff6ae6 }
+        return props.prop(e, root, "Hound") {
+            egg(0.0, 0.34, 0.0 - 0.05, 0.3, 0.26, 0.48, 0x2b1f18, props.MATTE)
+            egg(0.0, 0.48, 0.38, 0.22, 0.2, 0.24, 0x2b1f18, props.MATTE)
+            egg(0.0, 0.42, 0.58, 0.1, 0.08, 0.14, 0x150f0a, props.MATTE)
+            ball(0.09, 0.55, 0.5, 0.05, eye, props.GLOW)
+            ball(0.0 - 0.09, 0.55, 0.5, 0.05, eye, props.GLOW)
+            egg(0.13, 0.62, 0.32, 0.05, 0.1, 0.06, 0x150f0a, props.MATTE)
+            egg(0.0 - 0.13, 0.62, 0.32, 0.05, 0.1, 0.06, 0x150f0a, props.MATTE)
+            disc(0.0, 0.01, 0.0, 0.7, 0xff8a28, props.ADD)
+        }
+    }
+    if k == boards.BAND {
+        dx = o.hx - o.x
+        dz = o.hz - o.z
+        len = sqrt(dx * dx + dz * dz)
+        a = atan2(dz, dx)
+        return props.prop(e, root, "Band") {
+            cyl(0.0, 0.0, 0.0, 0.12, 0.6, 0xcb9c55, props.BRASS)
+            cyl(dx, 0.0, dz, 0.12, 0.6, 0xcb9c55, props.BRASS)
+            box_turned(dx * 0.5, 0.36, dz * 0.5, len, 0.08, 0.08, 0.0 - a, 0xe0507a, props.RUBBER)
+        }
+    }
+    if k == boards.WHIRL {
+        return props.prop(e, root, "Whirl") {
+            disc(0.0, 0.006, 0.0, o.a, 0x1c4c6a, props.MATTE)
+            torus(0.0, 0.03, 0.0, o.a - 0.05, 0.07, 0x93702f, props.BRASS)
+            box(0.0, 0.02, 0.0, o.a * 1.7, 0.01, 0.12, 0x9fe0ff, props.ADD)
+            box(0.0, 0.02, 0.0, 0.12, 0.01, o.a * 1.7, 0x9fe0ff, props.ADD)
+        }
+    }
+    if k == boards.DOMINO {
+        // the plank stands on edge; its pivot is the edge it falls over
+        len = o.w
+        return props.prop(e, root, "Domino") {
+            box(0.0 - 0.11, 0.975, 0.0, 0.22, 1.95, len, 0xcfa969, props.MATTE)
+            box(0.0 - 0.11, 1.0, 0.0, 0.24, 0.12, len * 0.9, 0x3a2a1a, props.MATTE)
+        }
+    }
+    if k == boards.PISTON {
+        return props.prop(e, root, "Press") {
+            box(0.0, 0.01, 0.0, 1.03, 0.02, 1.03, 0x8a4a10, props.GLOW)
+            cyl(0.0 - 0.6, 0.0, 0.0, 0.11, 1.9, 0xcb9c55, props.BRASS)
+            cyl(0.6, 0.0, 0.0, 0.11, 1.9, 0xcb9c55, props.BRASS)
+            box(0.0, 1.95, 0.0, 1.5, 0.16, 0.3, 0x93702f, props.BRASS)
+            box(0.0, 0.0, 0.0, 0.9, 0.3, 0.9, 0x2b2f36, props.IRON)
+        }
+    }
+    if k == boards.RAMP {
+        a = atan2(o.vx, o.vz)
+        return props.prop(e, root, "Ramp") {
+            box(0.0, 0.16, 0.0, 0.8, 0.08, 1.0, 0xa9743f, props.MATTE)
+            box(0.0, 0.08, 0.4, 0.8, 0.16, 0.12, 0xcb9c55, props.BRASS)
+        }
+    }
+    if k == boards.FADE {
+        return props.prop(e, root, "Slab") {
+            box(0.0, 0.0 - 0.2, 0.0, o.w - 0.06, 0.4, o.h - 0.06, 0x9a8a6e, props.MATTE)
+        }
+    }
+    if k == boards.BELT {
+        return props.prop(e, root, "Belt") {
+            box(0.0, 0.004, 0.0, o.w, 0.01, o.h, 0x5a4020, props.MATTE)
+            arrow(0.0, 0.03, 0.0, 0.3, 0.8, atan2(o.b, o.a), 0xffd08a, props.GLOW)
+        }
+    }
+    return null
+}
+
+// A pulse floor's tiles: one prop, a slab a cell.
+tiles_look(e: *Engine, root: *Model, o: *Obj) -> ptr {
+    cols = ((o.x1 - o.x0) / rules.CELL + 0.5) as int
+    rows = ((o.z1 - o.z0) / rules.CELL + 0.5) as int
+    p = props.prop(e, root, "Tiles") as *Prop
+    r = 0
+    while r < rows {
+        c = 0
+        while c < cols {
+            x = o.x0 + ((c as float) + 0.5) * rules.CELL - o.x
+            z = o.z0 + ((r as float) + 0.5) * rules.CELL - o.z
+            props.box(p as ptr, x, 0.0 - 0.23, z, rules.CELL - 0.07, 0.46, rules.CELL - 0.07, 0x8a8878, props.MATTE)
+            c = c + 1
+        }
+        r = r + 1
+    }
+    return p as ptr
+}
+
+// ── Building them ─────────────────────────────────────────────────────
+
+const KINDS_DRAWN = 28
+
+build(e: *Engine, s: *Sim, t: *Tray) -> *Things {
+    th = heap.new(Things)
+    th.e = e as ptr
+    root = tray.root(t)
+    th.root = root as ptr
+    th.list = list.new()
+    th.marbles = list.new()
+    th.spins = list.new()
+    k = 0
+    while k < boards.KINDS {
+        n = sim.count(s, k)
+        i = 0
+        while i < n {
+            o = sim.obj(s, k, i)
+            p = null
+            if k == boards.TILES { p = tiles_look(e, root, o) } else { p = look(e, root, k, o) }
+            if p != null {
+                add(th, k, i, p)
+                props.place(p as *Prop, o.x, 0.0, o.z)
+            }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    // the cup: a dark well with a brass lip and a glowing rosette
+    th.cup = props.prop(e, root, "Cup") {
+        cyl(0.0, 0.0 - 0.5, 0.0, rules.GOAL_R + 0.02, 0.5, 0x0a0705, props.DARK)
+        torus(0.0, 0.04, 0.0, rules.GOAL_R + 0.06, 0.07, 0xe0b45e, props.BRASS)
+        ring(0.0, 0.008, 0.0, rules.GOAL_R + 0.12, rules.GOAL_R + 0.32, 0x8a5420, props.ADD)
+        disc(0.0, 0.0 - 0.3, 0.0, rules.GOAL_R, 0xffca72, props.GLOW)
+    }
+    // the marbles: chrome, one colour each after the first
+    i = 0
+    while i < sim.balls(s) {
+        hexc = 0xeef2f8
+        if i == 1 { hexc = 0xf2a63c }
+        if i == 2 { hexc = 0x7fd8ae }
+        mp = props.prop(e, root, "Marble") {
+            ball(0.0, 0.0, 0.0, rules.MR, hexc, props.CHROME)
+            torus(0.0, 0.0, 0.0, rules.MR * 1.002, 0.03, 0x3a6cc8, props.LACQUER)
+        }
+        list.add_raw(th.marbles, mp)
+        sp = heap.new(Spin)
+        sp.q = props.level()
+        list.add_raw(th.spins, sp as ptr)
+        i = i + 1
+    }
+    return th
+}
+
+thing(th: *Things, i: int) -> *Thing { return list.get_raw(th.list, i) as *Thing }
+
+// ── Each frame ────────────────────────────────────────────────────────
+
+frame(th: *Things, s: *Sim, dt: float) {
+    th.time = th.time + dt
+    now = th.time
+    i = 0
+    while i < list.size(th.list) {
+        t = thing(th, i)
+        o = sim.obj(s, t.kind, t.idx)
+        p = t.p as *Prop
+        k = t.kind
+        if k == boards.GEM {
+            props.show(p, !o.lit)
+            q = props.turn_y(now * 1.6 + (t.idx as float))
+            props.place_turned(p, o.x, 0.06 * sin(now * 2.4 + (t.idx as float)), o.z, q)
+        } else if k == boards.CHECK {
+            if o.lit { props.glow(p, 3, 0x7ce8b0, 3.0) } else { props.glow(p, 3, 0xe8c07a, 1.2 + 0.8 * sin(now * 3.0)) }
+            props.scale(p, 1.0 + o.k * 0.3)
+        } else if k == boards.WAY {
+            active = !o.lit && o.idx == s.ways_done
+            if o.lit { props.glow(p, 2, 0x7ce8b0, 2.0) }
+            else if active { props.glow(p, 2, 0xffd08a, 1.4 + 1.2 * sin(now * 3.2)) }
+            else { props.glow(p, 2, 0x504030, 0.3) }
+        } else if k == boards.KEY {
+            if o.lit {
+                props.glow(p, 2, 0x302010, 0.2)
+                props.glow(p, 3, 0x302010, 0.2)
+            }
+        } else if k == boards.BUMPER {
+            props.scale3(p, 1.0 + o.k * 0.18, 1.0 - o.k * 0.25, 1.0 + o.k * 0.18)
+        } else if k == boards.SHUTTER {
+            props.place(p, o.x, 0.0 - o.k * (rules.WALL_H + 0.05), o.z)
+        } else if k == boards.BLINK {
+            h = 0.06
+            if o.on { h = 1.0 }
+            props.scale3(p, 1.0, h, 1.0)
+            if o.flag && sin(now * 46.0) > 0.0 { props.glow(p, 0, 0xffffff, 1.5) } else { props.glow(p, 0, 0x7d5ad0, 0.8) }
+        } else if k == boards.MOVER {
+            props.place(p, o.x, 0.0, o.z)
+        } else if k == boards.PADDLE || k == boards.PLANK {
+            props.place_turned(p, o.x, 0.0, o.z, props.turn_y(0.0 - o.ang))
+        } else if k == boards.FLIPPER {
+            props.place_turned(p, o.x, 0.0, o.z, props.turn_y(0.0 - o.ang))
+        } else if k == boards.WARDEN || k == boards.WRECKER {
+            props.place(p, o.x, 0.0, o.z)
+        } else if k == boards.SWEEPER {
+            props.place(p, o.x, 0.0, o.z)
+        } else if k == boards.HOUND {
+            props.place_turned(p, o.x, 0.0, o.z, props.turn_y(o.ang))
+            if o.alert > 0.0 { props.glow(p, 3, 0xffffff, 4.0) }
+        } else if k == boards.SEESAW {
+            q = core.quat_rotate(o.ang, core.vec3(1.0, 0.0, 0.0))
+            if o.on { q = core.quat_rotate(0.0 - o.ang, core.vec3(0.0, 0.0, 1.0)) }
+            props.place_turned(p, o.x, 0.0, o.z, q)
+        } else if k == boards.DOMINO {
+            // tipped over its far edge
+            a = atan2(o.vz, o.vx)
+            q = core.quat_mul(props.turn_y(0.0 - a), core.quat_rotate(0.0 - o.ang + sin(now * 26.0) * o.wobble * 0.045, core.vec3(0.0, 0.0, 1.0)))
+            props.place_turned(p, o.x + o.vx * 0.11, 0.0, o.z + o.vz * 0.11, q)
+        } else if k == boards.PISTON {
+            head = p
+            pm = props.part(head, 4)
+            pm.position = core.vec3(0.0, 1.3 + (0.34 - 1.3) * o.k, 0.0)
+            core.model_mark_dirty(pm)
+            if o.k > 0.6 { props.glow(p, 0, 0xffe0a0, 2.0) } else { props.glow(p, 0, 0x8a4a10, 0.5) }
+        } else if k == boards.GUST {
+            if o.on { props.glow(p, 2, 0x9fd8ff, 1.0 + o.k * 2.0) } else { props.glow(p, 2, 0x203040, 0.1) }
+        } else if k == boards.PLUNGER {
+            y = 0.0 - 0.12
+            if o.on { y = 0.02 }
+            if o.k > 0.0 { y = 0.0 - 0.2 }
+            pm = props.part(p, 1)
+            pm.position = core.vec3(0.0, y + 0.07, 0.0)
+            core.model_mark_dirty(pm)
+        } else if k == boards.MORTAR {
+            if o.on { props.glow(p, 2, 0xffc070, 1.5) } else { props.glow(p, 2, 0x302010, 0.2) }
+        } else if k == boards.COIL {
+            if o.on { props.glow(p, 3, 0xffb060, 1.6 + 0.6 * sin(now * 5.0)) } else { props.glow(p, 3, 0x202020, 0.1) }
+        } else if k == boards.WHIRL {
+            props.place_turned(p, o.x, 0.0, o.z, props.turn_y(0.0 - now * 2.0 * o.c))
+        } else if k == boards.FADE {
+            sink = 0.0
+            if o.state == 1 { sink = 0.0 - 0.16 * (o.t / 0.52) }
+            else if o.state == 2 { sink = 0.0 - 0.16 - 4.2 * fmin(1.0, o.t / 0.5) }
+            else if o.state == 3 { sink = 0.0 - 4.4 * (1.0 - o.t / 0.35) }
+            props.place(p, o.x, sink, o.z)
+        } else if k == boards.TILES {
+            c = 0
+            n = props.parts(p)
+            cols = ((o.x1 - o.x0) / rules.CELL + 0.5) as int
+            while c < n {
+                col = c % cols
+                kk = sim.tile_k(s, o, col)
+                m = props.part(p, c)
+                y = 0.0 - 1.5 * (1.0 - kk) - 0.23
+                m.position = core.vec3(m.position.x, y, m.position.z)
+                m.visible = kk >= 0.06
+                core.model_mark_dirty(m)
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+    // the cup rides with the goal
+    props.place(th.cup as *Prop, s.goal_x, 0.0, s.goal_z)
+    if sim.cup_open(s) { props.glow(th.cup as *Prop, 3, 0xffca72, 2.1 + 0.9 * sin(now * 2.6)) } else { props.glow(th.cup as *Prop, 3, 0x7a3020, 0.5) }
+    // the marbles roll
+    i = 0
+    while i < sim.balls(s) {
+        b = sim.ball(s, i)
+        mp = list.get_raw(th.marbles, i) as *Prop
+        sp = list.get_raw(th.spins, i) as *Spin
+        props.show(mp, b.state != sim.GONE)
+        speed = sqrt(b.vx * b.vx + b.vz * b.vz)
+        if b.state == sim.ROLL && speed > 0.001 {
+            axis = core.vec3(b.vz / speed, 0.0, 0.0 - b.vx / speed)
+            dq = core.quat_rotate(speed * dt / rules.MR, axis)
+            sp.q = core.quat_normalize(core.quat_mul(dq, sp.q))
+        }
+        y = b.y
+        if b.state == sim.CUP { y = rules.MR - fmin(1.0, b.t / 0.35) * 0.5 }
+        props.place_turned(mp, b.x, y, b.z, sp.q)
+        i = i + 1
+    }
+}
+
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+free_things(th: *Things) {
+    i = 0
+    while i < list.size(th.list) {
+        t = thing(th, i)
+        props.drop(t.p as *Prop)
+        heap.free(t)
+        i = i + 1
+    }
+    list.free(th.list)
+    i = 0
+    while i < list.size(th.marbles) {
+        props.drop(list.get_raw(th.marbles, i) as *Prop)
+        heap.free(list.get_raw(th.spins, i) as *Spin)
+        i = i + 1
+    }
+    list.free(th.marbles)
+    list.free(th.spins)
+    props.drop(th.cup as *Prop)
+    heap.free(th)
+}

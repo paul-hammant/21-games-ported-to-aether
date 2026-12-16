@@ -1,0 +1,224 @@
+// marble.props: a thing on the plate made of a few shapes, as a builder.
+// A prop is a pivot (an empty model) hung under a parent, its shapes hung
+// under the pivot; moving or turning the pivot moves the lot.
+//
+//     bp = props.prop(e, board_root, "Bumper") {
+//         cyl(0.0, 0.0, 0.0, 0.62, 0.08, 0xb48a42, props.BRASS)   // x, base y, z, r, h
+//         ball(0.0, 0.18, 0.0, 0.5, 0xa3261c, props.LACQUER)      // x, centre y, z, r
+//         torus(0.0, 0.3, 0.0, 0.45, 0.05, 0xf1e2c0, props.MATTE) // ring r, tube r
+//     }
+//     props.place(bp, x, 0.0, z)
+//
+// A finish says what a shape is made of: wood, brass, steel, chrome,
+// lacquer, a dark void, a light of its own (GLOW) or an added glow (ADD).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+
+extern pow(x: float, y: float) -> float
+
+const MATTE = 0
+const BRASS = 1
+const STEEL = 2
+const CHROME = 3
+const LACQUER = 4
+const DARK = 5
+const GLOW = 6
+const ADD = 7
+const IRON = 8
+const RUBBER = 9
+
+struct Prop {
+    e: ptr
+    pivot: ptr              // *Model
+    parts: ptr              // list of *Model
+    name: string
+    on: bool
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+// How a shape is finished.
+finish(m: *Model, hex: int, fin: int) {
+    r = lin(hex, 16)
+    g = lin(hex, 8)
+    b = lin(hex, 0)
+    if fin == BRASS {
+        core.model_set_diffuse(m, r, g, b)
+        core.model_set_pbr(m, 0.5, 0.32)
+    }
+    else if fin == STEEL {
+        core.model_set_diffuse(m, r, g, b)
+        core.model_set_pbr(m, 0.45, 0.28)
+    }
+    else if fin == CHROME {
+        core.model_set_diffuse(m, r, g, b)
+        core.model_set_pbr(m, 0.55, 0.14)
+    }
+    else if fin == IRON {
+        core.model_set_diffuse(m, r, g, b)
+        core.model_set_pbr(m, 0.35, 0.5)
+    }
+    else if fin == LACQUER { core.model_plastic(m, r, g, b, 0.25) }
+    else if fin == DARK {
+        core.model_matte(m, r, g, b)
+        core.model_set_casts_shadow(m, false)
+    } else if fin == GLOW {
+        core.model_plastic(m, r, g, b, 0.4)
+        core.model_set_emissive(m, r, g, b, 2.5)
+    } else if fin == ADD {
+        core.model_matte(m, r, g, b)
+        core.model_set_emissive(m, r, g, b, 2.0)
+        core.model_set_blend(m, core.BLEND_ADD)
+        core.model_set_casts_shadow(m, false)
+    } else if fin == RUBBER { core.model_plastic(m, r, g, b, 0.8) }
+    else { core.model_matte(m, r, g, b) }
+}
+
+// A pivot under `parent` (null: the world), with nothing on it yet.
+prop(e: *Engine, parent: *Model, name: string) -> ptr {
+    p = heap.new(Prop)
+    p.e = e as ptr
+    pv = core.model_new()
+    core.model_set_name(pv, name)
+    if parent != null { _ok = core.model_set_parent(pv, parent) }
+    p.pivot = pv as ptr
+    p.parts = list.new()
+    p.name = name
+    p.on = true
+    return p as ptr
+}
+
+pivot(p: *Prop) -> *Model { return p.pivot as *Model }
+part(p: *Prop, i: int) -> *Model { return list.get_raw(p.parts, i) as *Model }
+parts(p: *Prop) -> int { return list.size(p.parts) }
+
+// A shape hung under the prop's pivot at (x, y, z), scaled and turned.
+hang(_ctx: ptr, m: *Model, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int, fin: int) -> *Model {
+    p = _ctx as *Prop
+    core.model_set_name(m, p.name)
+    finish(m, hex, fin)
+    core.model_set_transform(m, core.vec3(x, y, z), q, core.vec3(sx, sy, sz))
+    _ok = core.model_set_parent(m, p.pivot as *Model)
+    engine.engine_add_model(p.e as *Engine, m)
+    list.add_raw(p.parts, m as ptr)
+    return m
+}
+
+level() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+turn_y(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// ── In the block ──────────────────────────────────────────────────────
+
+// A box centred on (x, y, z), w by h by d.
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, fin: int) {
+    _m = hang(_ctx, loader.cube(1.0), x, y, z, w, h, d, level(), hex, fin)
+}
+// The same box turned `ry` about up.
+box_turned(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, ry: float, hex: int, fin: int) {
+    _m = hang(_ctx, loader.cube(1.0), x, y, z, w, h, d, turn_y(ry), hex, fin)
+}
+// A ball centred on (x, y, z).
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, fin: int) {
+    _m = hang(_ctx, loader.sphere(1.0, 24, 16), x, y, z, r, r, r, level(), hex, fin)
+}
+// A squashed or stretched ball: an egg, a dome.
+egg(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int, fin: int) {
+    _m = hang(_ctx, loader.sphere(1.0, 24, 16), x, y, z, rx, ry, rz, level(), hex, fin)
+}
+// An upright cylinder standing on y.
+cyl(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.frustum(1.0, 1.0, 1.0, 20), x, y + h * 0.5, z, r, h, r, level(), hex, fin)
+}
+// A tapered post standing on y.
+post(_ctx: ptr, x: float, y: float, z: float, top: float, bottom: float, h: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.frustum(top, bottom, h, 16), x, y + h * 0.5, z, 1.0, 1.0, 1.0, level(), hex, fin)
+}
+// A cone standing on y, point up.
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.cone(1.0, 1.0, 16), x, y + h * 0.5, z, r, h, r, level(), hex, fin)
+}
+// A cone lying on the plate pointing along `a` radians (0 is +x, pi/2 +z):
+// an arrow painted in brass.
+arrow(_ctx: ptr, x: float, y: float, z: float, r: float, len: float, a: float, hex: int, fin: int) {
+    q = core.quat_mul(turn_y(0.0 - a), core.quat_rotate(0.0 - 1.5707963, core.vec3(0.0, 0.0, 1.0)))
+    _m = hang(_ctx, shapes.cone(1.0, 1.0, 12), x, y, z, r, len, r * 0.35, q, hex, fin)
+}
+// A ring lying flat.
+torus(_ctx: ptr, x: float, y: float, z: float, r: float, tube: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.torus(r, tube, 28, 8), x, y, z, 1.0, 1.0, 1.0, level(), hex, fin)
+}
+// A flat disc facing up.
+disc(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.disc(r, 28), x, y, z, 1.0, 1.0, 1.0, level(), hex, fin)
+}
+// A flat annulus facing up.
+ring(_ctx: ptr, x: float, y: float, z: float, inner: float, outer: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.ring(inner, outer, 32), x, y, z, 1.0, 1.0, 1.0, level(), hex, fin)
+}
+// A cut stone.
+gem(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, fin: int) {
+    _m = hang(_ctx, shapes.octahedron(1.0), x, y, z, r * 0.8, r * 1.2, r * 0.8, level(), hex, fin)
+}
+
+// ── Moving one ────────────────────────────────────────────────────────
+
+place(p: *Prop, x: float, y: float, z: float) {
+    core.model_set_position(p.pivot as *Model, x, y, z)
+}
+
+place_turned(p: *Prop, x: float, y: float, z: float, q: Quat) {
+    pv = p.pivot as *Model
+    core.model_set_transform(pv, core.vec3(x, y, z), q, pv.scale)
+}
+
+scale(p: *Prop, s: float) {
+    pv = p.pivot as *Model
+    pv.scale = core.vec3(s, s, s)
+    core.model_mark_dirty(pv)
+}
+
+scale3(p: *Prop, sx: float, sy: float, sz: float) {
+    pv = p.pivot as *Model
+    pv.scale = core.vec3(sx, sy, sz)
+    core.model_mark_dirty(pv)
+}
+
+show(p: *Prop, on: bool) {
+    if p.on == on { return }
+    p.on = on
+    i = 0
+    while i < list.size(p.parts) {
+        (list.get_raw(p.parts, i) as *Model).visible = on
+        i = i + 1
+    }
+}
+
+// One shape's glow, for a light that comes and goes.
+glow(p: *Prop, i: int, hex: int, strength: float) {
+    if i >= list.size(p.parts) { return }
+    m = list.get_raw(p.parts, i) as *Model
+    core.model_set_emissive(m, lin(hex, 16), lin(hex, 8), lin(hex, 0), strength)
+}
+
+// Out of the engine and freed, pivot and all.
+drop(p: *Prop) {
+    e = p.e as *Engine
+    i = 0
+    while i < list.size(p.parts) {
+        m = list.get_raw(p.parts, i) as *Model
+        engine.engine_remove_model(e, m)
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(p.parts) {
+        core.model_free(list.get_raw(p.parts, i) as *Model)
+        i = i + 1
+    }
+    list.free(p.parts)
+    core.model_free(p.pivot as *Model)
+    heap.free(p)
+}

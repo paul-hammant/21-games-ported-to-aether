@@ -1,0 +1,161 @@
+// marble.look: the room the toy sits in and the camera on it. One warm
+// lamp low from the back left (the key, shadowed), a cool rim from the
+// front right, a warm fill from the camera's side and a cool bounce from
+// the opposite quarter to the key (so the faces the lamp cannot reach get
+// a cool side, not a black one); the board's palette tints the lamp and the
+// rim. The dark boards turn the room down and leave only the marble's
+// lantern. The camera looks down 0.87 rad onto the middle of the plate with
+// a long lens (24 degrees), fitted to the tray, and slides a little against
+// the tilt so the lean reads.
+
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import marble.sim
+import marble.sim (Sim, Input, Ball)
+import marble.tray
+import marble.tray (Tray, Palette)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern exp(x: float) -> float
+
+const CAM_ELEV = 0.87
+const FOV = 24.0
+
+struct Look {
+    key: ptr
+    rim: ptr
+    fill: ptr
+    bounce: ptr
+    lantern: ptr
+    cup: ptr
+    dist: float
+    shake: float
+    sway: float
+    dark: bool
+    on: bool
+}
+
+var g_look: ptr = null
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+col(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+the() -> *Look { return g_look as *Look }
+
+// The room: the lamps, the air, the picture's finish.
+room(e: *Engine) {
+    l = heap.new(Look)
+    g_look = l as ptr
+    l.dist = core.env_float("MARBLE_CAM_DIST", 33.5)
+    key = core.light_directional(core.vec3(0.0 - 14.5, 10.6, 0.0 - 9.5), col(0xffdfb4), 3.9)
+    engine.engine_set_light(e, key)
+    l.key = key as ptr
+    rim = core.light_directional(core.vec3(11.0, 7.5, 14.0), col(0x8fbcff), 1.1)
+    engine.engine_add_light(e, rim)
+    l.rim = rim as ptr
+    fill = core.light_directional(core.vec3(3.0, 6.0, 17.0), col(0xffc07a), 0.6)
+    engine.engine_add_light(e, fill)
+    l.fill = fill as ptr
+    bounce = core.light_directional(core.vec3(15.0, 4.2, 0.0 - 8.0), col(0x9fb6e8), 0.85)
+    engine.engine_add_light(e, bounce)
+    l.bounce = bounce as ptr
+    lantern = core.light_point(core.vec3(0.0, 2.0, 0.0), col(0xffd9a8), 0.0, 13.0)
+    engine.engine_add_light(e, lantern)
+    l.lantern = lantern as ptr
+    cup = core.light_point(core.vec3(0.0, 0.55, 0.0), col(0xffb347), 2.4, 6.0)
+    engine.engine_add_light(e, cup)
+    l.cup = cup as ptr
+    engine.engine_set_shadows(e, true)
+    engine.engine_set_shadow_distance(e, 40.0)
+    engine.engine_set_post(e, true, true, 0.9, 0.35)
+    engine.engine_set_exposure(e, core.env_float("MARBLE_EXPOSURE", 0.0 - 0.2))
+    engine.engine_set_ssao(e, true, 0.5, 1.0)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, FOV)
+    core.camera_set_near(cam, 1.0)
+    core.camera_set_far(cam, 200.0)
+}
+
+// A board's own light: its palette's lamp and rim, its sky; dark or not.
+board(e: *Engine, s: *Sim, t: *Tray) {
+    l = the()
+    P = t.pal
+    l.dark = s.board.dark
+    dim = 1.0
+    if l.dark { dim = 0.055 }
+    key = l.key as *Light
+    key.color = col(P.key)
+    key.intensity = 3.9 * dim
+    rim = l.rim as *Light
+    rim.color = col(P.rim)
+    rim.intensity = 1.1 * dim
+    (l.fill as *Light).intensity = 0.6 * dim
+    (l.bounce as *Light).intensity = 0.85 * dim
+    lantern = l.lantern as *Light
+    if l.dark { lantern.intensity = 60.0 } else { lantern.intensity = 0.0 }
+    engine.engine_set_clear_color(e, lin(P.sky, 16), lin(P.sky, 8), lin(P.sky, 0))
+}
+
+// MARBLE_TILT=x,z: the tray held at that lean (each -1..1), for shots.
+env_tilt() -> Input {
+    inp = Input { up: false, down: false, left: false, right: false, flip: false, aim: false, ax: 0.0, az: 0.0 }
+    text = os.getenv("MARBLE_TILT")
+    if text == null { return inp }
+    parts = string.split(text, ",")
+    if string.array_size(parts) == 2 {
+        x, ex = string.to_float(string.array_get(parts, 0))
+        z, ez = string.to_float(string.array_get(parts, 1))
+        if ex == "" && ez == "" {
+            inp.aim = true
+            inp.ax = x
+            inp.az = z
+        }
+    }
+    string.array_free(parts)
+    return inp
+}
+
+kick(v: float) {
+    l = the()
+    l.shake = l.shake + v
+    if l.shake > 0.55 { l.shake = 0.55 }
+}
+
+// The camera: down the fixed elevation onto the plate, slid against the
+// tilt (a pure translation: the board must never appear to roll), shaken.
+camera(e: *Engine, s: *Sim, dt: float) {
+    l = the()
+    cam = engine.engine_camera(e)
+    aim_y = 0.0 - 0.5
+    d = l.dist
+    dy = sin(CAM_ELEV)
+    dz = cos(CAM_ELEV)
+    l.shake = l.shake * exp(0.0 - 6.0 * dt)
+    shx = sin(s.clock * 61.0) * l.shake * 0.12
+    shz = cos(s.clock * 47.0) * l.shake * 0.12
+    px = s.tilt_z * 1.2 + shx
+    py = aim_y + dy * d + s.tilt_x * 0.5
+    pz = dz * d - s.tilt_x * 1.0 + shz
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(px, aim_y, pz - dz * d))
+    // the lamps that ride with the marble and the cup
+    b = sim.lead(s)
+    (l.lantern as *Light).position = core.vec3(b.x, b.y + 1.6, b.z)
+    cup = l.cup as *Light
+    cup.position = core.vec3(s.goal_x, 0.55, s.goal_z)
+    open = sim.cup_open(s)
+    p = 0.75 + 0.25 * sin(s.clock * 2.6)
+    if open {
+        cup.color = col(0xffb347)
+        cup.intensity = 5.2 * p
+        if l.dark { cup.intensity = 9.0 * p }
+    } else {
+        cup.color = col(0xff5a4a)
+        cup.intensity = 0.7 * p
+    }
+    if s.state == sim.WON { cup.intensity = cup.intensity + 10.0 }
+}
