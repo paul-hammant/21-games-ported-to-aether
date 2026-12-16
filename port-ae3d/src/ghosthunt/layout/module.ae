@@ -1,0 +1,455 @@
+// ghosthunt.layout: where everything on a floor stands, with no window.
+// The original's buildLevel laid the room from mulberry32(n * 7919 + 13):
+// a square hall `size` across and 5.8 m high, the player at the south end;
+// seven big props (tables with candles, bookshelves, a fireplace), ten
+// chairs, the pillars with a partition on every third, five crates, three
+// chandeliers, sixteen sconces round the walls, three arched windows on the
+// north wall, and from the attic up a seance table. The same draws in the
+// same order, so a floor is the same room each time.
+//
+// What the player and the wisps collide with is `boxes` (an axis-aligned
+// footprint each, with a height, and whether it blocks a line of sight);
+// ghosthunt.mansion draws the rest from the same lists.
+
+import std.list
+import ghosthunt.dice
+import ghosthunt.floors
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+exports (Layout, Box, Prop, WALL_H, P_TABLE, P_SHELF, P_FIRE, P_CHAIR, P_PILLAR, P_PARTITION, P_CRATE,
+         P_CHANDELIER, P_SCONCE, P_WINDOW, P_SEANCE, P_RUG, P_PORTRAIT, P_FALLEN,
+         layout, box_free, box_count, box_at, prop_count, prop_at, collide, line_clear, free_spot,
+         spawn_x, spawn_z, half)
+
+const WALL_H = 5.8
+
+const P_TABLE = 0
+const P_SHELF = 1
+const P_FIRE = 2
+const P_CHAIR = 3
+const P_PILLAR = 4
+const P_PARTITION = 5
+const P_CRATE = 6
+const P_CHANDELIER = 7
+const P_SCONCE = 8
+const P_WINDOW = 9
+const P_SEANCE = 10
+const P_RUG = 11
+const P_PORTRAIT = 12
+const P_FALLEN = 13
+
+struct Box {
+    x0: float
+    x1: float
+    z0: float
+    z1: float
+    h: float
+    sight: bool          // blocks a line of sight (walls, partitions, shelves, pillars, crates)
+}
+
+// Something drawn: its kind, where, its turn, its size (w by d, h tall;
+// what each means is the kind's), and a number of its own (a sconce lit,
+// a portrait's seed, a wall's side).
+struct Prop {
+    kind: int
+    x: float
+    z: float
+    rot: float
+    w: float
+    d: float
+    h: float
+    n: int
+}
+
+struct Layout {
+    number: int
+    size: float
+    boxes: ptr           // list of *Box
+    props: ptr           // list of *Prop
+    has_seance: bool
+    seance_x: float
+    seance_z: float
+    spawn_x: float
+    spawn_z: float
+}
+
+half(l: *Layout) -> float { return l.size * 0.5 }
+spawn_x(l: *Layout) -> float { return l.spawn_x }
+spawn_z(l: *Layout) -> float { return l.spawn_z }
+
+box_count(l: *Layout) -> int { return list.size(l.boxes) }
+box_at(l: *Layout, k: int) -> *Box { return list.get_raw(l.boxes, k) as *Box }
+prop_count(l: *Layout) -> int { return list.size(l.props) }
+prop_at(l: *Layout, k: int) -> *Prop { return list.get_raw(l.props, k) as *Prop }
+
+add_box(l: *Layout, x0: float, x1: float, z0: float, z1: float, h: float, sight: bool) {
+    b = heap.new(Box)
+    b.x0 = x0
+    b.x1 = x1
+    b.z0 = z0
+    b.z1 = z1
+    b.h = h
+    b.sight = sight
+    list.add_raw(l.boxes, b as ptr)
+}
+
+add_prop(l: *Layout, kind: int, x: float, z: float, rot: float, w: float, d: float, h: float, n: int) -> *Prop {
+    p = heap.new(Prop)
+    p.kind = kind
+    p.x = x
+    p.z = z
+    p.rot = rot
+    p.w = w
+    p.d = d
+    p.h = h
+    p.n = n
+    list.add_raw(l.props, p as ptr)
+    return p
+}
+
+hypot(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+// True when a circle `rad` round at (x, z) touches no box.
+box_free(l: *Layout, x: float, z: float, rad: float) -> bool {
+    k = 0
+    n = list.size(l.boxes)
+    while k < n {
+        b = list.get_raw(l.boxes, k) as *Box
+        if x > b.x0 - rad && x < b.x1 + rad && z > b.z0 - rad && z < b.z1 + rad { return false }
+        k = k + 1
+    }
+    return true
+}
+
+near_box(l: *Layout, x: float, z: float, pad: float) -> bool { return !box_free(l, x, z, pad) }
+
+// A spot on the boards clear of the boxes (by 1.2 m), the middle (4 m) and
+// `from` metres of (px, pz): the original's freeSpot. Writes the spot into
+// out[0], out[1].
+free_spot(l: *Layout, d: *Dice, px: float, pz: float, from: float, tries: int, out: float[]) {
+    s = l.size
+    k = 0
+    while k < tries {
+        x = dice.spread(d, s - 7.0)
+        z = dice.spread(d, s - 7.0)
+        k = k + 1
+        if hypot(x - px, z - pz) < from { continue }
+        if hypot(x, z) < 4.0 { continue }
+        if near_box(l, x, z, 1.2) { continue }
+        out[0] = x
+        out[1] = z
+        return
+    }
+    out[0] = dice.spread(d, s - 8.0)
+    out[1] = dice.spread(d, s - 8.0)
+}
+
+// The room for floor `n`.
+layout(n: int) -> *Layout {
+    f = floors.at(n)
+    l = heap.new(Layout)
+    l.number = n
+    l.size = f.size
+    l.boxes = list.new()
+    l.props = list.new()
+    s = f.size
+    h = s * 0.5
+    l.spawn_x = 0.0
+    l.spawn_z = h - 5.0
+    sz = l.spawn_z
+    d = dice.dice(n * 7919 + 13)
+    spot = [0.0, 0.0]
+
+    // the rugs: a runner from the spawn, a mat at the feet, three in the hall
+    add_prop(l, P_RUG, 0.0, sz - 7.5, 0.0, 4.2, 11.0, 0.0, 0)
+    add_prop(l, P_RUG, 0.0, sz - 1.4, 0.0, 5.2, 4.6, 0.0, 1)
+    side = 1.0
+    if n % 2 == 1 { side = 0.0 - 1.0 }
+    add_prop(l, P_RUG, s * 0.22 * side, sz - 3.5, 1.5707963, 3.4, 5.2, 0.0, 2)
+    add_prop(l, P_RUG, 0.0, 0.0, 0.0, 9.0, 6.5, 0.0, 3)
+    add_prop(l, P_RUG, 0.0, 0.0 - s * 0.3, 0.0, 7.0, 4.6, 0.0, 4)
+    if hypot(s * 0.28, s * 0.26 - sz) >= 5.0 { add_prop(l, P_RUG, s * 0.28, s * 0.26, 1.5707963, 6.0, 8.0, 0.0, 5) }
+
+    // seven portraits on the walls
+    k = 0
+    while k < 7 {
+        t = dice.spread(d, s - 12.0)
+        add_prop(l, P_PORTRAIT, t, 0.0, 0.0, 1.8, 0.12, 2.3, (k % 4) * 1000 + n * 10 + k)
+        k = k + 1
+    }
+
+    // three arched windows on the north wall
+    k = 0
+    while k < 3 {
+        x = ((k as float) - 1.0) * (s / 3.4)
+        add_prop(l, P_WINDOW, x, 0.0 - h + 0.06, 0.0, 2.0, 0.3, 3.4, k)
+        k = k + 1
+    }
+
+    // the big props
+    k = 0
+    while k < 7 {
+        from = 8.0
+        if k < 2 { from = 13.0 }
+        free_spot(l, d, l.spawn_x, sz, from, 40, spot)
+        x = spot[0]
+        z = spot[1]
+        rot = dice.next(d) * 6.28
+        kind = P_TABLE
+        m = k % 6
+        if m == 1 || m == 4 { kind = P_SHELF }
+        if m == 3 { kind = P_FIRE }
+        if kind == P_TABLE {
+            add_prop(l, P_TABLE, x, z, rot, 4.6, 1.7, 1.0, k)
+            add_box(l, x - 2.4, x + 2.4, z - 1.0, z + 1.0, 1.1, false)
+        } else if kind == P_SHELF {
+            add_prop(l, P_SHELF, x, z, rot, 2.6, 0.55, 3.2, k)
+            add_box(l, x - 1.4, x + 1.4, z - 0.4, z + 0.4, 3.2, true)
+        } else {
+            add_prop(l, P_FIRE, x, z, rot, 3.2, 0.8, 2.6, k)
+            add_box(l, x - 1.7, x + 1.7, z - 0.5, z + 0.5, 2.7, false)
+        }
+        k = k + 1
+    }
+    // ten chairs, nothing to collide with
+    k = 0
+    while k < 10 {
+        from = 9.0
+        if k < 3 { from = 6.5 }
+        free_spot(l, d, l.spawn_x, sz, from, 24, spot)
+        add_prop(l, P_CHAIR, spot[0], spot[1], dice.next(d) * 6.28, 0.7, 0.7, 1.45, k)
+        k = k + 1
+    }
+    // four fallen chairs and the litter of paper, books and plaster
+    k = 0
+    while k < 4 {
+        a = dice.next(d) * 6.283
+        r = 5.0 + dice.next(d) * (h - 8.0)
+        add_prop(l, P_FALLEN, cos(a) * r, sin(a) * r, dice.next(d) * 6.283, 0.7, 0.7, 1.45, k)
+        k = k + 1
+    }
+
+    // the pillars, a partition from every third
+    k = 0
+    while k < f.pillars {
+        x = 0.0
+        z = 0.0
+        tries = 0
+        go = true
+        while go {
+            x = dice.spread(d, s - 8.0)
+            z = dice.spread(d, s - 8.0)
+            tries = tries + 1
+            go = tries < 24 && (hypot(x, z - sz) <= 9.0 || hypot(x, z) < 7.0 || near_box(l, x, z, 2.6))
+        }
+        add_prop(l, P_PILLAR, x, z, 0.0, 1.24, 1.24, WALL_H - 1.1, k)
+        add_box(l, x - 0.78, x + 0.78, z - 0.78, z + 0.78, WALL_H, true)
+        if k % 3 == 0 {
+            across = dice.next(d) > 0.5
+            len = 5.0 + dice.next(d) * 4.0
+            w = 0.6
+            dd = len
+            ox = 0.0
+            oz = len * 0.5 + 0.7
+            if across {
+                w = len
+                dd = 0.6
+                ox = len * 0.5 + 0.7
+                oz = 0.0
+            }
+            sgn = 1.0
+            if dice.next(d) <= 0.5 { sgn = 0.0 - 1.0 }
+            px = x + ox * sgn
+            if hypot(px, z) < h - 2.5 && hypot(px, z - sz) > 9.0 {
+                add_prop(l, P_PARTITION, px, z, 0.0, w, dd, 3.5, k)
+                add_box(l, px - w * 0.5, px + w * 0.5, z - dd * 0.5, z + dd * 0.5, 3.5, true)
+            }
+        }
+        k = k + 1
+    }
+    // crates: dark wood, chest high
+    k = 0
+    while k < 5 {
+        x = dice.spread(d, s - 10.0)
+        z = dice.spread(d, s - 10.0)
+        ch = 1.4 + dice.next(d)
+        k = k + 1
+        if hypot(x, z) < 6.0 || hypot(x, z - sz) <= 8.0 { continue }
+        add_prop(l, P_CRATE, x, z, 0.0, 1.7, 1.7, ch, k)
+        add_box(l, x - 0.85, x + 0.85, z - 0.85, z + 0.85, ch, true)
+    }
+    // three chandeliers on a ring
+    k = 0
+    while k < 3 {
+        a = (k as float) / 3.0 * 6.2831853 + 0.6
+        r = s * 0.24
+        add_prop(l, P_CHANDELIER, cos(a) * r, sin(a) * r, 0.0, 2.0, 2.0, WALL_H - 1.5, k)
+        k = k + 1
+    }
+    // sixteen sconces round the walls; the second row of each wall is lit
+    slots = [0.0 - 0.36, 0.0 - 0.13, 0.13, 0.36]
+    k = 0
+    while k < 4 {
+        wall = 0
+        while wall < 4 {
+            tt = slots[k] * s
+            off = h - 0.55
+            x = 0.0
+            z = 0.0
+            rot = 0.0
+            if wall == 0 {
+                x = tt
+                z = 0.0 - off
+            } else if wall == 1 {
+                x = 0.0 - tt
+                z = off
+                rot = 3.1415927
+            } else if wall == 2 {
+                x = 0.0 - off
+                z = tt
+                rot = 1.5707963
+            } else {
+                x = off
+                z = 0.0 - tt
+                rot = 0.0 - 1.5707963
+            }
+            lit = 0
+            if k == 1 { lit = 1 }
+            _dummy = dice.next(d)
+            add_prop(l, P_SCONCE, x, z, rot, 0.3, 0.3, 3.1, lit)
+            wall = wall + 1
+        }
+        k = k + 1
+    }
+    // the seance table, from the attic up and where the floor has one
+    if n >= 5 || f.seance {
+        ok = false
+        sx = 0.0
+        sz2 = 0.0
+        k = 0
+        while k < 40 && !ok {
+            a = dice.next(d) * 6.283
+            r = 6.0 + dice.next(d) * (s * 0.3)
+            sx = cos(a) * r
+            sz2 = sin(a) * r
+            ok = hypot(sx, sz2 - sz) > 11.0 && hypot(sx, sz2) > 8.0 && !near_box(l, sx, sz2, 2.4)
+            k = k + 1
+        }
+        if !ok {
+            sx = 0.0
+            sz2 = 0.0 - 4.0
+        }
+        add_prop(l, P_SEANCE, sx, sz2, 0.0, 2.1, 2.1, 0.9, 0)
+        add_box(l, sx - 1.1, sx + 1.1, sz2 - 1.1, sz2 + 1.1, 0.9, false)
+        l.has_seance = true
+        l.seance_x = sx
+        l.seance_z = sz2
+    }
+    return l
+}
+
+// A body `r` round at (x, z) pushed out of the walls and every box: the
+// original's collide(). Writes the new place into out[0], out[1].
+collide(l: *Layout, x: float, z: float, r: float, out: float[]) {
+    hh = half(l) - 0.9
+    px = clamp(x, 0.0 - hh, hh)
+    pz = clamp(z, 0.0 - hh, hh)
+    k = 0
+    n = list.size(l.boxes)
+    while k < n {
+        b = list.get_raw(l.boxes, k) as *Box
+        cx = clamp(px, b.x0, b.x1)
+        cz = clamp(pz, b.z0, b.z1)
+        dx = px - cx
+        dz = pz - cz
+        d2 = dx * dx + dz * dz
+        if d2 < r * r {
+            if d2 < 0.000001 {
+                dx = px - (b.x0 + b.x1) * 0.5
+                dz = pz - (b.z0 + b.z1) * 0.5
+            }
+            dl = sqrt(dx * dx + dz * dz)
+            if dl < 0.001 { dl = 0.001 }
+            px = cx + dx / dl * r
+            pz = cz + dz / dl * r
+        }
+        k = k + 1
+    }
+    out[0] = px
+    out[1] = pz
+}
+
+// True when nothing that blocks sight stands between (ax, ay, az) and
+// (bx, by, bz), stopping 0.55 m short of b (the original raycast its
+// occluders the same way): a slab test against every sight box, the outer
+// walls included.
+line_clear(l: *Layout, ax: float, ay: float, az: float, bx: float, by: float, bz: float) -> bool {
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    dist = sqrt(dx * dx + dy * dy + dz * dz)
+    if dist < 0.6 { return true }
+    far = (dist - 0.55) / dist
+    k = 0
+    n = list.size(l.boxes)
+    while k < n {
+        b = list.get_raw(l.boxes, k) as *Box
+        if b.sight && slab_hit(ax, ay, az, dx, dy, dz, b, far) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// Does the segment a + t * d, 0 <= t <= far, pass through the box?
+slab_hit(ax: float, ay: float, az: float, dx: float, dy: float, dz: float, b: *Box, far: float) -> bool {
+    t0 = 0.0
+    t1 = far
+    // x
+    if dx > 0.000001 || dx < 0.0 - 0.000001 {
+        u = (b.x0 - ax) / dx
+        v = (b.x1 - ax) / dx
+        if u > v {
+            w = u
+            u = v
+            v = w
+        }
+        if u > t0 { t0 = u }
+        if v < t1 { t1 = v }
+    } else if ax < b.x0 || ax > b.x1 { return false }
+    if t0 > t1 { return false }
+    // z
+    if dz > 0.000001 || dz < 0.0 - 0.000001 {
+        u = (b.z0 - az) / dz
+        v = (b.z1 - az) / dz
+        if u > v {
+            w = u
+            u = v
+            v = w
+        }
+        if u > t0 { t0 = u }
+        if v < t1 { t1 = v }
+    } else if az < b.z0 || az > b.z1 { return false }
+    if t0 > t1 { return false }
+    // y: the floor to the box's top
+    if dy > 0.000001 || dy < 0.0 - 0.000001 {
+        u = (0.0 - ay) / dy
+        v = (b.h - ay) / dy
+        if u > v {
+            w = u
+            u = v
+            v = w
+        }
+        if u > t0 { t0 = u }
+        if v < t1 { t1 = v }
+    } else if ay < 0.0 || ay > b.h { return false }
+    return t0 <= t1
+}
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}

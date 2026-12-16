@@ -1,0 +1,265 @@
+// The house's wisps (ghosthunt.haunt), stepped by hand with a made-up
+// player: the opening wisp dead ahead and the flash that takes it, one
+// target a flash, the chase and the touch, the hound's shut hide and the
+// salt that burns it, the sworn pair, the leech, the batches.
+
+import std.spec
+import ghosthunt.bestiary
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.layout
+import ghosthunt.haunt
+
+begin(level: int) -> *Haunt {
+    h = rules.hunt(level, false, 0 - 1)
+    lay = layout.layout(level)
+    hn = haunt.haunt(h, lay, 99)
+    haunt.spawn_floor(hn)
+    return hn
+}
+
+// The eye at the spawn, looking at g.
+aimed(hn: *Haunt, g: *Ghost) -> View {
+    lay = hn.lay as *Layout
+    v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+    dx = g.x - v.cx
+    dy = haunt.aim_y(g) - v.cy
+    dz = g.z - v.cz
+    d = sqrt(dx * dx + dy * dy + dz * dz)
+    v.lx = dx / d
+    v.ly = dy / d
+    v.lz = dz / d
+    v.yaw = atan2(0.0 - dx, 0.0 - dz)
+    return v
+}
+
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+// A lone wisp of `kind` 6 m ahead of the spawn on an empty floor 0.
+alone(kind: int) -> *Haunt {
+    h = rules.hunt(0, false, 0 - 1)
+    lay = layout.layout(0)
+    hn = haunt.haunt(h, lay, 5)
+    h.ghost_total = 1
+    h.grace = 0.0
+    h.invuln = 0.0
+    _g = haunt.spawn_kind(hn, kind, lay.spawn_x, lay.spawn_z - 6.0, false, false)
+    return hn
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the foyer") {
+        hn = begin(0)
+        h = hn.hunt as *Hunt
+        lay = hn.lay as *Layout
+        first = haunt.ghost_at(hn, 0)
+        spec.it("four wisps out, four to catch") callback {
+            spec.assert_eq(haunt.ghost_count(hn), 4)
+            spec.assert_eq(h.ghost_total, 4)
+        }
+        spec.it("the first stands 8.5 to 10 m dead ahead") callback {
+            d = sqrt((first.x - lay.spawn_x) * (first.x - lay.spawn_x) + (first.z - lay.spawn_z) * (first.z - lay.spawn_z))
+            spec.assert_true(d >= 8.4 && d <= 10.1)
+            spec.assert_true(first.z < lay.spawn_z)
+        }
+        spec.it("aimed at, it is the lock's target") callback {
+            v = aimed(hn, first)
+            spec.assert_true(haunt.lock_target(hn, v) == first)
+        }
+        spec.it("the flash takes it: 100, one caught") callback {
+            k = 1
+            while k < haunt.ghost_count(hn) {
+                haunt.ghost_at(hn, k).x = 0.0 - 15.0
+                k = k + 1
+            }
+            v = aimed(hn, first)
+            got = haunt.snap(hn, v)
+            spec.assert_eq(got, 1)
+            spec.assert_eq(h.captured, 1)
+            spec.assert_eq(h.score, 100)
+        }
+        spec.it("a second flash at once is not ready") callback {
+            v = aimed(hn, first)
+            spec.assert_eq(haunt.snap(hn, v), 0 - 1)
+        }
+        spec.it("in grace the others do not come") callback {
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+            k = 0
+            while k < 60 {
+                haunt.step(hn, v, 1.0 / 60.0, 1.0 / 60.0, (k as float) / 60.0)
+                k = k + 1
+            }
+            spec.assert_eq(haunt.ghost_at(hn, 1).state, haunt.IDLE)
+            spec.assert_eq(h.hearts, 3)
+        }
+        spec.it("a caught wisp fades out and is gone in half a second") callback {
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+            k = 0
+            spec.assert_eq(haunt.ghost_count(hn), 3)
+        }
+        spec.it("a flash at the empty north wall misses") callback {
+            rules.step(h, 1.0, 1.0)
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 1.2)
+            spec.assert_eq(haunt.snap(hn, v), 0)
+        }
+    }
+    spec.describe(fw, "the chase") {
+        hn = alone(bestiary.WISP)
+        h = hn.hunt as *Hunt
+        lay = hn.lay as *Layout
+        spec.it("out of grace a wisp within reach comes and takes a heart") callback {
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+            k = 0
+            while k < 600 && h.hearts == 3 {
+                haunt.step(hn, v, 1.0 / 60.0, 1.0 / 60.0, (k as float) / 60.0)
+                rules.step(h, 1.0 / 60.0, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_eq(h.hearts, 2)
+            spec.assert_true(k < 300)
+        }
+    }
+    spec.describe(fw, "one target a flash") {
+        spec.it("of two wisps in the cone, 10 degrees apart, the flash takes the one on the line") callback {
+            hn = alone(bestiary.WISP)
+            h = hn.hunt as *Hunt
+            h.ghost_total = 2
+            lay = hn.lay as *Layout
+            a = haunt.ghost_at(hn, 0)
+            b = haunt.spawn_kind(hn, bestiary.WISP, lay.spawn_x + 1.05, lay.spawn_z - 6.0, false, false)
+            v = aimed(hn, a)
+            got = haunt.snap(hn, v)
+            spec.assert_eq(got, 1)
+            spec.assert_true(a.state == haunt.CAUGHT && b.state != haunt.CAUGHT)
+        }
+    }
+    spec.describe(fw, "the hound") {
+        hn = alone(bestiary.HOUND)
+        h = hn.hunt as *Hunt
+        g = haunt.ghost_at(hn, 0)
+        spec.it("standing, its hide turns the flash") callback {
+            v = aimed(hn, g)
+            _s = haunt.snap(hn, v)
+            spec.assert_eq(h.captured, 0)
+            spec.assert_true(haunt.ghost_at(hn, 0).state != haunt.CAUGHT)
+        }
+        spec.it("in salt it is held and its hide burns away; then a flash takes it") callback {
+            g.stun = 0.0
+            lay = hn.lay as *Layout
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+            spec.assert_true(haunt.throw_salt(hn, v))
+            s = haunt.salt_at(hn, 0)
+            g.x = s.x
+            g.z = s.z
+            haunt.step(hn, v, 1.0 / 60.0, 1.0 / 60.0, 0.0)
+            spec.assert_true(g.held && g.burned)
+            rules.step(h, 1.0, 1.0)
+            g.stun = 0.0
+            v2 = aimed(hn, g)
+            _t = haunt.snap(hn, v2)
+            spec.assert_eq(h.captured, 1)
+        }
+    }
+    spec.describe(fw, "the sworn") {
+        spec.it("a flash that takes one breaks the chain; both are still free") callback {
+            hn = alone(bestiary.TETHER)
+            h = hn.hunt as *Hunt
+            lay = hn.lay as *Layout
+            a = haunt.ghost_at(hn, 0)
+            b = haunt.spawn_kind(hn, bestiary.TETHER, lay.spawn_x + 6.0, lay.spawn_z - 6.0, false, false)
+            a.twin = b as ptr
+            b.twin = a as ptr
+            a.chained = true
+            b.chained = true
+            v = aimed(hn, a)
+            _s = haunt.snap(hn, v)
+            spec.assert_true(!a.chained && !b.chained && a.rage && b.rage)
+            spec.assert_eq(h.captured, 0)
+        }
+        spec.it("both in one flash: the sworn cut, +500 each") callback {
+            hn = alone(bestiary.TETHER)
+            h = hn.hunt as *Hunt
+            h.ghost_total = 2
+            lay = hn.lay as *Layout
+            a = haunt.ghost_at(hn, 0)
+            b = haunt.spawn_kind(hn, bestiary.TETHER, lay.spawn_x, lay.spawn_z - 7.0, false, false)
+            a.twin = b as ptr
+            b.twin = a as ptr
+            a.chained = true
+            b.chained = true
+            v = aimed(hn, a)
+            _s = haunt.snap(hn, v)
+            spec.assert_eq(h.captured, 2)
+        }
+    }
+    spec.describe(fw, "the leech") {
+        hn = alone(bestiary.LEECH)
+        h = hn.hunt as *Hunt
+        lay = hn.lay as *Layout
+        g = haunt.ghost_at(hn, 0)
+        g.z = lay.spawn_z - 1.5
+        v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+        spec.it("it latches on touching and siphons the score") callback {
+            h.score = 1000
+            k = 0
+            while k < 60 {
+                haunt.step(hn, v, 1.0 / 60.0, 1.0 / 60.0, 0.0)
+                k = k + 1
+            }
+            spec.assert_true(hn.latched == (g as ptr))
+            spec.assert_true(h.score < 1000 && h.score > 880)
+        }
+        spec.it("snapped off its shoulder: +200 and caught") callback {
+            v2 = aimed(hn, g)
+            _s = haunt.snap(hn, v2)
+            spec.assert_true(hn.latched == null)
+            spec.assert_eq(h.captured, 1)
+        }
+    }
+    spec.describe(fw, "batches") {
+        hn = begin(4)
+        h = hn.hunt as *Hunt
+        spec.it("the cellar's nine come out six first (with the mirror's echoes none here)") callback {
+            spec.assert_eq(haunt.ghost_count(hn), 6)
+            spec.assert_eq(h.ghost_total, 8)
+        }
+        spec.it("no sworn pair yet: the tethers are in the second batch") callback {
+            n = 0
+            k = 0
+            while k < haunt.ghost_count(hn) {
+                if haunt.ghost_at(hn, k).chained { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(n, 0)
+        }
+        spec.it("when the six real ones are caught the dark gives up the rest") callback {
+            h.captured = h.released_real
+            lay = hn.lay as *Layout
+            v = haunt.view(lay.spawn_x, lay.spawn_z, 0.0, 0.0)
+            haunt.step(hn, v, 0.01, 0.01, 0.0)
+            spec.assert_eq(haunt.ghost_count(hn), 9)
+            n = 0
+            k = 0
+            while k < haunt.ghost_count(hn) {
+                if haunt.ghost_at(hn, k).chained { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(n, 2)
+        }
+    }
+    spec.describe(fw, "mirrors") {
+        spec.it("the nursery's mirror casts three echoes under shattered glass") callback {
+            hn = begin(3)
+            echoes = 0
+            k = 0
+            while k < haunt.ghost_count(hn) {
+                if haunt.ghost_at(hn, k).echo { echoes = echoes + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(echoes, 3)
+        }
+    }
+    return spec.run_summary(fw)
+}

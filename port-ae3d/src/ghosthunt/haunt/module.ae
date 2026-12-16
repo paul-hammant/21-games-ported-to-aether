@@ -1,0 +1,2008 @@
+// ghosthunt.haunt: everything in the house that moves, with no window.
+// The wisps (each species' behaviour), the salt circles, the furniture the
+// house throws, the seance table, and the flash that catches them. The
+// game draws what this module leaves in its structs; a test steps it with
+// a made-up player.
+//
+//     hn = haunt.haunt(h, lay, seed)            // h a rules.Hunt, lay a layout.Layout
+//     haunt.spawn_floor(hn)                     // the first batch (or a Vigil wave)
+//     haunt.step(hn, view, dt, rdt, t)          // a frame: view is where the eye is
+//     haunt.snap(hn, view)                      // the shutter
+//
+// The numbers are the original's (index.html: updateGhosts, snap,
+// hitGhost, the leech, the thief, the screech, the veil, the brood, the
+// hound, the mender, the matriarch, the poltergeists, the salt).
+
+import std.list
+import ghosthunt.dice
+import ghosthunt.bestiary
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.layout
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern acos(x: float) -> float
+
+exports (Haunt, Ghost, Salt, Polt, View, IDLE, CHASE, CAUGHT,
+         haunt, view, spawn_floor, spawn_wave, spawn_kind, step, snap, throw_salt, try_seance, seance_near,
+         ghost_count, ghost_at, live_count, aim_y, lock_target, nearest_clear, polt_count, polt_at,
+         salt_count, salt_at, boss_of, thief_near, real_alive, kill_all, start_storm_lit, BROOD_MAX)
+
+const IDLE = 0
+const CHASE = 1
+const CAUGHT = 2
+
+const BROOD_MAX = 4
+const LATCH_TIME = 8.0
+const BOSS_OPEN_T = 3.8
+const POLT_G = 6.5
+
+// Where the eye is this frame: the player's feet (px, pz) and heading
+// (yaw 0 looks down -z), the camera (cx, cy, cz) and its unit look (lx, ly, lz).
+struct View {
+    px: float
+    pz: float
+    yaw: float
+    cx: float
+    cy: float
+    cz: float
+    lx: float
+    ly: float
+    lz: float
+}
+
+struct Ghost {
+    kind: int
+    spec: ptr               // *Species
+    alive: bool
+    state: int              // IDLE, CHASE, CAUGHT
+    x: float
+    y: float
+    z: float
+    home_x: float
+    home_z: float
+    tx: float
+    tz: float
+    hp: int
+    maxhp: int
+    bonus: bool
+    echo: bool
+    scale: float
+    phase: float
+    t: float
+    cap_t: float
+    flash: float
+    stun: float
+    kx: float
+    kz: float
+    dash: float
+    wind: float
+    cycle: float
+    rage: bool
+    lit: float
+    watch: float
+    blink_t: float
+    fuse: float
+    fuse_max: float
+    tick: float
+    sc_t: float             // the screech's clock, < -99 unset
+    sc_n: int
+    brood_t: float          // the brood's clock, < -99 unset
+    open: bool              // the matriarch's crown
+    open_t: float
+    sum_t: float
+    sum_n: int
+    crown_k: float
+    boss_ready: bool
+    mend_t: float           // < -99 unset
+    mend_to: ptr            // *Ghost the mender works on
+    latched: bool
+    latch_t: float
+    held: bool              // inside a salt circle
+    burned: bool            // a hound's hide burned off by salt
+    held_t: float
+    chained: bool
+    twin: ptr               // *Ghost
+    brood_child: bool
+    brood_mark: ptr         // *Ghost: the mother
+    shield_t: int
+    deny_n: int
+    moan: float
+    breath: float
+    trail_t: float
+    squash: float
+    charge: float
+    vis: float              // the body's opacity this frame (0 .. 1.3)
+    eye_white: bool         // sense or storm: the eyes cold white
+    aura: float             // the sense/storm halo's strength
+    dist: float             // to the player, this frame
+    shards_left: int
+}
+
+struct Salt {
+    x: float
+    z: float
+    r: float
+    life: float
+    t: float
+    k: float
+}
+
+struct Polt {
+    alive: bool
+    kind: int               // 0 chair, 1 mirror, 2 candelabrum
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    armed: float
+    armed_max: float
+    t: float
+    spin: float
+    rx: float
+    ry: float
+    rz: float
+}
+
+struct Haunt {
+    hunt: ptr               // *Hunt
+    lay: ptr                // *Layout
+    dice: ptr               // *Dice
+    ghosts: ptr             // list of *Ghost
+    salts: ptr              // list of *Salt
+    polts: ptr              // list of *Polt (a pool of six)
+    latched: ptr            // *Ghost on the shoulder
+    drain_acc: float
+    moan_t: float
+    danger: float
+    polt_t: float
+    polt_first: bool
+    seance_used: bool
+    seance_t: float
+    pending: ptr            // *Mix still in the dark
+    pending_at: int
+    batch: int
+    size: float
+    speed: float            // the floor's pace
+    beam_reach: float       // how far the last flash went
+    last_hits: int
+    px: float               // where the player stood last frame
+    pz: float
+}
+
+haunt(h: *Hunt, lay: *Layout, seed: int) -> *Haunt {
+    hn = heap.new(Haunt)
+    hn.hunt = h as ptr
+    hn.lay = lay as ptr
+    hn.dice = dice.dice(seed) as ptr
+    hn.ghosts = list.new()
+    hn.salts = list.new()
+    hn.polts = list.new()
+    k = 0
+    while k < 6 {
+        p = heap.new(Polt)
+        p.kind = k % 3
+        list.add_raw(hn.polts, p as ptr)
+        k = k + 1
+    }
+    hn.size = lay.size
+    hn.speed = (h.floor as *Floor).speed
+    hn.polt_t = 7.0
+    hn.polt_first = true
+    hn.moan_t = 0.0
+    hn.beam_reach = 9.0
+    hn.px = lay.spawn_x
+    hn.pz = lay.spawn_z
+    return hn
+}
+
+view(px: float, pz: float, yaw: float, pitch: float) -> View {
+    cp = cos(pitch)
+    return View { px: px, pz: pz, yaw: yaw, cx: px, cy: rules.EYE, cz: pz,
+                  lx: 0.0 - sin(yaw) * cp, ly: sin(pitch), lz: 0.0 - cos(yaw) * cp }
+}
+
+rnd(hn: *Haunt) -> float { return dice.next(hn.dice as *Dice) }
+hunt_of(hn: *Haunt) -> *Hunt { return hn.hunt as *Hunt }
+lay_of(hn: *Haunt) -> *Layout { return hn.lay as *Layout }
+curse(hn: *Haunt) -> *Curse { return hunt_of(hn).curse as *Curse }
+
+ghost_count(hn: *Haunt) -> int { return list.size(hn.ghosts) }
+ghost_at(hn: *Haunt, k: int) -> *Ghost { return list.get_raw(hn.ghosts, k) as *Ghost }
+polt_count(hn: *Haunt) -> int { return list.size(hn.polts) }
+polt_at(hn: *Haunt, k: int) -> *Polt { return list.get_raw(hn.polts, k) as *Polt }
+salt_count(hn: *Haunt) -> int { return list.size(hn.salts) }
+salt_at(hn: *Haunt, k: int) -> *Salt { return list.get_raw(hn.salts, k) as *Salt }
+
+spec_of(g: *Ghost) -> *Species { return g.spec as *Species }
+live(g: *Ghost) -> bool { return g.alive && g.state != CAUGHT }
+
+// Wisps still to catch (echoes and bonus shards included).
+live_count(hn: *Haunt) -> int {
+    n = 0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        if live(ghost_at(hn, k)) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+real_alive(hn: *Haunt) -> int {
+    n = 0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        if live(g) && !g.bonus { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The height the lock aims at: the middle of the figure (R21).
+aim_y(g: *Ghost) -> float { return g.y + 1.24 }
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+hypot(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// ── Making them ────────────────────────────────────────────────────────
+
+// A wisp of `kind` at (x, z): `bonus` never counts toward the floor, an
+// `echo` is a mirror's copy.
+spawn_kind(hn: *Haunt, kind: int, x: float, z: float, bonus: bool, echo: bool) -> *Ghost {
+    s = bestiary.spec(kind)
+    c = curse(hn)
+    g = heap.new(Ghost)
+    g.kind = kind
+    g.spec = s as ptr
+    g.alive = true
+    g.state = IDLE
+    g.x = x
+    g.z = z
+    g.y = 0.5
+    g.home_x = x
+    g.home_z = z
+    g.tx = x
+    g.tz = z
+    g.hp = s.hp
+    g.maxhp = s.hp
+    g.bonus = s.bonus || bonus
+    g.echo = echo
+    g.scale = s.scale
+    g.phase = rnd(hn) * 9.0
+    g.t = rnd(hn) * 5.0
+    g.lit = 1.0
+    if s.stealth { g.lit = 0.0 }
+    g.blink_t = 3.0 + rnd(hn) * 3.0
+    if s.fuse > 0.0 {
+        g.fuse = maxf(7.0, s.fuse * c.fuse)
+        g.fuse_max = g.fuse
+    }
+    g.sc_t = 0.0 - 999.0
+    g.brood_t = 0.0 - 999.0
+    g.mend_t = 0.0 - 999.0
+    g.squash = 1.0
+    g.vis = 1.0
+    list.add_raw(hn.ghosts, g as ptr)
+    return g
+}
+
+// The first batch of a floor (six at most; the rest come out as those are
+// caught), or the Vigil's wave.
+spawn_floor(hn: *Haunt) {
+    h = hunt_of(hn)
+    if h.endless {
+        spawn_wave(hn, floors.wave_mix(h.wave), 14.0, h.wave == 1)
+        h.ghost_total = real_alive(hn)
+        return
+    }
+    f = h.floor as *Floor
+    m = f.mix as *Mix
+    h.floor_total = f.ghosts
+    h.ghost_total = f.ghosts
+    first = floors.mix_new()
+    k = 0
+    while k < m.n && k < rules.BATCH {
+        floors.mix_add(first, floors.mix_kind(m, k))
+        k = k + 1
+    }
+    hn.pending = m as ptr
+    hn.pending_at = k
+    hn.batch = 0
+    h.released_real = floors.real_count(first)
+    spawn_wave(hn, first, 17.0, true)
+}
+
+// The next batch, once every real wisp released so far is caught (R19).
+release_batch(hn: *Haunt) {
+    h = hunt_of(hn)
+    if hn.pending == null || h.state != rules.PLAY || h.win_delay > 0.0 || h.lose_delay > 0.0 { return }
+    m = hn.pending as *Mix
+    if hn.pending_at >= m.n { return }
+    if h.captured < h.released_real { return }
+    batch = floors.mix_new()
+    k = hn.pending_at
+    while k < m.n && batch.n < rules.BATCH {
+        floors.mix_add(batch, floors.mix_kind(m, k))
+        k = k + 1
+    }
+    hn.pending_at = k
+    hn.batch = hn.batch + 1
+    h.released_real = h.released_real + floors.real_count(batch)
+    before = list.size(hn.ghosts)
+    spawn_wave(hn, batch, 15.0, true)
+    j = before
+    while j < list.size(hn.ghosts) {
+        g = ghost_at(hn, j)
+        rules.ring(h, g.x, 0.07, g.z, 0x9ff0d0, true)
+        rules.burst(h, g.x, 0.5, g.z, spec_of(g).aura, 10)
+        j = j + 1
+    }
+    if hn.pending_at < m.n {
+        rules.say(h, "THE DARK GIVES UP ${batch.n} MORE", rules.S_GOLD, 150)
+    } else {
+        rules.say(h, "THE LAST OF THEM COME OUT", rules.S_GOLD, 150)
+    }
+    rules.sound(h, rules.SND_WAIL, 0.0)
+    h.bloom_kick = maxf(h.bloom_kick, 0.32)
+    h.shake = maxf(h.shake, 0.22)
+}
+
+// Lay out the wisps of `kinds` round the player: the first of a floor 8.5
+// to 10 m dead ahead (the opening shot you cannot miss), the matriarch on
+// a clear patch far off, the rest 8 m apart and `spread` from the player;
+// then sworn pairs chained and every mirror's echoes cast.
+spawn_wave(hn: *Haunt, kinds: *Mix, spread: float, first_close: bool) {
+    h = hunt_of(hn)
+    lay = lay_of(hn)
+    size = hn.size
+    hh = size * 0.5 - 3.0
+    px = hn.px
+    pz = hn.pz
+    placed_x = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    placed_z = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    placed = 0
+    made = list.new()
+    spot = [0.0, 0.0]
+    i = 0
+    while i < kinds.n {
+        kind = floors.mix_kind(kinds, i)
+        x = 0.0
+        z = 0.0
+        ok = false
+        if kind == bestiary.MATRIARCH {
+            t2 = 0
+            while t2 < 200 && !ok {
+                a = rnd(hn) * 6.283
+                r = 18.0 + rnd(hn) * (size * 0.34)
+                bx = clampf(sin(a) * r, 0.0 - (size * 0.5 - 6.0), size * 0.5 - 6.0)
+                bz = clampf(0.0 - cos(a) * r, 0.0 - (size * 0.5 - 6.0), size * 0.5 - 6.0)
+                t2 = t2 + 1
+                if hypot(bx - px, bz - pz) < 17.0 { continue }
+                if !layout.box_free(lay, bx, bz, 3.4) { continue }
+                x = bx
+                z = bz
+                ok = true
+            }
+        }
+        if i == 0 && first_close && kind != bestiary.MATRIARCH {
+            // (where a prop stands on that spot, a little further or wider)
+            tries = 0
+            while !ok && tries < 12 {
+                d = 8.5 + rnd(hn) * 1.5 + (tries as float) * 0.5
+                a = (rnd(hn) - 0.5) * (0.30 + (tries as float) * 0.08)
+                x = clampf(px + sin(a) * d, 0.0 - hh, hh)
+                z = clampf(pz - cos(a) * d, 0.0 - hh, hh)
+                ok = layout.box_free(lay, x, z, 1.5) && layout.line_clear(lay, px, rules.EYE, pz, x, 1.74, z)
+                tries = tries + 1
+            }
+        }
+        t = 0
+        while !ok && t < 90 {
+            t = t + 1
+            layout.free_spot(lay, hn.dice as *Dice, px, pz, minf(spread, size * 0.34), 40, spot)
+            x = spot[0]
+            z = spot[1]
+            if !layout.box_free(lay, x, z, 1.6) { continue }
+            if x > size * 0.5 - 2.0 || x < 2.0 - size * 0.5 || z > size * 0.5 - 2.0 || z < 2.0 - size * 0.5 { continue }
+            clash = false
+            j = 0
+            while j < placed {
+                if hypot(placed_x[j] - x, placed_z[j] - z) < 8.0 { clash = true }
+                j = j + 1
+            }
+            ok = !clash
+        }
+        if !ok {
+            a = (i as float) * 2.39996 + rnd(hn) * 0.4
+            r = 9.0 + ((i % 4) as float) * 3.6
+            x = clampf(px + cos(a) * r, 0.0 - hh, hh)
+            z = clampf(pz + sin(a) * r, 0.0 - hh, hh)
+        }
+        if placed < 16 {
+            placed_x[placed] = x
+            placed_z[placed] = z
+            placed = placed + 1
+        }
+        g = spawn_kind(hn, kind, x, z, false, false)
+        list.add_raw(made, g as ptr)
+        i = i + 1
+    }
+    // sworn pairs: one flash must take both
+    prev = null as *Ghost
+    k = 0
+    while k < list.size(made) {
+        g = list.get_raw(made, k) as *Ghost
+        if spec_of(g).chain {
+            if prev == null {
+                prev = g
+            } else {
+                prev.twin = g as ptr
+                g.twin = prev as ptr
+                prev.chained = true
+                g.chained = true
+                prev = null
+            }
+        }
+        k = k + 1
+    }
+    // mirrors: two echoes each (three under shattered glass)
+    c = curse(hn)
+    k = 0
+    while k < list.size(made) {
+        g = list.get_raw(made, k) as *Ghost
+        if spec_of(g).echoes {
+            e = 0
+            while e < 2 + c.echo {
+                a = rnd(hn) * 6.283
+                r = 3.4 + rnd(hn) * 2.6
+                eh = size * 0.5 - 2.5
+                ex = clampf(g.x + cos(a) * r, 0.0 - eh, eh)
+                ez = clampf(g.z + sin(a) * r, 0.0 - eh, eh)
+                if !layout.box_free(lay, ex, ez, 0.8) {
+                    ex = clampf(g.x, 0.0 - eh, eh)
+                    ez = clampf(g.z - 2.4, 0.0 - eh, eh)
+                }
+                _e = spawn_kind(hn, g.kind, ex, ez, true, true)
+                e = e + 1
+            }
+        }
+        k = k + 1
+    }
+    list.free(made)
+}
+
+kill_all(hn: *Haunt) {
+    k = 0
+    while k < list.size(hn.ghosts) {
+        heap.free(ghost_at(hn, k))
+        k = k + 1
+    }
+    list.clear(hn.ghosts)
+    k = 0
+    while k < list.size(hn.salts) {
+        heap.free(salt_at(hn, k))
+        k = k + 1
+    }
+    list.clear(hn.salts)
+    k = 0
+    while k < list.size(hn.polts) {
+        polt_at(hn, k).alive = false
+        k = k + 1
+    }
+    hn.latched = null
+    hn.drain_acc = 0.0
+    hn.polt_t = 7.0
+    hn.polt_first = true
+}
+
+// The boss on the floor, or null.
+boss_of(hn: *Haunt) -> *Ghost {
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        if spec_of(g).boss && live(g) { return g }
+        k = k + 1
+    }
+    return null
+}
+
+// The nearest thief and how far (null when none).
+thief_near(hn: *Haunt, v: View) -> *Ghost {
+    best = null as *Ghost
+    bd = 1000000.0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        if live(g) && spec_of(g).thief {
+            d = hypot(g.x - v.px, g.z - v.pz)
+            if d < bd {
+                bd = d
+                best = g
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// ── The salt circle (R28) ──────────────────────────────────────────────
+
+// R: salt spilled ahead (6.4 m, closer if a box is in the way). False when
+// there is no grain or no room.
+throw_salt(hn: *Haunt, v: View) -> bool {
+    h = hunt_of(hn)
+    lay = lay_of(hn)
+    if h.state != rules.PLAY || h.lose_delay > 0.0 || h.win_delay > 0.0 { return false }
+    if h.salt_n <= 0 {
+        _e = rules.salt_spent(h)
+        return false
+    }
+    fx = 0.0 - sin(v.yaw)
+    fz = 0.0 - cos(v.yaw)
+    reach = [6.4, 5.0, 3.6, 2.4, 1.4]
+    hh = hn.size * 0.5 - 1.6
+    k = 0
+    while k < 5 {
+        cx = v.px + fx * reach[k]
+        cz = v.pz + fz * reach[k]
+        k = k + 1
+        if cx > hh || cx < 0.0 - hh || cz > hh || cz < 0.0 - hh { continue }
+        if !layout.box_free(lay, cx, cz, rules.SALT_R * 0.55) { continue }
+        _s = rules.salt_spent(h)
+        s = heap.new(Salt)
+        s.x = cx
+        s.z = cz
+        s.r = rules.SALT_R
+        s.life = rules.SALT_LIFE
+        list.add_raw(hn.salts, s as ptr)
+        rules.ring(h, cx, 0.06, cz, 0xdff2ff, true)
+        j = 0
+        while j < 6 {
+            a = rnd(hn) * 6.283
+            r = rules.SALT_R * (0.4 + rnd(hn) * 0.7)
+            rules.burst(h, cx + cos(a) * r, 0.5 + rnd(hn) * 0.9, cz + sin(a) * r, 0xffffff, 4)
+            j = j + 1
+        }
+        return true
+    }
+    rules.sound(h, rules.SND_DENY, 0.0)
+    rules.say(h, "NO ROOM TO SPILL IT", rules.S_RED, 0 - 30)
+    return false
+}
+
+step_salts(hn: *Haunt, rdt: float) {
+    h = hunt_of(hn)
+    k = list.size(hn.salts) - 1
+    while k >= 0 {
+        s = salt_at(hn, k)
+        s.t = s.t + rdt
+        s.life = s.life - rdt
+        s.k = minf(1.0, s.k + rdt * 4.0)
+        if s.life <= 0.0 {
+            rules.ring(h, s.x, 0.06, s.z, 0x9fc4e8, true)
+            rules.burst(h, s.x, 0.3, s.z, 0xdff2ff, 18)
+            heap.free(s)
+            list.remove(hn.salts, k)
+        }
+        k = k - 1
+    }
+}
+
+// ── The seance table (R18) ─────────────────────────────────────────────
+
+seance_near(hn: *Haunt, v: View) -> bool {
+    lay = lay_of(hn)
+    if !lay.has_seance || hn.seance_used { return false }
+    return hypot(v.px - lay.seance_x, v.pz - lay.seance_z) < 3.4
+}
+
+// E at the table: +400 and three bonus shards out of the salt, and the
+// house wakes. False when it is not in reach or already open.
+try_seance(hn: *Haunt, v: View) -> bool {
+    h = hunt_of(hn)
+    lay = lay_of(hn)
+    if !lay.has_seance || hn.seance_used || h.lose_delay > 0.0 || h.win_delay > 0.0 { return false }
+    if !seance_near(hn, v) {
+        rules.sound(h, rules.SND_DENY, 0.0)
+        return false
+    }
+    hn.seance_used = true
+    h.score = h.score + 400
+    rules.say(h, "THE CIRCLE OPENS  +400", rules.S_GOLD, 40)
+    rules.say(h, "SOMETHING IS COMING", rules.S_RED, 0 - 26)
+    rules.ring(h, lay.seance_x, 0.06, lay.seance_z, 0xbff0d8, true)
+    rules.ring(h, lay.seance_x, 1.0, lay.seance_z, 0xd8fff0, false)
+    rules.burst(h, lay.seance_x, 1.0, lay.seance_z, 0xbff0d8, 40)
+    h.screech_flash = 0.55
+    h.shake = maxf(h.shake, 0.4)
+    h.bloom_kick = maxf(h.bloom_kick, 0.6)
+    rules.sound(h, rules.SND_SEANCE, 0.0)
+    k = 0
+    while k < 3 {
+        a = (k as float) / 3.0 * 6.283 + rnd(hn)
+        hh = hn.size * 0.5 - 2.0
+        nx = clampf(lay.seance_x + cos(a) * 2.6, 0.0 - hh, hh)
+        nz = clampf(lay.seance_z + sin(a) * 2.6, 0.0 - hh, hh)
+        _s = spawn_kind(hn, bestiary.SHARD, nx, nz, true, false)
+        k = k + 1
+    }
+    if !h.woken { wake(hn) } else { enrage_all(hn) }
+    return true
+}
+
+wake(hn: *Haunt) {
+    h = hunt_of(hn)
+    if rules.set_pressure(h, 2) { enrage_all(hn) }
+    h.wake_t = 3.2
+}
+
+enrage_all(hn: *Haunt) {
+    h = hunt_of(hn)
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        if live(g) && !g.bonus {
+            g.rage = true
+            g.flash = maxf(g.flash, 0.8)
+            rules.burst(h, g.x, g.y + 1.2, g.z, 0xffa060, 10)
+        }
+        k = k + 1
+    }
+}
+
+// The storm lights every wisp: nothing to do but the halo (rendering reads
+// the hunt's storm clock); kept as a call for the game's symmetry.
+start_storm_lit(hn: *Haunt, v: View) {
+    h = hunt_of(hn)
+    rules.ring(h, v.px, 1.2, v.pz, 0x8fe6ff, false)
+    rules.ring(h, v.px, 0.05, v.pz, 0x8fe6ff, true)
+    rules.burst(h, v.px, 1.3, v.pz, 0x9fe8ff, 46)
+}
+
+// ── The flash ──────────────────────────────────────────────────────────
+
+struct Cand {
+    g: ptr
+    ang: float
+    dist: float
+}
+
+// The shutter: one primary target (the wisp nearest the barrel within the
+// cone and reach, in clear sight), and a second only if it stands almost
+// on the same line (R30). Poltergeists in the cone are shot down. Returns
+// how many things it hit. `fired` is false when the flash was not ready.
+snap(hn: *Haunt, v: View) -> int {
+    h = hunt_of(hn)
+    lay = lay_of(hn)
+    if !rules.snap_ready(h) { return 0 - 1 }
+    rules.snap_fired(h)
+    rng = rules.snap_range(h.ability)
+    cone = rules.snap_cone(h.ability)
+    got = 0
+    // thrown furniture out of the air
+    k = 0
+    while k < list.size(hn.polts) {
+        p = polt_at(hn, k)
+        k = k + 1
+        if !p.alive || p.armed > 0.0 { continue }
+        dx = p.x - v.cx
+        dy = p.y - v.cy
+        dz = p.z - v.cz
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d > rng || d < 0.001 { continue }
+        dot = (dx * v.lx + dy * v.ly + dz * v.lz) / d
+        if dot < minf(cone, cos(0.34)) { continue }
+        if !layout.line_clear(lay, v.cx, v.cy, v.cz, p.x, p.y, p.z) { continue }
+        polt_break(hn, p)
+        got = got + 1
+    }
+    cands = list.new()
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        k = k + 1
+        if !live(g) { continue }
+        if hn.latched != null && (g as ptr) != hn.latched { continue }
+        ay = aim_y(g)
+        dx = g.x - v.cx
+        dy = ay - v.cy
+        dz = g.z - v.cz
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d > rng { continue }
+        if d < 0.001 { d = 0.001 }
+        dot = clampf((dx * v.lx + dy * v.ly + dz * v.lz) / d, 0.0 - 1.0, 1.0)
+        ang = acos(dot)
+        lim = acos(cone)
+        if g.latched { lim = 0.55 }
+        if ang > lim { continue }
+        if !g.latched && !layout.line_clear(lay, v.cx, v.cy, v.cz, g.x, ay, g.z) { continue }
+        if spec_of(g).stealth && g.lit < 0.5 {
+            rules.say(h, "NOTHING THERE", rules.S_MISS, 0 - 44)
+            continue
+        }
+        c = heap.new(Cand)
+        c.g = g as ptr
+        c.ang = ang
+        if g.latched { c.ang = 0.0 - 1.0 }
+        c.dist = d
+        // keep the list sorted by angle
+        at = list.size(cands)
+        j = 0
+        while j < list.size(cands) {
+            if c.ang < (list.get_raw(cands, j) as *Cand).ang {
+                at = j
+                break
+            }
+            j = j + 1
+        }
+        list.add_raw(cands, c as ptr)
+        i = list.size(cands) - 1
+        while i > at {
+            list.set(cands, i, list.get_raw(cands, i - 1))
+            i = i - 1
+        }
+        list.set(cands, at, c as ptr)
+    }
+    hits = list.new()
+    k = 0
+    while k < list.size(cands) {
+        c = list.get_raw(cands, k) as *Cand
+        g = c.g as *Ghost
+        if k > 0 && !g.latched && c.ang > minf(acos(cone), 0.14) {
+            k = k + 1
+            continue
+        }
+        if g.echo {
+            hit_echo(hn, g)
+            got = got + 1
+        } else {
+            list.add_raw(hits, g as ptr)
+            got = got + 1
+        }
+        k = k + 1
+    }
+    if list.size(cands) > 1 && list.size(hits) < list.size(cands) && !h.snap_taught {
+        h.snap_taught = true
+        rules.say(h, "ONE TARGET ONLY", rules.S_MISS, 0 - 70)
+    }
+    // the sworn rule settled before any catch: the pair breaks only if both
+    // are in this one flash
+    k = 0
+    while k < list.size(hits) {
+        g = list.get_raw(hits, k) as *Ghost
+        cut = false
+        if g.chained && g.twin != null {
+            tw = g.twin as *Ghost
+            if live(tw) && in_list(hits, tw as ptr) { cut = true }
+        }
+        hit_ghost(hn, g, cut, v)
+        k = k + 1
+    }
+    // the beam stops on what it hit
+    if list.size(hits) > 0 {
+        bd = 1000000.0
+        k = 0
+        while k < list.size(hits) {
+            g = list.get_raw(hits, k) as *Ghost
+            dx = g.x - v.cx
+            dy = aim_y(g) - v.cy
+            dz = g.z - v.cz
+            bd = minf(bd, sqrt(dx * dx + dy * dy + dz * dz))
+            k = k + 1
+        }
+        hn.beam_reach = bd
+    } else {
+        hn.beam_reach = rng
+    }
+    if got == 0 {
+        if hn.latched != null {
+            rules.say(h, "THE FLASH WHITES OUT", rules.S_RED, 0 - 26)
+            rules.say(h, "AIM AT THE LEECH", rules.S_MISS, 0 - 60)
+        } else {
+            rules.say(h, "MISS", rules.S_MISS, 0 - 26)
+        }
+        rules.sound(h, rules.SND_MISS, 0.0)
+    } else {
+        h.bloom_kick = maxf(h.bloom_kick, 0.5)
+        h.first_snap = true
+    }
+    k = 0
+    while k < list.size(cands) {
+        heap.free(list.get_raw(cands, k) as *Cand)
+        k = k + 1
+    }
+    list.free(cands)
+    list.free(hits)
+    hn.last_hits = got
+    return got
+}
+
+in_list(l: ptr, p: ptr) -> bool {
+    k = 0
+    while k < list.size(l) {
+        if list.get_raw(l, k) == p { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// A mirror's echo snapped: it is not real, the photo comes back empty, and
+// it scatters and reforms somewhere else.
+hit_echo(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    rules.echo_snapped(h)
+    rules.burst(h, g.x, g.y + 1.0, g.z, 0x9a9ab4, 26)
+    a = rnd(hn) * 6.283
+    r = 5.0 + rnd(hn) * 4.0
+    hh = hn.size * 0.5 - 2.5
+    nx = clampf(g.x + cos(a) * r, 0.0 - hh, hh)
+    nz = clampf(g.z + sin(a) * r, 0.0 - hh, hh)
+    if layout.box_free(lay_of(hn), nx, nz, 0.8) {
+        g.x = nx
+        g.z = nz
+        g.home_x = nx
+        g.home_z = nz
+    }
+    rules.burst(h, g.x, 1.1, g.z, 0x6a68b8, 20)
+}
+
+// One flash meets a wisp: it is turned aside (a chain that holds, a shut
+// crown, a standing hound's hide), staggered (a warden, the matriarch) or
+// caught.
+hit_ghost(hn: *Haunt, g: *Ghost, cut: bool, v: View) {
+    h = hunt_of(hn)
+    s = spec_of(g)
+    // the sworn: a flash that takes one of a chained pair snaps the chain
+    if g.chained && g.twin != null && !cut {
+        tw = g.twin as *Ghost
+        if live(tw) {
+            g.chained = false
+            tw.chained = false
+            h.score = h.score + 40
+            g.rage = true
+            tw.rage = true
+            g.stun = 0.8
+            tw.stun = 0.8
+            g.flash = 1.0
+            tw.flash = 1.0
+            rules.say(h, "THE CHAIN HOLDS", rules.S_GOLD, 60)
+            rules.say(h, "ONE BREAKS FREE", rules.S_RED, 0 - 6)
+            rules.burst(h, g.x, g.y + 1.2, g.z, 0xffd27a, 34)
+            rules.ring(h, g.x, g.y + 1.0, g.z, 0xffd27a, false)
+            rules.sound(h, rules.SND_HURT, 0.0)
+            h.shake = maxf(h.shake, 0.4)
+            return
+        }
+    }
+    // the matriarch's crown: shut, a flash does nothing
+    if s.boss && !g.open {
+        g.flash = 1.0
+        g.stun = maxf(g.stun, 0.12)
+        rules.burst(h, g.x, g.y + 2.0 * g.scale, g.z, 0xffd060, 24)
+        rules.ring(h, g.x, g.y + 2.0 * g.scale, g.z, 0xffd060, false)
+        rules.sound(h, rules.SND_DENY, 0.0)
+        rules.say(h, "THE CROWN TURNS IT ASIDE", rules.S_RED, 20)
+        g.deny_n = g.deny_n + 1
+        if g.deny_n < 3 { rules.say(h, "WAIT FOR THE CROWN TO OPEN", rules.S_MISS, 0 - 44) }
+        return
+    }
+    // a standing hound: the hide is shut
+    if s.guard && !s.boss && g.dash <= 0.0 && g.stun <= 0.0 && !g.burned {
+        g.shield_t = g.shield_t + 1
+        g.flash = 1.0
+        g.stun = maxf(g.stun, 0.18)
+        rules.burst(h, g.x, g.y + 1.2 * g.scale, g.z, 0xcfe4ff, 22)
+        rules.ring(h, g.x, g.y + 1.0, g.z, 0xcfe4ff, false)
+        rules.sound(h, rules.SND_DENY, 0.0)
+        rules.say(h, "THE HIDE IS SHUT", rules.S_RED, 20)
+        if g.shield_t < 3 { rules.say(h, "WAIT FOR THE LUNGE  -  OR SPILL SALT", rules.S_MISS, 0 - 44) }
+        return
+    }
+    // armour: the first snap staggers
+    if g.hp > 1 {
+        g.hp = g.hp - 1
+        g.stun = 2.2
+        g.flash = 1.0
+        dx = g.x - v.px
+        dz = g.z - v.pz
+        dl = hypot(dx, dz)
+        if dl < 0.03 {
+            dx = 1.0
+            dz = 0.0
+            dl = 1.0
+        }
+        g.kx = dx / dl * 7.0
+        g.kz = dz / dl * 7.0
+        h.score = h.score + 60
+        rules.burst(h, g.x, g.y + 1.2 * g.scale, g.z, 0xffd0a0, 40)
+        rules.ring(h, g.x, g.y + 1.0, g.z, 0xff9a60, false)
+        rules.light(h, g.x, g.y + 1.4, g.z, 0xffb070)
+        rules.sound(h, rules.SND_HURT, 0.0)
+        if s.boss {
+            g.open = false
+            g.open_t = s.crown
+            rules.say(h, "HER CROWN CRACKS  +60", rules.S_GOLD, 30)
+            rules.say(h, "${g.hp} SOULS LEFT", rules.S_MISS, 0 - 46)
+            if g.hp % 3 == 1 {
+                wake(hn)
+                rules.say(h, "SHE SCREAMS - THE HOUSE WAKES", rules.S_RED, 0 - 92)
+            }
+            h.shake = maxf(h.shake, 0.6)
+            h.freeze = maxf(h.freeze, 0.07)
+            return
+        }
+        rules.say(h, "${s.label} STAGGERED  +60", rules.S_GOLD, 20)
+        h.shake = maxf(h.shake, 0.5)
+        h.freeze = maxf(h.freeze, 0.06)
+        return
+    }
+    // a leech snapped off your own face
+    if g.latched {
+        latch_release(hn, true)
+        h.score = h.score + 200
+        rules.say(h, "SHAKEN OFF  +200", rules.S_GOLD, 90)
+        rules.say(h, "FLASH CLEAR", rules.S_PLAIN, 0 - 44)
+        h.bloom_kick = maxf(h.bloom_kick, 0.5)
+    }
+    g.state = CAUGHT
+    g.cap_t = 0.0
+    fuse_share = 0.0
+    if s.fuse > 0.0 && g.fuse_max > 0.0 { fuse_share = g.fuse / g.fuse_max }
+    pts = rules.catch_points(h, g.kind, g.bonus, g.held, fuse_share, cut)
+    hy = g.y + 1.05 * g.scale
+    caught_fx(h, g.x, hy, g.z, s.rim, pts)
+    if g.held && list.size(hn.salts) > 0 {
+        first = salt_at(hn, 0)
+        first.life = minf(first.life, 1.2)
+    }
+    if s.splits { spawn_shards(hn, g) }
+    if s.brood > 0.0 {
+        brood_harvest(hn, g)
+        rules.bounty_tick(h, "brood")
+    }
+    if s.boss { boss_down(hn, g) }
+    g.mend_to = null
+}
+
+// The capture's light: a burst of its colour and a white core, a ring in the
+// air and one on the boards, a flash of light; and the polaroid's event.
+caught_fx(h: *Hunt, x: float, y: float, z: float, colour: int, pts: int) {
+    rules.burst(h, x, y, z, colour, 58)
+    rules.burst(h, x, y, z, 0xffffff, 14)
+    rules.ring(h, x, y, z, colour, false)
+    rules.ring(h, x, 0.05, z, colour, true)
+    rules.light(h, x, y, z, colour)
+    rules.captured_fx(h, x, y, z, colour, pts)
+}
+
+spawn_shards(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    k = 0
+    while k < 2 {
+        a = rnd(hn) * 6.283
+        sh = spawn_kind(hn, bestiary.SHARD, g.x + cos(a) * 0.9, g.z + sin(a) * 0.9, true, false)
+        sh.shards_left = 2
+        d = 3.0 + rnd(hn) * 2.0
+        sh.kx = cos(a) * d
+        sh.kz = sin(a) * d
+        sh.stun = 0.25
+        k = k + 1
+    }
+    rules.say(h, "IT SPLITS!", rules.S_GOLD, 60)
+}
+
+// ── The leech, the thief, the brood, the matriarch, the mender ─────────
+
+latch_on(hn: *Haunt, g: *Ghost, v: View) {
+    h = hunt_of(hn)
+    if hn.latched != null || g.state == CAUGHT || h.lose_delay > 0.0 || h.win_delay > 0.0 { return }
+    hn.latched = g as ptr
+    g.latched = true
+    g.latch_t = LATCH_TIME
+    rules.say(h, "A LEECH IS ON YOU", rules.S_RED, 50)
+    rules.say(h, "SNAP IT OFF - THE FLASH IS JAMMED", rules.S_RED, 0 - 8)
+    rules.sound(h, rules.SND_HURT, 0.0)
+    h.shake = maxf(h.shake, 0.55)
+    h.freeze = maxf(h.freeze, 0.06)
+    h.red_pulse = maxf(h.red_pulse, 0.5)
+    rules.burst(h, v.px, rules.EYE - 0.3, v.pz, 0xa8e050, 34)
+}
+
+latch_release(hn: *Haunt, shaken: bool) {
+    g = hn.latched as *Ghost
+    hn.latched = null
+    hn.drain_acc = 0.0
+    if g == null { return }
+    g.latched = false
+    g.latch_t = 0.0
+    if g.state == CAUGHT { return }
+    g.stun = 1.6
+    a = rnd(hn) * 6.283
+    hh = hn.size * 0.5 - 1.5
+    g.x = clampf(hn.px + cos(a) * 6.0, 0.0 - hh, hh)
+    g.z = clampf(hn.pz + sin(a) * 6.0, 0.0 - hh, hh)
+    g.home_x = g.x
+    g.home_z = g.z
+    rules.burst(hunt_of(hn), g.x, 1.1, g.z, 0xa8e050, 26)
+    _s = shaken
+}
+
+step_latched(hn: *Haunt, g: *Ghost, v: View, dt: float) {
+    h = hunt_of(hn)
+    g.latch_t = g.latch_t - dt
+    sy = sin(v.yaw)
+    cy = cos(v.yaw)
+    // on the right shoulder, 2.15 m out: a small turn of the lens takes it
+    g.x = v.px + cy * 1.0 - sy * 2.15
+    g.z = v.pz - sy * 1.0 - cy * 2.15
+    g.y = rules.EYE - 0.48 - 1.24 * 0.6 + 0.6
+    g.vis = 1.0
+    hn.drain_acc = rules.siphon(h, hn.drain_acc, dt)
+    if g.latch_t <= 0.0 {
+        latch_release(hn, false)
+        rules.say(h, "IT LET GO", rules.S_MISS, 10)
+        rules.sound(h, rules.SND_WAIL, 0.0)
+    }
+}
+
+thief_blink(hn: *Haunt, g: *Ghost, v: View) {
+    h = hunt_of(hn)
+    g.blink_t = 3.2 + rnd(hn) * 2.2
+    rules.burst(h, g.x, g.y + 1.0, g.z, 0xffd27a, 26)
+    rules.ring(h, g.x, 0.05, g.z, 0xd8a83a, true)
+    rules.stolen(h)
+    hh = hn.size * 0.5 - 2.5
+    k = 0
+    while k < 24 {
+        a = rnd(hn) * 6.283
+        r = 13.0 + rnd(hn) * 9.0
+        nx = clampf(v.px + cos(a) * r, 0.0 - hh, hh)
+        nz = clampf(v.pz + sin(a) * r, 0.0 - hh, hh)
+        k = k + 1
+        if layout.box_free(lay_of(hn), nx, nz, 1.2) {
+            g.x = nx
+            g.z = nz
+            g.home_x = nx
+            g.home_z = nz
+            break
+        }
+    }
+    rules.burst(h, g.x, 1.1, g.z, 0x9ab0ff, 22)
+}
+
+brood_children(hn: *Haunt, mother: *Ghost) -> int {
+    n = 0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        q = ghost_at(hn, k)
+        if live(q) && q.brood_child && (mother == null || q.brood_mark == (mother as ptr)) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+brood_birth(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    g.brood_t = spec_of(g).brood * c.brood
+    if brood_children(hn, null) >= BROOD_MAX {
+        rules.say(h, "THE SAC IS FULL", rules.S_MISS, 0 - 40)
+        return
+    }
+    a = rnd(hn) * 6.283
+    hh = hn.size * 0.5 - 2.0
+    nx = clampf(g.x + cos(a) * 1.6, 0.0 - hh, hh)
+    nz = clampf(g.z + sin(a) * 1.6, 0.0 - hh, hh)
+    s = spawn_kind(hn, bestiary.SHARD, nx, nz, true, false)
+    s.brood_child = true
+    s.brood_mark = g as ptr
+    g.squash = 1.42
+    g.flash = 0.8
+    rules.burst(h, g.x, g.y + 0.95, g.z + 0.16, 0xb8ff4a, 22)
+    rules.ring(h, g.x, g.y + 0.95, g.z + 0.16, 0xff6ab8, false)
+    rules.light(h, g.x, g.y + 1.0, g.z, 0xff6ab8)
+    rules.say(h, "SHE BIRTHS A SHARD", rules.S_RED, 30)
+    rules.sound(h, rules.SND_BIRTH, 0.0)
+}
+
+// A mother (or the matriarch) comes apart: every shard she seeded is
+// harvested, 220 each (rounded to fifties under the curse).
+brood_harvest(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    each = (((220.0 * c.pts) / 50.0 + 0.5) as int) * 50
+    tot = 0
+    n = 0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        q = ghost_at(hn, k)
+        if live(q) && q.brood_child && q.brood_mark == (g as ptr) {
+            q.brood_child = false
+            q.state = CAUGHT
+            q.cap_t = 0.0
+            rules.burst(h, q.x, q.y + 0.7, q.z, 0xff6ab8, 16)
+            tot = tot + each
+            n = n + 1
+        }
+        k = k + 1
+    }
+    if n == 0 { return }
+    h.score = h.score + tot
+    if spec_of(g).boss {
+        rules.say(h, "COURT HARVEST  +${tot}", rules.S_GOLD, 30)
+    } else {
+        rules.say(h, "BROOD HARVEST  +${tot}", rules.S_GOLD, 120)
+        if n > 1 { rules.say(h, "${n} SHARDS TAKEN WITH HER", rules.S_PLAIN, 60) } else { rules.say(h, "1 SHARD TAKEN WITH HER", rules.S_PLAIN, 60) }
+    }
+    rules.sound(h, rules.SND_BOUNTY, 0.0)
+}
+
+step_boss(hn: *Haunt, g: *Ghost, dt: float) {
+    h = hunt_of(hn)
+    s = spec_of(g)
+    if !g.boss_ready {
+        g.boss_ready = true
+        g.open = false
+        g.open_t = s.crown * 0.55
+        g.sum_t = 6.5
+    }
+    if h.state == rules.PLAY && h.grace <= 0.0 {
+        g.open_t = g.open_t - dt
+        if g.open_t <= 0.0 {
+            g.open = !g.open
+            if g.open {
+                g.open_t = BOSS_OPEN_T
+                rules.say(h, "HER CROWN OPENS - FIRE", rules.S_GOLD, 96)
+                rules.ring(h, g.x, 2.1 * g.scale, g.z, 0xffd060, false)
+                rules.light(h, g.x, g.y + 2.0, g.z, 0xffd060)
+                rules.sound(h, rules.SND_CROWN, 1.0)
+                h.bloom_kick = maxf(h.bloom_kick, 0.35)
+            } else {
+                g.open_t = s.crown
+                rules.say(h, "THE CROWN SHUTS", rules.S_MISS, 60)
+                rules.sound(h, rules.SND_CROWN, 0.0)
+            }
+        }
+        g.sum_t = g.sum_t - dt
+        if g.sum_t <= 0.0 && g.dist < 46.0 {
+            g.sum_t = 8.5
+            boss_summon(hn, g)
+        }
+    }
+    want = 0.0
+    if g.open { want = 1.0 }
+    g.crown_k = g.crown_k + (want - g.crown_k) * minf(1.0, 7.0 * dt)
+}
+
+boss_summon(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    if brood_children(hn, g) < 5 {
+        a = rnd(hn) * 6.283
+        hh = hn.size * 0.5 - 2.0
+        nx = clampf(g.x + cos(a) * 2.6, 0.0 - hh, hh)
+        nz = clampf(g.z + sin(a) * 2.6, 0.0 - hh, hh)
+        s = spawn_kind(hn, bestiary.SHARD, nx, nz, true, false)
+        s.brood_child = true
+        s.brood_mark = g as ptr
+        s.kx = cos(a) * 4.0
+        s.kz = sin(a) * 4.0
+        rules.burst(h, g.x, g.y + 1.4, g.z, 0xd06aff, 20)
+    }
+    rules.ring(h, g.x, 0.07, g.z, 0xd06aff, true)
+    g.sum_n = g.sum_n + 1
+    if g.sum_n % 3 == 1 && !h.woken {
+        wake(hn)
+        rules.say(h, "THE HOUSE HEARS HER", rules.S_RED, 0 - 40)
+    } else {
+        rules.say(h, "SHE CALLS HER COURT", rules.S_RED, 30)
+    }
+    rules.light(h, g.x, g.y + 1.6, g.z, 0xd06aff)
+    rules.sound(h, rules.SND_GROWL, 0.0)
+}
+
+boss_down(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    brood_harvest(hn, g)
+    pts = (((2500.0 * c.pts) / 50.0 + 0.5) as int) * 50
+    h.score = h.score + pts
+    rules.say(h, "THE MATRIARCH FALLS  +${pts}", rules.S_GOLD, 130)
+    rules.say(h, "THE RELIQUARY IS QUIET", rules.S_PLAIN, 70)
+    k = 0
+    while k < 5 {
+        rules.ring(h, g.x, 0.06 + (k as float) * 0.5, g.z, 0xffd060, k % 2 == 0)
+        rules.burst(h, g.x, g.y + 0.6 + (k as float) * 0.55, g.z, 0xd06aff, 26)
+        k = k + 1
+    }
+    rules.light(h, g.x, g.y + 2.0, g.z, 0xffd060)
+    h.shake = maxf(h.shake, 1.1)
+    h.freeze = maxf(h.freeze, 0.16)
+    h.bloom_kick = 1.2
+    h.slowmo = 0.8
+    rules.sound(h, rules.SND_BOOM, 0.0)
+}
+
+step_mend(hn: *Haunt, g: *Ghost, dt: float) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    s = spec_of(g)
+    if g.mend_t < 0.0 - 99.0 { g.mend_t = s.mend * c.mend + 2.5 }
+    if g.mend_to != null && !live(g.mend_to as *Ghost) { g.mend_to = null }
+    if h.state == rules.PLAY && h.grace <= 0.0 { g.mend_t = g.mend_t - dt }
+    if g.mend_t > 0.0 { return }
+    g.mend_t = s.mend * c.mend
+    best = null as *Ghost
+    bd = 16.0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        q = ghost_at(hn, k)
+        k = k + 1
+        if q == g || !live(q) || q.bonus { continue }
+        d = hypot(q.x - g.x, q.z - g.z)
+        worth = 2.0 - d * 0.08
+        if q.hp < q.maxhp || q.burned || spec_of(q).boss { worth = 6.0 - d * 0.08 }
+        if d < bd && worth > 0.0 {
+            bd = d
+            best = q
+        }
+    }
+    if best == null { return }
+    g.mend_to = best as ptr
+    words = "RE-KNITTED"
+    if best.hp < best.maxhp {
+        best.hp = best.maxhp
+        words = "THE ${spec_of(best).label} MENDS"
+    } else if best.burned {
+        best.burned = false
+        words = "THE HIDE IS WHOLE AGAIN"
+    } else if spec_of(best).boss {
+        best.open = false
+        best.open_t = spec_of(best).crown * 0.7
+        words = "SHE SHUTS HER CROWN"
+    } else {
+        best.charge = minf(1.0, best.charge + 0.5)
+    }
+    rules.burst(h, best.x, best.y + 1.3 * best.scale, best.z, 0xffe08a, 20)
+    rules.ring(h, best.x, 0.06, best.z, 0xffe08a, true)
+    rules.say(h, words, rules.S_GOLD, 50)
+    rules.say(h, "A MENDER WORKS - KILL IT", rules.S_MISS, 0 - 66)
+    rules.sound(h, rules.SND_MEND, 0.0)
+}
+
+screech_burst(hn: *Haunt, g: *Ghost) {
+    h = hunt_of(hn)
+    g.sc_t = spec_of(g).screech
+    g.sc_n = g.sc_n + 1
+    rules.ring(h, g.x, 1.2, g.z, 0xffe0b0, false)
+    rules.ring(h, g.x, 0.06, g.z, 0xffc070, true)
+    rules.burst(h, g.x, g.y + 1.4, g.z, 0xfff0d0, 34)
+    h.screech_flash = 1.0
+    h.shake = maxf(h.shake, 0.55)
+    h.freeze = maxf(h.freeze, 0.05)
+    h.cd = maxf(h.cd, 0.9)
+    h.red_pulse = maxf(h.red_pulse, 0.35)
+    h.bloom_kick = maxf(h.bloom_kick, 0.45)
+    rules.sound(h, rules.SND_SCREECH, 0.0)
+    n = 0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        q = ghost_at(hn, k)
+        k = k + 1
+        if !live(q) || q == g || q.latched { continue }
+        q.rage = true
+        q.state = CHASE
+        n = n + 1
+    }
+    rules.say(h, "IT SCREAMS", rules.S_RED, 20)
+    rules.say(h, "${n} WISPS ANSWER", rules.S_MISS, 0 - 30)
+    if !h.endless && !h.woken && n >= 3 { wake(hn) }
+}
+
+veil_fold(hn: *Haunt, g: *Ghost, v: View) {
+    h = hunt_of(hn)
+    rules.burst(h, g.x, g.y + 1.1, g.z, 0x9fc4ff, 26)
+    rules.ring(h, g.x, 0.05, g.z, 0x8fb4ff, true)
+    g.watch = 0.0
+    g.blink_t = 2.6 + rnd(hn) * 1.6
+    hh = hn.size * 0.5 - 2.5
+    k = 0
+    while k < 26 {
+        a = rnd(hn) * 6.283
+        r = 11.0 + rnd(hn) * 10.0
+        nx = clampf(v.px + cos(a) * r, 0.0 - hh, hh)
+        nz = clampf(v.pz + sin(a) * r, 0.0 - hh, hh)
+        k = k + 1
+        if layout.box_free(lay_of(hn), nx, nz, 1.2) {
+            g.x = nx
+            g.z = nz
+            g.home_x = nx
+            g.home_z = nz
+            g.tx = nx
+            g.tz = nz
+            break
+        }
+    }
+    rules.burst(h, g.x, 1.1, g.z, 0xdfe8ff, 20)
+    rules.sound(h, rules.SND_DENY, 0.0)
+    rules.say(h, "IT FOLDED AWAY", rules.S_MISS, 0 - 20)
+    h.shake = maxf(h.shake, 0.14)
+}
+
+ember_blast(hn: *Haunt, g: *Ghost, v: View) {
+    h = hunt_of(hn)
+    g.state = CAUGHT
+    g.cap_t = 0.0
+    g.fuse = 0.0
+    rules.burst(h, g.x, g.y + 1.1, g.z, 0xff6a20, 40)
+    rules.burst(h, g.x, g.y + 1.1, g.z, 0xffe6a0, 16)
+    rules.ring(h, g.x, g.y + 0.9, g.z, 0xff7a30, false)
+    rules.ring(h, g.x, 0.05, g.z, 0xff7a30, true)
+    rules.light(h, g.x, g.y + 1.2, g.z, 0xff8a30)
+    h.bloom_kick = maxf(h.bloom_kick, 0.35)
+    rules.sound(h, rules.SND_BOOM, 0.0)
+    if h.state == rules.PLAY { _l = rules.hurt(h, g.x, g.z) }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// Is the eye (v) looking at a point within `cone_rad` of its axis?
+looked_at(v: View, x: float, y: float, z: float, cone_cos: float) -> bool {
+    dx = x - v.cx
+    dy = y - v.cy
+    dz = z - v.cz
+    d = sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.001 { return true }
+    return (dx * v.lx + dy * v.ly + dz * v.lz) / d > cone_cos
+}
+
+// A frame of the house: `dt` the wisps' seconds (halved in a storm by the
+// caller), `rdt` real ones, `t` the clock.
+step(hn: *Haunt, v: View, dt: float, rdt: float, t: float) {
+    h = hunt_of(hn)
+    hn.px = v.px
+    hn.pz = v.pz
+    release_batch(hn)
+    if h.state == rules.PLAY { step_salts(hn, rdt) }
+    hn.danger = 0.0
+    hn.moan_t = hn.moan_t - dt
+    n = list.size(hn.ghosts)
+    k = 0
+    while k < n {
+        g = ghost_at(hn, k)
+        if g.alive { step_ghost(hn, g, v, dt, t) }
+        k = k + 1
+    }
+    separate(hn)
+    // the dead are dropped (a capture fades over .45 s first)
+    k = list.size(hn.ghosts) - 1
+    while k >= 0 {
+        g = ghost_at(hn, k)
+        if !g.alive && !g.latched {
+            unlink(hn, g)
+            heap.free(g)
+            list.remove(hn.ghosts, k)
+        }
+        k = k - 1
+    }
+    if h.state == rules.PLAY { step_polts(hn, v, dt, rdt) }
+}
+
+// A ghost is about to be freed: nothing may point at it.
+unlink(hn: *Haunt, g: *Ghost) {
+    k = 0
+    while k < list.size(hn.ghosts) {
+        q = ghost_at(hn, k)
+        if q.twin == (g as ptr) {
+            q.twin = null
+            q.chained = false
+        }
+        if q.brood_mark == (g as ptr) { q.brood_mark = null }
+        if q.mend_to == (g as ptr) { q.mend_to = null }
+        k = k + 1
+    }
+    if hn.latched == (g as ptr) { hn.latched = null }
+}
+
+separate(hn: *Haunt) {
+    n = list.size(hn.ghosts)
+    i = 0
+    while i < n {
+        g = ghost_at(hn, i)
+        if live(g) && !g.latched {
+            j = i + 1
+            while j < n {
+                o = ghost_at(hn, j)
+                if live(o) && !o.latched {
+                    sx = o.x - g.x
+                    sz = o.z - g.z
+                    sd = hypot(sx, sz)
+                    if sd < 1.5 && sd > 0.001 {
+                        push = (1.5 - sd) * 0.5
+                        g.x = g.x - sx / sd * push
+                        g.z = g.z - sz / sd * push
+                        o.x = o.x + sx / sd * push
+                        o.z = o.z + sz / sd * push
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+step_ghost(hn: *Haunt, g: *Ghost, v: View, dt: float, t: float) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    s = spec_of(g)
+    lay = lay_of(hn)
+    if g.latched {
+        step_latched(hn, g, v, dt)
+        return
+    }
+    if g.state == CAUGHT {
+        g.cap_t = g.cap_t + dt
+        kk = minf(1.0, g.cap_t / 0.45)
+        g.y = g.y + dt * 2.8
+        g.vis = 0.8 * (1.0 - kk)
+        if kk >= 1.0 { g.alive = false }
+        return
+    }
+    g.t = g.t + dt
+    g.moan = g.moan - dt
+    if g.flash > 0.0 { g.flash = maxf(0.0, g.flash - dt * 3.0) }
+    px = g.x
+    pz = g.z
+    dx = v.px - px
+    dz = v.pz - pz
+    dist = hypot(dx, dz)
+    g.dist = dist
+    hn.danger = maxf(hn.danger, maxf(0.0, 1.0 - dist / 9.0))
+    playing = h.state == rules.PLAY
+
+    // the screech's clock: it charges for its last 2.2 s, then screams
+    if s.screech > 0.0 && playing && h.grace <= 0.0 {
+        if g.sc_t < 0.0 - 99.0 { g.sc_t = s.screech * 0.75 }
+        g.sc_t = g.sc_t - dt
+        g.charge = clampf(1.0 - g.sc_t / 2.2, 0.0, 1.0)
+        if g.sc_t <= 0.0 { screech_burst(hn, g) }
+    }
+    // the brood swells, then births
+    if s.brood > 0.0 && playing && h.grace <= 0.0 {
+        if g.brood_t < 0.0 - 99.0 { g.brood_t = s.brood * 0.8 }
+        g.brood_t = g.brood_t - dt
+        if g.brood_t <= 0.0 { brood_birth(hn, g) }
+    }
+    if s.boss { step_boss(hn, g, dt) }
+    if s.mend > 0.0 { step_mend(hn, g, dt) }
+    // the veil folds after 2.2 s in the beam
+    if s.veil {
+        g.blink_t = g.blink_t - dt
+        watched = dist < 26.0 && looked_at(v, g.x, g.y + 1.0, g.z, cos(0.30))
+        if watched { g.watch = g.watch + dt } else { g.watch = maxf(0.0, g.watch - dt * 1.5) }
+        if g.watch > 2.2 * c.veil && g.blink_t <= 0.0 { veil_fold(hn, g, v) }
+    }
+    // a leech grabs on the moment it touches
+    if s.latch && dist < 2.1 && h.grace <= 0.0 && playing && h.lose_delay <= 0.0 && h.win_delay <= 0.0 {
+        latch_on(hn, g, v)
+        if g.latched { return }
+    }
+    // a lurker is only real inside the beam (and while it lunges)
+    if s.stealth {
+        want = 0.0
+        if g.dash > 0.0 || (dist < 26.0 && looked_at(v, g.x, g.y + 1.0, g.z, cos(0.42))) { want = 1.0 }
+        g.lit = g.lit + (want - g.lit) * minf(1.0, 9.0 * dt)
+        g.breath = g.breath - dt
+        if dist < 13.0 && g.breath <= 0.0 {
+            g.breath = 1.5 + rnd(hn)
+            bx = px + (v.px - px) * 0.55
+            bz = pz + (v.pz - pz) * 0.55
+            rules.burst(h, bx, 0.35 + rnd(hn) * 0.4, bz, 0xbfe8ff, 3 + ((1.0 - dist / 13.0) * 5.0) as int)
+        }
+    }
+    // knocked back after a touch
+    if g.kx != 0.0 || g.kz != 0.0 {
+        g.x = g.x + g.kx * dt
+        g.z = g.z + g.kz * dt
+        g.kx = g.kx * (1.0 - 3.4 * dt)
+        g.kz = g.kz * (1.0 - 3.4 * dt)
+        if absf(g.kx) + absf(g.kz) < 0.05 {
+            g.kx = 0.0
+            g.kz = 0.0
+        }
+        lim = hn.size * 0.5 - 1.0
+        g.x = clampf(g.x, 0.0 - lim, lim)
+        g.z = clampf(g.z, 0.0 - lim, lim)
+    }
+    if g.stun > 0.0 {
+        g.stun = g.stun - dt
+        g.squash = g.squash + (0.85 - g.squash) * minf(1.0, 6.0 * dt)
+        g.charge = maxf(0.0, g.charge - dt * 2.0)
+    } else {
+        aggro = 0.0
+        if h.grace <= 0.0 {
+            // (as the original: a species with an aggro of its own hunts from anywhere)
+            if h.woken || s.aggro > 0.0 || s.fuse > 0.0 || c.aggro > 0.0 {
+                aggro = 999.0
+            } else if s.armoured {
+                aggro = 34.0
+            } else {
+                aggro = 14.0 + (h.level as float) * 1.1
+            }
+        }
+        chasing = dist < aggro || g.state == CHASE
+        rage = 1.0
+        if g.rage { rage = 1.45 }
+        sp = hn.speed * s.spd * c.spd * rage * h.wave_spd * rules.pres_spd(h.pres)
+        mul = 0.95
+        tx = g.tx
+        tz = g.tz
+        if chasing && !(s.stealth && g.lit > 0.5) {
+            g.state = CHASE
+            tx = v.px
+            tz = v.pz
+            if s.stealth {
+                g.cycle = g.cycle + dt
+                if dist < 13.0 && g.cycle > 3.2 {
+                    g.cycle = 0.0
+                    g.dash = 0.5
+                    rules.sound(h, rules.SND_CHARGE, 0.0)
+                }
+                if g.dash > 0.0 {
+                    g.dash = g.dash - dt
+                    mul = 2.2
+                    g.squash = g.squash + (1.18 - g.squash) * minf(1.0, 8.0 * dt)
+                } else {
+                    mul = 0.55
+                }
+            } else {
+                if g.moan <= 0.0 && hn.moan_t <= 0.0 {
+                    rules.sound(h, rules.SND_WAIL, 0.0)
+                    g.moan = 7.0
+                    hn.moan_t = 2.6
+                }
+                if s.thief {
+                    // it runs from you and blinks away when cornered
+                    dl = dist
+                    if dl < 0.001 { dl = 0.001 }
+                    hh = hn.size * 0.5 - 2.0
+                    tx = clampf(px - (dx / dl) * 12.0, 0.0 - hh, hh)
+                    tz = clampf(pz - (dz / dl) * 12.0, 0.0 - hh, hh)
+                    mul = 0.95
+                    if dist < 8.0 { mul = 1.25 }
+                    g.blink_t = g.blink_t - dt
+                    if dist < 4.4 && g.blink_t <= 0.0 { thief_blink(hn, g, v) }
+                } else if s.guard && !s.boss && dist < 22.0 {
+                    // the hound: lope, crouch, lunge
+                    hk = c.hound
+                    if g.dash > 0.0 {
+                        g.dash = g.dash - dt
+                        mul = 3.6
+                        g.squash = g.squash + (1.26 - g.squash) * minf(1.0, 9.0 * dt)
+                    } else if g.wind > 0.0 {
+                        g.wind = g.wind - dt
+                        mul = 0.12
+                        g.squash = g.squash + (0.52 - g.squash) * minf(1.0, 11.0 * dt)
+                        g.charge = minf(1.0, g.charge + dt * 5.0)
+                        if g.wind <= 0.0 {
+                            g.dash = 0.5 * hk
+                            g.charge = 0.0
+                            if dist < 24.0 { rules.sound(h, rules.SND_SNARL, 0.0) }
+                        }
+                    } else {
+                        g.cycle = g.cycle + dt
+                        if g.cycle > (1.5 + rnd(hn) * 0.6) * hk && dist < 18.0 {
+                            g.cycle = 0.0
+                            g.wind = 0.5
+                            if dist < 24.0 { rules.sound(h, rules.SND_GROWL, 0.0) }
+                        } else {
+                            mul = 1.05
+                        }
+                    }
+                } else if g.kind == bestiary.SPRINTER && dist < 18.0 {
+                    // the sprinter: a wind-up you can read, then a dash
+                    if g.dash > 0.0 {
+                        g.dash = g.dash - dt
+                        mul = 3.0
+                        g.squash = g.squash + (1.22 - g.squash) * minf(1.0, 8.0 * dt)
+                    } else if g.wind > 0.0 {
+                        g.wind = g.wind - dt
+                        mul = 0.16
+                        g.squash = g.squash + (0.6 - g.squash) * minf(1.0, 9.0 * dt)
+                        g.charge = minf(1.0, g.charge + dt * 3.2)
+                        if g.wind <= 0.0 {
+                            g.dash = 0.55
+                            g.charge = 0.0
+                        }
+                    } else {
+                        g.cycle = g.cycle + dt
+                        if g.cycle > 2.7 {
+                            g.cycle = 0.0
+                            g.wind = 0.65
+                            if dist < 22.0 { rules.sound(h, rules.SND_CHARGE, 0.0) }
+                        }
+                    }
+                }
+            }
+        } else {
+            g.state = IDLE
+            g.wind = 0.0
+            g.dash = 0.0
+            g.cycle = 0.0
+            if s.screech <= 0.0 { g.charge = maxf(0.0, g.charge - dt * 2.0) }
+            g.squash = g.squash + (1.0 - g.squash) * minf(1.0, 5.0 * dt)
+            // loiter near where it was found
+            if hypot(g.tx - px, g.tz - pz) < 1.0 || g.t > 7.0 {
+                g.t = 0.0
+                hh = hn.size * 0.5 - 2.5
+                a = rnd(hn) * 6.283
+                r = 1.2 + rnd(hn) * 3.2
+                sx = clampf(g.home_x + cos(a) * r, 0.0 - hh, hh)
+                sz = clampf(g.home_z + sin(a) * r, 0.0 - hh, hh)
+                if layout.box_free(lay, sx, sz, 0.7) {
+                    g.tx = sx
+                    g.tz = sz
+                }
+            }
+            tx = g.tx
+            tz = g.tz
+            if s.stealth {
+                tx = px
+                tz = pz
+                mul = 0.0
+            }
+        }
+        // held in salt: it cannot move or lunge
+        if g.held { mul = 0.0 }
+        // steer: straight, angled either way, else back off
+        ax = tx - px
+        az = tz - pz
+        al = hypot(ax, az)
+        if al < 0.001 { al = 1.0 }
+        ax = ax / al
+        az = az / al
+        reach = 1.9
+        if !layout.box_free(lay, px + ax * reach, pz + az * reach, 0.55) {
+            ca = cos(0.9)
+            sa = sin(0.9)
+            ok = false
+            sg = 1.0
+            q = 0
+            while q < 2 && !ok {
+                rx = ax * ca - az * sa * sg
+                rz = ax * sa * sg + az * ca
+                if layout.box_free(lay, px + rx * reach, pz + rz * reach, 0.55) {
+                    ax = rx
+                    az = rz
+                    ok = true
+                }
+                sg = 0.0 - 1.0
+                q = q + 1
+            }
+            if !ok {
+                ax = 0.0 - ax
+                az = 0.0 - az
+            }
+        }
+        spd = sp * mul
+        nx = g.x + ax * spd * dt
+        nz = g.z + az * spd * dt
+        lim = hn.size * 0.5 - 1.2
+        nx = clampf(nx, 0.0 - lim, lim)
+        nz = clampf(nz, 0.0 - lim, lim)
+        if !layout.box_free(lay, nx, nz, 0.5) {
+            if layout.box_free(lay, nx, g.z, 0.5) {
+                nz = g.z
+            } else if layout.box_free(lay, g.x, nz, 0.5) {
+                nx = g.x
+            } else {
+                nx = g.x
+                nz = g.z
+            }
+        }
+        g.x = nx
+        g.z = nz
+        if chasing && playing && !g.echo && !g.held {
+            if dist < 1.75 && h.invuln <= 0.0 && h.lose_delay <= 0.0 && h.win_delay <= 0.0 {
+                _l = rules.hurt(h, g.x, g.z)
+                kdx = g.x - v.px
+                kdz = g.z - v.pz
+                kl = hypot(kdx, kdz)
+                if kl < 0.001 {
+                    kdx = 1.0
+                    kdz = 0.0
+                    kl = 1.0
+                }
+                g.kx = kdx / kl * 9.0
+                g.kz = kdz / kl * 9.0
+                g.stun = 1.5
+                g.flash = 1.0
+            }
+        }
+    }
+    // it bobs
+    g.y = sin(t * 1.8 + g.phase) * 0.16 + 0.5
+    // the ember's fuse: it goes off in your face
+    if s.fuse > 0.0 && g.fuse > 0.0 {
+        g.fuse = g.fuse - dt
+        kf = clampf(g.fuse / g.fuse_max, 0.0, 1.0)
+        g.tick = g.tick - dt
+        if g.tick <= 0.0 {
+            g.tick = 0.18 + kf * 0.8
+            rules.sound(h, rules.SND_TICK, 1.0 - kf)
+        }
+        if g.fuse <= 0.0 || dist < 2.0 {
+            ember_blast(hn, g, v)
+            return
+        }
+    }
+    // salt: a wisp inside a live circle is held; a hound's hide burns away
+    held = false
+    k = 0
+    while k < list.size(hn.salts) {
+        sa = salt_at(hn, k)
+        sx = g.x - sa.x
+        sz = g.z - sa.z
+        if sx * sx + sz * sz < sa.r * sa.r { held = true }
+        k = k + 1
+    }
+    g.held = held
+    if held {
+        g.stun = maxf(g.stun, 0.3)
+        if s.guard && !s.boss && !g.burned {
+            g.burned = true
+            rules.burst(h, g.x, 1.2 * g.scale, g.z, 0xdff2ff, 26)
+            rules.ring(h, g.x, 0.06, g.z, 0xdff2ff, true)
+            rules.say(h, "THE HIDE IS BURNED AWAY", rules.S_GOLD, 40)
+            rules.sound(h, rules.SND_GROWL, 0.0)
+        }
+        g.charge = maxf(0.0, g.charge - dt * 3.0)
+    } else if g.burned {
+        g.burned = false
+    }
+    // what is drawn: the body fades at point-blank (R15, R26) but keeps a
+    // third; a lurker out of the beam a tenth; an echo shivers
+    near = clampf((dist - 4.0) / 3.0, 0.0, 1.0)
+    vis = 0.03 + 0.97 * near * near
+    guard_k = clampf((3.8 - dist) / 2.0, 0.0, 1.0)
+    if guard_k > 0.0 { vis = maxf(vis, 0.30 * guard_k) }
+    if g.echo { vis = vis * (0.82 + 0.18 * sin(t * 9.5 + g.phase)) }
+    if s.stealth { vis = vis * (0.10 + 0.90 * g.lit) }
+    if s.veil && g.watch > 0.0 && looked_at(v, g.x, g.y + 1.0, g.z, cos(0.30)) { vis = vis * (0.55 + 0.45 * absf(sin(g.t * 9.0))) }
+    g.vis = vis * (1.0 + g.charge * 0.3)
+    g.eye_white = (h.sense_t > 0.0 || h.storm_t > 0.0) && !g.echo
+    g.aura = 0.0
+    if h.sense_t > 0.0 || h.storm_t > 0.0 {
+        sf = clampf((dist - 3.4) / 3.2, 0.0, 1.0)
+        pul = 0.55 + 0.45 * sin(t * 7.0 + g.phase)
+        if g.echo { g.aura = 0.08 * sf } else { g.aura = (0.50 + 0.34 * pul) * sf }
+    }
+}
+
+absf(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+// ── The lock and the guard ─────────────────────────────────────────────
+
+// The wisp the bracket wraps: the nearest in the cone and reach with a
+// clear line, visible (a lurker out of the beam is not). Null for none.
+lock_target(hn: *Haunt, v: View) -> *Ghost {
+    h = hunt_of(hn)
+    lay = lay_of(hn)
+    rng = rules.snap_range(h.ability)
+    cone = rules.snap_cone(h.ability)
+    best = null as *Ghost
+    bd = 1000000.0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        k = k + 1
+        if !live(g) { continue }
+        if hn.latched != null && (g as ptr) != hn.latched { continue }
+        ay = aim_y(g)
+        dx = g.x - v.cx
+        dy = ay - v.cy
+        dz = g.z - v.cz
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d > rng || d < 0.001 { continue }
+        lim = cone
+        if g.latched { lim = cos(0.55) }
+        if (dx * v.lx + dy * v.ly + dz * v.lz) / d < lim { continue }
+        if !g.latched && !layout.line_clear(lay, v.cx, v.cy, v.cz, g.x, ay, g.z) { continue }
+        if spec_of(g).stealth && g.lit < 0.5 { continue }
+        if d < bd {
+            bd = d
+            best = g
+        }
+    }
+    return best
+}
+
+// The nearest wisp in clear sight (any bearing), or null: the point-blank
+// guard band ("IT IS ON YOUR LEFT - SNAP").
+nearest_clear(hn: *Haunt, v: View) -> *Ghost {
+    lay = lay_of(hn)
+    best = null as *Ghost
+    bd = 1000000.0
+    k = 0
+    while k < list.size(hn.ghosts) {
+        g = ghost_at(hn, k)
+        k = k + 1
+        if !live(g) || g.latched { continue }
+        d = hypot(g.x - v.cx, g.z - v.cz)
+        if d < bd && layout.line_clear(lay, v.cx, v.cy, v.cz, g.x, aim_y(g), g.z) {
+            bd = d
+            best = g
+        }
+    }
+    return best
+}
+
+// ── Poltergeists ───────────────────────────────────────────────────────
+
+polts_allowed(hn: *Haunt) -> bool {
+    h = hunt_of(hn)
+    if h.state != rules.PLAY || h.lose_delay > 0.0 || h.win_delay > 0.0 { return false }
+    if h.endless { return h.wave >= 3 }
+    return h.level >= 2
+}
+
+step_polts(hn: *Haunt, v: View, dt: float, rdt: float) {
+    h = hunt_of(hn)
+    c = curse(hn)
+    f = h.floor as *Floor
+    if polts_allowed(hn) {
+        hn.polt_t = hn.polt_t - rdt
+        if hn.polt_t <= 0.0 {
+            lv = minf(3.0, (h.level as float) * 0.28)
+            ball = 1.0
+            if f.polt { ball = 0.8 }
+            hn.polt_t = (7.5 - lv + rnd(hn) * 3.5) * c.polt * ball
+            throw_polt(hn, v)
+        }
+    }
+    k = 0
+    while k < list.size(hn.polts) {
+        p = polt_at(hn, k)
+        k = k + 1
+        if !p.alive { continue }
+        p.t = p.t + dt
+        if p.armed > 0.0 {
+            p.armed = p.armed - dt
+            p.ry = p.ry + dt * p.spin * 2.2
+            if p.armed <= 0.0 {
+                ddx = v.px - p.x
+                ddz = v.pz - p.z
+                d = hypot(ddx, ddz)
+                if d < 0.001 { d = 1.0 }
+                tt = clampf(d / 20.0, 0.45, 1.25)
+                p.vx = ddx / tt
+                p.vz = ddz / tt
+                p.vy = (rules.EYE - 0.25 - p.y) / tt + 0.5 * POLT_G * tt
+                rules.sound(h, rules.SND_POLT, 1.0)
+            }
+            continue
+        }
+        p.vy = p.vy - POLT_G * dt
+        p.x = p.x + p.vx * dt
+        p.y = p.y + p.vy * dt
+        p.z = p.z + p.vz * dt
+        p.rx = p.rx + dt * p.spin
+        p.rz = p.rz + dt * p.spin * 0.7
+        hd = hypot(p.x - v.px, p.z - v.pz)
+        if hd < 0.95 && absf(p.y - (rules.EYE - 0.1)) < 1.1 && h.lose_delay <= 0.0 {
+            polt_hit(hn, p)
+            continue
+        }
+        lim = hn.size * 0.5 - 0.6
+        if p.y < 0.12 || p.t > 8.0 || absf(p.x) > lim || absf(p.z) > lim {
+            p.alive = false
+            rules.burst(h, p.x, 0.12, p.z, 0xb8a888, 26)
+            rules.sound(h, rules.SND_POLT, 0.0)
+        }
+    }
+}
+
+// The house picks something up: over a wisp's hands (4 to 34 m away) or
+// from the wall behind you, held for a wind-up, then thrown at the eye.
+throw_polt(hn: *Haunt, v: View) {
+    h = hunt_of(hn)
+    p = null as *Polt
+    k = 0
+    while k < list.size(hn.polts) && p == null {
+        q = polt_at(hn, k)
+        if !q.alive { p = q }
+        k = k + 1
+    }
+    if p == null { return }
+    src = null as *Ghost
+    n = list.size(hn.ghosts)
+    tries = 0
+    while tries < 12 && src == null && n > 0 {
+        c = ghost_at(hn, dice.below(hn.dice as *Dice, n))
+        tries = tries + 1
+        if !live(c) || c.latched || c.echo { continue }
+        d = hypot(c.x - v.px, c.z - v.pz)
+        if d > 4.0 && d < 34.0 { src = c }
+    }
+    hh = hn.size * 0.5 - 2.0
+    if src != null {
+        p.x = src.x
+        p.z = src.z
+        p.y = 1.5 * src.scale
+        src.flash = 1.0
+        src.stun = maxf(src.stun, 0.35)
+    } else {
+        a = v.yaw + 3.1415927 + (rnd(hn) - 0.5) * 2.2
+        p.x = clampf(v.px + sin(a) * 11.0, 0.0 - hh, hh)
+        p.z = clampf(v.pz + cos(a) * 11.0, 0.0 - hh, hh)
+        p.y = 2.4
+    }
+    p.alive = true
+    p.t = 0.0
+    p.armed = 0.95
+    if hn.polt_first { p.armed = 1.9 }
+    p.armed_max = p.armed
+    hn.polt_first = false
+    p.spin = 6.0 + rnd(hn) * 8.0
+    p.rx = rnd(hn) * 3.0
+    p.ry = rnd(hn) * 3.0
+    p.rz = rnd(hn) * 3.0
+    p.vx = 0.0
+    p.vy = 0.0
+    p.vz = 0.0
+    rules.ring(h, p.x, 0.06, p.z, 0xff5a3a, true)
+    rules.say(h, "POLTERGEIST!", rules.S_RED, 120)
+    rules.sound(h, rules.SND_CHARGE, 0.0)
+}
+
+polt_break(hn: *Haunt, p: *Polt) {
+    h = hunt_of(hn)
+    p.alive = false
+    h.score = h.score + 120
+    rules.say(h, "SHOT DOWN  +120", rules.S_GOLD, 60)
+    rules.burst(h, p.x, p.y, p.z, 0xffe6a0, 30)
+    rules.ring(h, p.x, p.y, p.z, 0xffd27a, false)
+    rules.light(h, p.x, p.y, p.z, 0xffd8a0)
+    h.shake = maxf(h.shake, 0.26)
+    rules.sound(h, rules.SND_CAPTURE, 1.0)
+    rules.bounty_tick(h, "polt")
+}
+
+polt_hit(hn: *Haunt, p: *Polt) {
+    h = hunt_of(hn)
+    p.alive = false
+    rules.burst(h, p.x, p.y, p.z, 0xffd0a0, 34)
+    h.shake = maxf(h.shake, 0.8)
+    h.freeze = maxf(h.freeze, 0.07)
+    h.red_pulse = maxf(h.red_pulse, 0.7)
+    h.combo = 0
+    h.combo_t = 0.0
+    h.cd = maxf(h.cd, rules.CD * 1.3)
+    rules.say(h, "STRUCK BY THE HOUSE", rules.S_RED, 40)
+    rules.say(h, "COMBO LOST - FLASH JAMMED", rules.S_MISS, 0 - 24)
+    rules.sound(h, rules.SND_BOOM, 0.0)
+}
