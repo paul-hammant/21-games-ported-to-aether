@@ -1,35 +1,66 @@
 // Marble Labyrinth on ae3d. A wooden tilting labyrinth on a desk under a
 // lamp: tilt the tray (W/A/S/D or the arrows), roll the chrome marble past
-// the holes to the brass cup. Space works the flippers.
+// the holes to the brass cup. Space works the flippers. 94 boards, every
+// one open from the level select.
 //
 //     ./build.sh marble && ./shoot.sh marble <name> [MARBLE_...=...]
 //
-// Debug start (marble.debug): MARBLE_LEVEL=n (the board, 1 to 94),
-// MARBLE_DEMO=n (the table in marble.demos), MARBLE_TILT=x,z (held),
-// MARBLE_MENU=1 (the level select), MARBLE_LOG=1.
+// Debug start (marble.debug): MARBLE_LEVEL=n (straight onto board n),
+// MARBLE_MENU=1 (the level select), MARBLE_DEMO=n (the table in
+// marble.demos), MARBLE_TILT=x,z (the tray held there, each -1..1),
+// MARBLE_SAVE=path (the bests file; a scripted run writes none without it),
+// MARBLE_ALL=1 (every board cleared, for the menu), MARBLE_LOG=1 (events
+// printed), MARBLE_DONE=1 (the board won at once, for the result panel).
 
 import std.list
+import std.os
 import ae3d.core
 import ae3d.engine
 import ae3d.input
 import ae3d.platform
+import ae3d.hud
 import marble.boards
+import marble.boards (Board)
 import marble.rules
 import marble.sim
-import marble.sim (Sim, Input, Ball)
+import marble.sim (Sim, Input, Ball, Ev)
 import marble.paint
 import marble.tray
 import marble.tray (Tray)
 import marble.look
 import marble.things
 import marble.things (Things)
+import marble.chrome
+import marble.chrome (Hud2, Result)
+import marble.saves
+import marble.saves (Record)
+import marble.sound
+import marble.sound (Sounds)
+import marble.demos
+import marble.demos (DemoPlan)
+import marble.pilot
+
+const MENU = 0
+const PLAY = 1
+const PAUSE = 2
+const DONE = 3
 
 struct Game {
     level: int
+    mode: int
     s: ptr                  // *Sim
     t: ptr                  // *Tray
     th: ptr                 // *Things
+    hud: ptr                // *Hud2
+    record: ptr             // *Record
+    sounds: ptr             // *Sounds
+    plan: ptr               // *DemoPlan
+    pilot: ptr              // *Pilot, the demo's hands
+    result: Result
+    done_t: float
     time: float
+    save_path: string
+    log: bool
 }
 
 var g_game: ptr = null
@@ -38,17 +69,29 @@ open_board(g: *Game, e: *Engine, n: int) {
     if g.th != null { things.free_things(g.th as *Things) }
     if g.t != null { tray.free_tray(g.t as *Tray) }
     if g.s != null { sim.free_sim(g.s as *Sim) }
+    if g.pilot != null { pilot.free_pilot(g.pilot) }
     g.level = n
     s = sim.new_sim(boards.get(boards.all(), n - 1))
     g.s = s as ptr
     t = tray.build(e, s)
     g.t = t as ptr
     g.th = things.build(e, s, t) as ptr
+    g.pilot = pilot.pilot(s)
     look.board(e, s, t)
+    h = g.hud as *Hud2
+    chrome.clear_notes(h)
+    h.hint_t = 0.0
+    h.shown_score = 0.0
+}
+
+play_board(g: *Game, e: *Engine, n: int) {
+    open_board(g, e, n)
+    g.mode = PLAY
 }
 
 // The keys: the tray tilted by W/A/S/D or the arrows, Space or F for the
-// flippers, Escape or P to pause, Enter to choose.
+// flippers, Escape or P to pause; Enter, N, R, M, C on the screens; the
+// left mouse button on the cards and buttons.
 controls(e: *Engine) {
     i = engine.engine_input(e)
     input.unbind(i, "forward")
@@ -68,6 +111,12 @@ controls(e: *Engine) {
     input.bind_key(i, "pause", platform.KEY_ESCAPE)
     input.bind_key(i, "pause", platform.KEY_P)
     input.bind_key(i, "choose", platform.KEY_ENTER)
+    input.bind_key(i, "next", platform.KEY_N)
+    input.bind_key(i, "replay", platform.KEY_R)
+    input.bind_key(i, "boards", platform.KEY_M)
+    input.bind_key(i, "continue", platform.KEY_C)
+    input.bind_key(i, "mute", platform.KEY_X)
+    input.bind_mouse(i, "click", platform.MOUSE_LEFT)
 }
 
 start(state: ptr, go: *GameObject) {
@@ -76,30 +125,172 @@ start(state: ptr, go: *GameObject) {
     controls(e)
     paint.paint_all()
     look.room(e)
+    g.sounds = sound.sounds(e) as ptr
     open_board(g, e, g.level)
+    if core.env_int("MARBLE_MENU", 0) != 0 { g.mode = MENU }
+}
+
+// The result of a won board, folded into the bests.
+finish(g: *Game, e: *Engine) {
+    s = g.s as *Sim
+    b = s.board
+    rec = g.record as *Record
+    idx = b.number - 1
+    t = s.win_time
+    if t < 0.01 { t = 0.01 }
+    plate = s.gem_score + s.trick_pts
+    sc = rules.score(t, b.star2, plate, s.drops)
+    prev = saves.best(rec, idx)
+    first = !prev.played
+    is_best = saves.finish(rec, idx, t, s.gems_got, sc, s.drops)
+    _ok = saves.save(rec, g.save_path)
+    r = Result { t: t, stars: rules.stars_at(t, b.star3, b.star2), rank: "", score: sc, best_t: saves.best(rec, idx).t,
+                 drops: s.drops, gems: s.gems_got, gems_all: s.gems, plate: 0, bonus: 0,
+                 gold: rules.medal_gold(t, b.star3, b.star2), sweep: rules.medal_sweep(t, s.gems_got, s.gems, b.star2),
+                 flaw: s.drops == 0, is_best: is_best, first: first, last: b.number == 94, streak: rec.clean }
+    r.rank = rules.rank(r.stars, s.gems_got, s.gems)
+    earned = (plate as int) - s.drops * 70
+    if earned < 0 { earned = 0 }
+    r.plate = earned
+    r.bonus = sc - earned
+    if r.bonus < 0 { r.bonus = 0 }
+    g.result = r
+    g.done_t = 0.0
+    g.mode = DONE
+    sound.stars(g.sounds as *Sounds, r.stars)
+    if g.log { println("marble: board ${b.number} won in ${rules.clock_text(t)}s, ${r.stars} stars, rank ${r.rank}, score ${sc}, drops ${s.drops}") }
+}
+
+log_events(s: *Sim) {
+    i = 0
+    while i < sim.event_count(s) {
+        ev = sim.event_at(s, i)
+        if ev.kind != sim.EV_WALL && ev.kind != sim.EV_DUST {
+            println("marble: t=${rules.clock_text(s.timer)} event ${ev.kind} at ${ev.x},${ev.z} v=${ev.v} n=${ev.n}")
+        }
+        i = i + 1
+    }
 }
 
 update(state: ptr, go: *GameObject, delta: float) {
     e = engine.of(go)
     g = g_game as *Game
     s = g.s as *Sim
+    h = g.hud as *Hud2
+    rec = g.record as *Record
+    snd = g.sounds as *Sounds
+    plan = g.plan as *DemoPlan
     g.time = g.time + delta
     keys = engine.engine_input(e)
-    inp = Input { up: input.held(keys, "tilt_up"), down: input.held(keys, "tilt_down"), left: input.held(keys, "tilt_left"), right: input.held(keys, "tilt_right"), flip: input.held(keys, "flip"), aim: false, ax: 0.0, az: 0.0 }
-    held = look.env_tilt()
-    if held.aim { inp = held }
-    sim.step(s, delta, inp)
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    sw = hud.screen_width(ui) / k
+    sh = hud.screen_height(ui) / k
+    mx = input.mouse_frame_x(keys) / k
+    my = input.mouse_frame_y(keys) / k
+    click = input.pressed(keys, "click")
+    if input.pressed(keys, "mute") { sound.toggle(snd) }
+    if g.mode == PLAY {
+        inp = Input { up: input.held(keys, "tilt_up"), down: input.held(keys, "tilt_down"), left: input.held(keys, "tilt_left"), right: input.held(keys, "tilt_right"), flip: input.held(keys, "flip"), aim: false, ax: 0.0, az: 0.0 }
+        held = look.env_tilt()
+        if held.aim { inp = held }
+        if plan.number > 0 { inp = demos.hands(plan, g.pilot, s, g.time, inp) }
+        if core.env_int("MARBLE_PILOT", 0) != 0 { inp = pilot.hands(g.pilot, s, delta) }
+        sim.step(s, delta, inp)
+        if g.log { log_events(s) }
+        chrome.events(h, s)
+        sound.events(snd, s)
+        if s.state == sim.WON && s.state_t > 1.55 { finish(g, e) }
+        if input.pressed(keys, "pause") { g.mode = PAUSE }
+    } else if g.mode == PAUSE {
+        if input.pressed(keys, "pause") { g.mode = PLAY }
+        if input.pressed(keys, "replay") { play_board(g, e, g.level) }
+        if input.pressed(keys, "boards") { g.mode = MENU }
+    } else if g.mode == DONE {
+        g.done_t = g.done_t + delta
+        h.button = chrome.done_button(sw, sh, mx, my)
+        go_next = input.pressed(keys, "next") || input.pressed(keys, "choose") || (click && h.button == 0)
+        if go_next && g.level < 94 {
+            play_board(g, e, g.level + 1)
+        } else if input.pressed(keys, "replay") || (click && h.button == 1) {
+            play_board(g, e, g.level)
+        } else if input.pressed(keys, "boards") || input.pressed(keys, "pause") || (click && h.button == 2) {
+            h.sel = g.level - 1
+            g.mode = MENU
+        }
+        s = g.s as *Sim
+        sim.step(s, delta, Input { up: false, down: false, left: false, right: false, flip: false, aim: false, ax: 0.0, az: 0.0 })
+    } else {
+        menu_frame(g, e, keys as ptr, mx, my, click, sw)
+        s = g.s as *Sim
+    }
+    sound.frame(snd, s, g.mode == PLAY, delta)
     tray.lean(g.t as *Tray, s.tilt_x, s.tilt_z)
     things.frame(g.th as *Things, s, delta)
+    look.events(s)
     look.camera(e, s, delta)
+    cam = engine.engine_camera(e)
+    if g.mode == PLAY || g.mode == PAUSE { chrome.play(h, e, s, cam, rec, delta) }
+    if g.mode == PAUSE { chrome.pause(h, e, s.board) }
+    if g.mode == DONE { chrome.done(h, e, s.board, g.result, g.done_t, delta) }
+    if g.mode == MENU { chrome.menu(h, e, boards.all(), rec, delta) }
     sim.events_clear(s)
+}
+
+menu_frame(g: *Game, e: *Engine, keys_p: ptr, mx: float, my: float, click: bool, sw: float) {
+    h = g.hud as *Hud2
+    rec = g.record as *Record
+    keys = engine.engine_input(e)
+    if input.pressed(keys, "tilt_left") { h.sel = h.sel - 1 }
+    if input.pressed(keys, "tilt_right") { h.sel = h.sel + 1 }
+    if input.pressed(keys, "tilt_up") { h.sel = h.sel - chrome.COLS }
+    if input.pressed(keys, "tilt_down") { h.sel = h.sel + chrome.COLS }
+    if h.sel < 0 { h.sel = 0 }
+    if h.sel > 93 { h.sel = 93 }
+    over = chrome.card_at(sw, mx, my)
+    if over >= 0 && (over != h.hover) { h.sel = over }
+    h.hover = over
+    h.button = chrome.menu_button(sw, mx, my)
+    if input.pressed(keys, "choose") || (click && over >= 0) {
+        play_board(g, e, h.sel + 1)
+    } else if input.pressed(keys, "continue") || (click && h.button == 0) {
+        play_board(g, e, saves.next_unplayed(rec) + 1)
+    } else if input.pressed(keys, "replay") || (click && h.button == 1) {
+        n = ((g.time * 7919.0) as int) % 94
+        if n == g.level - 1 { n = (n + 1) % 94 }
+        play_board(g, e, n + 1)
+    }
+    // the board behind the menu sits level
+    s = g.s as *Sim
+    sim.step(s, 1.0 / 60.0, Input { up: false, down: false, left: false, right: false, flip: false, aim: false, ax: 0.0, az: 0.0 })
 }
 
 main() {
     g = heap.new(Game)
     g.level = core.env_int("MARBLE_LEVEL", 1)
+    plan = demos.plan(core.env_int("MARBLE_DEMO", 0))
+    g.plan = plan as ptr
+    if plan.number > 0 {
+        g.level = plan.board
+        println("marble: demo ${plan.number}: ${plan.words}")
+    }
     if g.level < 1 { g.level = 1 }
     if g.level > 94 { g.level = 94 }
+    g.mode = PLAY
+    g.hud = chrome.hud2() as ptr
+    (g.hud as *Hud2).sel = g.level - 1
+    g.log = core.env_int("MARBLE_LOG", 0) != 0
+    rec = saves.record(boards.count(boards.all()))
+    g.record = rec as ptr
+    path = os.getenv("MARBLE_SAVE")
+    g.save_path = ""
+    if path != null { g.save_path = path }
+    scripted = core.env_int("AE3D_HIDDEN", 0) != 0
+    // a hidden run is never heard
+    if scripted && os.getenv("AE3D_AUDIO") == null { _e = os.setenv("AE3D_AUDIO", "0") }
+    if g.save_path == "" && !scripted { g.save_path = "marble.save" }
+    _l = saves.load(rec, g.save_path)
+    if core.env_int("MARBLE_ALL", 0) != 0 { demos.clear_all(rec) }
     g_game = g as ptr
     e = engine.engine_new()
     engine.engine_set_size(e, 1280, 720)
@@ -108,5 +299,6 @@ main() {
     holder = engine.object(e, "Marble", null)
     engine.script(holder, "marble", null, start, update)
     engine.engine_run(e)
+    if g.save_path != "" { _ok = saves.save(rec, g.save_path) }
     engine.engine_free(e)
 }

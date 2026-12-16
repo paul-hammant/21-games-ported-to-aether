@@ -1,0 +1,290 @@
+// marble.pilot: a pair of hands for the demos and the tests. It plans a
+// way across the plate cell by cell (a shortest path that keeps off the
+// cells beside a hole when it can), picks what to go for (the next ring,
+// a key, the nearest gem, then the cup) and tilts the tray toward the next
+// cell on the way, easing off as the marble gets up to speed. It plays
+// fair: it only ever sets the tilt, as a player would.
+
+import std.list
+import std.intarr
+import marble.boards
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Obj, Ball, Box, Input)
+
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern floor(x: float) -> float
+
+const N = 13
+const BLOCKED = 1000000
+
+struct Pilot {
+    cost: ptr              // intarr N*N: the price of entering a cell (BLOCKED: never)
+    dist: ptr              // intarr N*N
+    prev: ptr              // intarr N*N
+    path: ptr              // intarr: cells from here to the target
+    path_n: int
+    target: int            // the cell going for
+    replan: float
+    speed: float           // the pace it rolls at
+}
+
+cell_of(x: float) -> int {
+    c = floor((x + rules.HALF) / rules.CELL) as int
+    if c < 0 { return 0 }
+    if c > N - 1 { return N - 1 }
+    return c
+}
+
+centre(c: int) -> float { return rules.cell_x(c as float) }
+
+in_box(l: ptr, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(l) {
+        b = list.get_raw(l, i) as *Box
+        if x > b.x0 && x < b.x1 && z > b.z0 && z < b.z1 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// What each cell costs to enter, from the board as it is now.
+costs(p: *Pilot, s: *Sim) {
+    z = 0
+    while z < N {
+        x = 0
+        while x < N {
+            cx = centre(x)
+            cz = centre(z)
+            c = 1
+            if in_box(s.walls, cx, cz) { c = BLOCKED }
+            if sim.inside_pit(s, cx, cz) && !in_box(s.bridges, cx, cz) {
+                c = BLOCKED
+                // a crumbling slab, a turning plank or the tiles: risky floor
+                i = 0
+                while i < sim.count(s, boards.FADE) {
+                    f = sim.obj(s, boards.FADE, i)
+                    if cx > f.x0 && cx < f.x1 && cz > f.z0 && cz < f.z1 { c = 6 }
+                    i = i + 1
+                }
+                i = 0
+                while i < sim.count(s, boards.TILES) {
+                    t = sim.obj(s, boards.TILES, i)
+                    if cx > t.x0 && cx < t.x1 && cz > t.z0 && cz < t.z1 { c = 6 }
+                    i = i + 1
+                }
+            }
+            i = 0
+            while i < sim.count(s, boards.SHUTTER) {
+                sh = sim.obj(s, boards.SHUTTER, i)
+                if !sh.on && cx > sh.x0 && cx < sh.x1 && cz > sh.z0 && cz < sh.z1 { c = BLOCKED }
+                i = i + 1
+            }
+            i = 0
+            while i < sim.count(s, boards.HOLE) {
+                h = sim.obj(s, boards.HOLE, i)
+                d = fabs(h.x - cx) + fabs(h.z - cz)
+                if d < 0.1 { c = BLOCKED }
+                else if c < BLOCKED && d < rules.CELL * 1.1 { c = c + 5 }
+                else if c < BLOCKED && d < rules.CELL * 2.1 { c = c + 1 }
+                i = i + 1
+            }
+            intarr.intarr_set_raw(p.cost, z * N + x, c)
+            x = x + 1
+        }
+        z = z + 1
+    }
+}
+
+pilot(s: *Sim) -> ptr {
+    p = heap.new(Pilot)
+    p.cost = intarr.intarr_new_filled_raw(N * N, 1)
+    p.dist = intarr.intarr_new_filled_raw(N * N, BLOCKED)
+    p.prev = intarr.intarr_new_filled_raw(N * N, 0 - 1)
+    p.path = intarr.intarr_new_filled_raw(N * N, 0)
+    p.target = 0 - 1
+    p.speed = 3.2
+    return p as ptr
+}
+
+free_pilot(pp: ptr) {
+    p = pp as *Pilot
+    intarr.intarr_free(p.cost)
+    intarr.intarr_free(p.dist)
+    intarr.intarr_free(p.prev)
+    intarr.intarr_free(p.path)
+    heap.free(p)
+}
+
+// The cheapest way from cell `from` to cell `to` (Dijkstra over the 169
+// cells, four ways); its cells into p.path. False when there is none.
+plan(p: *Pilot, from: int, to: int) -> bool {
+    i = 0
+    while i < N * N {
+        intarr.intarr_set_raw(p.dist, i, BLOCKED)
+        intarr.intarr_set_raw(p.prev, i, 0 - 1)
+        i = i + 1
+    }
+    done = intarr.intarr_new_filled_raw(N * N, 0)
+    intarr.intarr_set_raw(p.dist, from, 0)
+    loop = true
+    while loop {
+        best = 0 - 1
+        bd = BLOCKED
+        i = 0
+        while i < N * N {
+            if intarr.intarr_get_raw(done, i) == 0 && intarr.intarr_get_raw(p.dist, i) < bd {
+                bd = intarr.intarr_get_raw(p.dist, i)
+                best = i
+            }
+            i = i + 1
+        }
+        if best < 0 || best == to { loop = false }
+        else {
+            intarr.intarr_set_raw(done, best, 1)
+            bx = best % N
+            bz = best / N
+            k = 0
+            while k < 4 {
+                nx = bx
+                nz = bz
+                if k == 0 { nx = bx + 1 }
+                if k == 1 { nx = bx - 1 }
+                if k == 2 { nz = bz + 1 }
+                if k == 3 { nz = bz - 1 }
+                if nx >= 0 && nx < N && nz >= 0 && nz < N {
+                    n = nz * N + nx
+                    c = intarr.intarr_get_raw(p.cost, n)
+                    if n == to && c >= BLOCKED { c = 1 }
+                    if c < BLOCKED {
+                        nd = bd + c
+                        if nd < intarr.intarr_get_raw(p.dist, n) {
+                            intarr.intarr_set_raw(p.dist, n, nd)
+                            intarr.intarr_set_raw(p.prev, n, best)
+                        }
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    intarr.intarr_free(done)
+    if intarr.intarr_get_raw(p.dist, to) >= BLOCKED { return false }
+    // walk back from the target, then turn it round
+    count = 0
+    at = to
+    while at >= 0 && count < N * N {
+        intarr.intarr_set_raw(p.path, count, at)
+        count = count + 1
+        if at == from { at = 0 - 1 } else { at = intarr.intarr_get_raw(p.prev, at) }
+    }
+    i = 0
+    while i < count / 2 {
+        a = intarr.intarr_get_raw(p.path, i)
+        intarr.intarr_set_raw(p.path, i, intarr.intarr_get_raw(p.path, count - 1 - i))
+        intarr.intarr_set_raw(p.path, count - 1 - i, a)
+        i = i + 1
+    }
+    p.path_n = count
+    return true
+}
+
+cell_at(x: float, z: float) -> int { return cell_of(z) * N + cell_of(x) }
+
+// What to go for next: the next ring, a key, the nearest gem, the cup.
+target(p: *Pilot, s: *Sim, b: *Ball) -> int {
+    i = 0
+    while i < sim.count(s, boards.WAY) {
+        w = sim.obj(s, boards.WAY, i)
+        if !w.lit && w.idx == s.ways_done { return cell_at(w.x, w.z) }
+        i = i + 1
+    }
+    best = 0 - 1
+    bd = 1000000.0
+    i = 0
+    while i < sim.count(s, boards.KEY) {
+        k = sim.obj(s, boards.KEY, i)
+        d = fabs(k.x - b.x) + fabs(k.z - b.z)
+        if !k.lit && d < bd {
+            bd = d
+            best = cell_at(k.x, k.z)
+        }
+        i = i + 1
+    }
+    if best >= 0 { return best }
+    i = 0
+    while i < sim.count(s, boards.GEM) {
+        g = sim.obj(s, boards.GEM, i)
+        c = cell_at(g.x, g.z)
+        d = fabs(g.x - b.x) + fabs(g.z - b.z)
+        if !g.lit && d < bd && intarr.intarr_get_raw(p.cost, c) < BLOCKED {
+            bd = d
+            best = c
+        }
+        i = i + 1
+    }
+    if best >= 0 { return best }
+    return cell_at(s.goal_x, s.goal_z)
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// The tilt for this frame: toward the next cell on the way, as a wanted
+// velocity, the tilt the difference between that and the marble's own.
+hands(pp: ptr, s: *Sim, dt: float) -> Input {
+    p = pp as *Pilot
+    inp = Input { up: false, down: false, left: false, right: false, flip: false, aim: true, ax: 0.0, az: 0.0 }
+    if s.state != sim.PLAYING { return inp }
+    b = sim.lead(s)
+    if b.state != sim.ROLL { return inp }
+    p.replan = p.replan - dt
+    here = cell_at(b.x, b.z)
+    if p.replan <= 0.0 || p.path_n < 1 {
+        p.replan = 0.3
+        costs(p, s)
+        p.target = target(p, s, b)
+        if !plan(p, here, p.target) { p.path_n = 0 }
+    }
+    // the next cell: the one after the first on the path within reach
+    gx = s.goal_x
+    gz = s.goal_z
+    if p.path_n > 0 {
+        k = 0
+        i = 0
+        while i < p.path_n {
+            if intarr.intarr_get_raw(p.path, i) == here { k = i }
+            i = i + 1
+        }
+        nk = k + 1
+        if nk > p.path_n - 1 { nk = p.path_n - 1 }
+        nxt = intarr.intarr_get_raw(p.path, nk)
+        gx = centre(nxt % N)
+        gz = centre(nxt / N)
+        // the last cell: the thing itself (the cup may move)
+        if nk == p.path_n - 1 && p.target == cell_at(s.goal_x, s.goal_z) {
+            gx = s.goal_x
+            gz = s.goal_z
+        }
+    }
+    dx = gx - b.x
+    dz = gz - b.z
+    d = sqrt(dx * dx + dz * dz)
+    want = p.speed
+    if d < 0.8 { want = p.speed * (0.4 + 0.6 * d / 0.8) }
+    vx = 0.0
+    vz = 0.0
+    if d > 0.0001 {
+        vx = dx / d * want
+        vz = dz / d * want
+    }
+    // the tilt that would close the gap in a third of a second; the tray's
+    // full lean gives about 10 units/s/s
+    inp.ax = clampf((vx - b.vx) * 0.35, 0.0 - 1.0, 1.0)
+    inp.az = clampf((vz - b.vz) * 0.35, 0.0 - 1.0, 1.0)
+    return inp
+}

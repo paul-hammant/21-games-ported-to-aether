@@ -1,0 +1,158 @@
+// marble.demos: what MARBLE_DEMO=n plays, as one table. A demo names its
+// board, says who has the tray (the pilot, a held lean for a while, the
+// flippers struck at a moment) and is otherwise the game as it is. The
+// table is the list of demos with their words, so it is their documentation
+// too; the chosen one's words are printed at the start.
+//
+//     demo(1, "the pilot plays First Roll to the cup") {
+//         board(1)
+//         pilot_from(0.5)
+//     }
+
+import std.list
+import marble.sim
+import marble.sim (Sim, Input)
+import marble.pilot
+import marble.saves
+import marble.saves (Record)
+
+const NEVER = 0.0 - 1.0
+
+struct DemoPlan {
+    number: int
+    words: string
+    board: int
+    pilot_from: float        // the pilot takes the tray from this on
+    hold_from: float         // the tray held at (ax, az) between these
+    hold_to: float
+    ax: float
+    az: float
+    flip_every: float        // the flippers struck this often (0: never)
+}
+
+plan(number: int) -> *DemoPlan {
+    return table(number) {
+        demo(1, "the pilot plays board 1, First Roll, to the cup") {
+            board(1)
+            pilot_from(0.3)
+        }
+        demo(2, "the pilot plays board 94, The Two Looms: pulse floors and every gem") {
+            board(94)
+            pilot_from(0.3)
+        }
+        demo(3, "a lean to the right on Boing! into the bumpers") {
+            board(3)
+            hold_between(0.2, 4.0, 1.0, 0.6)
+        }
+        demo(4, "the pilot on Double Trouble: two marbles, one cup") {
+            board(9)
+            pilot_from(0.3)
+        }
+        demo(5, "the pilot on The Warden's Walk, with wardens patrolling") {
+            board(30)
+            pilot_from(0.3)
+        }
+        demo(6, "the hounds come for the marble on board 63") {
+            board(63)
+            pilot_from(0.3)
+        }
+        demo(7, "the flippers on board 51, struck every second") {
+            board(51)
+            pilot_from(0.3)
+            flip_every(1.0)
+        }
+        demo(8, "a plank knocked down into a bridge on board 77") {
+            board(77)
+            pilot_from(0.3)
+        }
+        demo(9, "the pilot on Over the Void: chasms and planks") {
+            board(6)
+            pilot_from(0.3)
+        }
+        demo(10, "the pilot on Frozen: an ice sheet") {
+            board(4)
+            pilot_from(0.3)
+        }
+        demo(11, "the orbiting cup on board 24") {
+            board(24)
+            pilot_from(0.3)
+        }
+        demo(12, "the press slamming on board 85") {
+            board(85)
+            pilot_from(0.3)
+        }
+    }
+}
+
+// ── The table's words ─────────────────────────────────────────────────
+
+table(number: int) -> *DemoPlan {
+    p = heap.new(DemoPlan)
+    p.number = 0
+    p.words = ""
+    p.board = 1
+    p.pilot_from = NEVER
+    p.hold_from = NEVER
+    p.hold_to = NEVER
+    p.flip_every = 0.0
+    // the wanted number: kept in `board` until a demo claims it
+    p.board = number
+    return p
+}
+
+// A demo: its settings land in the plan only when it is the one asked for.
+demo(_ctx: @into ptr, number: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p.number == 0 && p.board == number {
+        p.number = number
+        p.words = words
+        p.board = 1
+        return p as ptr
+    }
+    // another demo: its words go to a plan nobody reads
+    if g_other == null { g_other = heap.new(DemoPlan) as ptr }
+    return g_other
+}
+
+var g_other: ptr = null
+
+board(_ctx: ptr, n: int) { (_ctx as *DemoPlan).board = n }
+pilot_from(_ctx: ptr, t: float) { (_ctx as *DemoPlan).pilot_from = t }
+hold_between(_ctx: ptr, from: float, to: float, ax: float, az: float) {
+    p = _ctx as *DemoPlan
+    p.hold_from = from
+    p.hold_to = to
+    p.ax = ax
+    p.az = az
+}
+flip_every(_ctx: ptr, seconds: float) { (_ctx as *DemoPlan).flip_every = seconds }
+
+// The hands for this frame: the demo's where it says, the player's elsewhere.
+hands(p: *DemoPlan, pl: ptr, s: *Sim, t: float, player: Input) -> Input {
+    inp = player
+    if p.hold_from >= 0.0 && t >= p.hold_from && t < p.hold_to {
+        inp = Input { up: false, down: false, left: false, right: false, flip: false, aim: true, ax: p.ax, az: p.az }
+    }
+    if p.pilot_from >= 0.0 && t >= p.pilot_from && pl != null {
+        inp = pilot.hands(pl, s, 1.0 / 60.0)
+    }
+    if p.flip_every > 0.0 {
+        ph = t / p.flip_every
+        inp.flip = ph - ((ph as int) as float) < 0.15
+    }
+    return inp
+}
+
+// MARBLE_ALL: every board cleared in a fair time, for the menu's shots.
+clear_all(r: *Record) {
+    i = 0
+    while i < saves.count(r) {
+        b = saves.best(r, i)
+        b.played = true
+        b.t = 20.0 + ((i * 37) % 50) as float
+        b.g = (i * 7) % 3
+        b.s = 1500 + (i * 131) % 1200
+        b.f = i % 3 != 0
+        i = i + 1
+    }
+}

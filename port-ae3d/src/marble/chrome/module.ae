@@ -1,0 +1,756 @@
+// marble.chrome: the chrome, drawn with ae3d.hudvg (docs/hud-vector.md) in
+// points: brass tabs and dark lacquered panels, as the original's CSS.
+//
+//   play:  the objective card top left (BOARD 12 - LAUNCH PAD, the tag, the
+//          tip for the first seconds, what the cup still needs), the clock
+//          top right (counting up, or down on a timed board, red at ten
+//          seconds) with the par bar and the stars on pace and the points
+//          earned, the speed dial and the spirit level bottom left, the
+//          key legend bottom right, the combo chip, toasts in the middle
+//          and the floating numbers over the plate.
+//   menu:  the title, Continue (the first board not cleared), Surprise me,
+//          the totals, and the 94 boards as cards: number, a thumbnail
+//          drawn from the board's own table, its name, its stars; the card
+//          under the cursor read out on the line above the grid.
+//   done:  the board's result: stars, rank, time and best, score, medals.
+//   pause: resume, restart, the boards.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import marble.boards
+import marble.boards (Board, Part)
+import marble.rules
+import marble.sim
+import marble.sim (Sim, Ev, Obj)
+import marble.saves
+import marble.saves (Record, Best)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+extern floor(x: float) -> float
+
+// A word on the screen for a moment: a toast in the middle, or a number
+// floating up from the plate.
+struct Note {
+    text: string
+    colour: Vec4
+    t: float
+    life: float
+    x: float
+    z: float
+    world: bool
+}
+
+struct Hud2 {
+    notes: ptr             // list of *Note
+    clock: float
+    hint_t: float
+    flash_t: float
+    flash_good: bool
+    shown_score: float
+    sel: int               // the menu's card under the cursor
+    hover: int             // the card the mouse is over, or -1
+    button: int            // the panel button under the mouse, or -1
+    stars_pace: int
+}
+
+hud2() -> *Hud2 {
+    h = heap.new(Hud2)
+    h.notes = list.new()
+    h.hover = 0 - 1
+    h.button = 0 - 1
+    h.stars_pace = 3
+    return h
+}
+
+c(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+hexc(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+say(h: *Hud2, text: string, hex: int) {
+    n = heap.new(Note)
+    n.text = text
+    n.colour = hexc(hex, 1.0)
+    n.life = 2.2
+    n.world = false
+    // a new toast replaces the one showing
+    i = 0
+    while i < list.size(h.notes) {
+        o = list.get_raw(h.notes, i) as *Note
+        if !o.world { o.t = o.life }
+        i = i + 1
+    }
+    list.add_raw(h.notes, n as ptr)
+}
+
+float_text(h: *Hud2, x: float, z: float, text: string, hex: int) {
+    n = heap.new(Note)
+    n.text = text
+    n.colour = hexc(hex, 1.0)
+    n.life = 1.1
+    n.world = true
+    n.x = x
+    n.z = z
+    list.add_raw(h.notes, n as ptr)
+}
+
+flash(h: *Hud2, good: bool) {
+    h.flash_t = 0.3
+    h.flash_good = good
+}
+
+clear_notes(h: *Hud2) {
+    i = 0
+    while i < list.size(h.notes) {
+        heap.free(list.get_raw(h.notes, i) as *Note)
+        i = i + 1
+    }
+    list.clear(h.notes)
+}
+
+// What the sim's events say on the screen.
+events(h: *Hud2, s: *Sim) {
+    i = 0
+    while i < sim.event_count(s) {
+        ev = sim.event_at(s, i)
+        k = ev.kind
+        if k == sim.EV_GEM {
+            mult = ""
+            if ev.n > 1 { mult = "  x${ev.n}" }
+            float_text(h, ev.x, ev.z, "+${ev.v as int}${mult}", 0x9be9ff)
+            left = s.gems - s.gems_got
+            if left > 0 {
+                plural = "s"
+                if left == 1 { plural = "" }
+                say(h, "${left} gem${plural} to go", 0x9be9ff)
+            } else { say(h, "all gems collected!", 0x9be9ff) }
+        } else if k == sim.EV_SKIM {
+            float_text(h, ev.x, ev.z, "SKIM +${ev.v as int}", 0xffd489)
+            if s.skims == 1 { say(h, "skim - run the rim of a hole fast for points", 0xffd489) }
+        } else if k == sim.EV_RIM { say(h, "RIM RUNNER - 5 skims in one run, +275", 0xffd489) }
+        else if k == sim.EV_FALL {
+            flash(h, false)
+            if s.has_check { say(h, "dropped - back to the pin", 0xff8a62) } else { say(h, "marble lost", 0xff8a62) }
+        } else if k == sim.EV_CUP {
+            flash(h, true)
+            left = 0
+            j = 0
+            while j < sim.balls(s) {
+                if sim.ball(s, j).state != sim.CUP { left = left + 1 }
+                j = j + 1
+            }
+            if left > 0 { say(h, "marble cupped - ${left} to go", 0xa8e8c0) }
+        } else if k == sim.EV_WIN { say(h, "CUPPED", 0xffe6a8) }
+        else if k == sim.EV_CHECK {
+            n = sim.count(s, boards.CHECK)
+            float_text(h, ev.x, ev.z, "CHECKPOINT ${ev.n}/${n}", 0x8ff0c0)
+            if s.timer > 0.6 {
+                if ev.n < n { say(h, "checkpoint set - ${n - ev.n} more on this board", 0x8ff0c0) }
+                else { say(h, "every checkpoint lit - drops cost you less now", 0x8ff0c0) }
+            }
+        } else if k == sim.EV_KEY {
+            n = sim.count(s, boards.KEY)
+            float_text(h, ev.x, ev.z, "KEY ${ev.n}/${n}", 0xffd489)
+            if ev.n < n { say(h, "shutter down - ${n - ev.n} to go", 0xffd489) } else { say(h, "all keys turned - the way is open", 0xffd489) }
+        } else if k == sim.EV_WAY {
+            n = sim.count(s, boards.WAY)
+            float_text(h, ev.x, ev.z, "RING ${ev.n}/${n}", 0xffd489)
+            if ev.n >= n { say(h, "cup unlocked - go!", 0xffd489) } else { say(h, "ring ${ev.n} lit - ${n - ev.n} to go", 0xffd489) }
+        } else if k == sim.EV_WARDEN { float_text(h, ev.x, ev.z, "WARDEN!", 0xff9a6a) }
+        else if k == sim.EV_HOUND { float_text(h, ev.x, ev.z, "HOUND!", 0xffb03a) }
+        else if k == sim.EV_SLIP { float_text(h, ev.x, ev.z, "SLIP! +140", 0xffb03a) }
+        else if k == sim.EV_FLICK {
+            if ev.v > 11.0 { float_text(h, ev.x, ev.z, "SMACK", 0xffd07a) } else { float_text(h, ev.x, ev.z, "FLICK", 0xffd07a) }
+        } else if k == sim.EV_TWANG { if ev.v > 3.4 { float_text(h, ev.x, ev.z, "TWANG", 0xff9ec0) } }
+        else if k == sim.EV_TOPPLE {
+            if ev.v > 0.72 { float_text(h, ev.x, ev.z, "CRACK!", 0xf0d79a) } else { float_text(h, ev.x, ev.z, "TOPPLE", 0xf0d79a) }
+        } else if k == sim.EV_DOMINO_DOWN { say(h, "the plank is down - it bridges the gap", 0xf0d79a) }
+        else if k == sim.EV_LOFT { float_text(h, ev.x, ev.z, "LOFT!", 0xffc070) }
+        else if k == sim.EV_LAND { float_text(h, ev.x, ev.z, "DOWN", 0xffcf8a) }
+        else if k == sim.EV_LEAP { float_text(h, ev.x, ev.z, "LEAP!", 0xffcf8a) }
+        else if k == sim.EV_THWACK { float_text(h, ev.x, ev.z, "THWACK", 0xffb066) }
+        else if k == sim.EV_CRUSH { say(h, "CRUSHED", 0xff7a4c) }
+        else if k == sim.EV_MIRROR { say(h, "MIRRORED - your hands are reversed", 0xcba4ff) }
+        else if k == sim.EV_TIME_UP { say(h, "time up - board reset", 0xff6b52) }
+        else if k == sim.EV_SHUTTER { say(h, "a shutter slammed shut", 0xff9a6a) }
+        else if k == sim.EV_GO { say(h, "GO", 0xffd489) }
+        i = i + 1
+    }
+}
+
+// ── Drawing ───────────────────────────────────────────────────────────
+
+const PAD = 14.0
+
+screen(e: *Engine) -> (float, float, float) {
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    return hud.screen_width(ui) / k, hud.screen_height(ui) / k, k
+}
+
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+fmax(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+upper(s: string) -> string { return string.to_upper(s) }
+
+// What the cup still asks for, for the objective card.
+objective(s: *Sim) -> string {
+    b = s.board
+    nw = sim.count(s, boards.WAY)
+    if nw > 0 && s.ways_done < nw { return "light the rings in order: ${s.ways_done}/${nw}" }
+    if b.need_gems && s.gems_got < s.gems { return "the cup is sealed: take every gem (${s.gems_got}/${s.gems})" }
+    nk = sim.count(s, boards.KEY)
+    if nk > 0 && s.keys_got < nk { return "turn the keys to drop the shutters: ${s.keys_got}/${nk}" }
+    if sim.balls(s) > 1 { return "every marble into the cup" }
+    return "roll the marble into the brass cup"
+}
+
+play(h: *Hud2, e: *Engine, s: *Sim, cam: *Camera, record: *Record, delta: float) {
+    h.clock = h.clock + delta
+    h.hint_t = h.hint_t + delta
+    if h.flash_t > 0.0 { h.flash_t = h.flash_t - delta }
+    ui = engine.engine_hud(e)
+    sw, sh, k = screen(e)
+    b = s.board
+    idx = b.number - 1
+    // the clock: up, or down on a timed board
+    timed = b.time_limit > 0.0
+    t = s.timer
+    if s.state == sim.WON { t = s.win_time }
+    clock_text = rules.clock_text(t)
+    hot = false
+    if timed {
+        left = fmax(0.0, b.time_limit - s.timer)
+        clock_text = rules.clock_text(left)
+        hot = left < 10.5
+    }
+    p3 = rules.par3(b.star3)
+    p2 = rules.par2(b.star2)
+    n = rules.stars_at(t, b.star3, b.star2)
+    span = fmax(1.0, p2 * 1.35)
+    fill_k = fmin(1.0, t / span)
+    pace = "on pace for 3*"
+    if n == 2 { pace = "3* lost - 2* under ${p2 as int}s" }
+    if n == 1 { pace = "3* under ${p3 as int}s" }
+    bar = hexc(0xffc24a, 1.0)
+    if n == 2 { bar = hexc(0xe8903a, 1.0) }
+    if n == 1 { bar = hexc(0xc8503a, 1.0) }
+    live = sim.live_score(s)
+    h.shown_score = h.shown_score + ((live as float) - h.shown_score) * fmin(1.0, delta * 8.0)
+    best_txt = "best --.--"
+    bb = saves.best(record, idx)
+    if bb.played { best_txt = "best ${rules.clock_text(bb.t)}" }
+    // the objective card, folded to a tab after the first seconds
+    full = h.hint_t < 6.5
+    card_h = 58.0
+    if full { card_h = 128.0 }
+    obj = objective(s)
+    counts = ""
+    if s.gems > 0 { counts = "gems ${s.gems_got}/${s.gems}" }
+    nc = sim.count(s, boards.CHECK)
+    if nc > 0 { counts = "${counts}   pins ${s.checks_lit}/${nc}" }
+    if s.drops > 0 { counts = "${counts}   drops ${s.drops}" }
+    brass = hexc(0xd8a65a, 1.0)
+    cream = hexc(0xf6ead2, 1.0)
+    dim = hexc(0xc9b48e, 0.9)
+    lacquer = c(0.10, 0.07, 0.045, 0.82)
+    rim = hexc(0xd8a65a, 0.55)
+    title = "BOARD ${b.number} - ${upper(b.name)}"
+    combo_on = s.combo > 1 && s.combo_t > 0.0
+    combo_txt = "x${s.combo} - ${s.skims} skims"
+    if s.combo > 4 { combo_txt = "x4 - ${s.skims} skims" }
+    speed = sim.fastest(s)
+    sf = fmin(1.0, speed / 12.0)
+    bx = 0.0 - s.tilt_z / rules.MAX_TILT * 22.0
+    bz = s.tilt_x / rules.MAX_TILT * 22.0
+    mirrored = s.mirror_t > 0.0
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // a flash: warm on a cup, red on a drop
+            if h.flash_t > 0.0 {
+                a = h.flash_t / 0.3 * 0.18
+                fc = c(1.0, 0.85, 0.5, a)
+                if !h.flash_good { fc = c(1.0, 0.25, 0.15, a) }
+                panel(0.0, 0.0, sw, sh) { fill(fc) }
+            }
+            // the objective card
+            panel(PAD, PAD, 300.0, card_h) {
+                radius(10.0)
+                fill(lacquer)
+                stroke(1.0, rim)
+                shadow(0.0, 3.0, 10.0, c(0.0, 0.0, 0.0, 0.4))
+                panel(0.0, 0.0, 300.0, 26.0) {
+                    corners(10.0, 10.0, 0.0, 0.0)
+                    fill(hexc(0xb8873e, 0.95))
+                    gradient(hexc(0x7a5424, 0.95), 0.25)
+                    text(12.0, 5.0, 14.0, title) { colour(hexc(0x1c1208, 1.0)) }
+                }
+                if full {
+                    text(12.0, 34.0, 13.0, b.tag) { colour(dim) }
+                    text(12.0, 54.0, 14.0, obj) { colour(cream) }
+                    text(12.0, 78.0, 12.0, "> ${b.hint}") { colour(hexc(0xffd489, 0.95)) }
+                    text(12.0, 102.0, 12.0, counts) { colour(dim) }
+                } else {
+                    text(12.0, 34.0, 12.0, obj) { colour(cream) }
+                }
+            }
+            // the clock, the par bar, the stars on pace, the points
+            panel(sw - PAD - 230.0, PAD, 230.0, 106.0) {
+                radius(10.0)
+                fill(lacquer)
+                stroke(1.0, rim)
+                shadow(0.0, 3.0, 10.0, c(0.0, 0.0, 0.0, 0.4))
+                if hot { text(16.0, 8.0, 34.0, clock_text) { colour(hexc(0xff6b52, 1.0)) } }
+                else { text(16.0, 8.0, 34.0, clock_text) { colour(cream) } }
+                text(214.0, 12.0, 15.0, stars_text(n)) { right() colour(brass) }
+                text(214.0, 32.0, 11.0, best_txt) { right() colour(dim) }
+                panel(16.0, 56.0, 198.0, 7.0) {
+                    radius(3.5)
+                    fill(c(1.0, 1.0, 1.0, 0.12))
+                }
+                panel(16.0, 56.0, 198.0 * fill_k, 7.0) {
+                    radius(3.5)
+                    fill(bar)
+                }
+                line(16.0 + 198.0 * fmin(1.0, p3 / span), 52.0, 16.0 + 198.0 * fmin(1.0, p3 / span), 67.0) { thickness(2.0) colour(brass) }
+                line(16.0 + 198.0 * fmin(1.0, p2 / span), 52.0, 16.0 + 198.0 * fmin(1.0, p2 / span), 67.0) { thickness(2.0) colour(dim) }
+                text(16.0, 72.0, 11.0, pace) { colour(dim) }
+                text(214.0, 84.0, 14.0, "${h.shown_score as int} pts") { right() colour(cream) }
+            }
+            // the combo chip
+            if combo_on {
+                panel(sw * 0.5 - 90.0, PAD, 180.0, 30.0) {
+                    radius(15.0)
+                    fill(hexc(0x3a2408, 0.85))
+                    stroke(1.0, brass)
+                    text(90.0, 7.0, 15.0, combo_txt) { centre() colour(hexc(0xffd489, 1.0)) }
+                }
+            }
+            // the speed dial and the spirit level, bottom left
+            panel(PAD, sh - PAD - 96.0, 196.0, 96.0) {
+                radius(10.0)
+                fill(lacquer)
+                stroke(1.0, rim)
+                ring(54.0, 56.0, 34.0) { thickness(6.0) from(0.0 - 0.375) to(0.375) round_caps() colour(c(1.0, 1.0, 1.0, 0.12)) }
+                ring(54.0, 56.0, 34.0) { thickness(6.0) from(0.0 - 0.375) to(0.0 - 0.375 + 0.75 * sf) round_caps() colour(brass) }
+                text(54.0, 50.0, 14.0, "${(speed * 0.62) as int}") { centre() colour(cream) }
+                text(54.0, 76.0, 9.0, "SPEED") { centre() colour(dim) }
+                circle(146.0, 48.0, 34.0) { fill(c(0.2, 0.3, 0.12, 0.6)) stroke(1.5, brass) }
+                circle(146.0, 48.0, 10.0) { stroke(1.0, c(1.0, 1.0, 1.0, 0.3)) }
+                circle(146.0 + bx, 48.0 + bz, 7.0) { fill(c(0.85, 1.0, 0.7, 0.9)) }
+                if mirrored { text(146.0, 84.0, 9.0, "MIRRORED") { centre() colour(hexc(0xcba4ff, 1.0)) } }
+            }
+            // the key legend, a brass tab bottom right
+            panel(sw - PAD - 300.0, sh - PAD - 30.0, 300.0, 30.0) {
+                radius(8.0)
+                fill(hexc(0x9a6e32, 0.92))
+                gradient(hexc(0x5e3f18, 0.92), 0.25)
+                stroke(1.0, hexc(0xf0c878, 0.7))
+                text(150.0, 8.0, 12.0, "W A S D  tilt   SPACE  flippers   ESC  pause") { centre() colour(hexc(0xfff2d8, 1.0)) }
+            }
+        }
+    }
+    notes(h, e, ui, cam, sw, sh, k, delta)
+}
+
+// Toasts in the middle; numbers rising off the plate.
+notes(h: *Hud2, e: *Engine, ui: *Hud, cam: *Camera, sw: float, sh: float, k: float, delta: float) {
+    i = 0
+    while i < list.size(h.notes) {
+        n = list.get_raw(h.notes, i) as *Note
+        n.t = n.t + delta
+        if n.t >= n.life {
+            heap.free(n)
+            list.remove(h.notes, i)
+        } else { i = i + 1 }
+    }
+    i = 0
+    while i < list.size(h.notes) {
+        n = list.get_raw(h.notes, i) as *Note
+        a = 1.0
+        if n.t > n.life - 0.4 { a = (n.life - n.t) / 0.4 }
+        col = core.vec4(n.colour.x, n.colour.y, n.colour.z, a)
+        if n.world {
+            p = core.camera_world_to_screen(cam, core.vec3(n.x, 0.8 + n.t * 0.9, n.z), (sw * k) as int, (sh * k) as int)
+            if p.w > 0.0 {
+                px = p.x / k
+                py = p.y / k
+                hudvg.draw(ui) {
+                    group() {
+                        scale(k, k)
+                        text(px, py, 18.0, n.text) {
+                            centre()
+                            colour(col)
+                            outline(2.0, c(0.1, 0.06, 0.02, 0.7 * a))
+                        }
+                    }
+                }
+            }
+        } else {
+            w = hud.measure_width(ui, n.text, 20.0 * k) / k + 44.0
+            hudvg.draw(ui) {
+                group() {
+                    scale(k, k)
+                    panel(sw * 0.5 - w * 0.5, sh * 0.78, w, 36.0) {
+                        radius(18.0)
+                        fill(c(0.08, 0.05, 0.03, 0.78 * a))
+                        stroke(1.0, core.vec4(n.colour.x, n.colour.y, n.colour.z, 0.5 * a))
+                        text(w * 0.5, 8.0, 20.0, n.text) { centre() colour(col) }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ── The level select ──────────────────────────────────────────────────
+
+const COLS = 19
+const CARD_W = 60.0
+const CARD_H = 78.0
+const GAP = 4.0
+
+grid_origin(sw: float) -> (float, float) {
+    gw = (COLS as float) * (CARD_W + GAP) - GAP
+    return (sw - gw) * 0.5, 196.0
+}
+
+// The card at a point in points, or -1.
+card_at(sw: float, x: float, y: float) -> int {
+    gx, gy = grid_origin(sw)
+    col = floor((x - gx) / (CARD_W + GAP)) as int
+    row = floor((y - gy) / (CARD_H + GAP)) as int
+    if col < 0 || col >= COLS || row < 0 || x < gx || y < gy { return 0 - 1 }
+    i = row * COLS + col
+    if i >= 94 { return 0 - 1 }
+    return i
+}
+
+pal_plate(name: string) -> int {
+    if name == "cool" { return 0xb0a57c }
+    if name == "moss" { return 0xad9f63 }
+    if name == "rust" { return 0xc39668 }
+    if name == "void" { return 0xa89778 }
+    if name == "ink" { return 0xa3916a }
+    return 0xc6a26c
+}
+
+menu(h: *Hud2, e: *Engine, t: ptr, record: *Record, delta: float) {
+    h.clock = h.clock + delta
+    ui = engine.engine_hud(e)
+    sw, sh, k = screen(e)
+    gx, gy = grid_origin(sw)
+    nb = boards.count(t)
+    nxt = saves.next_unplayed(record)
+    nb_name = upper(boards.get(t, nxt).name)
+    totals = "${saves.cleared(record)}/${nb} boards  -  ${saves.total_stars(record, t)}/${nb * 3} stars  -  ${saves.total_medals(record, t)}/${nb * 3} medals  -  ${saves.total_gems(record)}/${saves.all_gems(t)} gems  -  ${saves.total_points(record)} pts"
+    sel = h.sel
+    sb = boards.get(t, sel)
+    sr = saves.best(record, sel)
+    gm = boards.count_of(sb, boards.GEM)
+    line_txt = "${sel + 1} - ${upper(sb.name)} - ${sb.tag} - ${sb.mech} - not played - 3* under ${rules.par3(sb.star3) as int}s"
+    if sr.played {
+        line_txt = "${sel + 1} - ${upper(sb.name)} - best ${rules.clock_text(sr.t)}s - gems ${sr.g}/${gm} - medals ${saves.medals_for(record, sel, sb)}/3 - ${sr.s} pts - rank ${saves.rank_for(record, sel, sb)}"
+    }
+    brass = hexc(0xd8a65a, 1.0)
+    cream = hexc(0xf6ead2, 1.0)
+    dim = hexc(0xc9b48e, 0.9)
+    pulse = 0.5 + 0.5 * sin(h.clock * 3.0)
+    play_hover = h.button == 0
+    rand_hover = h.button == 1
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(c(0.03, 0.02, 0.015, 0.72)) }
+            panel(gx - 18.0, 18.0, sw - 2.0 * gx + 36.0, sh - 36.0) {
+                radius(14.0)
+                fill(c(0.10, 0.07, 0.045, 0.9))
+                stroke(1.5, hexc(0xb8873e, 0.6))
+            }
+            text(sw * 0.5, 34.0, 34.0, "MARBLE  LABYRINTH") { centre() colour(cream) }
+            text(sw * 0.5, 78.0, 13.0, "W A S D  tilt the tray - reach the golden cup - grab the gems - beat the gold time for 3 stars") { centre() colour(dim) }
+            panel(sw * 0.5 - 250.0, 104.0, 300.0, 40.0) {
+                radius(8.0)
+                fill(hexc(0xe8902a, 1.0))
+                gradient(hexc(0xa85a14, 1.0), 0.25)
+                if play_hover { stroke(2.0, cream) }
+                text(150.0, 11.0, 16.0, "PLAY BOARD ${nxt + 1}  >  ${nb_name}") { centre() colour(hexc(0x1c1208, 1.0)) }
+            }
+            panel(sw * 0.5 + 64.0, 104.0, 186.0, 40.0) {
+                radius(8.0)
+                fill(c(0.16, 0.11, 0.07, 1.0))
+                stroke(1.5, brass)
+                if rand_hover { stroke(2.0, cream) }
+                text(93.0, 11.0, 16.0, "SURPRISE ME") { centre() colour(cream) }
+            }
+            text(sw * 0.5, 156.0, 12.0, totals) { centre() colour(dim) }
+            text(sw * 0.5, 175.0, 12.0, line_txt) { centre() colour(hexc(0xffd489, 1.0)) }
+            text(sw * 0.5, sh - 40.0, 11.0, "arrows choose - ENTER plays - C continue - R surprise") { centre() colour(dim) }
+        }
+    }
+    // the cards
+    i = 0
+    while i < nb {
+        b = boards.get(t, i)
+        col = i % COLS
+        row = i / COLS
+        x = gx + (col as float) * (CARD_W + GAP)
+        y = gy + (row as float) * (CARD_H + GAP)
+        card(ui, k, b, saves.best(record, i), saves.stars_for(record, i, b), x, y, i == sel, pulse)
+        i = i + 1
+    }
+}
+
+short(s: string, n: int) -> string {
+    if string.length(s) <= n { return s }
+    return string.substring(s, 0, n)
+}
+
+card(ui: *Hud, k: float, b: *Board, best: *Best, stars: int, x: float, y: float, chosen: bool, pulse: float) {
+    u = (CARD_W - 10.0) / 13.0
+    tx = x + 5.0
+    ty = y + 14.0
+    plate = hexc(pal_plate(b.pal), 1.0)
+    edge = hexc(0x6a4a2a, 0.9)
+    if chosen { edge = hexc(0xffd489, 0.6 + 0.4 * pulse) }
+    if best.played && !chosen { edge = hexc(0xb8873e, 0.95) }
+    name = short(b.name, 11)
+    st = stars_text(stars)
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(x, y, CARD_W, CARD_H) {
+                radius(5.0)
+                fill(c(0.13, 0.09, 0.06, 0.95))
+                stroke(1.5, edge)
+            }
+            text(x + 4.0, y + 2.0, 9.0, "${b.number}") { colour(hexc(0xd8a65a, 1.0)) }
+            panel(tx, ty, u * 13.0, u * 13.0) { fill(plate) }
+            text(x + CARD_W * 0.5, y + 66.0, 7.0, name) { centre() colour(hexc(0xf6ead2, 0.95)) }
+            text(x + CARD_W - 4.0, y + 2.0, 8.0, st) { right() colour(hexc(0xffc24a, 1.0)) }
+        }
+    }
+    // the board's own parts on the thumbnail
+    n = boards.parts(b)
+    j = 0
+    while j < n {
+        p = boards.part_at(b, j)
+        kd = p.kind
+        if kd == boards.WALL || kd == boards.RUBBER || kd == boards.PIT || kd == boards.SHUTTER {
+            colr = hexc(0x3a2412, 1.0)
+            if kd == boards.PIT { colr = c(0.0, 0.0, 0.0, 1.0) }
+            if kd == boards.RUBBER { colr = hexc(0x2a7a4a, 1.0) }
+            if kd == boards.SHUTTER { colr = hexc(0x4a505a, 1.0) }
+            px = tx + p.x * u
+            py = ty + p.z * u
+            pw = p.w * u
+            ph = p.h * u
+            hudvg.draw(ui) { group() { scale(k, k) panel(px, py, pw, ph) { fill(colr) } } }
+        } else if kd == boards.HOLE || kd == boards.GEM || kd == boards.BUMPER || kd == boards.START {
+            colr = c(0.0, 0.0, 0.0, 1.0)
+            r = u * 0.42
+            if kd == boards.GEM {
+                colr = hexc(0x4fb8ff, 1.0)
+                r = u * 0.3
+            }
+            if kd == boards.BUMPER {
+                colr = hexc(0xc0302a, 1.0)
+                r = u * 0.4
+            }
+            if kd == boards.START {
+                colr = hexc(0xf0f4fa, 1.0)
+                r = u * 0.36
+            }
+            cx = tx + (p.x + 0.5) * u
+            cy = ty + (p.z + 0.5) * u
+            hudvg.draw(ui) { group() { scale(k, k) circle(cx, cy, r) { fill(colr) } } }
+        }
+        j = j + 1
+    }
+    // the border and the cup
+    gx = tx + (b.goal_x + 0.5) * u
+    gy = ty + (b.goal_z + 0.5) * u
+    U = u
+    S = u * 13.0
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(tx, ty, S, U) { fill(hexc(0x3a2412, 1.0)) }
+            panel(tx, ty + S - U, S, U) { fill(hexc(0x3a2412, 1.0)) }
+            panel(tx, ty, U, S) { fill(hexc(0x3a2412, 1.0)) }
+            panel(tx + S - U, ty, U, S) { fill(hexc(0x3a2412, 1.0)) }
+            circle(gx, gy, U * 0.5) { fill(hexc(0xffc24a, 1.0)) }
+        }
+    }
+}
+
+// ── The result, and the pause ─────────────────────────────────────────
+
+struct Result {
+    t: float
+    stars: int
+    rank: string
+    score: int
+    best_t: float
+    drops: int
+    gems: int
+    gems_all: int
+    plate: int
+    bonus: int
+    gold: bool
+    sweep: bool
+    flaw: bool
+    is_best: bool
+    first: bool
+    last: bool
+    streak: int
+}
+
+done(h: *Hud2, e: *Engine, b: *Board, r: Result, age: float, delta: float) {
+    h.clock = h.clock + delta
+    ui = engine.engine_hud(e)
+    sw, sh, k = screen(e)
+    cream = hexc(0xf6ead2, 1.0)
+    dim = hexc(0xc9b48e, 0.9)
+    brass = hexc(0xd8a65a, 1.0)
+    a = fmin(1.0, age / 0.35)
+    w = 460.0
+    hh = 330.0
+    x = sw * 0.5 - w * 0.5
+    y = sh * 0.5 - hh * 0.5 + (1.0 - a) * 40.0
+    head = "Board ${b.number} complete"
+    if r.last { head = "All 94 cleared" }
+    rib = ""
+    if r.is_best && !r.first { rib = "new best" }
+    if r.first { rib = "first clear" }
+    if r.gems_all > 0 && r.gems >= r.gems_all { rib = "${rib}   every gem" }
+    sweep_name = "gem sweep"
+    if r.gems_all == 0 { sweep_name = "par time" }
+    gems_part = ""
+    if r.gems_all > 0 { gems_part = "gems ${r.gems}/${r.gems_all} - " }
+    src = "${gems_part}on the plate ${r.plate} - finish bonus ${r.bonus}"
+    if r.streak > 1 { src = "${src} - clean streak x${r.streak}" }
+    m1 = c(0.3, 0.25, 0.2, 1.0)
+    m2 = c(0.3, 0.25, 0.2, 1.0)
+    m3 = c(0.3, 0.25, 0.2, 1.0)
+    if r.gold && age > 0.42 { m1 = hexc(0xffc24a, 1.0) }
+    if r.sweep && age > 0.68 { m2 = hexc(0x8fdcff, 1.0) }
+    if r.flaw && age > 0.94 { m3 = hexc(0xa8f0b8, 1.0) }
+    next_hover = h.button == 0
+    replay_hover = h.button == 1
+    menu_hover = h.button == 2
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            opacity(a)
+            panel(x, y, w, hh) {
+                radius(14.0)
+                fill(hexc(0x6b5133, 0.96))
+                gradient(hexc(0x241a12, 0.96), 0.25)
+                stroke(2.0, brass)
+                shadow(0.0, 6.0, 24.0, c(0.0, 0.0, 0.0, 0.6))
+                text(w * 0.5, 18.0, 24.0, head) { centre() colour(cream) }
+                text(w * 0.5, 52.0, 30.0, stars_text(r.stars)) { centre() colour(hexc(0xffc24a, 1.0)) }
+                text(w - 30.0, 50.0, 34.0, r.rank) { right() colour(hexc(0xffe6a8, 1.0)) }
+                text(w * 0.5, 96.0, 14.0, "time ${rules.clock_text(r.t)}s  -  best ${rules.clock_text(r.best_t)}s  -  drops ${r.drops}") { centre() colour(cream) }
+                text(w * 0.5, 118.0, 11.0, "3* under ${rules.par3(b.star3) as int}s  -  2* under ${rules.par2(b.star2) as int}s") { centre() colour(dim) }
+                text(w * 0.5, 140.0, 11.0, "SCORE") { centre() colour(dim) }
+                text(w * 0.5, 154.0, 34.0, "${r.score}") { centre() colour(cream) }
+                text(w * 0.5, 194.0, 10.0, src) { centre() colour(dim) }
+                circle(w * 0.5 - 110.0, 228.0, 12.0) { fill(m1) }
+                text(w * 0.5 - 110.0, 244.0, 10.0, "gold time") { centre() colour(dim) }
+                circle(w * 0.5, 228.0, 12.0) { fill(m2) }
+                text(w * 0.5, 244.0, 10.0, sweep_name) { centre() colour(dim) }
+                circle(w * 0.5 + 110.0, 228.0, 12.0) { fill(m3) }
+                text(w * 0.5 + 110.0, 244.0, 10.0, "flawless") { centre() colour(dim) }
+                if rib != "" { text(w * 0.5, 262.0, 11.0, rib) { centre() colour(hexc(0xffd489, 1.0)) } }
+                if !r.last {
+                    panel(30.0, 282.0, 120.0, 34.0) {
+                        radius(8.0)
+                        fill(hexc(0xe8902a, 1.0))
+                        if next_hover { stroke(2.0, cream) }
+                        text(60.0, 9.0, 14.0, "NEXT  (N)") { centre() colour(hexc(0x1c1208, 1.0)) }
+                    }
+                }
+                panel(170.0, 282.0, 120.0, 34.0) {
+                    radius(8.0)
+                    fill(c(0.16, 0.11, 0.07, 1.0))
+                    stroke(1.5, brass)
+                    if replay_hover { stroke(2.0, cream) }
+                    text(60.0, 9.0, 14.0, "REPLAY  (R)") { centre() colour(cream) }
+                }
+                panel(310.0, 282.0, 120.0, 34.0) {
+                    radius(8.0)
+                    fill(c(0.16, 0.11, 0.07, 1.0))
+                    stroke(1.5, brass)
+                    if menu_hover { stroke(2.0, cream) }
+                    text(60.0, 9.0, 14.0, "BOARDS  (M)") { centre() colour(cream) }
+                }
+            }
+        }
+    }
+}
+
+// Which of the result's buttons is under (x, y), in points: 0 next,
+// 1 replay, 2 the boards, -1 none.
+done_button(sw: float, sh: float, x: float, y: float) -> int {
+    px = sw * 0.5 - 230.0
+    py = sh * 0.5 - 165.0 + 282.0
+    if y < py || y > py + 34.0 { return 0 - 1 }
+    if x >= px + 30.0 && x <= px + 150.0 { return 0 }
+    if x >= px + 170.0 && x <= px + 290.0 { return 1 }
+    if x >= px + 310.0 && x <= px + 430.0 { return 2 }
+    return 0 - 1
+}
+
+menu_button(sw: float, x: float, y: float) -> int {
+    if y < 104.0 || y > 144.0 { return 0 - 1 }
+    if x >= sw * 0.5 - 250.0 && x <= sw * 0.5 + 50.0 { return 0 }
+    if x >= sw * 0.5 + 64.0 && x <= sw * 0.5 + 250.0 { return 1 }
+    return 0 - 1
+}
+
+pause(h: *Hud2, e: *Engine, b: *Board) {
+    ui = engine.engine_hud(e)
+    sw, sh, k = screen(e)
+    cream = hexc(0xf6ead2, 1.0)
+    dim = hexc(0xc9b48e, 0.9)
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(c(0.02, 0.015, 0.01, 0.55)) }
+            panel(sw * 0.5 - 180.0, sh * 0.5 - 90.0, 360.0, 180.0) {
+                radius(14.0)
+                fill(hexc(0x6b5133, 0.96))
+                gradient(hexc(0x241a12, 0.96), 0.25)
+                stroke(2.0, hexc(0xd8a65a, 1.0))
+                text(180.0, 20.0, 26.0, "PAUSED") { centre() colour(cream) }
+                text(180.0, 60.0, 13.0, "Board ${b.number} - ${b.name}") { centre() colour(dim) }
+                text(180.0, 96.0, 14.0, "ESC  resume") { centre() colour(cream) }
+                text(180.0, 118.0, 14.0, "R  restart the board") { centre() colour(cream) }
+                text(180.0, 140.0, 14.0, "M  the boards") { centre() colour(cream) }
+            }
+        }
+    }
+}
