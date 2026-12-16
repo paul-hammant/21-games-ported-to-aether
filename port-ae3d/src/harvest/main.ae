@@ -29,6 +29,19 @@ import harvest.machine (Fleet)
 import harvest.view
 import harvest.view (View)
 import harvest.debug
+import harvest.actors
+import harvest.actors (Actors)
+import harvest.panels
+import harvest.demos
+import harvest.demos (DemoPlan)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+
+const MENU = 0
+const PLAY = 1
+const END = 2
 
 struct Game {
     day: ptr                // *Day
@@ -36,8 +49,18 @@ struct Game {
     place: ptr              // *Place
     field: ptr              // *Field
     fleet: ptr              // *Fleet
+    cast: ptr               // *Actors
     view: ptr               // *View
     keys: ptr               // *Controls
+    chrome: ptr             // *KitChrome
+    camp: ptr               // *KitCampaign
+    mode: int
+    chosen: int             // the field chosen in the menu
+    paused: bool
+    recorded: bool          // this day's result is in the campaign
+    record: KitRecord
+    unlocked: string        // a paint just earned, for the end panel
+    frames: int
 }
 
 var g_game: ptr = null
@@ -49,17 +72,33 @@ open(g: *Game, e: *Engine, index: int) {
     a = sim.auto_new(d)
     a.on = debug.auto()
     g.auto = a as ptr
+    g.chosen = index
+    g.recorded = false
+    g.unlocked = ""
+    g.paused = false
     l = day.level_of(d)
     p = g.place as *Place
     place.bed(p, l)
     place.sky(p, e, l.sky)
     field.show(g.field as *Field, d)
+    chrome.reset(g.chrome as *KitChrome)
     if debug.has_at() {
         d.x = debug.at(0, d.x)
         d.z = debug.at(1, d.z)
         d.heading = debug.at(2, 180.0) * num.PI / 180.0
     }
     if debug.tank() >= 0.0 { d.tank = num.least(debug.tank(), d.tank_cap) }
+}
+
+// The harvest begun on the field that is open.
+begin(g: *Game, with_auto: bool) {
+    d = g.day as *Day
+    a = g.auto as *AutoDrive
+    if with_auto { a.on = true }
+    sim.begin(d)
+    v = g.view as *View
+    view.drop_in(v, d)
+    g.mode = PLAY
 }
 
 start(state: ptr, go: *GameObject) {
@@ -74,23 +113,84 @@ start(state: ptr, go: *GameObject) {
     input.bind_key(keys, "unload", platform.KEY_E)
     input.bind_key(keys, "horn", platform.KEY_H)
     input.bind_key(keys, "camera", platform.KEY_C)
+    input.bind_key(keys, "pause", platform.KEY_ESCAPE)
+    input.bind_key(keys, "restart", platform.KEY_R)
+    input.bind_key(keys, "fields", platform.KEY_M)
+    input.bind_key(keys, "accept", platform.KEY_ENTER)
+    input.bind_key(keys, "watch", platform.KEY_A)
+    input.bind_key(keys, "paint", platform.KEY_TAB)
+    input.bind_key(keys, "menu_left", platform.KEY_LEFT)
+    input.bind_key(keys, "menu_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "menu_up", platform.KEY_UP)
+    input.bind_key(keys, "menu_down", platform.KEY_DOWN)
     g.place = place.build(e) as ptr
     g.field = field.build(e) as ptr
     g.fleet = machine.build(e) as ptr
+    g.cast = actors.build(e) as ptr
     g.view = view.new() as ptr
     g.keys = heap.new(Controls) as ptr
-    open(g, e, debug.level())
+    g.chrome = chrome.new() as ptr
+    camp = campaign.open("harvest", levels.count())
+    g.camp = camp as ptr
+    if debug.skin() >= 0 { camp.skin = debug.skin() }
+    machine.paint(g.fleet as *Fleet, levels.skin_at(camp.skin))
+    first = campaign.first_playable(camp, debug.all())
+    if core.env_int("HARVEST_LEVEL", 0) > 0 { first = debug.level() }
+    open(g, e, first)
     v = g.view as *View
-    if debug.cam() >= 0 { v.mode = debug.cam() }
-    if debug.go() {
-        d = g.day as *Day
-        sim.begin(d)
-        mode = v.mode
-        view.drop_in(v, d)
-        v.mode = mode
+    if debug.go() || debug.demo() > 0 {
+        begin(g, false)
+        if debug.cam() >= 0 { v.mode = debug.cam() }
     }
     cam = engine.engine_camera(e)
     core.camera_set_far(cam, 2400.0)
+}
+
+// The level select's keys: the arrows move over the open fields, Tab takes
+// the next paint owned, Enter starts, A starts with the auto driver.
+menu_keys(g: *Game, e: *Engine) {
+    keys = engine.engine_input(e)
+    camp = g.camp as *KitCampaign
+    n = levels.count()
+    want = g.chosen
+    if input.pressed(keys, "menu_right") { want = want + 1 }
+    if input.pressed(keys, "menu_left") { want = want - 1 }
+    if input.pressed(keys, "menu_down") { want = want + 7 }
+    if input.pressed(keys, "menu_up") { want = want - 7 }
+    want = num.clamp_int(want, 0, n - 1)
+    if want != g.chosen && campaign.unlocked(camp, want, debug.all()) { open(g, e, want) }
+    if input.pressed(keys, "paint") {
+        k = (camp.skin + 1) % levels.skin_count()
+        while k != camp.skin && campaign.total_stars(camp) < levels.skin_at(k).stars && !debug.all() { k = (k + 1) % levels.skin_count() }
+        camp.skin = k
+        machine.paint(g.fleet as *Fleet, levels.skin_at(k))
+        _s = campaign.save(camp)
+    }
+    if input.pressed(keys, "accept") {
+        begin(g, false)
+    } else if input.pressed(keys, "watch") {
+        begin(g, true)
+    } else if input.pressed(keys, "pause") {
+        engine.engine_stop(e)
+    }
+}
+
+// A day just ended: a win goes into the saved progress, once.
+settle(g: *Game) {
+    d = g.day as *Day
+    if g.recorded || !(d.finished || d.over) { return }
+    g.recorded = true
+    g.mode = END
+    if !d.finished { return }
+    camp = g.camp as *KitCampaign
+    g.record = campaign.record(camp, g.chosen, d.stars, d.score, d.left, d.contracts_done)
+    k = 0
+    while k < levels.skin_count() {
+        sk = levels.skin_at(k)
+        if campaign.earned(g.record, sk.stars) { g.unlocked = sk.name }
+        k = k + 1
+    }
+    if !debug.auto() && debug.demo() == 0 { _s = campaign.save(camp) }
 }
 
 update(state: ptr, go: *GameObject, delta: float) {
@@ -98,28 +198,93 @@ update(state: ptr, go: *GameObject, delta: float) {
     g = g_game as *Game
     d = g.day as *Day
     dt = num.least(delta, 0.05)
+    g.frames = g.frames + 1
     keys = engine.engine_input(e)
+    ch = g.chrome as *KitChrome
+    camp = g.camp as *KitCampaign
     c = g.keys as *Controls
-    a = sim.auto_drive(g.auto as *AutoDrive, d, dt)
-    c.thr = num.clamp(input.axis(keys, "drive") + a.thr, -1.0, 1.0)
-    c.steer = num.clamp(input.axis(keys, "steer") + a.steer, -1.0, 1.0)
-    c.brake = input.held(keys, "brake") || a.brake
-    c.unload = input.pressed(keys, "unload") || a.unload
-    c.hold = input.held(keys, "unload") || a.hold
-    c.horn = input.pressed(keys, "horn") || a.horn
-    if input.pressed(keys, "camera") { view.cycle(g.view as *View) }
-    sim.step(d, c, dt)
+    if g.mode == MENU {
+        menu_keys(g, e)
+        d = g.day as *Day
+    } else if g.mode == PLAY {
+        if input.pressed(keys, "pause") { g.paused = !g.paused }
+        if g.paused {
+            if input.pressed(keys, "restart") {
+                open(g, e, g.chosen)
+                begin(g, false)
+                return
+            }
+            if input.pressed(keys, "fields") {
+                open(g, e, g.chosen)
+                g.mode = MENU
+                return
+            }
+        }
+    } else {
+        has_next = d.finished && g.chosen + 1 < levels.count() && campaign.unlocked(camp, g.chosen + 1, debug.all())
+        if input.pressed(keys, "accept") {
+            next = g.chosen
+            if has_next { next = g.chosen + 1 }
+            open(g, e, next)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "restart") {
+            open(g, e, g.chosen)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "fields") || input.pressed(keys, "pause") {
+            open(g, e, g.chosen)
+            g.mode = MENU
+            return
+        }
+    }
     fx = day.fx_of(d)
-    field.frame(g.field as *Field, d)
-    machine.frame(g.fleet as *Fleet, d, dt)
-    place.frame(g.place as *Place, d, dt)
-    view.apply(g.view as *View, e, d, dt)
-    juice.settle(fx, dt)
-    juice.clear(fx)
+    if !g.paused {
+        a = sim.auto_drive(g.auto as *AutoDrive, d, dt)
+        plan = demos.plan(debug.demo())
+        c.thr = num.clamp(input.axis(keys, "drive") + a.thr + demos.throttle(plan, d.used), -1.0, 1.0)
+        c.steer = num.clamp(input.axis(keys, "steer") + a.steer + demos.wheel(plan, d.used), -1.0, 1.0)
+        c.brake = input.held(keys, "brake") || a.brake
+        c.unload = input.pressed(keys, "unload") || a.unload || demos.unloads(plan, d.used, dt)
+        c.hold = input.held(keys, "unload") || a.hold || demos.holds(plan, d.used)
+        c.horn = input.pressed(keys, "horn") || a.horn || demos.honks(plan, d.used, dt)
+        if g.mode != PLAY {
+            c.thr = 0.0
+            c.steer = 0.0
+            c.unload = false
+            c.horn = false
+        }
+        if input.pressed(keys, "camera") && g.mode == PLAY { view.cycle(g.view as *View) }
+        sim.step(d, c, dt)
+        settle(g)
+        field.frame(g.field as *Field, d)
+        machine.frame(g.fleet as *Fleet, d, dt)
+        actors.frame(g.cast as *Actors, d)
+        place.frame(g.place as *Place, d, dt)
+        chrome.hear(ch, fx)
+        chrome.step(ch, dt)
+        view.apply(g.view as *View, e, d, dt)
+        juice.settle(fx, dt)
+        juice.clear(fx)
+    }
+    if g.mode == MENU {
+        panels.menu(e, camp, g.chosen, camp.skin, debug.all())
+    } else {
+        if core.env_int("HARVEST_HUD", 1) != 0 { panels.play(e, d) }
+        chrome.overlays(ch, e)
+        if g.mode == END && d.unload_hold <= 0.0 {
+            has_next = d.finished && g.chosen + 1 < levels.count() && campaign.unlocked(camp, g.chosen + 1, debug.all())
+            panels.finish(e, d, g.record, g.unlocked, has_next)
+        }
+        if g.paused { panels.paused(e) }
+    }
 }
 
 main() {
     g = heap.new(Game)
+    g.unlocked = ""
     g_game = g as ptr
     e = engine.engine_new()
     engine.engine_set_size(e, 1280, 720)

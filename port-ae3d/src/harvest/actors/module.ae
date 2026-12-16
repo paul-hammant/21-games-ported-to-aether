@@ -1,0 +1,360 @@
+// harvest.actors: what moves in the field, as it is seen: crows, the locust
+// cloud and its blot, hogs, tumbleweeds, the storm's cloud, rain and bolt,
+// the horn's ring and the truck's pad. Pools of kit.parts, written afresh
+// each frame from harvest.pests and harvest.valley.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import harvest.levels
+import harvest.day
+import harvest.day (Day)
+import harvest.pests
+import harvest.pests (Crow, Swarm, Hog, Weed)
+import harvest.valley
+import harvest.valley (Truck, Storm)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const CROWS = 24
+const LOCUSTS = 54
+const HOGS = 16
+const WEEDS = 10
+const RAIN = 600
+const CLOUDS = 14
+
+struct Actors {
+    crow_body: ptr
+    crow_wing: ptr          // two a crow
+    crow_shade: ptr
+    locust: ptr
+    blot: ptr
+    hog_body: ptr
+    hog_head: ptr
+    hog_snout: ptr          // snout and two ears a hog
+    weed: ptr
+    weed_core: ptr
+    weed_shade: ptr
+    cloud: ptr
+    rain: ptr
+    bolt: ptr
+    ring: ptr               // the horn's ring
+    pad: ptr                // the truck's pad and its light
+    pad_beam: ptr
+    rain_phase: ptr         // float[RAIN * 3]: each drop's place in the cell
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+about_y(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// A flat dark disc on the ground or the canopy: a shadow, a blot. (A round
+// mesh seen through by its material's alpha: no picture.)
+shade(e: *Engine, name: string, most: int) -> *KitPool {
+    mesh = shapes.disc(1.0, 20)
+    pool = parts.pool(e, name, mesh, most)
+    core.model_matte(mesh, 0.0, 0.0, 0.0)
+    core.model_set_alpha(mesh, 0.42)
+    core.model_set_blend(mesh, core.BLEND_ALPHA)
+    core.model_set_casts_shadow(mesh, false)
+    return pool
+}
+
+// A thing that glows and casts nothing: the horn's ring, a light.
+glowing(mesh: *Model, r: float, g: float, b: float, strength: float, alpha: float) {
+    core.model_set_emissive(mesh, r, g, b, strength)
+    core.model_set_alpha(mesh, alpha)
+    core.model_set_blend(mesh, core.BLEND_ADD)
+    core.model_set_double_sided(mesh, true)
+    core.model_set_casts_shadow(mesh, false)
+}
+
+build(e: *Engine) -> *Actors {
+    a = heap.new(Actors)
+    a.crow_body = parts.pool(e, "Crows", loader.sphere(0.5, 10, 8), CROWS) as ptr
+    a.crow_wing = parts.pool(e, "Crow wings", loader.cube(1.0), CROWS * 2) as ptr
+    a.crow_shade = shade(e, "crow shade", CROWS) as ptr
+    a.locust = parts.pool(e, "Locusts", loader.cube(1.0), LOCUSTS) as ptr
+    a.blot = shade(e, "locust blot", 1) as ptr
+    a.hog_body = parts.pool(e, "Hogs", loader.sphere(0.5, 12, 8), HOGS) as ptr
+    a.hog_head = parts.pool(e, "Hog heads", loader.sphere(0.5, 10, 8), HOGS) as ptr
+    a.hog_snout = parts.pool(e, "Hog snouts", loader.cube(1.0), HOGS * 3) as ptr
+    a.weed = parts.pool(e, "Tumbleweeds", shapes.icosahedron(1.0), WEEDS) as ptr
+    a.weed_core = parts.pool(e, "Weed twigs", shapes.torus(1.0, 0.08, 12, 5), WEEDS * 3) as ptr
+    a.weed_shade = shade(e, "weed shade", WEEDS) as ptr
+    a.cloud = parts.pool(e, "Storm cloud", loader.sphere(0.5, 12, 8), CLOUDS) as ptr
+    core.model_set_casts_shadow(parts.pool_mesh(a.cloud as *KitPool), false)
+    rain_mesh = loader.cube(1.0)
+    a.rain = parts.pool(e, "Rain", rain_mesh, RAIN) as ptr
+    glowing(rain_mesh, 0.7, 0.85, 1.0, 0.25, 0.5)
+    bolt_mesh = loader.cube(1.0)
+    a.bolt = parts.pool(e, "Bolt", bolt_mesh, 6) as ptr
+    glowing(bolt_mesh, 1.0, 1.0, 1.0, 6.0, 1.0)
+    ring_mesh = shapes.ring(0.93, 1.0, 48)
+    a.ring = parts.pool(e, "Horn ring", ring_mesh, 1) as ptr
+    glowing(ring_mesh, 1.0, 0.9, 0.5, 1.2, 0.8)
+    pad_mesh = shapes.ring(7.2, 9.4, 40)
+    a.pad = parts.pool(e, "Truck pad", pad_mesh, 1) as ptr
+    glowing(pad_mesh, 1.0, 0.69, 0.18, 0.7, 0.6)
+    beam_mesh = shapes.frustum_open(2.4, 3.6, 26.0, 12)
+    a.pad_beam = parts.pool(e, "Truck beam", beam_mesh, 1) as ptr
+    glowing(beam_mesh, 1.0, 0.77, 0.35, 0.10, 0.14)
+    a.rain_phase = calloc(RAIN * 3, 8)
+    ph = a.rain_phase as float[]
+    k = 0
+    while k < RAIN * 3 {
+        // a spread fixed for each drop, from the golden angle
+        ph[k] = ((k as float) * 0.6180339) - (((k as float) * 0.6180339) as int) as float
+        k = k + 1
+    }
+    return a
+}
+
+crows(a: *Actors, d: *Day) {
+    body = a.crow_body as *KitPool
+    wing = a.crow_wing as *KitPool
+    shadow = a.crow_shade as *KitPool
+    t = d.clock
+    n = 0
+    k = 0
+    while k < pests.crow_count(d) && n < CROWS {
+        c = pests.crow_at(d, k)
+        k = k + 1
+        s = 2.05
+        yaw = c.phase + sin(t * 0.7 + c.phase) * 0.5
+        y = c.y + c.hop * 0.5
+        flap = 0.16 + num.abs(sin(t * 2.0 + c.phase)) * 0.1 + c.hop * 0.8
+        tilt = 0.0
+        if c.flying {
+            yaw = atan2(c.vx, c.vz)
+            y = c.y
+            flap = sin(t * 22.0 + c.phase) * 0.9
+            tilt = -0.5
+        }
+        q = core.quat_mul(about_y(yaw), core.quat_rotate(tilt, core.vec3(1.0, 0.0, 0.0)))
+        at = core.vec3(c.x, y, c.z)
+        parts.put(body, n, at, core.vec3(0.55 * s, 0.5 * s, 1.0 * s), q, 0x14141a)
+        w = 0
+        while w < 2 {
+            side = 1.0
+            if w == 1 { side = -1.0 }
+            wq = core.quat_mul(q, core.quat_rotate(side * flap, core.vec3(0.0, 0.0, 1.0)))
+            off = core.quat_apply(wq, core.vec3(side * 0.6 * s, 0.05, 0.0))
+            parts.put(wing, n * 2 + w, core.v3_add(at, off), core.vec3(1.0 * s, 0.06 * s, 0.5 * s), wq, 0x1c1c24)
+            w = w + 1
+        }
+        lift = num.clamp(c.y - day.GROUND_Y, 0.4, 4.0)
+        parts.put(shadow, n, core.vec3(c.x, 2.35, c.z), core.vec3(1.0 * lift * 0.5, 1.0, 1.0 * lift * 0.5), upright(), 0x000000)
+        n = n + 1
+    }
+    parts.drop_from(body, n)
+    parts.drop_from(wing, n * 2)
+    parts.drop_from(shadow, n)
+}
+
+locusts(a: *Actors, d: *Day) {
+    pool = a.locust as *KitPool
+    blot = a.blot as *KitPool
+    s = pests.swarm_of(d)
+    if s == null || (!s.on && !s.warn) {
+        parts.drop_from(pool, 0)
+        parts.drop(blot, 0)
+        return
+    }
+    t = d.clock
+    if !s.on {
+        // on their way: the blot on the canopy marks the patch
+        parts.drop_from(pool, 0)
+        parts.put(blot, 0, core.vec3(s.tx, 2.6, s.tz), core.vec3(6.5 + sin(t * 7.0) * 0.5, 1.0, 6.5 + sin(t * 7.0) * 0.5), upright(), 0x000000)
+        return
+    }
+    feed = s.stage == pests.SWARM_FEED
+    spread = 5.2
+    if feed { spread = 6.6 }
+    i = 0
+    while i < LOCUSTS {
+        ph = (i as float) * 0.618
+        rate = 2.4
+        if feed { rate = 1.1 }
+        ang = t * rate + ph * 6.28
+        r = spread * (0.25 + 0.75 * (sin(ph * 12.9) * 0.5 + 0.5))
+        jx = cos(ang) * r + sin(t * 5.0 + ph * 9.0) * 0.6
+        jz = sin(ang * 1.13) * r + cos(t * 4.4 + ph * 7.0) * 0.6
+        jy = sin(t * 6.0 + ph * 11.0) * 1.5
+        if feed { jy = jy / 3.0 }
+        sc = (2.5 + sin(ph * 7.0) * 0.5) * 0.16
+        hex = 0x6b6a28
+        if i % 3 == 0 { hex = 0x8a8a34 }
+        parts.put(pool, i, core.vec3(s.x + jx, s.y + jy, s.z + jz), core.vec3(sc, sc * 0.6, sc * 2.6), about_y(ang), hex)
+        i = i + 1
+    }
+    by = s.y - 0.6
+    if feed { by = 2.6 }
+    if by > 2.6 { by = 2.6 }
+    parts.put(blot, 0, core.vec3(s.x, by, s.z), core.vec3(spread * 1.05, 1.0, spread * 1.05), upright(), 0x000000)
+}
+
+hogs(a: *Actors, d: *Day) {
+    body = a.hog_body as *KitPool
+    head = a.hog_head as *KitPool
+    snout = a.hog_snout as *KitPool
+    t = d.clock
+    n = 0
+    k = 0
+    while k < pests.hog_count(d) && n < HOGS {
+        h = pests.hog_at(d, k)
+        k = k + 1
+        fast = h.speed > 6.0
+        rate = 4.0
+        bounce = 0.035
+        if fast {
+            rate = 15.0
+            bounce = 0.1
+        }
+        gallop = sin(t * rate + h.phase) * bounce
+        s = 2.05
+        q = core.quat_mul(about_y(h.dir), core.quat_rotate(gallop * 2.0, core.vec3(1.0, 0.0, 0.0)))
+        // carried high enough to be seen over 2 m of wheat
+        at = core.vec3(h.x, 1.05 * s * 0.5 + 0.9 + num.abs(gallop) * 3.0, h.z)
+        colour = 0x6a4a34
+        if h.stage == pests.HOG_CHARGE { colour = 0x8a3a2a }
+        parts.put(body, n, at, core.vec3(1.0 * s, 0.95 * s, 1.7 * s), q, colour)
+        parts.put(head, n, core.v3_add(at, core.quat_apply(q, core.vec3(0.0, 0.1 * s, 0.9 * s))), core.vec3(0.75 * s, 0.7 * s, 0.8 * s), q, 0x5a3e2c)
+        parts.put(snout, n * 3, core.v3_add(at, core.quat_apply(q, core.vec3(0.0, 0.02 * s, 1.35 * s))), core.vec3(0.36 * s, 0.3 * s, 0.26 * s), q, 0xe8a0a8)
+        parts.put(snout, n * 3 + 1, core.v3_add(at, core.quat_apply(q, core.vec3(0.3 * s, 0.45 * s, 0.8 * s))), core.vec3(0.2 * s, 0.26 * s, 0.1 * s), q, 0xe8a0a8)
+        parts.put(snout, n * 3 + 2, core.v3_add(at, core.quat_apply(q, core.vec3(-0.3 * s, 0.45 * s, 0.8 * s))), core.vec3(0.2 * s, 0.26 * s, 0.1 * s), q, 0xe8a0a8)
+        n = n + 1
+    }
+    parts.drop_from(body, n)
+    parts.drop_from(head, n)
+    parts.drop_from(snout, n * 3)
+    // the horn's ring: out to 47 m in 0.85 s
+    ring = a.ring as *KitPool
+    if d.horn_ring > 0.0 {
+        share = d.horn_ring / 0.85
+        r = 1.0 + share * 46.0
+        parts.put(ring, 0, core.vec3(d.horn_x, 2.6, d.horn_z), core.vec3(r, 1.0, r), upright(), 0xffe08a)
+    } else {
+        parts.drop(ring, 0)
+    }
+}
+
+weeds(a: *Actors, d: *Day) {
+    ball = a.weed as *KitPool
+    twig = a.weed_core as *KitPool
+    shadow = a.weed_shade as *KitPool
+    t = d.clock
+    n = 0
+    k = 0
+    while k < pests.weed_count(d) && n < WEEDS {
+        w = pests.weed_at(d, k)
+        k = k + 1
+        bob = num.abs(sin(t * 5.0 + w.phase)) * 0.22
+        // riding on the canopy, so it is seen coming
+        at = core.vec3(w.x, 2.5 + bob, w.z)
+        way = atan2(w.vx, w.vz)
+        q = core.quat_mul(about_y(way), core.quat_rotate(w.roll, core.vec3(1.0, 0.0, 0.0)))
+        r = w.r * 1.15
+        parts.put(ball, n, at, core.vec3(r * 0.72, r * 0.72, r * 0.72), q, 0x8a6a32)
+        j = 0
+        while j < 3 {
+            tq = core.quat_mul(q, core.quat_rotate((j as float) * 1.05, core.vec3(0.3 + (j as float) * 0.4, 0.2, 1.0)))
+            parts.put(twig, n * 3 + j, at, core.vec3(r, r, r), tq, 0xc9a55a)
+            j = j + 1
+        }
+        parts.put(shadow, n, core.vec3(w.x, 2.3, w.z), core.vec3(r * 1.2, 1.0, r * 1.2), upright(), 0x000000)
+        n = n + 1
+    }
+    parts.drop_from(ball, n)
+    parts.drop_from(twig, n * 3)
+    parts.drop_from(shadow, n)
+}
+
+storm(a: *Actors, d: *Day) {
+    cloud = a.cloud as *KitPool
+    rain = a.rain as *KitPool
+    bolt = a.bolt as *KitPool
+    s = valley.storm_of(d)
+    if s == null || !s.on || s.passed {
+        parts.drop_from(cloud, 0)
+        parts.drop_from(rain, 0)
+        parts.drop_from(bolt, 0)
+        return
+    }
+    t = d.clock
+    k = 0
+    while k < CLOUDS {
+        ang = (k as float) * 2.399
+        r = s.r * 0.85 * (0.2 + 0.8 * num.abs(sin((k as float) * 1.7)))
+        big = 34.0 + 14.0 * sin((k as float) * 2.1)
+        dark = 0x3a4352
+        if k % 3 == 0 { dark = 0x4a5464 }
+        parts.put(cloud, k, core.vec3(s.x + cos(ang) * r, 44.0 + 5.0 * sin((k as float) * 3.3 + t * 0.2), s.z + sin(ang) * r), core.vec3(big, big * 0.36, big), upright(), dark)
+        k = k + 1
+    }
+    // rain under the cell, slanting with the wind, heavier as it strengthens
+    amount = num.most(s.wet, s.strength * 0.75)
+    drops = (amount * (RAIN as float)) as int
+    ph = a.rain_phase as float[]
+    slant = 0.22 + 0.2 * s.strength
+    fall = 48.0 + 26.0 * s.strength
+    lean = core.quat_rotate(-slant, core.vec3(0.0, 0.0, 1.0))
+    k = 0
+    while k < drops {
+        ang = ph[k * 3] * 6.283
+        rr = core.sqrt_of(ph[k * 3 + 1]) * s.r
+        fell = (t * fall + ph[k * 3 + 2] * 32.0)
+        y = 32.0 - (fell - ((fell / 32.0) as int) as float * 32.0)
+        parts.put(rain, k, core.vec3(s.x + cos(ang) * rr + (32.0 - y) * slant, y, s.z + sin(ang) * rr), core.vec3(0.05, 1.9, 0.05), lean, 0xbfdcff)
+        k = k + 1
+    }
+    parts.drop_from(rain, drops)
+    if s.bolt_t > 0.0 {
+        k = 0
+        x = s.bolt_x
+        z = s.bolt_z
+        while k < 6 {
+            y0 = 42.0 - (k as float) * 7.0
+            nx = x + sin((k as float) * 7.3 + s.bolt_x) * 3.0
+            nz = z + cos((k as float) * 5.1 + s.bolt_z) * 3.0
+            parts.put(bolt, k, core.vec3((x + nx) * 0.5, y0 - 3.5, (z + nz) * 0.5), core.vec3(0.5, 7.6, 0.5), core.quat_rotate((nx - x) * -0.13, core.vec3(0.0, 0.0, 1.0)), 0xffffff)
+            x = nx
+            z = nz
+            k = k + 1
+        }
+    } else {
+        parts.drop_from(bolt, 0)
+    }
+}
+
+truck_pad(a: *Actors, d: *Day) {
+    pad = a.pad as *KitPool
+    beam = a.pad_beam as *KitPool
+    t = valley.truck_of(d)
+    if t == null || !t.on || !t.waiting || !day.active(d) {
+        parts.drop(pad, 0)
+        parts.drop(beam, 0)
+        return
+    }
+    pulse = 0.5 + 0.5 * sin(d.clock * 4.2)
+    grow = 1.0 + 0.04 * pulse
+    parts.put(pad, 0, core.vec3(t.x, 0.14, t.z), core.vec3(grow, 1.0, grow), upright(), 0xffb02e)
+    parts.put(beam, 0, core.vec3(t.x, 13.0, t.z), core.vec3(1.0, 1.0, 1.0), about_y(-d.clock * 0.9), 0xffc45a)
+}
+
+frame(a: *Actors, d: *Day) {
+    crows(a, d)
+    locusts(a, d)
+    hogs(a, d)
+    weeds(a, d)
+    storm(a, d)
+    truck_pad(a, d)
+}

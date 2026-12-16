@@ -1,0 +1,573 @@
+// harvest.panels: what is drawn over the field: the barn-wood card of the
+// day's numbers (goal, plot, tank, daylight, score, chain), a row for each
+// thing the field has (crows, locusts, tumbleweeds, crates, hogs and the
+// horn, the truck, the rival, the storm, a power-up), the two contracts,
+// the minimap, and the three screens: the level select, pause, and the end
+// panel. Drawn with kit.chrome over ae3d.hudvg, in points.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import harvest.levels
+import harvest.levels (Level, Skin)
+import harvest.plot
+import harvest.plot (Plot, Obstacle, Sheaf, Crate)
+import harvest.day
+import harvest.day (Day, Contract)
+import harvest.pests
+import harvest.pests (Crow, Swarm, Hog, Weed)
+import harvest.valley
+import harvest.valley (Truck, Rival, Storm)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const MAP_PX = 168.0
+const MAP_EXT = 112.0           // the world's half extent the map covers
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+// One row of the status list: a label, a value, and where the next goes.
+status(_ctx: ptr, y: float, label: string, value: string, colour: Vec4) -> float {
+    chrome.row(_ctx, y, 228.0, label, value, colour)
+    return y + 22.0
+}
+
+// A row with a bar under it.
+status_bar(_ctx: ptr, y: float, label: string, value: string, colour: Vec4, share: float) -> float {
+    chrome.row(_ctx, y, 228.0, label, value, colour)
+    chrome.meter(_ctx, 12.0, y + 19.0, 204.0, 5.0, share, colour)
+    return y + 32.0
+}
+
+// How many status rows the field's hazards take, in points.
+extras_height(d: *Day) -> float {
+    l = day.level_of(d)
+    h = 0.0
+    if l.crows > 0 { h = h + 22.0 }
+    if l.swarm > 0 { h = h + 22.0 }
+    if l.weed > 0 { h = h + 22.0 }
+    if l.crate > 0 { h = h + 22.0 }
+    if l.hog > 0 { h = h + 22.0 }
+    if l.truck { h = h + 32.0 }
+    if l.rival { h = h + 32.0 }
+    if l.storm { h = h + 32.0 }
+    if d.turbo > 0.0 || d.magnet > 0.0 { h = h + 32.0 }
+    return h
+}
+
+// A world point on the map, in points from the map's corner.
+map_at(v: float) -> float { return (v + MAP_EXT) / (MAP_EXT * 2.0) * MAP_PX }
+
+// The plot on the map: each row of the grid as runs of cells alike.
+map_cells(_ctx: ptr, p: *Plot) {
+    step = levels.S / (MAP_EXT * 2.0) * MAP_PX
+    j = 0
+    while j < levels.N {
+        run_from = 0
+        run_kind = -1
+        i = 0
+        while i <= levels.N {
+            kind = -1
+            if i < levels.N {
+                k = j * levels.N + i
+                if plot.is_crop(p, k) {
+                    kind = plot.state_of(p, k)
+                    if kind == plot.STANDING && plot.is_lodged(p, k) { kind = 9 }
+                }
+            }
+            if kind != run_kind {
+                if run_kind >= 0 {
+                    colour = rgba(0.93, 0.76, 0.28, 1.0)
+                    if run_kind == plot.CUT { colour = rgba(0.62, 0.50, 0.30, 1.0) }
+                    if run_kind == plot.PECKED { colour = rgba(0.50, 0.42, 0.26, 1.0) }
+                    if run_kind == plot.ROOTED { colour = rgba(0.30, 0.20, 0.10, 1.0) }
+                    if run_kind == plot.STRIPPED { colour = rgba(0.10, 0.08, 0.04, 1.0) }
+                    if run_kind == 9 { colour = rgba(0.50, 0.52, 0.34, 1.0) }
+                    x0 = map_at(levels.cell_x(run_from) - 1.0)
+                    cell = hudvg.panel(_ctx, x0, map_at(levels.cell_x(j) - 1.0), ((i - run_from) as float) * step + 0.4, step + 0.4)
+                    hudvg.fill(cell as ptr, colour)
+                }
+                run_from = i
+                run_kind = kind
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+}
+
+dot(_ctx: ptr, x: float, z: float, r: float, colour: Vec4) {
+    if num.abs(x) > MAP_EXT || num.abs(z) > MAP_EXT { return }
+    c = hudvg.circle(_ctx, map_at(x), map_at(z), r)
+    hudvg.fill(c as ptr, colour)
+}
+
+// The minimap: the plot, the barn, what is in the field, and the machine.
+minimap(_ctx: ptr, d: *Day) {
+    p = day.plot_of(d)
+    back = hudvg.panel(_ctx, 0.0, 0.0, MAP_PX, MAP_PX)
+    hudvg.radius(back as ptr, 10.0)
+    hudvg.fill(back as ptr, rgba(0.18, 0.26, 0.12, 0.86))
+    hudvg.stroke(back as ptr, 1.5, rgba(1.0, 0.92, 0.70, 0.35))
+    yard = hudvg.panel(_ctx, map_at(-day.FENCE), map_at(-day.FENCE), map_at(day.FENCE) - map_at(-day.FENCE), map_at(day.FENCE) - map_at(-day.FENCE))
+    hudvg.fill(yard as ptr, rgba(0.42, 0.32, 0.20, 0.9))
+    map_cells(_ctx, p)
+    barn = hudvg.panel(_ctx, map_at(-11.0), map_at(day.BARN_Z - 8.0), map_at(11.0) - map_at(-11.0), map_at(8.0) - map_at(-8.0))
+    hudvg.fill(barn as ptr, rgba(0.80, 0.22, 0.16, 1.0))
+    pulse = 0.5 + 0.5 * sin(d.clock * 5.0)
+    if d.tank > d.tank_cap * 0.45 { dot(_ctx, day.UNLOAD_X, day.UNLOAD_Z, 3.0 + 2.0 * pulse, rgba(1.0, 0.82, 0.25, 0.9)) }
+    k = 0
+    while k < list.size(p.obstacles) {
+        o = list.get_raw(p.obstacles, k) as *Obstacle
+        dot(_ctx, o.x, o.z, 1.6, rgba(0.55, 0.55, 0.52, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.sheaves) {
+        s = list.get_raw(p.sheaves, k) as *Sheaf
+        if !s.taken { dot(_ctx, s.x, s.z, 2.4, rgba(1.0, 0.95, 0.55, 1.0)) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.crates) {
+        c = list.get_raw(p.crates, k) as *Crate
+        if !c.taken { dot(_ctx, c.x, c.z, 2.4, rgba(0.31, 0.85, 1.0, 1.0)) }
+        k = k + 1
+    }
+    k = 0
+    while k < pests.crow_count(d) {
+        cr = pests.crow_at(d, k)
+        dot(_ctx, cr.x, cr.z, 1.6, rgba(0.05, 0.05, 0.08, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < pests.hog_count(d) {
+        h = pests.hog_at(d, k)
+        dot(_ctx, h.x, h.z, 2.2, rgba(0.85, 0.45, 0.50, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < pests.weed_count(d) {
+        w = pests.weed_at(d, k)
+        dot(_ctx, w.x, w.z, 1.9, rgba(0.78, 0.62, 0.32, 1.0))
+        k = k + 1
+    }
+    sw = pests.swarm_of(d)
+    if sw != null && (sw.on || sw.warn) { dot(_ctx, sw.tx, sw.tz, 4.0 + 2.0 * pulse, rgba(0.10, 0.10, 0.02, 0.85)) }
+    st = valley.storm_of(d)
+    if st != null && st.on && num.abs(st.x) < MAP_EXT + st.r {
+        cell = hudvg.circle(_ctx, map_at(st.x), map_at(st.z), st.r / (MAP_EXT * 2.0) * MAP_PX)
+        hudvg.fill(cell as ptr, rgba(0.35, 0.45, 0.60, 0.42))
+    }
+    t = valley.truck_of(d)
+    if t != null && t.on {
+        blink = 1.0
+        if t.waiting { blink = 0.45 + 0.55 * pulse }
+        sq = hudvg.panel(_ctx, map_at(t.x) - 3.0, map_at(t.z) - 3.0, 6.0, 6.0)
+        hudvg.fill(sq as ptr, rgba(1.0, 0.69, 0.18, blink))
+    }
+    r = valley.rival_of(d)
+    if r != null && r.on { dot(_ctx, r.x, r.z, 3.0, rgba(0.25, 0.50, 0.95, 1.0)) }
+    // the machine: a dot and a nose the way it faces
+    dot(_ctx, d.x, d.z, 3.6, rgba(1.0, 1.0, 1.0, 1.0))
+    dot(_ctx, d.x + sin(d.heading) * 6.0, d.z + cos(d.heading) * 6.0, 2.0, rgba(0.30, 0.90, 0.25, 1.0))
+}
+
+// What a contract shows: its words, how far along, done or dead.
+contract_line(_ctx: ptr, y: float, d: *Day, c: *Contract) {
+    l = day.level_of(d)
+    mark = "${c.have}/${c.need}"
+    colour = chrome.cream()
+    if c.done {
+        mark = "DONE"
+        colour = chrome.good()
+    } else if c.dead {
+        mark = "LOST"
+        colour = chrome.bad()
+    }
+    a = hudvg.text(_ctx, 12.0, y, 11.5, day.ct_label(c.id, l, c.need))
+    hudvg.colour(a as ptr, colour)
+    b = hudvg.text(_ctx, 286.0, y, 11.5, mark)
+    hudvg.right(b as ptr)
+    hudvg.colour(b as ptr, colour)
+}
+
+// The HUD of a day in play.
+play(e: *Engine, d: *Day) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    l = day.level_of(d)
+    p = day.plot_of(d)
+    extras = extras_height(d)
+    low = d.left < 40.0
+    time_colour = chrome.cream()
+    if low { time_colour = chrome.bad() }
+    goal_share = d.delivered / num.most(0.1, l.target)
+    goal_text = "${num.fixed(d.delivered, 1)} / ${num.fixed(l.target, 1)} t"
+    if l.blitz > 0.0 {
+        goal_share = (d.score as float) / (num.most_int(1, l.goal2) as float)
+        goal_text = "${num.thousands(d.score)} / ${num.thousands(l.goal2)}"
+    }
+    tank_share = d.tank / d.tank_cap
+    tank_colour = chrome.gold()
+    if tank_share > 0.97 { tank_colour = chrome.bad() }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(14.0, 14.0, 228.0, 196.0 + extras, chrome.wood()) {
+                text(12.0, 9.0, 13.0, "FIELD ${l.id + 1}  ${l.name}") { colour(chrome.gold()) }
+                y = 34.0
+                if l.blitz > 0.0 {
+                    y = status_bar(y, "BLITZ", goal_text, chrome.good(), goal_share)
+                } else {
+                    y = status_bar(y, "GOAL", goal_text, chrome.good(), goal_share)
+                }
+                y = status_bar(y, "PLOT CUT", "${day.cut_percent(d)}%", chrome.cream(), (d.cut as float) / (num.most_int(1, p.need) as float))
+                y = status_bar(y, "TANK", "${num.round(tank_share * 100.0)}%", tank_colour, tank_share)
+                y = status_bar(y, "DAYLIGHT", num.clock(d.left), time_colour, d.left / l.time)
+                y = status(y, "SCORE", num.thousands(d.score), chrome.cream())
+                if l.crows > 0 { y = status(y, "CROWS", "${pests.crow_count(d)} in the crop", chrome.cream()) }
+                if l.swarm > 0 {
+                    sw = pests.swarm_of(d)
+                    words = "${sw.total - sw.done} to come"
+                    if sw.on { words = "FEEDING" }
+                    if sw.warn { words = "INCOMING" }
+                    y = status(y, "LOCUSTS", words, chrome.cream())
+                }
+                if l.weed > 0 { y = status(y, "WEEDS", "${pests.weed_count(d)} rolling", chrome.cream()) }
+                if l.crate > 0 { y = status(y, "CRATES", "${plot.crates_left(p)} left", chrome.sky()) }
+                if l.hog > 0 {
+                    horn = "HORN READY (H)"
+                    if d.horn_cd > 0.0 { horn = "horn ${num.fixed(d.horn_cd, 1)} s" }
+                    y = status(y, "HOGS ${pests.hog_count(d)}", horn, chrome.cream())
+                }
+                if l.truck {
+                    t = valley.truck_of(d)
+                    away = num.round(num.hypot(d.x - t.x, d.z - t.z))
+                    if t.waiting {
+                        y = status_bar(y, "TRUCK ${away} m", "waits ${num.ceil_int(num.most(0.0, t.t))} s", chrome.gold(), t.t / l.truck_wait)
+                    } else {
+                        y = status_bar(y, "TRUCK ${away} m", "on the road", chrome.dim(), 0.0)
+                    }
+                }
+                if l.rival {
+                    r = valley.rival_of(d)
+                    lead = d.delivered - r.delivered
+                    lead_colour = chrome.good()
+                    if lead < 0.0 { lead_colour = chrome.bad() }
+                    y = status_bar(y, "RIVAL", "${num.fixed(r.delivered, 1)} t", lead_colour, r.delivered / num.most(0.01, r.total))
+                }
+                if l.storm {
+                    st = valley.storm_of(d)
+                    wait = num.most(0.0, st.lead - st.t)
+                    if wait > 0.0 && st.strength < 0.25 {
+                        y = status_bar(y, "STORM", "inbound ${num.ceil_int(wait)} s", chrome.sky(), 1.0 - wait / num.most(1.0, st.lead))
+                    } else {
+                        lp = num.round(day.lodged_percent(d) * 100.0)
+                        y = status_bar(y, "STORM", "${lp}% lodged", chrome.sky(), (lp as float) / 20.0)
+                    }
+                }
+                if d.turbo > 0.0 {
+                    y = status_bar(y, "TURBO KIT", "${num.fixed(d.turbo, 1)} s", chrome.sky(), d.turbo / 9.0)
+                } else if d.magnet > 0.0 {
+                    y = status_bar(y, "MAGNET COIL", "${num.fixed(d.magnet, 1)} s", rgba(0.79, 0.55, 1.0, 1.0), d.magnet / 14.0)
+                }
+            }
+            // the chain, under the card, while it is alive
+            if d.mult > 1 && d.combo_t > 0.0 {
+                chrome.card(14.0, 218.0 + extras, 228.0, 40.0, rgba(0.55, 0.30, 0.05, 0.92)) {
+                    text(12.0, 8.0, 17.0, "CHAIN x${d.mult}") { colour(chrome.cream()) }
+                    chrome.meter(110.0, 16.0, 106.0, 7.0, d.combo_t / 2.6, chrome.gold())
+                }
+            }
+            // the contracts, top right
+            if day.contract_count(d) > 0 {
+                chrome.card(s.w - 312.0, 14.0, 298.0, 34.0 + 20.0 * (day.contract_count(d) as float), chrome.wood()) {
+                    text(12.0, 8.0, 11.0, "CONTRACTS") { colour(chrome.gold()) }
+                    i = 0
+                    while i < day.contract_count(d) {
+                        contract_line(28.0 + 20.0 * (i as float), d, day.contract_at(d, i))
+                        i = i + 1
+                    }
+                }
+            }
+            group() {
+                translate(14.0, s.h - MAP_PX - 14.0)
+                minimap(d)
+            }
+            // the keys, for the first seconds of a day
+            if d.used < 6.0 && day.running(d) {
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 44.0, 13.0, "W S drive   A D steer   Space brake   E unload   H horn   C camera   Esc pause", chrome.glass(), chrome.cream())
+            }
+        }
+    }
+}
+
+stars_text(n: int) -> string {
+    match n {
+        3 -> { return "* * *" }
+        2 -> { return "* * -" }
+        1 -> { return "* - -" }
+        _ -> { return "- - -" }
+    }
+}
+
+// The level select: a grid of the 34 fields, the chosen one's card, the
+// paints, and the keys. `chosen` is the field's index, `skin` the paint.
+menu(e: *Engine, camp: *KitCampaign, chosen: int, skin: int, everything: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = levels.count()
+    l = levels.get(chosen)
+    total = campaign.total_stars(camp)
+    pw = 860.0
+    ph = 600.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    cw = 116.0
+    chh = 46.0
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, rgba(0.24, 0.15, 0.07, 0.93)) {
+                text(pw * 0.5, 30.0, 38.0, "HARVEST DAY") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(pw * 0.5, 60.0, 12.0, "THIRTY-FOUR FIELDS  -  TWO CONTRACTS EACH  -  BEAT THE SUN") {
+                    centre()
+                    colour(chrome.dim())
+                }
+                i = 0
+                while i < n {
+                    col = i % 7
+                    row = i / 7
+                    open = campaign.unlocked(camp, i, everything)
+                    back = rgba(0.36, 0.24, 0.12, 0.95)
+                    if !open { back = rgba(0.20, 0.15, 0.10, 0.80) }
+                    cell = panel(18.0 + (col as float) * (cw + 2.0), 80.0 + (row as float) * (chh + 4.0), cw, chh)
+                    hudvg.radius(cell as ptr, 7.0)
+                    hudvg.fill(cell as ptr, back)
+                    if i == chosen { hudvg.stroke(cell as ptr, 2.5, chrome.gold()) }
+                    ink = chrome.cream()
+                    if !open { ink = rgba(0.60, 0.54, 0.44, 0.8) }
+                    name = hudvg.text(cell as ptr, 8.0, 6.0, 11.0, "${i + 1}. ${levels.get(i).name}")
+                    hudvg.colour(name as ptr, ink)
+                    stars = hudvg.text(cell as ptr, 8.0, 25.0, 12.0, stars_text(campaign.stars(camp, i)))
+                    hudvg.colour(stars as ptr, chrome.gold())
+                    if !open {
+                        lock = hudvg.text(cell as ptr, cw - 8.0, 25.0, 10.0, "locked")
+                        hudvg.right(lock as ptr)
+                        hudvg.colour(lock as ptr, ink)
+                    }
+                    i = i + 1
+                }
+                // the chosen field
+                chrome.card(18.0, 336.0, pw - 36.0, 132.0, rgba(0.16, 0.10, 0.05, 0.9)) {
+                    text((pw - 36.0) * 0.5, 20.0, 20.0, "${chosen + 1}. ${l.name}") {
+                        centre()
+                        colour(chrome.gold())
+                    }
+                    text((pw - 36.0) * 0.5, 44.0, 13.0, l.words) {
+                        centre()
+                        colour(chrome.cream())
+                    }
+                    goal = "Deliver ${num.fixed(l.target, 1)} t of grain in ${num.clock(l.time)}  -  tank holds ${num.fixed((l.tank as float) * levels.TPC, 1)} t  -  ${l.sheaves} golden sheaves"
+                    if l.blitz > 0.0 { goal = "BLITZ: score ${num.thousands(l.goal2)} in ${num.clock(l.time)} (top medal ${num.thousands(l.goal3)})  -  no barn runs" }
+                    text((pw - 36.0) * 0.5, 66.0, 12.5, goal) {
+                        centre()
+                        colour(chrome.cream())
+                    }
+                    medals = "* finish   * * finish with ${num.clock(l.time * 0.22)} to spare   * * * cut ${num.round(l.third * 100.0)}% of the plot"
+                    if l.blitz > 0.0 { medals = "* finish   * * score ${num.thousands(l.goal2)}   * * * cut ${num.round(l.third * 100.0)}% of the plot" }
+                    text((pw - 36.0) * 0.5, 88.0, 12.0, medals) {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                    record = "best ${num.thousands(campaign.best(camp, chosen))}   contracts ${campaign.goals(camp, chosen)}/2"
+                    if campaign.spare(camp, chosen) > 0.0 { record = "${record}   fastest ${num.clock(campaign.spare(camp, chosen))} spare" }
+                    text((pw - 36.0) * 0.5, 110.0, 12.0, record) {
+                        centre()
+                        colour(chrome.good())
+                    }
+                }
+                // the paints
+                k = 0
+                while k < levels.skin_count() {
+                    sk = levels.skin_at(k)
+                    have = total >= sk.stars || everything
+                    words = sk.name
+                    if !have { words = "${sk.name}  ${sk.stars} stars" }
+                    back = rgba(0.30, 0.20, 0.10, 0.9)
+                    ink = chrome.cream()
+                    if !have { ink = rgba(0.60, 0.54, 0.44, 0.8) }
+                    chip = panel(pw * 0.5 - 330.0 + (k as float) * 166.0, 480.0, 158.0, 26.0)
+                    hudvg.radius(chip as ptr, 13.0)
+                    hudvg.fill(chip as ptr, back)
+                    if k == skin { hudvg.stroke(chip as ptr, 2.0, chrome.good()) }
+                    label = hudvg.text(chip as ptr, 79.0, 13.0, 12.0, words)
+                    hudvg.centre(label as ptr)
+                    hudvg.colour(label as ptr, ink)
+                    k = k + 1
+                }
+                text(pw * 0.5, 530.0, 12.5, "arrows choose a field   Tab paint   Enter start harvest   A watch auto drive   Esc quit") {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(pw * 0.5, 566.0, 14.0, "${total} / ${n * 3} stars collected") {
+                    centre()
+                    colour(chrome.gold())
+                }
+            }
+        }
+    }
+}
+
+// The end panel: how the day went, its stars, what is still to earn.
+finish(e: *Engine, d: *Day, rec: KitRecord, unlocked_skin: string, has_next: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    l = day.level_of(d)
+    won = d.finished
+    pw = 560.0
+    ph = 348.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5 - 10.0
+    words = "Only ${num.fixed(d.delivered, 1)} t of the ${num.fixed(l.target, 1)} t target made it to the barn (${day.goal_percent(d)}%). The plot is ${day.cut_percent(d)}% cut."
+    if d.ending == day.END_RIVAL {
+        r = valley.rival_of(d)
+        words = "The rival farm got ${num.fixed(r.total, 1)} t into the barn before you did - you made it to ${num.fixed(d.delivered, 1)} t (${day.goal_percent(d)}%)."
+    }
+    if won {
+        words = "${l.name} - ${num.fixed(d.delivered, 1)} t delivered of ${num.fixed(l.target, 1)} t with ${num.clock(d.left)} to spare - rank ${campaign.rank(d.stars)}."
+        if l.blitz > 0.0 { words = "Blitz over - ${num.thousands(d.score)} pts from ${day.cut_percent(d)}% of the plot cut in ${num.clock(l.time)}." }
+    }
+    still = "All three stars - now beat your fastest finish."
+    if !won {
+        still = "Cut tighter rows and make every load count. Go again?"
+    } else if d.stars < 2 {
+        still = "Still to earn: finish with ${num.clock(l.time * 0.22)} to spare"
+        if l.blitz > 0.0 { still = "Next medal: ${num.thousands(l.goal2)} pts" }
+    } else if d.stars < 3 {
+        still = "Still to earn: cut ${num.round(l.third * 100.0)}% of the plot"
+    }
+    ct = "no contracts completed"
+    if d.contracts_done > 0 { ct = "CONTRACTS ${d.contracts_done}/2   +${num.thousands(d.contract_bonus)} pts" }
+    best_line = ""
+    if won && rec.new_spare && l.blitz <= 0.0 {
+        best_line = "FASTEST FINISH  ${num.clock(d.left)} to spare"
+        if rec.beat_by > 0.0 { best_line = "${best_line} - beat your record by ${num.clock(rec.beat_by)}" }
+    }
+    if won && rec.new_best { best_line = "NEW BEST SCORE   ${best_line}" }
+    keys = "Enter try again   M fields"
+    if won {
+        keys = "R play again   M fields"
+        if has_next { keys = "Enter next field   R play again   M fields" }
+    }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, s.h) { fill(rgba(0.0, 0.0, 0.0, 0.30)) }
+            chrome.card(px, py, pw, ph, rgba(0.24, 0.15, 0.07, 0.95)) {
+                text(pw * 0.5, 34.0, 32.0, day.end_title(d)) {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(pw * 0.5, 74.0, 30.0, stars_text(d.stars)) {
+                    centre()
+                    colour(chrome.gold())
+                }
+                // four tiles: the plot, the time, loads, grain
+                t = 0
+                while t < 4 {
+                    label = "FIELD"
+                    value = "${day.cut_percent(d)}%"
+                    if t == 1 {
+                        label = "TIME LEFT"
+                        value = num.clock(d.left)
+                    }
+                    if t == 2 {
+                        label = "LOADS"
+                        value = "${d.loads}"
+                        if l.blitz > 0.0 {
+                            label = "TOP CHAIN"
+                            value = "x${d.best_mult}"
+                        }
+                    }
+                    if t == 3 {
+                        label = "SCORE"
+                        value = num.thousands(d.score)
+                    }
+                    tile = panel(20.0 + (t as float) * 132.0, 104.0, 124.0, 58.0)
+                    hudvg.radius(tile as ptr, 8.0)
+                    hudvg.fill(tile as ptr, rgba(0.14, 0.09, 0.04, 0.9))
+                    a = hudvg.text(tile as ptr, 62.0, 16.0, 10.5, label)
+                    hudvg.centre(a as ptr)
+                    hudvg.colour(a as ptr, chrome.dim())
+                    b = hudvg.text(tile as ptr, 62.0, 38.0, 19.0, value)
+                    hudvg.centre(b as ptr)
+                    hudvg.colour(b as ptr, chrome.cream())
+                    t = t + 1
+                }
+                text(pw * 0.5, 186.0, 12.5, words) {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(pw * 0.5, 210.0, 12.5, ct) {
+                    centre()
+                    colour(chrome.good())
+                }
+                text(pw * 0.5, 234.0, 12.5, still) {
+                    centre()
+                    colour(chrome.dim())
+                }
+                if best_line != "" {
+                    text(pw * 0.5, 258.0, 12.5, best_line) {
+                        centre()
+                        colour(chrome.gold())
+                    }
+                }
+                if unlocked_skin != "" {
+                    text(pw * 0.5, 282.0, 14.0, "UNLOCKED: ${unlocked_skin} PAINT") {
+                        centre()
+                        colour(chrome.sky())
+                    }
+                }
+                text(pw * 0.5, 318.0, 13.0, keys) {
+                    centre()
+                    colour(chrome.cream())
+                }
+            }
+        }
+    }
+}
+
+// The pause card.
+paused(e: *Engine) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, s.h) { fill(rgba(0.0, 0.0, 0.0, 0.40)) }
+            chrome.card(s.w * 0.5 - 180.0, s.h * 0.5 - 70.0, 360.0, 140.0, rgba(0.24, 0.15, 0.07, 0.95)) {
+                text(180.0, 40.0, 30.0, "PAUSED") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(180.0, 84.0, 13.0, "Esc resume   R restart the field   M fields") {
+                    centre()
+                    colour(chrome.cream())
+                }
+            }
+        }
+    }
+}

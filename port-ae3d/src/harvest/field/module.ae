@@ -34,6 +34,7 @@ const MAX_CRATES = 10
 struct Field {
     wheat: ptr              // *KitPool: a clump a cell
     stubble: ptr            // *KitPool: what is left of a cell
+    floor: ptr              // *KitPool: the canopy's floor, a cell's shade of gold under its stalks
     rocks: ptr              // *KitPool
     bales: ptr
     bands: ptr              // the bales' ties
@@ -73,10 +74,10 @@ stalk(mesh: ptr, x: float, z: float, lx: float, lz: float, h: float, w: float) {
         ex = top_x + lx * 0.5
         ez = top_z + lz * 0.5
         base = core.mesh_vertex_count(mesh)
-        core.mesh_push_vertex(mesh, core.vec3(top_x - ax * 1.9, h * 0.78, top_z - az * 1.9), 0.0, 0.2, n)
-        core.mesh_push_vertex(mesh, core.vec3(top_x + ax * 1.9, h * 0.78, top_z + az * 1.9), 1.0, 0.2, n)
-        core.mesh_push_vertex(mesh, core.vec3(ex + ax * 1.2, h, ez + az * 1.2), 1.0, 0.0, n)
-        core.mesh_push_vertex(mesh, core.vec3(ex - ax * 1.2, h, ez - az * 1.2), 0.0, 0.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(top_x - ax * 1.5, h * 0.76, top_z - az * 1.5), 0.0, 0.2, n)
+        core.mesh_push_vertex(mesh, core.vec3(top_x + ax * 1.5, h * 0.76, top_z + az * 1.5), 1.0, 0.2, n)
+        core.mesh_push_vertex(mesh, core.vec3(ex + ax * 0.7, h, ez + az * 0.7), 1.0, 0.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(ex - ax * 0.7, h, ez - az * 0.7), 0.0, 0.0, n)
         core.mesh_push_triangle(mesh, base, base + 1, base + 2)
         core.mesh_push_triangle(mesh, base, base + 2, base + 3)
         k = k + 1
@@ -90,7 +91,7 @@ clump(stalks: int, height: float, lean: float, width: float) -> *Model {
     k = 0
     while k < stalks {
         a = (k as float) * 2.399963
-        r = 0.12 + 0.36 * num.abs(sin((k as float) * 1.7 + 0.4))
+        r = 0.08 + 0.44 * num.abs(sin((k as float) * 1.7 + 0.4))
         x = cos(a) * r
         z = sin(a) * r
         h = height * (0.82 + 0.18 * num.abs(cos((k as float) * 2.3)))
@@ -109,12 +110,18 @@ build(e: *Engine) -> *Field {
         gradient(0xffe9a0, 0x8a6420)
         speckle(0.06, 3)
     }
-    wheat_mesh = clump(11, 1.0, 0.10, 0.045)
+    wheat_mesh = clump(14, 1.0, 0.13, 0.036)
     core.model_set_double_sided(wheat_mesh, true)
     wheat = parts.pool(e, "Wheat", wheat_mesh, levels.COUNT)
     core.model_set_texture(wheat_mesh, straw)
     core.model_set_sway(wheat_mesh, core.SWAY_GRASS, 0.9, 2.0)
     f.wheat = wheat as ptr
+    // under the stalks a sheet of the canopy's own colour, so the crop is a
+    // body and not stalks on bare soil (the original's floor quad a cell)
+    floor_mesh = shapes.slab(1.0, 1.0, 1.0, 1.0)
+    floor = parts.pool(e, "Canopy floor", floor_mesh, levels.COUNT)
+    core.model_set_casts_shadow(floor_mesh, false)
+    f.floor = floor as ptr
     stub_mesh = clump(9, 1.0, 0.22, 0.06)
     core.model_set_double_sided(stub_mesh, true)
     stub = parts.pool(e, "Stubble", stub_mesh, levels.COUNT)
@@ -124,11 +131,8 @@ build(e: *Engine) -> *Field {
     f.rocks = parts.pool(e, "Boulders", shapes.icosahedron(1.0), MAX_ROCKS) as ptr
     f.bales = parts.pool(e, "Field bales", shapes.frustum(1.0, 1.0, 1.0, 14), MAX_BALES) as ptr
     f.bands = parts.pool(e, "Bale ties", shapes.frustum(1.0, 1.0, 1.0, 14), MAX_BALES * 2) as ptr
-    mud_tex = paint.picture("harvest://mud", 64, 64) { glow(0x3a2a18, 1.0, 0.75) }
-    mud_mesh = shapes.slab(2.0, 2.0, 1.0, 1.0)
-    core.model_set_cutout(mud_mesh, 0.5)
+    mud_mesh = shapes.disc(1.0, 24)
     mud = parts.pool(e, "Mud", mud_mesh, MAX_MUD)
-    core.model_set_texture(mud_mesh, mud_tex)
     core.model_set_pbr(mud_mesh, 0.0, 0.25)
     core.model_set_casts_shadow(mud_mesh, false)
     f.mud = mud as ptr
@@ -144,7 +148,7 @@ build(e: *Engine) -> *Field {
     core.model_set_emissive(sheaf, 1.0, 0.75, 0.2, 0.9)
     glow_mesh = shapes.frustum_open(1.6, 0.9, 1.0, 12)
     f.sheaf_glow = parts.pool(e, "Sheaf light", glow_mesh, MAX_SHEAVES + MAX_CRATES) as ptr
-    core.model_set_emissive(glow_mesh, 1.0, 0.8, 0.3, 1.2)
+    core.model_set_emissive(glow_mesh, 1.0, 0.8, 0.3, 0.12)
     core.model_set_alpha(glow_mesh, 0.22)
     core.model_set_blend(glow_mesh, core.BLEND_ADD)
     core.model_set_double_sided(glow_mesh, true)
@@ -166,9 +170,11 @@ upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
 cell(f: *Field, p: *Plot, k: int) {
     wheat = f.wheat as *KitPool
     stub = f.stubble as *KitPool
+    under = f.floor as *KitPool
     if !plot.is_crop(p, k) {
         parts.drop(wheat, k)
         parts.drop(stub, k)
+        parts.drop(under, k)
         return
     }
     x = plot.x_of(p, k)
@@ -189,12 +195,15 @@ cell(f: *Field, p: *Plot, k: int) {
             parts.move(wheat, k, at, core.vec3(2.5, 2.1 * h, 2.5), lay)
             parts.tint(wheat, k, 0.42 * shade, 0.36 * shade, 0.20)
         } else {
-            parts.move(wheat, k, at, core.vec3(2.5 + c1 * 0.5, 2.25 * h, 2.5 + c1 * 0.5), q)
+            parts.move(wheat, k, at, core.vec3(2.7 + c1 * 0.5, 2.25 * h, 2.7 + c1 * 0.5), q)
             parts.tint(wheat, k, shade * (0.92 + 0.10 * c1), shade * (0.80 + 0.08 * c1), 0.42 * shade)
         }
+        parts.move(under, k, core.vec3(x, day.GROUND_Y + 0.8 * h, z), core.vec3(2.9, 1.0, 2.9), q)
+        parts.tint(under, k, 0.26 * shade, 0.17 * shade, 0.05 * shade)
         return
     }
     parts.drop(wheat, k)
+    parts.drop(under, k)
     if how == plot.CUT {
         // pale stubble, combed the way the header went
         way = (p.dir as float[])[k]
