@@ -1,0 +1,191 @@
+// kit.campaign and kit.chrome's state: progress kept, unlocked, written and
+// read back; what the screen is showing and for how long. Pure (no file is
+// written: write() and read() are the text).
+
+import std.spec
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.chrome
+import kit.chrome (KitChrome, KitPopup)
+import kit.juice
+import kit.juice (KitJuice)
+
+progress(fw: @keep ptr) {
+    spec.describe(fw, "kit.campaign") {
+        spec.it("a fresh game has the first level open and no other") callback {
+            c = campaign.fresh("toy", 5)
+            spec.assert_true(campaign.unlocked(c, 0, false))
+            spec.assert_true(!campaign.unlocked(c, 1, false))
+            spec.assert_true(campaign.unlocked(c, 4, true))
+            spec.assert_true(!campaign.unlocked(c, 5, true))
+            spec.assert_eq(campaign.first_playable(c, false), 0)
+            spec.assert_eq(campaign.total_stars(c), 0)
+        }
+        spec.it("a win keeps the best of each thing and opens the next level") callback {
+            c = campaign.fresh("toy", 5)
+            r = campaign.record(c, 0, 2, 5000, 31.5, 1)
+            spec.assert_true(r.new_best && r.new_spare)
+            spec.assert_near(r.beat_by, 0.0, 0.0)
+            spec.assert_eq(r.stars_after, 2)
+            spec.assert_true(campaign.unlocked(c, 1, false))
+            spec.assert_true(!campaign.unlocked(c, 2, false))
+            spec.assert_eq(campaign.first_playable(c, false), 1)
+            // a worse run changes nothing; a better one each thing it beats
+            r2 = campaign.record(c, 0, 1, 4000, 20.0, 0)
+            spec.assert_true(!r2.new_best && !r2.new_spare)
+            spec.assert_eq(campaign.stars(c, 0), 2)
+            spec.assert_eq(campaign.best(c, 0), 5000)
+            r3 = campaign.record(c, 0, 3, 4500, 40.0, 2)
+            spec.assert_true(!r3.new_best && r3.new_spare)
+            spec.assert_near(r3.beat_by, 8.5, 0.0001)
+            spec.assert_eq(campaign.stars(c, 0), 3)
+            spec.assert_eq(campaign.goals(c, 0), 2)
+            spec.assert_near(campaign.spare(c, 0), 40.0, 0.0)
+        }
+        spec.it("a level stays open once reached, starred or not") callback {
+            c = campaign.fresh("toy", 5)
+            _r = campaign.record(c, 0, 1, 10, 1.0, 0)
+            (c.stars as int[])[0] = 0
+            spec.assert_true(campaign.unlocked(c, 1, false))
+        }
+        spec.it("the last level won reaches no further") callback {
+            c = campaign.fresh("toy", 3)
+            _r = campaign.record(c, 2, 1, 10, 1.0, 0)
+            spec.assert_eq(c.last, 2)
+            spec.assert_eq(campaign.first_playable(c, false), 0)
+        }
+        spec.it("a skin is earned by the win that takes the stars past its price") callback {
+            c = campaign.fresh("toy", 5)
+            _a = campaign.record(c, 0, 3, 10, 1.0, 0)
+            r = campaign.record(c, 1, 2, 10, 1.0, 0)
+            spec.assert_true(campaign.earned(r, 4))
+            spec.assert_true(campaign.earned(r, 5))
+            spec.assert_true(!campaign.earned(r, 3))
+            spec.assert_true(!campaign.earned(r, 6))
+        }
+        spec.it("written and read back, it is the same") callback {
+            c = campaign.fresh("toy", 4)
+            _a = campaign.record(c, 0, 3, 91230, 42.5, 2)
+            _b = campaign.record(c, 1, 1, 150, 0.4, 0)
+            c.skin = 2
+            text = campaign.write(c)
+            d = campaign.fresh("toy", 4)
+            spec.assert_true(campaign.read(d, text))
+            spec.assert_eq(campaign.stars(d, 0), 3)
+            spec.assert_eq(campaign.best(d, 0), 91230)
+            spec.assert_near(campaign.spare(d, 0), 42.5, 0.0001)
+            spec.assert_eq(campaign.goals(d, 0), 2)
+            spec.assert_eq(campaign.stars(d, 1), 1)
+            spec.assert_near(campaign.spare(d, 1), 0.4, 0.0001)
+            spec.assert_eq(d.skin, 2)
+            spec.assert_eq(d.last, 2)
+            spec.assert_str_eq(campaign.write(d), text)
+        }
+        spec.it("another game's file, or rubbish, is not taken") callback {
+            c = campaign.fresh("toy", 4)
+            other = campaign.fresh("other", 4)
+            _a = campaign.record(other, 0, 3, 99, 1.0, 0)
+            spec.assert_true(!campaign.read(c, campaign.write(other)))
+            spec.assert_eq(campaign.stars(c, 0), 0)
+            spec.assert_true(!campaign.read(c, "hello\nworld"))
+            spec.assert_true(!campaign.read(c, ""))
+            // stars out of range are held to 0..3
+            spec.assert_true(campaign.read(c, "toy 1 4 0 9\n7 5 0 0\n-2 5 0 0\n"))
+            spec.assert_eq(campaign.stars(c, 0), 3)
+            spec.assert_eq(campaign.stars(c, 1), 0)
+            spec.assert_eq(c.last, 3)
+        }
+        spec.it("ranks by stars: D, C, A, S") callback {
+            spec.assert_str_eq(campaign.rank(0), "D")
+            spec.assert_str_eq(campaign.rank(1), "C")
+            spec.assert_str_eq(campaign.rank(2), "A")
+            spec.assert_str_eq(campaign.rank(3), "S")
+        }
+    }
+}
+
+showing(fw: @keep ptr) {
+    spec.describe(fw, "kit.chrome's state") {
+        spec.it("a banner shows for 2.4 s, the latest in place of the last") callback {
+            c = chrome.new()
+            fx = juice.new()
+            spec.assert_true(!chrome.banner_showing(c))
+            juice.banner(fx, "QUARTER FIELD!", "25% CUT")
+            juice.banner(fx, "CHAIN x4", "FULL SPEED AHEAD")
+            chrome.hear(c, fx)
+            spec.assert_true(chrome.banner_showing(c))
+            spec.assert_str_eq(c.banner, "CHAIN x4")
+            spec.assert_str_eq(c.banner_sub, "FULL SPEED AHEAD")
+            chrome.step(c, 2.3)
+            spec.assert_true(chrome.banner_showing(c))
+            chrome.step(c, 0.2)
+            spec.assert_true(!chrome.banner_showing(c))
+        }
+        spec.it("a banner fades in and out") callback {
+            spec.assert_near(chrome.banner_alpha(0.0), 0.0, 0.0)
+            spec.assert_near(chrome.banner_alpha(0.09), 0.5, 0.0001)
+            spec.assert_near(chrome.banner_alpha(1.0), 1.0, 0.0)
+            spec.assert_near(chrome.banner_alpha(2.2), 0.5, 0.0001)
+            spec.assert_near(chrome.banner_alpha(2.5), 0.0, 0.0)
+        }
+        spec.it("a toast shows for the seconds it asks") callback {
+            c = chrome.new()
+            fx = juice.new()
+            juice.toast(fx, "Tank is empty", 1.5)
+            chrome.hear(c, fx)
+            chrome.step(c, 1.4)
+            spec.assert_true(chrome.toast_showing(c))
+            chrome.step(c, 0.2)
+            spec.assert_true(!chrome.toast_showing(c))
+        }
+        spec.it("popups last a second each; a fifteenth takes the oldest's place") callback {
+            c = chrome.new()
+            fx = juice.new()
+            k = 0
+            while k < 15 {
+                juice.popup(fx, "+${k}", 1.0, 2.0, 3.0, juice.GOOD)
+                k = k + 1
+            }
+            chrome.hear(c, fx)
+            spec.assert_eq(chrome.popups_showing(c), 14)
+            spec.assert_str_eq(chrome.popup_at(c, 0).text, "+14")
+            spec.assert_str_eq(chrome.popup_at(c, 1).text, "+1")
+            spec.assert_eq(chrome.popup_at(c, 1).tone, juice.GOOD)
+            chrome.step(c, 0.5)
+            spec.assert_eq(chrome.popups_showing(c), 14)
+            chrome.step(c, 0.6)
+            spec.assert_eq(chrome.popups_showing(c), 0)
+        }
+        spec.it("a flash lasts a third of a second; reset clears everything") callback {
+            c = chrome.new()
+            fx = juice.new()
+            juice.flash(fx)
+            juice.banner(fx, "A", "")
+            juice.toast(fx, "B", 5.0)
+            juice.popup(fx, "C", 0.0, 0.0, 0.0, juice.BAD)
+            chrome.hear(c, fx)
+            spec.assert_true(c.flash > 0.3)
+            chrome.reset(c)
+            spec.assert_true(!chrome.banner_showing(c) && !chrome.toast_showing(c))
+            spec.assert_eq(chrome.popups_showing(c), 0)
+            spec.assert_true(c.flash <= 0.0)
+        }
+        spec.it("sounds and bursts are not the screen's to show") callback {
+            c = chrome.new()
+            fx = juice.new()
+            juice.sound(fx, "chime", 1.0)
+            juice.burst(fx, "straw", 0.0, 0.0, 0.0, 9.0)
+            chrome.hear(c, fx)
+            spec.assert_true(!chrome.banner_showing(c) && !chrome.toast_showing(c))
+            spec.assert_eq(chrome.popups_showing(c), 0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kit.campaign, kit.chrome")
+    progress(fw)
+    showing(fw)
+    return spec.run_summary(fw)
+}

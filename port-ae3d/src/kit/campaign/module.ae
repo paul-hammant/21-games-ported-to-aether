@@ -1,0 +1,210 @@
+// kit.campaign: a game's saved progress: for each level its stars (0 to 3),
+// best score, best spare time and side goals met; the skin in use; how far
+// the player has got. The originals kept this in localStorage; here it is a
+// small text file beside the program, `<game>.save` (ignored by git).
+//
+//     c = campaign.open("harvest", 34)        // loaded if the file is there
+//     campaign.unlocked(c, i, everything)     // may level i be played?
+//     r = campaign.record(c, i, stars, score, spare, goals)   // a level won
+//     campaign.save(c)
+//
+// A level is open if it is the first, the one before it has a star, or it
+// is no further than the furthest reached. Skins unlock by total stars.
+
+import std.fs
+import std.string
+import std.list
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+struct KitCampaign {
+    game: string
+    path: string
+    levels: int
+    stars: ptr              // int[levels]
+    best: ptr               // int[levels]: best score
+    spare: ptr              // float[levels]: most time left at a win
+    goals: ptr              // int[levels]: most side goals met in one run
+    skin: int
+    last: int               // the furthest level reached (an index)
+}
+
+// What recording a win changed.
+struct KitRecord {
+    new_best: bool          // the score beat the level's best
+    new_spare: bool         // the time left beat the level's best
+    beat_by: float          // by how much (0 the first time)
+    stars_before: int       // total stars before and after
+    stars_after: int
+}
+
+// A game's progress with nothing won.
+fresh(game: string, levels: int) -> *KitCampaign {
+    c = heap.new(KitCampaign)
+    c.game = game
+    c.path = "${game}.save"
+    c.levels = levels
+    c.stars = calloc(levels, 4)
+    c.best = calloc(levels, 4)
+    c.spare = calloc(levels, 8)
+    c.goals = calloc(levels, 4)
+    return c
+}
+
+// A game's progress, read from its file if there is one.
+open(game: string, levels: int) -> *KitCampaign {
+    c = fresh(game, levels)
+    text, err = fs.read(c.path)
+    if err == "" { read(c, text) }
+    return c
+}
+
+stars(c: *KitCampaign, i: int) -> int {
+    if i < 0 || i >= c.levels { return 0 }
+    return (c.stars as int[])[i]
+}
+
+best(c: *KitCampaign, i: int) -> int {
+    if i < 0 || i >= c.levels { return 0 }
+    return (c.best as int[])[i]
+}
+
+spare(c: *KitCampaign, i: int) -> float {
+    if i < 0 || i >= c.levels { return 0.0 }
+    return (c.spare as float[])[i]
+}
+
+goals(c: *KitCampaign, i: int) -> int {
+    if i < 0 || i >= c.levels { return 0 }
+    return (c.goals as int[])[i]
+}
+
+total_stars(c: *KitCampaign) -> int {
+    n = 0
+    i = 0
+    while i < c.levels {
+        n = n + (c.stars as int[])[i]
+        i = i + 1
+    }
+    return n
+}
+
+// Whether level i may be played (`everything`: a debug start's unlock-all).
+unlocked(c: *KitCampaign, i: int, everything: bool) -> bool {
+    if i < 0 || i >= c.levels { return false }
+    return everything || i == 0 || stars(c, i - 1) > 0 || i <= c.last
+}
+
+// The level to offer first: the first open one with no star yet, or the
+// furthest reached.
+first_playable(c: *KitCampaign, everything: bool) -> int {
+    i = 0
+    while i < c.levels {
+        if unlocked(c, i, everything) && stars(c, i) == 0 { return i }
+        i = i + 1
+    }
+    if c.last < c.levels - 1 { return c.last }
+    return c.levels - 1
+}
+
+// A level won: its bests kept, the next level reached.
+record(c: *KitCampaign, i: int, won_stars: int, score: int, left: float, met: int) -> KitRecord {
+    r = KitRecord { new_best: false, new_spare: false, beat_by: 0.0, stars_before: total_stars(c), stars_after: 0 }
+    if i < 0 || i >= c.levels {
+        r.stars_after = r.stars_before
+        return r
+    }
+    if score > best(c, i) {
+        (c.best as int[])[i] = score
+        r.new_best = true
+    }
+    if won_stars > stars(c, i) { (c.stars as int[])[i] = won_stars }
+    if met > goals(c, i) { (c.goals as int[])[i] = met }
+    was = spare(c, i)
+    if left > was {
+        (c.spare as float[])[i] = left
+        r.new_spare = true
+        if was > 0.0 { r.beat_by = left - was }
+    }
+    next = i + 1
+    if next > c.levels - 1 { next = c.levels - 1 }
+    if next > c.last { c.last = next }
+    r.stars_after = total_stars(c)
+    return r
+}
+
+// Whether a thing that costs `price` stars was just earned by a record.
+earned(r: KitRecord, price: int) -> bool { return price > r.stars_before && price <= r.stars_after }
+
+// The progress as text: a line of what it is, then a line a level.
+write(c: *KitCampaign) -> string {
+    out = "${c.game} 1 ${c.levels} ${c.skin} ${c.last}\n"
+    i = 0
+    while i < c.levels {
+        tenths = ((c.spare as float[])[i] * 10.0 + 0.5) as int
+        out = "${out}${(c.stars as int[])[i]} ${(c.best as int[])[i]} ${tenths} ${(c.goals as int[])[i]}\n"
+        i = i + 1
+    }
+    return out
+}
+
+number(parts: ptr, k: int) -> int {
+    if k >= string.array_size(parts) { return 0 }
+    v, err = string.to_int(string.array_get(parts, k))
+    if err != "" { return 0 }
+    return v
+}
+
+// Progress taken from text written by write(); what does not belong (another
+// game's, a stray line) is left out, never trusted.
+read(c: *KitCampaign, text: string) -> bool {
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    if n < 1 {
+        string.array_free(lines)
+        return false
+    }
+    head = string.split(string.array_get(lines, 0), " ")
+    ok = string.array_size(head) >= 5 && string.array_get(head, 0) == c.game
+    if ok {
+        c.skin = number(head, 3)
+        c.last = number(head, 4)
+        if c.last < 0 { c.last = 0 }
+        if c.last > c.levels - 1 { c.last = c.levels - 1 }
+        i = 0
+        while i < c.levels && i + 1 < n {
+            row = string.split(string.array_get(lines, i + 1), " ")
+            if string.array_size(row) >= 4 {
+                s = number(row, 0)
+                if s < 0 { s = 0 }
+                if s > 3 { s = 3 }
+                (c.stars as int[])[i] = s
+                (c.best as int[])[i] = number(row, 1)
+                (c.spare as float[])[i] = (number(row, 2) as float) / 10.0
+                (c.goals as int[])[i] = number(row, 3)
+            }
+            string.array_free(row)
+            i = i + 1
+        }
+    }
+    string.array_free(head)
+    string.array_free(lines)
+    return ok
+}
+
+// Written to the game's file. False if it could not be.
+save(c: *KitCampaign) -> bool {
+    err = fs.write(c.path, write(c))
+    return err == ""
+}
+
+// A star count as words for a rank: the originals' D, C, A, S by stars.
+rank(stars_won: int) -> string {
+    match stars_won {
+        3 -> { return "S" }
+        2 -> { return "A" }
+        1 -> { return "C" }
+        _ -> { return "D" }
+    }
+}

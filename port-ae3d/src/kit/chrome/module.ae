@@ -1,0 +1,313 @@
+// kit.chrome: the chrome every one of these games wears over its picture:
+// a headline banner, a toast of advice, floating scores at places in the
+// world, a flash of the whole screen, and the panels, rows and meters of a
+// HUD (the originals' DOM and CSS). Drawn with the engine's vector overlay
+// (ae3d.hudvg), in points.
+//
+// What to show comes from the rules through kit.juice:
+//
+//     c = chrome.new()
+//     chrome.hear(c, fx)                 // this frame's banners, toasts, popups, flashes taken up
+//     chrome.step(c, dt)                 // they age
+//     chrome.overlays(c, e)              // and are drawn
+//
+// and a game's own HUD is a hudvg block using the widgets here:
+//
+//     s = chrome.screen(e)
+//     hudvg.draw(s.ui) {
+//         group() {
+//             scale(s.k, s.k)
+//             chrome.card(16.0, 16.0, 220.0, 150.0, chrome.wood()) {
+//                 chrome.row(12.0, "GRAIN", "4.8 t", chrome.cream())
+//                 chrome.meter(12.0, 34.0, 196.0, 8.0, 0.4, chrome.gold())
+//             }
+//         }
+//     }
+//
+// The state (what is showing, how old) is pure and has a suite; the drawing
+// needs an engine.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+
+extern sin(x: float) -> float
+
+const POPUPS = 14
+const BANNER_SECONDS = 2.4
+const POPUP_SECONDS = 1.0
+const FLASH_SECONDS = 0.35
+
+struct KitPopup {
+    text: string
+    x: float
+    y: float
+    z: float
+    tone: int
+    age: float              // seconds shown; POPUP_SECONDS or more is free
+}
+
+struct KitChrome {
+    banner: string
+    banner_sub: string
+    banner_age: float
+    toast: string
+    toast_left: float
+    flash: float            // seconds of flash left
+    popups: ptr             // list of *KitPopup, POPUPS of them
+    next: int
+}
+
+struct KitScreen {
+    ui: ptr                 // *Hud
+    k: float                // points to pixels
+    w: float                // the screen in points
+    h: float
+}
+
+new() -> *KitChrome {
+    c = heap.new(KitChrome)
+    c.banner = ""
+    c.banner_sub = ""
+    c.banner_age = 99.0
+    c.toast = ""
+    c.popups = list.new()
+    k = 0
+    while k < POPUPS {
+        p = heap.new(KitPopup)
+        p.text = ""
+        p.age = 99.0
+        list.add_raw(c.popups, p as ptr)
+        k = k + 1
+    }
+    return c
+}
+
+popup_at(c: *KitChrome, k: int) -> *KitPopup { return list.get_raw(c.popups, k) as *KitPopup }
+
+// This frame's banners, toasts, popups and flashes taken from the rules'
+// juice. The latest banner and toast replace the ones showing; a popup
+// takes the oldest of the fourteen places.
+hear(c: *KitChrome, fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BANNER {
+            c.banner = ev.text
+            c.banner_sub = ev.sub
+            c.banner_age = 0.0
+        } else if ev.kind == juice.TOAST {
+            c.toast = ev.text
+            c.toast_left = ev.amount
+            if c.toast_left <= 0.0 { c.toast_left = 1.5 }
+        } else if ev.kind == juice.POPUP {
+            p = popup_at(c, c.next)
+            c.next = (c.next + 1) % POPUPS
+            p.text = ev.text
+            p.x = ev.x
+            p.y = ev.y
+            p.z = ev.z
+            p.tone = ev.tone
+            p.age = 0.0
+        } else if ev.kind == juice.FLASH {
+            c.flash = FLASH_SECONDS
+        }
+        k = k + 1
+    }
+}
+
+step(c: *KitChrome, dt: float) {
+    c.banner_age = c.banner_age + dt
+    if c.toast_left > 0.0 { c.toast_left = c.toast_left - dt }
+    if c.flash > 0.0 { c.flash = c.flash - dt }
+    k = 0
+    while k < POPUPS {
+        p = popup_at(c, k)
+        if p.age < POPUP_SECONDS { p.age = p.age + dt }
+        k = k + 1
+    }
+}
+
+banner_showing(c: *KitChrome) -> bool { return c.banner != "" && c.banner_age < BANNER_SECONDS }
+toast_showing(c: *KitChrome) -> bool { return c.toast != "" && c.toast_left > 0.0 }
+
+popups_showing(c: *KitChrome) -> int {
+    n = 0
+    k = 0
+    while k < POPUPS {
+        if popup_at(c, k).age < POPUP_SECONDS { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// How much of itself a banner shows at an age: in over 0.18 s, out over the
+// last 0.4.
+banner_alpha(age: float) -> float {
+    if age < 0.0 || age >= BANNER_SECONDS { return 0.0 }
+    if age < 0.18 { return age / 0.18 }
+    if age > BANNER_SECONDS - 0.4 { return (BANNER_SECONDS - age) / 0.4 }
+    return 1.0
+}
+
+// Everything showing cleared: a new level.
+reset(c: *KitChrome) {
+    c.banner = ""
+    c.banner_age = 99.0
+    c.toast = ""
+    c.toast_left = 0.0
+    c.flash = 0.0
+    k = 0
+    while k < POPUPS {
+        popup_at(c, k).age = 99.0
+        k = k + 1
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+cream() -> Vec4 { return hud.rgba(1.0, 0.96, 0.86, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.86, 0.78, 0.62, 0.92) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.80, 0.30, 1.0) }
+good() -> Vec4 { return hud.rgba(0.61, 0.88, 0.36, 1.0) }
+bad() -> Vec4 { return hud.rgba(1.0, 0.50, 0.36, 1.0) }
+sky() -> Vec4 { return hud.rgba(0.62, 0.85, 1.0, 1.0) }
+glass() -> Vec4 { return hud.rgba(0.07, 0.07, 0.08, 0.62) }
+wood() -> Vec4 { return hud.rgba(0.29, 0.19, 0.10, 0.90) }
+clear_white(a: float) -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, a) }
+faded(c: Vec4, a: float) -> Vec4 { return hud.rgba(c.x, c.y, c.z, c.w * a) }
+
+tone_colour(tone: int) -> Vec4 {
+    if tone == juice.GOOD { return hud.rgba(0.75, 1.0, 0.45, 1.0) }
+    if tone == juice.BAD { return hud.rgba(1.0, 0.45, 0.35, 1.0) }
+    return cream()
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+// The screen this frame: the overlay, its scale, and its size in points.
+screen(e: *Engine) -> KitScreen {
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    win = engine.engine_window(e)
+    w = 1280.0
+    h = 720.0
+    if win != null {
+        w = (platform.window_fb_width(win) as float) / k
+        h = (platform.window_fb_height(win) as float) / k
+    }
+    return KitScreen { ui: ui as ptr, k: k, w: w, h: h }
+}
+
+// A rounded card with a rim and a soft shadow; its block is laid inside it.
+card(_ctx: ptr, x: float, y: float, w: float, h: float, back: Vec4) -> ptr {
+    n = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(n as ptr, 12.0)
+    hudvg.fill(n as ptr, back)
+    hudvg.stroke(n as ptr, 1.0, hud.rgba(1.0, 0.92, 0.70, 0.25))
+    hudvg.shadow(n as ptr, 0.0, 3.0, 10.0, hud.rgba(0.0, 0.0, 0.0, 0.35))
+    return n as ptr
+}
+
+// A label at the left of a card and its value at the right, at height y.
+row(_ctx: ptr, y: float, w: float, label: string, value: string, colour: Vec4) {
+    a = hudvg.text(_ctx, 12.0, y, 12.0, label)
+    hudvg.colour(a as ptr, dim())
+    b = hudvg.text(_ctx, w - 12.0, y - 2.0, 15.0, value)
+    hudvg.right(b as ptr)
+    hudvg.colour(b as ptr, colour)
+}
+
+// A bar `share` full (0..1) of a colour, on a dim track.
+meter(_ctx: ptr, x: float, y: float, w: float, h: float, share: float, colour: Vec4) {
+    s = share
+    if s < 0.0 { s = 0.0 }
+    if s > 1.0 { s = 1.0 }
+    track = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(track as ptr, h * 0.5)
+    hudvg.fill(track as ptr, hud.rgba(1.0, 1.0, 1.0, 0.14))
+    if s > 0.004 {
+        bar = hudvg.panel(_ctx, x, y, w * s, h)
+        hudvg.radius(bar as ptr, h * 0.5)
+        hudvg.fill(bar as ptr, colour)
+    }
+}
+
+// A pill of words centred on x: a key hint, a chip.
+pill(_ctx: ptr, ui: *Hud, k: float, cx: float, y: float, size: float, words: string, back: Vec4, ink: Vec4) {
+    w = hud.measure_width(ui, words, size * k) / k + size * 1.6
+    h = size * 1.9
+    n = hudvg.panel(_ctx, cx - w * 0.5, y, w, h)
+    hudvg.radius(n as ptr, h * 0.5)
+    hudvg.fill(n as ptr, back)
+    t = hudvg.text(n as ptr, w * 0.5, h * 0.5, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, ink)
+}
+
+// The banner, the toast, the popups and the flash, over everything.
+overlays(c: *KitChrome, e: *Engine) {
+    s = screen(e)
+    ui = s.ui as *Hud
+    cam = engine.engine_camera(e)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            if c.flash > 0.0 {
+                panel(0.0, 0.0, s.w, s.h) { fill(hud.rgba(1.0, 0.97, 0.85, 0.42 * c.flash / FLASH_SECONDS)) }
+            }
+            k = 0
+            while k < POPUPS {
+                p = popup_at(c, k)
+                if p.age < POPUP_SECONDS {
+                    at = core.camera_world_to_screen(cam, core.vec3(p.x, p.y, p.z), s.w as int, s.h as int)
+                    if at.w > 0.001 {
+                        rise = p.age / POPUP_SECONDS
+                        a = 1.0
+                        if rise > 0.6 { a = (1.0 - rise) / 0.4 }
+                        px = at.x
+                        py = at.y - 46.0 * rise
+                        if px < 60.0 { px = 60.0 }
+                        if px > s.w - 60.0 { px = s.w - 60.0 }
+                        if py < 90.0 { py = 90.0 }
+                        if py > s.h - 60.0 { py = s.h - 60.0 }
+                        text(px, py, 22.0 + 6.0 * (1.0 - rise), p.text) {
+                            centre()
+                            colour(faded(tone_colour(p.tone), a))
+                            outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.55 * a))
+                        }
+                    }
+                }
+                k = k + 1
+            }
+            if banner_showing(c) {
+                a = banner_alpha(c.banner_age)
+                pop = 1.0
+                if c.banner_age < 0.18 { pop = 1.25 - 0.25 * c.banner_age / 0.18 }
+                text(s.w * 0.5, s.h * 0.26, 46.0 * pop, c.banner) {
+                    centre()
+                    colour(hud.rgba(1.0, 0.93, 0.62, a))
+                    outline(3.0, hud.rgba(0.20, 0.10, 0.02, 0.75 * a))
+                }
+                if c.banner_sub != "" {
+                    text(s.w * 0.5, s.h * 0.26 + 40.0, 19.0, c.banner_sub) {
+                        centre()
+                        colour(hud.rgba(1.0, 0.98, 0.90, a))
+                        outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.6 * a))
+                    }
+                }
+            }
+            if toast_showing(c) {
+                a = 1.0
+                if c.toast_left < 0.3 { a = c.toast_left / 0.3 }
+                pill(ui, s.k, s.w * 0.5, s.h * 0.74, 17.0, c.toast, hud.rgba(0.06, 0.06, 0.07, 0.72 * a), faded(cream(), a))
+            }
+        }
+    }
+}
