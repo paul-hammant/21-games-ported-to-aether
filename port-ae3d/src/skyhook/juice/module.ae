@@ -1,0 +1,187 @@
+// skyhook.juice: what an event does to the picture. Sparks and dust are
+// ae3d.particles emitters kept in a few colours (gold, cyan, red, violet,
+// white, dust) and burst at a place; shock rings and the speed trail ride the
+// same; the screen shakes by a magnitude that dies in a time (the original's
+// shake(m, t)). The play leaves events; `react` turns them into these.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.particles
+import ae3d.particles (Emitter)
+import skyhook.play
+import skyhook.play (Play)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const GOLD = 0
+const CYAN = 1
+const RED = 2
+const VIOLET = 3
+const WHITE = 4
+const DUST = 5
+const KINDS = 6
+
+struct Juice {
+    em: ptr[6]            // *Emitter each
+    shake_t: float
+    shake_mag: float
+    seed: int
+    bursts: int           // how many bursts so far (a test reads it)
+    trail: float
+}
+
+emitter_of(e: *Engine, r: float, g: float, b: float, add: bool) -> *Emitter {
+    em = particles.emitter(e, 260) {
+        rate(0.0)
+        direction(0.0, 1.0, 0.0, 180.0)
+        colour(r, g, b)
+        speed(2.0, 6.0)
+        life(0.4, 0.9)
+        size(0.35, 0.05)
+        gravity(0.0, 0.0 - 3.0, 0.0)
+    }
+    if add { particles.set_blend(em, core.BLEND_ADD) }
+    return em
+}
+
+juice(e: *Engine) -> *Juice {
+    j = heap.new(Juice)
+    j.em[GOLD] = emitter_of(e, 1.0, 0.8, 0.35, true) as ptr
+    j.em[CYAN] = emitter_of(e, 0.5, 0.95, 1.0, true) as ptr
+    j.em[RED] = emitter_of(e, 1.0, 0.3, 0.3, true) as ptr
+    j.em[VIOLET] = emitter_of(e, 0.8, 0.4, 1.0, true) as ptr
+    j.em[WHITE] = emitter_of(e, 1.0, 0.95, 0.8, true) as ptr
+    j.em[DUST] = emitter_of(e, 0.95, 0.82, 0.68, false) as ptr
+    j.shake_t = 0.0
+    j.shake_mag = 0.0
+    j.seed = 7
+    j.bursts = 0
+    j.trail = 0.0
+    return j
+}
+
+rnd(j: *Juice) -> float {
+    j.seed = (j.seed * 1103515245 + 12345) & 2147483647
+    return (j.seed as float) / 2147483648.0
+}
+
+// A burst of `n` at a place: a speed, a size, a life, a pull down (negative up).
+burst(j: *Juice, kind: int, x: float, y: float, z: float, n: int, speed: float, size: float, life: float, grav: float) {
+    em = j.em[kind] as *Emitter
+    particles.set_position(em, core.vec3(x, y, z))
+    particles.set_speed(em, speed * 0.4, speed)
+    particles.set_size(em, size * 0.08, size * 0.01)
+    particles.set_lifetime(em, life * 0.6, life)
+    particles.set_gravity(em, core.vec3(0.0, 0.0 - grav * 3.0, 0.0))
+    particles.burst(em, n)
+    j.bursts = j.bursts + 1
+}
+
+shake(j: *Juice, mag: float, t: float) {
+    if mag > j.shake_mag { j.shake_mag = mag }
+    if t > j.shake_t { j.shake_t = t }
+}
+
+// The shake as an offset for this frame (zero when it has died).
+offset(j: *Juice, dt: float) -> Vec3 {
+    if j.shake_t <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    j.shake_t = j.shake_t - dt
+    m = j.shake_mag
+    if j.shake_t <= 0.0 { j.shake_mag = 0.0 }
+    return core.vec3((rnd(j) - 0.5) * m, (rnd(j) - 0.5) * m, (rnd(j) - 0.5) * m)
+}
+
+// What a frame's events do.
+react(j: *Juice, p: *Play) {
+    k = 0
+    while k < play.count(p.events) {
+        e = play.event_at(p, k)
+        kind = e.kind
+        if kind == play.EV_FIRE { burst(j, GOLD, e.x, e.y, e.z, 4, 3.0, 2.5, 0.3, 0.0) }
+        if kind == play.EV_LATCH {
+            burst(j, GOLD, e.x, e.y, e.z, 16, 7.0, 4.5, 0.5, 2.0)
+            shake(j, 0.22, 0.16)
+        }
+        if kind == play.EV_PERFECT {
+            burst(j, GOLD, e.x, e.y + 0.25, e.z + 0.8, 10, 5.0, 1.7, 0.5, 1.5)
+            shake(j, 0.26, 0.2)
+        }
+        if kind == play.EV_RELEASE && play.speed(p) > 14.0 { burst(j, GOLD, e.x, e.y + 1.0, e.z, 8, 3.5, 2.2, 0.4, 0.5) }
+        if kind == play.EV_LAND {
+            hard = e.n >= 0.99
+            n = 10
+            if hard { n = 22 }
+            burst(j, DUST, e.x, e.y, e.z, n, 4.0, 6.0, 0.6, 1.2)
+            if hard { shake(j, 0.2, 0.16) }
+        }
+        if kind == play.EV_JUMP { burst(j, DUST, e.x, e.y, e.z, 8, 3.0, 5.0, 0.5, 1.0) }
+        if kind == play.EV_ORB { burst(j, CYAN, e.x, e.y, e.z, 16, 5.0, 4.0, 0.6, 1.0) }
+        if kind == play.EV_GATE {
+            burst(j, CYAN, e.x, e.y, e.z, 22, 7.0, 3.4, 0.7, 0.6)
+            shake(j, 0.22, 0.16)
+        }
+        if kind == play.EV_MINE_BLAST {
+            burst(j, RED, e.x, e.y, e.z, 40, 13.0, 6.0, 0.9, 2.5)
+            burst(j, DUST, e.x, e.y, e.z, 16, 6.0, 7.0, 0.8, 1.2)
+            shake(j, 0.75, 0.36)
+        }
+        if kind == play.EV_MINE_CLEAR {
+            burst(j, GOLD, e.x, e.y, e.z, 30, 9.0, 6.0, 0.9, 2.5)
+            shake(j, 0.34, 0.24)
+        }
+        if kind == play.EV_HURT {
+            burst(j, RED, p.px, p.py + 1.0, p.pz, 26, 9.0, 5.0, 0.7, 2.0)
+            shake(j, 0.6, 0.34)
+        }
+        if kind == play.EV_WELL_COLLAPSE {
+            burst(j, VIOLET, e.x, e.y, e.z, 40, 10.0, 5.0, 1.0, 0.0 - 2.0)
+            shake(j, 0.5, 0.34)
+        }
+        if kind == play.EV_WELL_GRAB {
+            burst(j, VIOLET, e.x, e.y, e.z, 34, 12.0, 5.0, 0.8, 1.5)
+            shake(j, 0.85, 0.42)
+        }
+        if kind == play.EV_LANCE_STRIKE {
+            burst(j, CYAN, e.x, e.y, e.z, 16, 9.0, 3.4, 0.5, 0.0)
+            if e.n < 70.0 { shake(j, 0.2, 0.18) }
+        }
+        if kind == play.EV_LANCE_GROUND {
+            burst(j, CYAN, e.x, e.y, e.z, 36, 9.0, 5.0, 0.9, 2.2)
+            shake(j, 0.3, 0.22)
+        }
+        if kind == play.EV_SHARD {
+            burst(j, GOLD, e.x, e.y, e.z, 34, 8.0, 5.0, 0.9, 0.8)
+            burst(j, WHITE, e.x, e.y, e.z, 14, 4.0, 3.0, 1.2, 0.0 - 1.5)
+            shake(j, 0.24, 0.18)
+        }
+        if kind == play.EV_CHECKPOINT { burst(j, CYAN, e.x, e.y + 3.0, e.z, 22, 5.0, 5.0, 0.9, 1.0) }
+        if kind == play.EV_BOUNCE {
+            burst(j, GOLD, e.x, e.y + 0.5, e.z, 26, 8.0, 5.0, 0.7, 1.5)
+            burst(j, DUST, e.x, e.y, e.z, 12, 4.0, 6.0, 0.7, 1.0)
+            shake(j, 0.3, 0.2)
+        }
+        if kind == play.EV_FALL {
+            burst(j, DUST, e.x, e.y + 1.0, e.z, 16, 5.0, 6.0, 0.7, 1.0)
+            burst(j, CYAN, e.x, e.y + 1.0, e.z, 14, 6.0, 4.0, 0.6, 0.5)
+            shake(j, 0.35, 0.3)
+        }
+        if kind == play.EV_ZAP {
+            burst(j, RED, e.x, e.y, e.z, 34, 11.0, 6.0, 0.9, 2.0)
+            shake(j, 0.5, 0.28)
+        }
+        if kind == play.EV_WIN {
+            burst(j, GOLD, play.beacon_x(p), play.beacon_y(p) + 6.0, play.beacon_z(p), 30, 10.0, 5.0, 1.4, 4.0)
+            burst(j, CYAN, play.beacon_x(p), play.beacon_y(p) + 6.0, play.beacon_z(p), 30, 10.0, 5.0, 1.4, 4.0)
+            burst(j, RED, play.beacon_x(p), play.beacon_y(p) + 6.0, play.beacon_z(p), 30, 10.0, 5.0, 1.4, 4.0)
+            shake(j, 0.4, 0.4)
+        }
+        if kind == play.EV_LOSE { shake(j, 0.3, 0.3) }
+        k = k + 1
+    }
+}
+
+// The speed trail behind him: a spark a frame while he flies fast.
+trail(j: *Juice, p: *Play) {
+    if play.speed(p) > 15.0 && rnd(j) < 0.85 { burst(j, GOLD, p.px, p.py + 1.0, p.pz, 1, 1.0, 3.4, 0.42, 0.0) }
+}

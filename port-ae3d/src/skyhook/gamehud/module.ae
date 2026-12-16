@@ -1,0 +1,526 @@
+// skyhook.gamehud: the HUD (ae3d.hudvg, docs/hud-vector.md), cut to the
+// original's R22 eight: the clock plate with its bar and the PAR chip, the
+// sky's name and its TARGET chip, the score with the SKY FLOW bar, the orb
+// count and the distance to the beacon, the CHAIN meter, the rule mutators'
+// chips, the one bottom pill (a tip, then the prompt), and the milestone
+// banner. In the world: the three nearest rings' distances, the reticle on the
+// ring the cursor is on, the floating "+100"s, the landing mark and the gate
+// arrow when a gate is off screen.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import skyhook.course
+import skyhook.play
+import skyhook.play (Play, Dyn, Event)
+import skyhook.rig
+import skyhook.rig (Rig)
+import skyhook.predict
+import skyhook.predict (Pred)
+
+extern sin(x: float) -> float
+extern floor(x: float) -> float
+extern sqrt(x: float) -> float
+
+struct Float {
+    text: string
+    x: float
+    y: float
+    z: float
+    t: float
+    r: float
+    g: float
+    b: float
+}
+
+struct GameHud {
+    clock: float
+    floats: ptr          // list of *Float
+    banner: string
+    banner_t: float
+    banner_r: float
+    banner_g: float
+    banner_b: float
+    banner_last: string
+    banner_at: float
+    tip_until: float
+    flash_t: float
+    flash_r: float
+    flash_g: float
+    flash_b: float
+    flash_a: float
+    shown_score: float
+    show_fps: bool
+    float_at: float
+}
+
+game_hud() -> *GameHud {
+    h = heap.new(GameHud)
+    h.clock = 0.0
+    h.floats = list.new()
+    h.banner = ""
+    h.banner_t = 10.0
+    h.banner_last = ""
+    h.banner_at = 0.0 - 100.0
+    h.tip_until = 6.5
+    h.flash_t = 10.0
+    h.flash_a = 0.0
+    h.shown_score = 0.0
+    h.show_fps = false
+    h.float_at = 0.0 - 10.0
+    return h
+}
+
+free(h: *GameHud) {
+    k = 0
+    while k < list.size(h.floats) {
+        heap.free(list.get_raw(h.floats, k))
+        k = k + 1
+    }
+    list.free(h.floats)
+    heap.free(h)
+}
+
+// A floating text, at a place, in a colour (the original's floatText).
+float_text(h: *GameHud, text: string, x: float, y: float, z: float, r: float, g: float, b: float) {
+    // the pool: ten, the oldest replaced
+    if list.size(h.floats) >= 10 {
+        old = list.get_raw(h.floats, 0) as *Float
+        heap.free(old)
+        list.remove(h.floats, 0)
+    }
+    f = heap.new(Float)
+    f.text = string.copy(text)
+    f.x = x
+    f.y = y
+    f.z = z
+    f.t = 1.0
+    f.r = r
+    f.g = g
+    f.b = b
+    list.add_raw(h.floats, f as ptr)
+}
+
+// A milestone's words, in the left gutter; the same words are not said twice inside six seconds.
+milestone(h: *GameHud, text: string, r: float, g: float, b: float) {
+    if text == h.banner_last && h.clock - h.banner_at < 6.0 { return }
+    if h.clock - h.banner_at < 1.2 && h.banner != "" { return }
+    h.banner = string.copy(text)
+    h.banner_last = string.copy(text)
+    h.banner_at = h.clock
+    h.banner_t = 0.0
+    h.banner_r = r
+    h.banner_g = g
+    h.banner_b = b
+}
+
+// A wash of colour over the frame, gone in a moment (the original's flash).
+flash(h: *GameHud, r: float, g: float, b: float, a: float) {
+    h.flash_t = 0.0
+    h.flash_r = r
+    h.flash_g = g
+    h.flash_b = b
+    h.flash_a = a
+}
+
+// A colour for each of a float's kinds, by its words.
+float_colour(text: string) -> int {
+    if string.starts_with(text, "PERFECT") == 1 { return 0 }
+    return 1
+}
+
+// What a frame's events say on the HUD: floating texts, banners, flashes.
+read(h: *GameHud, p: *Play) {
+    k = 0
+    while k < list.size(p.events) {
+        e = play.event_at(p, k)
+        if e.kind == play.EV_FLOAT {
+            if e.text != "" { say(h, e) }
+        }
+        if e.kind == play.EV_NOTE { milestone(h, e.text, 0.95, 0.85, 0.55) }
+        if e.kind == play.EV_TARGET {
+            milestone(h, e.text, 0.49, 1.0, 0.69)
+            flash(h, 0.49, 1.0, 0.69, 0.18)
+        }
+        if e.kind == play.EV_FLASH {
+            flash(h, 1.0, 0.82, 0.4, e.n)
+            if e.text != "" { milestone(h, e.text, 1.0, 0.66, 0.82) }
+        }
+        if e.kind == play.EV_MINE_CLEAR || e.kind == play.EV_LANCE_GROUND || e.kind == play.EV_WELL_COLLAPSE || e.kind == play.EV_ZAP {
+            milestone(h, e.text, 1.0, 0.81, 0.48)
+        }
+        if e.kind == play.EV_LANCE_GROUND { flash(h, 0.62, 0.86, 1.0, 0.20) }
+        if e.kind == play.EV_SHARD { milestone(h, "CHRONO SHARD  -  +6 SECONDS", 1.0, 0.82, 0.4) }
+        if e.kind == play.EV_CHECKPOINT { milestone(h, "CHECKPOINT", 0.49, 1.0, 0.69) }
+        if e.kind == play.EV_HURT || e.kind == play.EV_WELL_GRAB {
+            say(h, e)
+            flash(h, 1.0, 0.2, 0.25, 0.22)
+        }
+        if e.kind == play.EV_WIN { flash(h, 1.0, 0.95, 0.7, 0.25) }
+        k = k + 1
+    }
+}
+
+say(h: *GameHud, e: *Event) {
+    r = 1.0
+    g = 0.82
+    b = 0.40
+    t = e.text
+    if string.starts_with(t, "PERFECT") == 1 {
+        r = 1.0
+        g = 0.95
+        b = 0.69
+    }
+    if string.starts_with(t, "ORB") == 1 || t == "+3s" {
+        r = 0.56
+        g = 0.96
+        b = 1.0
+    }
+    if string.starts_with(t, "GATE") == 1 {
+        r = 0.49
+        g = 1.0
+        b = 0.69
+    }
+    if string.starts_with(t, "STRIKE") == 1 || string.starts_with(t, "MINE  -") == 1 || string.starts_with(t, "STRUCK") == 1 || string.starts_with(t, "-") == 1 {
+        r = 1.0
+        g = 0.42
+        b = 0.40
+    }
+    if string.starts_with(t, "VOID") == 1 || string.starts_with(t, "WELL") == 1 {
+        r = 0.88
+        g = 0.63
+        b = 1.0
+    }
+    if string.starts_with(t, "LANCE") == 1 {
+        r = 0.62
+        g = 0.86
+        b = 1.0
+    }
+    if e.n > 0.0 {
+        // a score pop-up: one in 0.7 s, and never on top of a live one (R10)
+        if h.clock - h.float_at < 0.7 { return }
+        h.float_at = h.clock
+    }
+    float_text(h, t, e.x, e.y, e.z, r, g, b)
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+mmss(seconds: float) -> string {
+    tm = seconds
+    if tm < 0.0 { tm = 0.0 }
+    m = floor(tm / 60.0) as int
+    s = floor(tm - (m as float) * 60.0) as int
+    if s < 10 { return "${m}:0${s}" }
+    return "${m}:${s}"
+}
+
+// 12345 as "12 345".
+spaced(n: int) -> string {
+    if n < 1000 { return "${n}" }
+    hi = n / 1000
+    lo = n % 1000
+    low = "${lo}"
+    if lo < 10 { low = "00${lo}" } else if lo < 100 { low = "0${lo}" }
+    return "${spaced(hi)} ${low}"
+}
+
+// A frame of the HUD for the sky being played.
+draw(h: *GameHud, e: *Engine, p: *Play, r: *Rig, pr: *Pred, delta: float, mode_play: bool, dist: bool) {
+    h.clock = h.clock + delta
+    h.banner_t = h.banner_t + delta
+    h.flash_t = h.flash_t + delta
+    h.shown_score = h.shown_score + (p.score - h.shown_score) * (1.0 - exp_of(0.0 - delta * 10.0))
+    if p.score - h.shown_score < 1.0 { h.shown_score = p.score }
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    win = engine.engine_window(e)
+    sw = (platform.window_fb_width(win) as float) / k
+    sh = (platform.window_fb_height(win) as float) / k
+    c = p.c
+    // the clock
+    tl = p.time_left
+    low = tl < 15.0
+    plate = hud.rgba(0.10, 0.07, 0.17, 0.96)
+    rim = hud.rgba(1.0, 0.82, 0.45, 0.32)
+    if low { rim = hud.rgba(1.0, 0.35, 0.30, 0.8) }
+    cream = hud.rgba(1.0, 0.95, 0.85, 1.0)
+    dim = hud.rgba(0.78, 0.72, 0.85, 0.95)
+    gold = hud.rgba(1.0, 0.82, 0.40, 1.0)
+    green = hud.rgba(0.49, 1.0, 0.69, 1.0)
+    clock_text = mmss(tl)
+    clock_col = cream
+    if low { clock_col = hud.rgba(1.0, 0.45, 0.40, 1.0) }
+    share = tl / (c.time as float)
+    if share > 1.0 { share = 1.0 }
+    if share < 0.0 { share = 0.0 }
+    // the target chip
+    tg = c.target
+    over = p.score >= (tg as float)
+    tshare = 0.0
+    if tg > 0 { tshare = p.score / (tg as float) }
+    if tshare > 1.0 { tshare = 1.0 }
+    score_text = spaced(floor(h.shown_score + 0.5) as int)
+    target_text = "${spaced(floor(p.score + 0.5) as int)} / ${spaced(tg)}"
+    orbs_text = "${p.got}/${p.total}"
+    bx = play.beacon_x(p)
+    by = play.beacon_y(p)
+    bz = play.beacon_z(p)
+    to_beacon = floor(play.dist3(p.px, p.py, p.pz, bx, by, bz) + 0.5) as int
+    mult = play.chain_mult(p)
+    chain_share = p.chain_life / play.CHAIN_LIFE
+    if chain_share > 1.0 { chain_share = 1.0 }
+    sweet = play.sweet(p)
+    // the pill's words
+    pill = ""
+    pill_hot = false
+    if h.clock < h.tip_until {
+        pill = c.tip
+    } else if p.sos > 0.0 {
+        pill = "RESCUING..."
+    } else if sweet {
+        pill = "RELEASE NOW!"
+        pill_hot = true
+    } else if p.rope || p.fly {
+        pill = ""
+    } else {
+        pill = "HOLD to hook"
+    }
+    pill_w = hud.measure_width(ui, pill, 17.0 * k) / k + 44.0
+    banner_alpha = 1.0
+    if h.banner_t < 0.25 { banner_alpha = h.banner_t / 0.25 }
+    if h.banner_t > 2.8 { banner_alpha = (3.4 - h.banner_t) / 0.6 }
+    show_banner = h.banner != "" && h.banner_t < 3.4
+    banner_w = 0.0
+    if show_banner { banner_w = hud.measure_width(ui, h.banner, 15.0 * k) / k + 40.0 }
+    hurt = p.hurt * 0.55
+    if p.invuln > 0.0 && p.hurt > 0.05 { hurt = hurt + 0.1 }
+    dz = p.py - p.kill_y
+    vig = 1.0 - dz / 18.0
+    if vig < 0.0 { vig = 0.0 }
+    if vig > 0.85 { vig = 0.85 }
+    fa = 0.0
+    if h.flash_t < 0.22 { fa = h.flash_a * (1.0 - h.flash_t / 0.22) }
+
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // the red of a hit, and the rim of the void
+            if hurt > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.85, 0.1, 0.15, hurt * 0.35)) }
+            }
+            if vig > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.05, 0.0, 0.1, vig * 0.45)) }
+            }
+            if fa > 0.005 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(h.flash_r, h.flash_g, h.flash_b, fa)) }
+            }
+            // the clock, top middle: opaque, so a bloomed ring cannot eat the only fail condition
+            panel(sw * 0.5 - 92.0, 12.0, 184.0, 74.0) {
+                radius(16.0)
+                fill(plate)
+                stroke(2.0, rim)
+                text(92.0, 16.0, 38.0, clock_text) { centre() colour(clock_col) }
+                panel(16.0, 60.0, 152.0, 6.0) {
+                    radius(3.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(16.0, 60.0, 152.0 * share, 6.0) {
+                    radius(3.0)
+                    fill(gold)
+                }
+            }
+            panel(sw * 0.5 + 100.0, 22.0, 96.0, 26.0) {
+                radius(12.0)
+                fill(plate)
+                stroke(1.0, hud.rgba(1.0, 1.0, 1.0, 0.18))
+                text(48.0, 6.0, 13.0, "PAR ${c.par} S") { centre() colour(dim) }
+            }
+            // the sky and its target, top left
+            panel(16.0, 14.0, 300.0, 58.0) {
+                radius(14.0)
+                fill(plate)
+                stroke(1.0, hud.rgba(1.0, 1.0, 1.0, 0.16))
+                text(14.0, 6.0, 17.0, "${c.number + 1}. ${c.name}") { colour(cream) }
+                text(14.0, 30.0, 11.0, "TARGET") { colour(gold) }
+                text(286.0, 28.0, 14.0, target_text) { right() colour(over_colour(over)) }
+                panel(14.0, 48.0, 272.0, 5.0) {
+                    radius(2.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(14.0, 48.0, 272.0 * tshare, 5.0) {
+                    radius(2.5)
+                    fill(over_colour(over))
+                }
+            }
+            // the score, top right, with the sky-flow bar
+            panel(sw - 16.0 - 230.0, 14.0, 230.0, 74.0) {
+                radius(14.0)
+                fill(plate)
+                stroke(1.0, hud.rgba(1.0, 1.0, 1.0, 0.16))
+                text(216.0, 4.0, 34.0, score_text) { right() colour(gold) }
+                text(14.0, 48.0, 11.0, "SKY FLOW") { colour(dim) }
+                panel(84.0, 52.0, 132.0, 5.0) {
+                    radius(2.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(84.0, 52.0, 132.0 * p.flow, 5.0) {
+                    radius(2.5)
+                    fill(hud.rgba(0.56, 0.96, 1.0, 1.0))
+                }
+                text(14.0, 29.0, 12.0, "x${1 + floor(p.flow * 100.0) as int / 100}") { colour(dim) }
+            }
+            panel(sw - 16.0 - 230.0, 94.0, 112.0, 26.0) {
+                radius(13.0)
+                fill(plate)
+                stroke(1.0, hud.rgba(0.56, 0.96, 1.0, 0.3))
+                text(56.0, 6.0, 14.0, "ORBS ${orbs_text}") { centre() colour(hud.rgba(0.56, 0.96, 1.0, 1.0)) }
+            }
+            panel(sw - 16.0 - 110.0, 94.0, 110.0, 26.0) {
+                radius(13.0)
+                fill(plate)
+                stroke(1.0, hud.rgba(1.0, 1.0, 1.0, 0.16))
+                text(55.0, 6.0, 13.0, "BEACON ${to_beacon} M") { centre() colour(dim) }
+            }
+            // the chain meter under it
+            if p.combo > 1 {
+                cm = "CHAIN x${mult}"
+                panel(sw - 16.0 - 230.0, 126.0, 230.0, 32.0) {
+                    radius(14.0)
+                    fill(hud.rgba(0.30, 0.16, 0.06, 0.96))
+                    stroke(2.0, hud.rgba(1.0, 0.70, 0.30, 0.7))
+                    text(14.0, 6.0, 16.0, cm) { colour(hud.rgba(1.0, 0.88, 0.55, 1.0)) }
+                    panel(110.0, 13.0, 106.0, 6.0) {
+                        radius(3.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                    }
+                    panel(110.0, 13.0, 106.0 * chain_share, 6.0) {
+                        radius(3.0)
+                        fill(hud.rgba(1.0, 0.70, 0.30, 1.0))
+                    }
+                }
+            }
+            // the rules of the sky, as chips under the name
+            if c.mods != 0 {
+                my = 80.0
+                bit = 1
+                while bit <= 512 {
+                    if (c.mods & bit) != 0 {
+                        mw = hud.measure_width(ui, course.mod_name(bit), 12.0 * k) / k + 26.0
+                        panel(16.0, my, mw, 24.0) {
+                            radius(12.0)
+                            fill(hud.rgba(0.25, 0.14, 0.40, 0.96))
+                            stroke(1.0, hud.rgba(0.91, 0.78, 1.0, 0.6))
+                            text(mw * 0.5, 5.0, 12.0, course.mod_name(bit)) { centre() colour(hud.rgba(0.91, 0.78, 1.0, 1.0)) }
+                        }
+                        my = my + 28.0
+                    }
+                    bit = bit * 2
+                }
+            }
+            // the one bottom pill
+            if pill != "" {
+                pc = cream
+                if pill_hot { pc = hud.rgba(1.0, 1.0, 1.0, 1.0) }
+                fillc = hud.rgba(0.10, 0.07, 0.17, 0.95)
+                if pill_hot { fillc = hud.rgba(0.60, 0.40, 0.10, 0.96) }
+                panel(sw * 0.5 - pill_w * 0.5, sh - 70.0, pill_w, 38.0) {
+                    radius(19.0)
+                    fill(fillc)
+                    stroke(1.0, rim)
+                    text(pill_w * 0.5, 9.0, 17.0, pill) { centre() colour(pc) }
+                }
+            }
+            // a milestone, in the left gutter under the chips
+            if show_banner {
+                panel(16.0, sh * 0.5 - 40.0, banner_w, 34.0) {
+                    radius(17.0)
+                    fill(hud.rgba(0.10, 0.07, 0.17, 0.9 * banner_alpha))
+                    stroke(1.5, hud.rgba(h.banner_r, h.banner_g, h.banner_b, 0.8 * banner_alpha))
+                    text(banner_w * 0.5, 8.0, 15.0, h.banner) { centre() colour(hud.rgba(h.banner_r, h.banner_g, h.banner_b, banner_alpha)) }
+                }
+            }
+        }
+    }
+    if mode_play { world_marks(h, e, ui, k, sw, sh, p, r, pr, dist) }
+}
+
+over_colour(over: bool) -> Vec4 {
+    if over { return hud.rgba(0.49, 1.0, 0.69, 1.0) }
+    return hud.rgba(1.0, 0.95, 0.85, 1.0)
+}
+
+exp_of(x: float) -> float { return core.exp_of(x) }
+
+// The reticle, the three ring distances, the floating texts and the landing mark.
+world_marks(h: *GameHud, e: *Engine, ui: *Hud, k: float, sw: float, sh: float, p: *Play, r: *Rig, pr: *Pred, dist: bool) {
+    hud.world_text_pixels(ui, true)
+    hud.world_text_outline(ui, hud.rgba(0.08, 0.04, 0.12, 0.85), 2.5)
+    // floating texts rise and fade
+    idx = 0
+    while idx < list.size(h.floats) {
+        f = list.get_raw(h.floats, idx) as *Float
+        f.t = f.t - 0.016 * 1.15
+        if f.t <= 0.0 {
+            heap.free(f)
+            list.remove(h.floats, idx)
+        } else {
+            rise = (1.0 - f.t) * 1.4
+            _ok = hud.world_text(ui, f.x, f.y + rise, f.z, 22.0, f.text, hud.rgba(f.r, f.g, f.b, f.t))
+            idx = idx + 1
+        }
+    }
+    // the ring the cursor is on
+    aim = rig.aim(r, p, 0.0, 0.0 - 0.1)
+    near = 0
+    n = 0
+    while n < play.count(p.rings) {
+        d = play.dyn_at(p.rings, n)
+        s = rig.project(r, d.x, d.y, d.z)
+        if s.z > 0.0 && s.x > 0.0 - 1.05 && s.x < 1.05 && s.y > 0.0 - 1.05 && s.y < 1.05 && near < 3 {
+            dd = play.dist3(p.px, p.py, p.pz, d.x, d.y, d.z)
+            if (dd <= p.maxlen || n == aim) && (s.y * 0.5 + 0.5) > 0.22 {
+                near = near + 1
+                sx = (s.x * 0.5 + 0.5) * sw
+                sy = (0.0 - s.y * 0.5 + 0.5) * sh + 42.0
+                hot = n == aim
+                col = hud.rgba(1.0, 0.85, 0.5, 0.85)
+                if hot { col = hud.rgba(1.0, 1.0, 1.0, 1.0) }
+                label = "${floor(dd + 0.5) as int}m"
+                hudvg.draw(ui) {
+                    group() {
+                        scale(k, k)
+                        text(sx, sy, 13.0, label) { centre() colour(col) outline(2.0, hud.rgba(0.05, 0.02, 0.1, 0.8)) }
+                    }
+                }
+            }
+        }
+        n = n + 1
+    }
+    if aim >= 0 && !p.rope {
+        d = play.dyn_at(p.rings, aim)
+        s = rig.project(r, d.x, d.y, d.z)
+        if s.z > 0.0 {
+            sx = (s.x * 0.5 + 0.5) * sw
+            sy = (0.0 - s.y * 0.5 + 0.5) * sh
+            rad = 2.55 / s.z * (sh * 0.5) / (core.tan_of(r.fov * 0.5 * 0.0174533)) * 1.1
+            if rad < 20.0 { rad = 20.0 }
+            if rad > 90.0 { rad = 90.0 }
+            hudvg.draw(ui) {
+                group() {
+                    scale(k, k)
+                    ring(sx, sy, rad) { stroke(2.0, hud.rgba(1.0, 1.0, 1.0, 0.85)) }
+                }
+            }
+        }
+    }
+    // where a release would land
+    if pr.land && !p.rope {
+        hud.world_text_pixels(ui, false)
+    }
+    hud.world_text_pixels(ui, false)
+}

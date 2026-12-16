@@ -1,0 +1,420 @@
+// skyhook.screens: the title, the sky select, the pause menu and its
+// settings, how to play, the win panel and the lose panel, as the engine's
+// menus (ae3d.menu): lists in panels whose rows the game draws itself (a sky's
+// card: its number and name, its stars, its rank, its best time and score, or
+// the lock). A click on a card starts that sky. Over the same night violet
+// the original's CSS was, with the gold of its buttons.
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import skyhook.course
+import skyhook.save
+import skyhook.save (Record)
+import skyhook.play
+import skyhook.play (Play)
+
+extern floor(x: float) -> float
+
+struct Screens {
+    record: ptr               // *Record
+    all: bool                 // every sky open
+    title: ptr
+    title_play: int
+    title_select: int
+    title_run: int
+    title_how: int
+    title_quit: int
+    how: ptr
+    how_back: int
+    select: ptr
+    select_list: ptr
+    select_back: int
+    select_suit: int
+    pause: ptr
+    pause_resume: int
+    pause_restart: int
+    pause_select: int
+    pause_settings: int
+    pause_quit: int
+    settings: ptr
+    set_volume: int
+    set_music: int
+    set_fps: int
+    set_back: int
+    win: ptr
+    win_title: int
+    win_rank: int
+    win_score: int
+    win_c1: int
+    win_c2: int
+    win_c3: int
+    win_stats: int
+    win_extra: int
+    win_next: int
+    win_retry: int
+    win_select: int
+    lose: ptr
+    lose_title: int
+    lose_l1: int
+    lose_l2: int
+    lose_l3: int
+    lose_l4: int
+    lose_retry: int
+    lose_select: int
+    // what the frame's clicks asked for
+    want_play: bool
+    want_sky: int             // a sky card clicked (-1: none)
+    want_run: bool
+    want_next: bool
+    want_retry: bool
+    want_select: bool
+    want_quit: bool
+    want_suit: bool
+    settings_changed: bool
+}
+
+sky_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.03, 0.01, 0.08, 0.50),
+        panel: hud.rgba(0.10, 0.07, 0.17, 0.96),
+        panel_line: hud.rgba(1.0, 0.82, 0.45, 0.55),
+        face: hud.rgba(0.22, 0.15, 0.36, 1.0),
+        face_hover: hud.rgba(0.32, 0.22, 0.50, 1.0),
+        face_down: hud.rgba(0.14, 0.09, 0.24, 1.0),
+        text: hud.rgba(1.0, 0.95, 0.85, 1.0),
+        text_dim: hud.rgba(0.70, 0.64, 0.82, 1.0),
+        accent: hud.rgba(1.0, 0.82, 0.40, 1.0),
+        field: hud.rgba(0.06, 0.04, 0.11, 1.0)
+    }
+}
+
+cream() -> Vec4 { return hud.rgba(1.0, 0.95, 0.85, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.70, 0.64, 0.82, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.82, 0.40, 1.0) }
+green() -> Vec4 { return hud.rgba(0.49, 1.0, 0.69, 1.0) }
+off() -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, 0.18) }
+
+// A sky's card in the select list (R9's three challenges, R19's rank).
+draw_card(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    r = sc.record as *Record
+    s = hud.px(o, 1.0)
+    face = hud.rgba(0.20, 0.14, 0.33, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.30, 0.21, 0.48, 1.0) }
+    if (state & menu.ROW_PRESSED) != 0 { face = hud.rgba(0.13, 0.09, 0.22, 1.0) }
+    hud.round_rect(o, x, y, w, h, 8.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 1.5 * s, gold()) }
+    if row == course.SKIES {
+        _a = hud.text(o, x + 16.0 * s, y + 8.0 * s, 18.0 * s, "SKY RUN  -  endless", cream())
+        _b = hud.text(o, x + 16.0 * s, y + 32.0 * s, 12.5 * s, "a rule changes every 400 m", dim())
+        _c = hud.text_box(o, x, y + 14.0 * s, w - 16.0 * s, 14.0 * s, "BEST ${r.run} M", gold(), hud.ALIGN_RIGHT)
+        return
+    }
+    open = save.unlocked(r, row, sc.all)
+    name = course.name_of(row)
+    nc = cream()
+    if !open { nc = hud.rgba(0.5, 0.46, 0.6, 1.0) }
+    _a = hud.text(o, x + 16.0 * s, y + 8.0 * s, 18.0 * s, "${row + 1}. ${name}", nc)
+    if !open {
+        _b = hud.text(o, x + 16.0 * s, y + 32.0 * s, 12.5 * s, "locked - win the sky before it", dim())
+        return
+    }
+    st = r.stars[row]
+    k = 0
+    while k < 3 {
+        c = off()
+        if k < st { c = gold() }
+        hud.circle(o, x + 24.0 * s + (k as float) * 20.0 * s, y + 42.0 * s, 7.0 * s, hud.style(c))
+        k = k + 1
+    }
+    best = "no time yet"
+    if r.best[row] > 0.0 { best = "best ${floor(r.best[row] * 10.0 + 0.5) / 10.0} s   score ${r.score[row]}" }
+    _c = hud.text(o, x + 96.0 * s, y + 34.0 * s, 12.5 * s, best, dim())
+    if r.rank[row] > 0 {
+        _d = hud.text_box(o, x, y + 10.0 * s, w - 18.0 * s, 30.0 * s, play.rank_letter(r.rank[row]), gold(), hud.ALIGN_RIGHT)
+    }
+}
+
+screens(e: *Engine, r: *Record, all: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.record = r as ptr
+    sc.all = all
+    sc.want_sky = 0 - 1
+    menu.set_theme(engine.engine_menus(e), sky_theme())
+
+    title = menu.menu_new("title")
+    menu.set_closable(title, false)
+    menu.set_panel(title, hud.CENTRE, 0.0, 70.0, 420.0, 360.0)
+    _t1 = menu.label(title, "SKYHOOK", hud.CENTRE, 0.0, 0.0 - 96.0, 380.0, 46.0)
+    _t2 = menu.label(title, "grapple-swing the floating isles", hud.CENTRE, 0.0, 0.0 - 56.0, 380.0, 24.0)
+    sc.title_play = menu.button(title, "Play", hud.CENTRE, 0.0, 0.0 - 12.0, 280.0, 40.0)
+    sc.title_select = menu.button(title, "Sky select", hud.CENTRE, 0.0, 36.0, 280.0, 40.0)
+    sc.title_run = menu.button(title, "Sky Run  (endless)", hud.CENTRE, 0.0, 84.0, 280.0, 40.0)
+    sc.title_how = menu.button(title, "How to play", hud.CENTRE, 0.0, 132.0, 280.0, 40.0)
+    sc.title_quit = menu.button(title, "Quit", hud.CENTRE, 0.0, 180.0, 280.0, 40.0)
+    sc.title = title as ptr
+
+    how = menu.menu_new("how to play")
+    menu.set_panel(how, hud.CENTRE, 0.0, 0.0, 640.0, 440.0)
+    _h0 = menu.label(how, "HOW TO PLAY", hud.CENTRE, 0.0, 0.0 - 180.0, 600.0, 30.0)
+    y = 0.0 - 138.0
+    k = 0
+    while k < 8 {
+        _h = menu.label(how, how_line(k), hud.CENTRE, 0.0, y, 600.0, 26.0)
+        y = y + 34.0
+        k = k + 1
+    }
+    sc.how_back = menu.button(how, "Back", hud.CENTRE, 0.0, 180.0, 200.0, 36.0)
+    sc.how = how as ptr
+
+    sel = menu.menu_new("sky select")
+    menu.set_panel(sel, hud.CENTRE, 0.0, 0.0, 700.0, 620.0)
+    _s0 = menu.label(sel, "SKY SELECT", hud.CENTRE, 0.0, 0.0 - 282.0, 660.0, 30.0)
+    sc.select_list = menu.scroll_list(sel, hud.CENTRE, 0.0, 0.0 - 14.0, 660.0, 470.0) {
+        rows(course.SKIES + 1, 64.0)
+        gap(4.0)
+        draw_rows(draw_card, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+    } as ptr
+    sc.select_suit = menu.button(sel, "Suit: SKYRUNNER", hud.CENTRE, 0.0 - 170.0, 280.0, 300.0, 36.0)
+    sc.select_back = menu.button(sel, "Back", hud.CENTRE, 170.0, 280.0, 200.0, 36.0)
+    sc.select = sel as ptr
+
+    pause = menu.menu_new("pause")
+    menu.set_panel(pause, hud.CENTRE, 0.0, 0.0, 340.0, 360.0)
+    _p = menu.label(pause, "PAUSED", hud.CENTRE, 0.0, 0.0 - 150.0, 300.0, 30.0)
+    sc.pause_resume = menu.button(pause, "Resume", hud.CENTRE, 0.0, 0.0 - 96.0, 240.0, 36.0)
+    sc.pause_restart = menu.button(pause, "Restart the sky  (R)", hud.CENTRE, 0.0, 0.0 - 52.0, 240.0, 36.0)
+    sc.pause_select = menu.button(pause, "Sky select", hud.CENTRE, 0.0, 0.0 - 8.0, 240.0, 36.0)
+    sc.pause_settings = menu.button(pause, "Settings", hud.CENTRE, 0.0, 36.0, 240.0, 36.0)
+    sc.pause_quit = menu.button(pause, "Quit", hud.CENTRE, 0.0, 80.0, 240.0, 36.0)
+    sc.pause = pause as ptr
+
+    st = menu.menu_new("settings")
+    menu.set_panel(st, hud.CENTRE, 0.0, 0.0, 420.0, 300.0)
+    _s = menu.label(st, "SETTINGS", hud.CENTRE, 0.0, 0.0 - 118.0, 380.0, 30.0)
+    sc.set_volume = menu.slider(st, "Volume", hud.CENTRE, 0.0, 0.0 - 70.0, 360.0, 34.0, 0.0, 1.0, 1.0, 0.1)
+    sc.set_music = menu.toggle(st, "Music (M)", hud.CENTRE, 0.0, 0.0 - 28.0, 360.0, 34.0, true)
+    sc.set_fps = menu.toggle(st, "Frame rate", hud.CENTRE, 0.0, 14.0, 360.0, 34.0, false)
+    sc.set_back = menu.button(st, "Back", hud.CENTRE, 0.0, 100.0, 200.0, 36.0)
+    sc.settings = st as ptr
+
+    win = menu.menu_new("win")
+    menu.set_closable(win, false)
+    menu.set_panel(win, hud.CENTRE, 0.0, 0.0, 640.0, 470.0)
+    sc.win_title = menu.label(win, "BEACON LIT!", hud.CENTRE, 0.0, 0.0 - 200.0, 600.0, 40.0)
+    sc.win_rank = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 154.0, 600.0, 30.0)
+    sc.win_score = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 118.0, 600.0, 28.0)
+    sc.win_c1 = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 74.0, 600.0, 26.0)
+    sc.win_c2 = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 42.0, 600.0, 26.0)
+    sc.win_c3 = menu.label(win, "", hud.CENTRE, 0.0, 0.0 - 10.0, 600.0, 26.0)
+    sc.win_stats = menu.label(win, "", hud.CENTRE, 0.0, 34.0, 600.0, 24.0)
+    sc.win_extra = menu.label(win, "", hud.CENTRE, 0.0, 66.0, 600.0, 24.0)
+    sc.win_next = menu.button(win, "Next sky", hud.CENTRE, 0.0 - 200.0, 170.0, 190.0, 38.0)
+    sc.win_retry = menu.button(win, "Retry", hud.CENTRE, 0.0, 170.0, 190.0, 38.0)
+    sc.win_select = menu.button(win, "Sky select", hud.CENTRE, 200.0, 170.0, 190.0, 38.0)
+    sc.win = win as ptr
+
+    lose = menu.menu_new("lose")
+    menu.set_closable(lose, false)
+    menu.set_panel(lose, hud.CENTRE, 0.0, 0.0, 600.0, 400.0)
+    sc.lose_title = menu.label(lose, "THE SKY RAN OUT", hud.CENTRE, 0.0, 0.0 - 160.0, 560.0, 40.0)
+    sc.lose_l1 = menu.label(lose, "", hud.CENTRE, 0.0, 0.0 - 102.0, 560.0, 34.0)
+    sc.lose_l2 = menu.label(lose, "", hud.CENTRE, 0.0, 0.0 - 62.0, 560.0, 26.0)
+    sc.lose_l3 = menu.label(lose, "", hud.CENTRE, 0.0, 0.0 - 30.0, 560.0, 26.0)
+    sc.lose_l4 = menu.label(lose, "", hud.CENTRE, 0.0, 6.0, 560.0, 26.0)
+    sc.lose_retry = menu.button(lose, "Retry", hud.CENTRE, 0.0 - 110.0, 140.0, 190.0, 38.0)
+    sc.lose_select = menu.button(lose, "Sky select", hud.CENTRE, 110.0, 140.0, 190.0, 38.0)
+    sc.lose = lose as ptr
+    return sc
+}
+
+how_line(k: int) -> string {
+    if k == 0 { return "Hold the mouse button to fire a hook at a gold ring" }
+    if k == 1 { return "Release at the bottom of the swing to sail on: that is PERFECT" }
+    if k == 2 { return "Hold on through the release and the next ring is hooked for you" }
+    if k == 3 { return "WASD walk and steer, W and S reel the rope, Space jumps" }
+    if k == 4 { return "Q and E turn the camera, P pauses, R restarts the sky, M music" }
+    if k == 5 { return "Grab orbs, thread cyan SKY GATES, shoot past STORM MINES" }
+    if k == 6 { return "A PERFECT release beside a trap disarms it for score" }
+    return "Reach the golden beacon before the clock runs out"
+}
+
+menus_of(e: *Engine) -> *MenuStack { return engine.engine_menus(e) }
+
+open(m: ptr, e: *Engine, focus: int) {
+    menus = engine.engine_menus(e)
+    if menu.top(menus) == (m as *Menu) { return }
+    menu.push(menus, m as *Menu)
+    menu.set_focus(m as *Menu, focus)
+}
+
+open_title(sc: *Screens, e: *Engine) { open(sc.title, e, sc.title_play) }
+
+open_pause(sc: *Screens, e: *Engine) {
+    if menu.is_open(engine.engine_menus(e)) { return }
+    open(sc.pause, e, sc.pause_resume)
+}
+
+open_select(sc: *Screens, e: *Engine, suit: string) {
+    menu.set_label(sc.select as *Menu, sc.select_suit, "Suit: ${suit}")
+    open(sc.select, e, sc.select_back)
+}
+
+// The win panel: the three challenges and the rank, from the play's end.
+open_win(sc: *Screens, e: *Engine, p: *Play, stars: int, rank: int, bonus: int, new_best: bool, new_suit: string, has_next: bool) {
+    m = sc.win as *Menu
+    c = p.c
+    used = play.used(p)
+    menu.set_label(m, sc.win_title, "BEACON LIT!")
+    mark = ""
+    if new_best { mark = "   NEW BEST" }
+    menu.set_label(m, sc.win_rank, "RANK ${play.rank_letter(rank)}     ${stars} OF 3 STARS${mark}")
+    tg = c.target
+    sc_n = floor(p.score + 0.5) as int
+    tl = ""
+    if sc_n >= tg {
+        tl = "TARGET ${tg}  BEATEN BY ${sc_n - tg}"
+    } else {
+        tl = "TARGET ${tg}  ${sc_n * 100 / tg}%  -  ${tg - sc_n} short"
+    }
+    menu.set_label(m, sc.win_score, "SCORE ${sc_n}     ${tl}")
+    menu.set_label(m, sc.win_c1, challenge_line(p, 0))
+    menu.set_label(m, sc.win_c2, challenge_line(p, 1))
+    menu.set_label(m, sc.win_c3, challenge_line(p, 2))
+    menu.set_label(m, sc.win_stats, "time ${floor(used * 10.0 + 0.5) / 10.0} s   par ${c.par} s   chain x${p.best_chain}   time bonus +${bonus}")
+    extra = ""
+    if new_suit != "" { extra = "NEW SUIT UNLOCKED - ${new_suit} (equip it on the sky select)" }
+    menu.set_label(m, sc.win_extra, extra)
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.win_retry)
+    if has_next { menu.set_focus(m, sc.win_next) }
+}
+
+challenge_line(p: *Play, i: int) -> string {
+    if play.challenge_met(p, i) { return "[ DONE ]  ${play.challenge_words(p, i)}" }
+    return "[  -   ]  ${play.challenge_words(p, i)}"
+}
+
+open_lose(sc: *Screens, e: *Engine, p: *Play) {
+    m = sc.lose as *Menu
+    c = p.c
+    menu.set_label(m, sc.lose_l1, "${play.progress(p)}% OF THE CROSSING")
+    s2 = "orbs ${p.got}/${p.total}"
+    if course.gate_count(c) > 0 { s2 = "${s2}    gates ${p.gates_got}/${course.gate_count(c)}" }
+    s2 = "${s2}    best chain x${p.best_chain}    score ${floor(p.score + 0.5) as int}"
+    menu.set_label(m, sc.lose_l2, s2)
+    s3 = "falls ${p.falls}    TARGET ${c.target}"
+    menu.set_label(m, sc.lose_l3, s3)
+    left = floor(play.dist3(p.px, p.py, p.pz, play.beacon_x(p), play.beacon_y(p), play.beacon_z(p)) + 0.5) as int
+    menu.set_label(m, sc.lose_l4, "${left} m from the beacon - the beacons went dark, try again")
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.lose_retry)
+}
+
+// ── Reading them ───────────────────────────────────────────────────────
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+top_is(e: *Engine, m: ptr) -> bool { return menu.top(engine.engine_menus(e)) == (m as *Menu) }
+
+volume(sc: *Screens) -> float { return menu.value(sc.settings as *Menu, sc.set_volume) }
+music_on(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_music) }
+set_music_on(sc: *Screens, on: bool) { menu.set_on(sc.settings as *Menu, sc.set_music, on) }
+show_fps(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_fps) }
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+altered(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.changed(m, id) }
+
+// The frame's clicks, left in the want_ fields.
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    sc.want_play = false
+    sc.want_sky = 0 - 1
+    sc.want_run = false
+    sc.want_next = false
+    sc.want_retry = false
+    sc.want_select = false
+    sc.want_quit = false
+    sc.want_suit = false
+    sc.settings_changed = false
+    t = sc.title as *Menu
+    if clicked(menus, t, sc.title_play) {
+        _a = menu.pop(menus)
+        sc.want_play = true
+    }
+    if clicked(menus, t, sc.title_select) {
+        _b = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, t, sc.title_run) {
+        _c = menu.pop(menus)
+        sc.want_run = true
+    }
+    if clicked(menus, t, sc.title_how) {
+        menu.push(menus, sc.how as *Menu)
+        menu.set_focus(sc.how as *Menu, sc.how_back)
+    }
+    if clicked(menus, t, sc.title_quit) { sc.want_quit = true }
+    if clicked(menus, sc.how as *Menu, sc.how_back) { _d = menu.pop(menus) }
+    sm = sc.select as *Menu
+    if top_is(e, sc.select) {
+        picked = menu.picked(sc.select_list as *Scroll)
+        if picked >= 0 {
+            r = sc.record as *Record
+            if picked == course.SKIES {
+                _e = menu.pop(menus)
+                sc.want_run = true
+            } else if save.unlocked(r, picked, sc.all) {
+                _f = menu.pop(menus)
+                sc.want_sky = picked
+            }
+        }
+    }
+    if clicked(menus, sm, sc.select_back) { _g = menu.pop(menus) }
+    if clicked(menus, sm, sc.select_suit) { sc.want_suit = true }
+    pm = sc.pause as *Menu
+    if clicked(menus, pm, sc.pause_resume) { _h = menu.pop(menus) }
+    if clicked(menus, pm, sc.pause_restart) {
+        _i = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, pm, sc.pause_select) {
+        _j = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, pm, sc.pause_settings) {
+        menu.push(menus, sc.settings as *Menu)
+        menu.set_focus(sc.settings as *Menu, sc.set_volume)
+    }
+    if clicked(menus, pm, sc.pause_quit) { sc.want_quit = true }
+    stm = sc.settings as *Menu
+    if altered(menus, stm, sc.set_volume) || altered(menus, stm, sc.set_music) || altered(menus, stm, sc.set_fps) { sc.settings_changed = true }
+    if clicked(menus, stm, sc.set_back) { _k = menu.pop(menus) }
+    wm = sc.win as *Menu
+    if clicked(menus, wm, sc.win_next) {
+        _l = menu.pop(menus)
+        sc.want_next = true
+    }
+    if clicked(menus, wm, sc.win_retry) {
+        _m = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, wm, sc.win_select) {
+        _n = menu.pop(menus)
+        sc.want_select = true
+    }
+    lm = sc.lose as *Menu
+    if clicked(menus, lm, sc.lose_retry) {
+        _o = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, lm, sc.lose_select) {
+        _p = menu.pop(menus)
+        sc.want_select = true
+    }
+}

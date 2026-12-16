@@ -6,11 +6,14 @@
 //
 // WASD move (W and S reel the rope in and out while hooked), Space jumps, the
 // left mouse button holds the hook (aim with the cursor), Q/E turn the camera,
-// P pauses, R restarts the sky.
+// P or Esc pauses, R restarts the sky, M the music.
 //
-// Debug start (skyhook.debug): SKYHOOK_LEVEL, _ALL, _DEMO, _ISLE, _TIME, _HOUR.
+// Debug start (skyhook.debug): SKYHOOK_LEVEL, _ALL, _DEMO, _ISLE, _TIME, _HOUR,
+// _EXPOSURE, _SAVE (the record's file; a scripted run writes none unless asked).
 
 import std.list
+import std.os
+import std.string
 import ae3d.core
 import ae3d.engine
 import ae3d.input
@@ -33,9 +36,22 @@ import skyhook.controls
 import skyhook.debug
 import skyhook.demos
 import skyhook.demos (DemoPlan, Pilot)
+import skyhook.gamehud
+import skyhook.gamehud (GameHud)
+import skyhook.juice
+import skyhook.juice (Juice)
+import skyhook.sound
+import skyhook.sound (Sounds)
+import skyhook.save
+import skyhook.save (Record)
+import skyhook.screens
+import skyhook.screens (Screens)
 
-extern sin(x: float) -> float
-extern cos(x: float) -> float
+const M_TITLE = 0
+const M_SELECT = 1
+const M_PLAY = 2
+const M_WIN = 3
+const M_LOSE = 4
 
 struct Game {
     e: *Engine
@@ -50,20 +66,42 @@ struct Game {
     pad: *Pad
     plan: *DemoPlan
     pilot: *Pilot
+    hud: *GameHud
+    fx: *Juice
+    snd: *Sounds
+    rec: *Record
+    scr: *Screens
+    mode: int
     t: float
     ready: bool
-    unlocked: int
+    ended_at: float       // when the sky ended (win and lose show after a beat)
+    shown: bool           // the end panel has been opened
+    save_path: string
+    scripted: bool
+    music: bool
+    quit: bool
 }
 
 var g_game: ptr = null
 
+// The sky left: its models out of the engine.
+leave_sky(g: *Game) {
+    if !g.ready { return }
+    world.free(g.w)
+    play.free(g.p)
+    course.free(g.c)
+    skypalette.palette_free(g.day)
+    g.ready = false
+}
+
 // A sky begun: its course, palette, world and a courier on the launch isle.
 begin_sky(g: *Game, n: int) {
+    leave_sky(g)
     g.sky = n
     g.c = course.sky(n)
     g.pal = look.pal(n)
     g.day = look.apply(g.e, g.pal, debug.hour())
-    g.p = play.start(g.c, 0)
+    g.p = play.start(g.c, g.rec.skin)
     g.w = world.build(g.e, g.c, g.pal)
     g.pr = predict.pred()
     st = debug.time_left()
@@ -81,7 +119,11 @@ begin_sky(g: *Game, n: int) {
     g.r = rig.rig(16.0 / 9.0)
     rig.update(g.r, g.p, 0.016)
     g.r.snap = true
+    g.hud.tip_until = g.hud.clock + 6.5
+    g.ended_at = 0.0
+    g.shown = false
     g.ready = true
+    g.mode = M_PLAY
 }
 
 start(state: ptr, go: *GameObject) {
@@ -89,16 +131,70 @@ start(state: ptr, go: *GameObject) {
     g = g_game as *Game
     g.e = e
     controls.bind_game(engine.engine_input(e))
+    g.hud = gamehud.game_hud()
+    g.fx = juice.juice(e)
+    g.snd = sound.sounds(e, false)
+    g.rec = save.record()
+    g.scripted = g.plan.number > 0 || debug.level() > 0
+    g.save_path = "skyhook.save"
+    sp = os.getenv("SKYHOOK_SAVE")
+    if sp != null {
+        g.save_path = string.copy(sp)
+        g.scripted = false
+    }
+    if !g.scripted { _ok = save.load(g.rec, g.save_path) }
+    g.scr = screens.screens(e, g.rec, debug.all_unlocked())
     n = g.plan.sky
-    if n < 0 { n = debug.level() }
-    if n > 0 && g.plan.sky < 0 { n = n - 1 }
-    if n < 0 { n = 0 }
+    if n < 0 && debug.level() > 0 { n = debug.level() - 1 }
+    if n < 0 { n = save.next_sky(g.rec, debug.all_unlocked()) }
     if n >= course.SKIES { n = course.SKIES - 1 }
     begin_sky(g, n)
+    first = g.plan.first
+    if first == "" && g.plan.number == 0 && debug.level() == 0 { first = "title" }
+    if first == "title" {
+        g.mode = M_TITLE
+        screens.open_title(g.scr, e)
+    }
+    if first == "select" {
+        g.mode = M_SELECT
+        screens.open_select(g.scr, e, save.suit_name(g.rec.skin))
+    }
+    if first == "pause" { screens.open_pause(g.scr, e) }
+    if first == "win" { stage_end(g, true) }
+    if first == "lose" { stage_end(g, false) }
+}
+
+// A finished sky made up for the win and lose demos: some orbs, a score, the beacon or the clock.
+stage_end(g: *Game, won: bool) {
+    p = g.p
+    p.intro = 0.0
+    k = 0
+    while k < 7 {
+        play.dyn_at(p.orbs, k).got = true
+        k = k + 1
+    }
+    p.got = 7
+    p.score = 21400.0
+    p.best_chain = 6
+    p.combo = 6
+    p.time_left = 17.0
+    if won {
+        p.px = play.beacon_x(p)
+        p.py = play.beacon_y(p) - 6.0
+        p.pz = play.beacon_z(p)
+        p.ground_isle = course.isle_count(g.c) - 1
+        play.win(p)
+    } else {
+        p.time_left = 0.0
+        p.pz = p.pz - 60.0
+        p.best_z = p.pz
+        play.lose(p)
+    }
+    g.ended_at = 5.0
 }
 
 // The keys and the mouse as one frame of the pad.
-read_pad(g: *Game, keys: *Input, pad: *Pad, t: float) {
+read_pad(g: *Game, keys: *Input, pad: *Pad) {
     pad.ix = input.axis(keys, "sky_strafe")
     pad.iz = input.axis(keys, "sky_walk")
     pad.jump = input.pressed(keys, "sky_jump")
@@ -108,14 +204,93 @@ read_pad(g: *Game, keys: *Input, pad: *Pad, t: float) {
     pad.reel_in = input.held(keys, "sky_reel_in")
     pad.reel_out = input.held(keys, "sky_reel_out")
     pad.turn = input.axis(keys, "sky_turn")
-    pad.aim_ring = rig.aim(g.r, g.p, 0.0, 0.0 - 0.1)
+    mx = 0.0
+    my = 0.0 - 0.1
+    win = engine.engine_window(g.e)
+    ww = platform.window_width(win) as float
+    wh = platform.window_height(win) as float
+    if ww > 0.0 && wh > 0.0 {
+        mx = input.mouse_x(keys) / ww * 2.0 - 1.0
+        my = 0.0 - (input.mouse_y(keys) / wh * 2.0 - 1.0)
+    }
+    pad.aim_ring = rig.aim(g.r, g.p, mx, my)
 }
+
+// What the sky's end does to the record, and the panel that says so.
+finish(g: *Game) {
+    p = g.p
+    e = g.e
+    g.shown = true
+    if p.won {
+        stars = play.stars(p)
+        rank = play.rank(p)
+        used = play.used(p)
+        before = save.total_stars(g.rec)
+        tb = play.bank_win(p)
+        better = save.win(g.rec, g.sky, stars, used, floor_int(p.score), rank)
+        new_suit = ""
+        i = 1
+        while i < save.SUITS {
+            if before < save.suit_needs(i) && save.total_stars(g.rec) >= save.suit_needs(i) { new_suit = save.suit_name(i) }
+            i = i + 1
+        }
+        if !g.scripted { _s = save.save(g.rec, g.save_path) }
+        has_next = g.sky < course.SKIES - 1 && save.unlocked(g.rec, g.sky + 1, debug.all_unlocked())
+        g.mode = M_WIN
+        screens.open_win(g.scr, e, p, stars, rank, tb, better, new_suit, has_next)
+    } else {
+        g.mode = M_LOSE
+        screens.open_lose(g.scr, e, p)
+    }
+}
+
+floor_int(v: float) -> int { return (v + 0.5) as int }
 
 update(state: ptr, go: *GameObject, delta: float) {
     e = engine.of(go)
     g = g_game as *Game
-    if !g.ready { return }
+    if g.quit {
+        engine.engine_stop(e)
+        return
+    }
     g.t = g.t + delta
+    // the menus: what their clicks asked for
+    screens.update(g.scr, e)
+    sc = g.scr
+    if sc.settings_changed {
+        sound.set_volume(g.snd, screens.volume(sc))
+        g.music = screens.music_on(sc)
+        g.snd.on = g.music
+    }
+    if sc.want_quit { g.quit = true }
+    if sc.want_play {
+        begin_sky(g, save.next_sky(g.rec, debug.all_unlocked()))
+    }
+    if sc.want_sky >= 0 { begin_sky(g, sc.want_sky) }
+    if sc.want_retry { begin_sky(g, g.sky) }
+    if sc.want_next { begin_sky(g, g.sky + 1) }
+    if sc.want_select {
+        g.mode = M_SELECT
+        screens.open_select(sc, e, save.suit_name(g.rec.skin))
+    }
+    if sc.want_suit {
+        g.rec.skin = (g.rec.skin + 1) % save.SUITS
+        while !save.suit_open(g.rec, g.rec.skin) { g.rec.skin = (g.rec.skin + 1) % save.SUITS }
+        menu_suit(g)
+    }
+    keys = engine.engine_input(e)
+    open_menu = screens.is_open(e)
+    if g.mode == M_PLAY && !open_menu {
+        if input.pressed(keys, "sky_pause") || input.pressed(keys, "sky_escape") { screens.open_pause(sc, e) }
+        if input.pressed(keys, "sky_restart") { begin_sky(g, g.sky) }
+        if input.pressed(keys, "sky_music") {
+            g.music = !g.music
+            g.snd.on = g.music
+            screens.set_music_on(sc, g.music)
+        }
+    }
+    if !g.ready { return }
+    open_menu = screens.is_open(e)
     pad = g.pad
     pad.pressed = false
     pad.released = false
@@ -126,24 +301,49 @@ update(state: ptr, go: *GameObject, delta: float) {
     pad.reel_in = false
     pad.reel_out = false
     pad.turn = 0.0
-    keys = engine.engine_input(e)
     pl = g.plan
-    if pl.auto {
-        predict.predict(g.pr, g.p)
-        demos.fly(g.pilot, g.p, g.r, g.pr, pad, delta)
-    } else if pl.walk {
-        pad.iz = 0.0 - 1.0
+    if g.mode == M_PLAY && !open_menu {
+        if pl.auto {
+            predict.predict(g.pr, g.p)
+            demos.fly(g.pilot, g.p, g.r, g.pr, pad, delta)
+        } else if pl.walk {
+            pad.iz = 0.0 - 1.0
+        } else {
+            read_pad(g, keys, pad)
+        }
+        play.step(g.p, pad, delta)
+        sound.hear(g.snd, g.p)
+        sound.beds(g.snd, play.speed(g.p), g.p.near_well)
+        sound.music(g.snd, delta, play.speed(g.p), g.p.combo)
+        juice.react(g.fx, g.p)
+        juice.trail(g.fx, g.p)
+        gamehud.read(g.hud, g.p)
+        play.clear_events(g.p)
+        if g.p.over && !g.shown {
+            g.ended_at = g.ended_at + delta
+            wait = 0.6
+            if g.p.won { wait = 0.9 }
+            if g.ended_at >= wait { finish(g) }
+        }
     } else {
-        read_pad(g, keys, pad, g.t)
+        play.clear_events(g.p)
     }
-    play.step(g.p, pad, delta)
-    play.clear_events(g.p)
-    rig.update(g.r, g.p, delta)
+    sound.tick(g.snd, delta)
+    if g.mode == M_PLAY && !open_menu { rig.update(g.r, g.p, delta) }
+    if g.mode != M_PLAY { rig.update(g.r, g.p, delta) }
     cam = engine.engine_camera(e)
-    core.camera_set_position(cam, core.vec3(g.r.cx, g.r.cy, g.r.cz))
+    sk = juice.offset(g.fx, delta)
+    core.camera_set_position(cam, core.vec3(g.r.cx + sk.x, g.r.cy + sk.y, g.r.cz + sk.z))
     core.camera_look_at(cam, core.vec3(g.r.lx, g.r.ly, g.r.lz))
     core.camera_set_fov(cam, g.r.fov)
     world.frame(g.w, g.p, g.p.t)
+    predict.predict(g.pr, g.p)
+    if g.mode != M_TITLE && g.mode != M_SELECT { gamehud.draw(g.hud, e, g.p, g.r, g.pr, delta, g.mode == M_PLAY && !open_menu, false) }
+}
+
+menu_suit(g: *Game) {
+    // the suit named on the select screen's button
+    screens.open_select(g.scr, g.e, save.suit_name(g.rec.skin))
 }
 
 main() {
@@ -153,6 +353,8 @@ main() {
     g.pad = play.pad()
     g.t = 0.0
     g.ready = false
+    g.quit = false
+    g.music = true
     if debug.demo() > 0 { println("skyhook: demo ${debug.demo()}: ${g.plan.words}") }
     g_game = g as ptr
     e = engine.engine_new()
