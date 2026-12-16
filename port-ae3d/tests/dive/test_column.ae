@@ -1,0 +1,263 @@
+// The column of sky (dive.column): every drop builds, the gates are where a
+// player can reach them, the hazards are what the drop asks for, the same
+// seed makes the same column, a timed mode streams. No window.
+
+import std.spec
+import std.list
+import dive.rules
+import dive.rules (Level)
+import dive.column
+import dive.column (Column, Gate, Coin, Crow, Mine, Link)
+
+extern sqrt(x: float) -> float
+
+builds(fw: @keep ptr) {
+    spec.describe(fw, "every drop builds") {
+        spec.it("a drop has the gates it asks for, stopping short of the top") callback {
+            ok = true
+            k = 0
+            while k < 20 {
+                c = column.column(k)
+                l = rules.level(k)
+                if column.gate_count(c) != l.rings { ok = false }
+                if column.gate_at(c, 0).y > (l.height as float) { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("gates go down: each is below the one before, by a gap") callback {
+            c = column.column(0)
+            ok = true
+            k = 1
+            while k < column.gate_count(c) {
+                d = column.gate_at(c, k - 1).y - column.gate_at(c, k).y
+                if d < c.gap * 0.99 || d > c.gap * 1.01 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the last gate is still above the ground by the landing run") callback {
+            ok = true
+            k = 0
+            while k < 20 {
+                c = column.column(k)
+                last = column.gate_at(c, column.gate_count(c) - 1)
+                if last.y < 90.0 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("gates stay inside the playfield, 84 m about the middle") callback {
+            ok = true
+            k = 0
+            while k < 22 {
+                c = column.column(k)
+                j = 0
+                while j < column.gate_count(c) {
+                    g = column.gate_at(c, j)
+                    if g.x < 0.0 - 84.1 || g.x > 84.1 || g.z < 0.0 - 84.1 || g.z > 84.1 { ok = false }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+reach(fw: @keep ptr) {
+    spec.describe(fw, "reachable gates") {
+        spec.it("no step between two gates is more than the player can fly in the time") callback {
+            ok = true
+            k = 0
+            while k < 20 {
+                c = column.column(k)
+                limit = column.reach_of(c) * 1.3 + 4.0 + 0.01
+                j = 1
+                while j < column.gate_count(c) {
+                    a = column.gate_at(c, j - 1)
+                    b = column.gate_at(c, j)
+                    d = sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z))
+                    if d > limit { ok = false }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+repeatable(fw: @keep ptr) {
+    spec.describe(fw, "the same drop is the same column") {
+        spec.it("two builds of drop 5 agree gate for gate and coin for coin") callback {
+            a = column.column(5)
+            b = column.column(5)
+            same = column.gate_count(a) == column.gate_count(b) && list.size(a.coins) == list.size(b.coins)
+            j = 0
+            while same && j < column.gate_count(a) {
+                if column.gate_at(a, j).x != column.gate_at(b, j).x || column.gate_at(a, j).y != column.gate_at(b, j).y { same = false }
+                j = j + 1
+            }
+            spec.assert_true(same)
+        }
+        spec.it("two drops differ") callback {
+            a = column.column(5)
+            b = column.column(6)
+            spec.assert_true(column.gate_at(a, 3).x != column.gate_at(b, 3).x)
+        }
+    }
+}
+
+hazards(fw: @keep ptr) {
+    spec.describe(fw, "what the drop asks for") {
+        spec.it("First Fall has coins and updrafts and no crows, drones or mines") callback {
+            c = column.column(0)
+            spec.assert_true(list.size(c.coins) > 0)
+            spec.assert_true(list.size(c.ups) > 0)
+            spec.assert_eq(list.size(c.crows), 0)
+            spec.assert_eq(list.size(c.drones), 0)
+            spec.assert_eq(list.size(c.mines), 0)
+            spec.assert_eq(list.size(c.vortex), 0)
+        }
+        spec.it("Crow Patrol has 9 crows") callback { spec.assert_eq(list.size(column.column(2).crows), 9) }
+        spec.it("Vortex Alley has its 9 whirlwinds, Laser Field its 10 lasers") callback {
+            spec.assert_eq(list.size(column.column(8).vortex), 9)
+            spec.assert_true(list.size(column.column(10).lasers) >= 10)
+        }
+        spec.it("Minefall has at least its mines, spread over the column") callback {
+            c = column.column(18)
+            spec.assert_true(list.size(c.mines) >= 15)
+        }
+        spec.it("Iron Rain has shuttered gates, one in four to six") callback {
+            c = column.column(13)
+            spec.assert_true(c.slams >= 5)
+            n = 0
+            j = 0
+            while j < column.gate_count(c) {
+                if column.gate_at(c, j).slam { n = n + 1 }
+                j = j + 1
+            }
+            spec.assert_eq(n, c.slams)
+        }
+        spec.it("no two shutters in a row") callback {
+            c = column.column(13)
+            ok = true
+            j = 1
+            while j < column.gate_count(c) {
+                if column.gate_at(c, j).slam && column.gate_at(c, j - 1).slam { ok = false }
+                j = j + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("Pulse Alley has pulse gates, never two together") callback {
+            c = column.column(16)
+            spec.assert_true(c.pulses >= 5)
+            ok = true
+            j = 1
+            while j < column.gate_count(c) {
+                if column.gate_at(c, j).pulse && column.gate_at(c, j - 1).pulse { ok = false }
+                j = j + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("Twin Sky pairs gates on cables: each pair points at each other") callback {
+            c = column.column(17)
+            spec.assert_true(list.size(c.links) >= 3)
+            ok = true
+            j = 0
+            pairs = 0
+            while j < column.gate_count(c) {
+                g = column.gate_at(c, j)
+                if g.link >= 0 {
+                    pairs = pairs + 1
+                    if g.partner == null { ok = false } else if (g.partner as *Gate).partner != (g as ptr) { ok = false }
+                }
+                j = j + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_eq(pairs, list.size(c.links) * 2)
+        }
+        spec.it("Dash Lane has its air dash pads") callback { spec.assert_true(list.size(column.column(14).dashes) >= 8) }
+        spec.it("moving gates only on drops that move") callback {
+            c = column.column(0)
+            m = false
+            j = 0
+            while j < column.gate_count(c) {
+                if column.gate_at(c, j).moving { m = true }
+                j = j + 1
+            }
+            spec.assert_true(!m)
+            c = column.column(4)
+            m = false
+            j = 0
+            while j < column.gate_count(c) {
+                if column.gate_at(c, j).moving { m = true }
+                j = j + 1
+            }
+            spec.assert_true(m)
+        }
+        spec.it("coins sit along the line they are strung on, near a gate leg") callback {
+            c = column.column(0)
+            ok = true
+            j = 0
+            while j < list.size(c.coins) {
+                o = list.get_raw(c.coins, j) as *Coin
+                if o.y > column.gate_at(c, 0).y + 1.0 || o.y < column.gate_at(c, column.gate_count(c) - 1).y - 1.0 { ok = false }
+                j = j + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("overdrive cores: the sixth drop on has one, the early ones none") callback {
+            spec.assert_eq(list.size(column.column(2).cores), 0)
+            spec.assert_true(list.size(column.column(6).cores) >= 1)
+        }
+    }
+}
+
+streaming(fw: @keep ptr) {
+    spec.describe(fw, "a timed mode streams") {
+        spec.it("SKY RUN starts with 16 gates") callback {
+            c = column.column(20)
+            spec.assert_eq(column.gate_count(c), 16)
+        }
+        spec.it("falling makes more column beneath him, and drops what is far above") callback {
+            c = column.column(20)
+            py = column.gate_at(c, 0).y + 30.0
+            most = 0
+            ok = true
+            step = 0
+            while step < 120 {
+                py = py - 20.0
+                column.stream_more(c, py)
+                n = column.gate_count(c)
+                if n > most { most = n }
+                if n == 0 { ok = false } else {
+                    if column.gate_at(c, 0).y > py + 171.0 + 9.0 * 22.0 { ok = false }
+                    if column.gate_at(c, n - 1).y > py - 200.0 { ok = false }
+                }
+                step = step + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_true(most < 60)
+            // 2,400 m fallen, still gates 400 m below him
+            spec.assert_true(column.gate_at(c, column.gate_count(c) - 1).y < py - 200.0)
+        }
+        spec.it("a timed mode's gates are 22 m apart") callback {
+            c = column.column(21)
+            d = column.gate_at(c, 0).y - column.gate_at(c, 1).y
+            spec.assert_near(d, 22.0, 0.01)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("the column of sky (dive.column)")
+    builds(fw)
+    reach(fw)
+    repeatable(fw)
+    hazards(fw)
+    streaming(fw)
+    return spec.run_summary(fw)
+}

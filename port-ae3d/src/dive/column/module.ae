@@ -1,0 +1,785 @@
+// dive.column: the column of sky a drop falls through, as data. The gates
+// (in formations: a dive, a slalom, a weave, a cone, a hook, a cluster, a
+// scribble), then what lives beside them: coins strung along the next leg,
+// updrafts, air dash pads, drift mines, whirlwinds, hunter drones, laser
+// sweeps, overdrive cores, crows, storm clouds, gust corridors. All of it
+// from one seeded generator, so a drop is the same every time. No engine:
+// tests/dive/test_column.ae holds it. A timed mode streams: more column is
+// generated beneath the player and what is far above is dropped.
+
+import std.list
+import dive.rules
+import dive.rules (Level, Rng)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+extern ceil(x: float) -> float
+extern floor(x: float) -> float
+
+const TWO_PI = 6.283185307
+const PI = 3.141592654
+
+struct Gate {
+    x: float
+    y: float
+    z: float
+    r: float                       // the live radius (a pulse gate breathes)
+    rb: float                      // the radius at rest
+    bx: float
+    bz: float
+    amp: float
+    spd: float
+    ph: float
+    pspd: float
+    shoff: float
+    moving: bool
+    slam: bool
+    pulse: bool
+    got: bool
+    passed: bool
+    gone: bool
+    pop: float                     // the burst after a thread, 1 down to 0
+    fade: float                    // a missed gate's fading, 1 down to 0
+    flash: float
+    shut: float                    // the shutter's cover, a share of the radius
+    link: int                      // the pair's number, or -1
+    partner: ptr                   // the other gate of a pair, or null
+    spin: float
+}
+
+struct Link {
+    t: float                       // when the first half was threaded, or -1
+    done: bool
+}
+
+struct Coin { x: float, y: float, z: float, ph: float, taken: bool, by: float }
+struct Updraft { x: float, y: float, z: float, ph: float, used: bool }
+struct DashPad { x: float, y: float, z: float, ph: float, taken: bool }
+struct Vortex { x: float, y: float, z: float, ph: float, spin: float, rad: float }
+struct Crow { x: float, y: float, z: float, cx: float, cz: float, cy: float, rad: float, spd: float, ph: float, near: bool }
+struct Storm { x: float, y: float, z: float, cx: float, cz: float, drift: float, ph: float, near: bool, bt: float, flash: float }
+struct Gust { y0: float, y1: float, cx: float, cz: float, dx: float, dz: float, force: float, ph: float }
+struct Drone { x: float, y: float, z: float, hx: float, hz: float, ph: float, lock: float, cool: float, spd: float, near: bool, spin: float }
+struct Laser { x: float, y: float, z: float, len: float, a: float, spd: float }
+struct Core { x: float, y: float, z: float, ph: float, taken: bool }
+struct Mine {
+    x: float
+    y: float
+    z: float
+    hx: float
+    hz: float
+    dx: float
+    dz: float
+    sp: float
+    amp: float
+    ph: float
+    near: bool
+    dead: bool
+}
+
+struct Column {
+    level: ptr                     // *Level
+    idx: int
+    r: ptr                         // *Rng
+    gap: float
+    df: float
+    hi: float
+    lo: float
+    // generation state
+    gx: float
+    gz: float
+    gang: float
+    gy: float
+    f_n: int                       // gates left in the formation
+    f_k: int
+    f_t: int
+    f_ph: int
+    f_a: float
+    f_fr: float
+    f_amp: float
+    slam_every: int
+    pulse_every: int
+    link_every: int
+    slam_next: bool
+    pulse_next: bool
+    pend: ptr                      // a link's first half waiting for its partner
+    made: int                      // gates made in all
+    // what there is
+    gates: ptr
+    coins: ptr
+    ups: ptr
+    dashes: ptr
+    vortex: ptr
+    crows: ptr
+    storms: ptr
+    gusts: ptr
+    drones: ptr
+    lasers: ptr
+    cores: ptr
+    mines: ptr
+    links: ptr
+    slams: int
+    pulses: int
+}
+
+// A column for drop `idx`: the first gates and what goes with them.
+column(idx: int) -> *Column {
+    l = rules.level(idx)
+    c = heap.new(Column)
+    c.level = l as ptr
+    c.idx = idx
+    c.r = rules.rng(idx * 977 + 13) as ptr
+    c.gap = rules.gap(l)
+    c.df = rules.difficulty_factor(l, idx)
+    c.lo = 60.0
+    c.hi = (l.height - 40) as float
+    if l.endless {
+        c.lo = 0.0 - 1000000000.0
+    }
+    c.gang = rules.next(c.r as *Rng) * TWO_PI
+    c.gx = 0.0
+    c.gz = 0.0
+    c.gy = ((l.height - 45) as float) + c.gap
+    c.f_n = 0
+    c.slam_every = 99
+    if l.slam > 0 { c.slam_every = rules.maxi(4, rules.round_half((l.rings as float) / (rules.maxi(1, l.slam) as float))) }
+    c.pulse_every = 999
+    if l.pulse > 0 { c.pulse_every = rules.maxi(3, rules.round_half((l.rings as float) / (rules.maxi(1, l.pulse) as float))) }
+    c.link_every = 999
+    if l.links > 0 { c.link_every = rules.maxi(5, rules.round_half((l.rings as float) / (rules.maxi(1, l.links * 2) as float))) }
+    c.gates = list.new()
+    c.coins = list.new()
+    c.ups = list.new()
+    c.dashes = list.new()
+    c.vortex = list.new()
+    c.crows = list.new()
+    c.storms = list.new()
+    c.gusts = list.new()
+    c.drones = list.new()
+    c.lasers = list.new()
+    c.cores = list.new()
+    c.mines = list.new()
+    c.links = list.new()
+    if rules.stream(l) {
+        make_gates(c, 16)
+    } else {
+        make_gates(c, l.rings)
+        spread_extras(c)
+    }
+    return c
+}
+
+rnd(c: *Column) -> float { return rules.next(c.r as *Rng) }
+
+level_of(c: *Column) -> *Level { return c.level as *Level }
+
+gate_at(c: *Column, i: int) -> *Gate { return list.get_raw(c.gates, i) as *Gate }
+gate_count(c: *Column) -> int { return list.size(c.gates) }
+
+clamp(x: float, lo: float, hi: float) -> float { return rules.clampf(x, lo, hi) }
+
+hypot(a: float, b: float) -> float { return sqrt(a * a + b * b) }
+
+// ── The gates ──────────────────────────────────────────────────────────
+
+add_gate(c: *Column, x: float, y: float, z: float, moving: bool) -> *Gate {
+    l = level_of(c)
+    g = heap.new(Gate)
+    g.x = x
+    g.y = y
+    g.z = z
+    g.r = l.radius
+    g.rb = l.radius
+    g.bx = x
+    g.bz = z
+    g.moving = moving
+    g.amp = 9.0 + rnd(c) * 13.0
+    g.spd = 0.45 + rnd(c) * 0.7
+    g.ph = rnd(c) * TWO_PI
+    g.link = 0 - 1
+    g.partner = null
+    // every Nth gate has an iron shutter over its middle
+    g.slam = c.slam_next
+    if g.slam {
+        c.slam_next = false
+        c.slams = c.slams + 1
+        g.shoff = rnd(c) * 3.6
+    }
+    // a pulse gate breathes between 60% and 100% of its radius
+    if c.pulse_next {
+        c.pulse_next = false
+        g.pulse = true
+        g.pspd = 0.9 + rnd(c) * 0.7
+        c.pulses = c.pulses + 1
+    }
+    list.add_raw(c.gates, g as ptr)
+    c.made = c.made + 1
+    return g
+}
+
+// A formation's lateral offset about the spine, absolute, so a shape is a
+// shape: 0 walk, 1 slalom, 2 weave, 3 cone, 4 cluster, 5 scribble, 6 hook;
+// kind 0 (a dive) and 5 offset nothing.
+start_formation(c: *Column, reach: float) {
+    c.f_k = rules.pick(c.r as *Rng, 7)
+    if c.f_k == 4 {
+        c.f_n = 4 + rules.pick(c.r as *Rng, 2)
+    } else if c.f_k == 0 {
+        c.f_n = 5 + rules.pick(c.r as *Rng, 3)
+    } else {
+        c.f_n = 6 + rules.pick(c.r as *Rng, 4)
+    }
+    c.f_t = c.f_n
+    c.f_ph = 0
+    c.f_a = rnd(c) * TWO_PI
+    base = 1.15
+    span = 0.9
+    if c.f_k == 2 {
+        base = 2.1
+        span = 1.2
+    }
+    c.f_fr = base + rnd(c) * span
+    if c.f_k == 6 {
+        c.f_amp = reach * 0.42
+    } else if c.f_k == 4 {
+        c.f_amp = reach * 0.3
+    } else {
+        c.f_amp = reach * 0.9
+    }
+}
+
+// How far a player can move sideways in the seconds between two gates.
+reach_of(c: *Column) -> float {
+    l = level_of(c)
+    t_gap = c.gap / (l.fall as float)
+    return 31.0 * t_gap * c.df
+}
+
+// `n` more gates down the column, then what goes with them.
+make_gates(c: *Column, n: int) {
+    l = level_of(c)
+    st = rules.stream(l)
+    reach = reach_of(c)
+    i = 0
+    while i < n {
+        y = c.gy - c.gap
+        conv = 0.0
+        if !st {
+            conv = rules.maxf(0.0, ((gate_count(c) - (l.rings - 4)) as float) / 3.0)
+        }
+        if c.f_n <= 0 { start_formation(c, reach) }
+        if !(c.f_k == 5 || c.f_k == 0) { c.gang = c.gang + (rnd(c) - 0.5) * 1.1 }
+        max_s = 31.0 * (c.gap / (l.fall as float)) * c.df
+        step = (5.0 + rnd(c) * rules.maxf(4.0, max_s - 5.0)) * (1.0 - conv * 0.6)
+        k = 1.0 - conv * 0.4
+        if c.f_k == 0 { step = rules.minf(max_s * 1.25, step * 1.9) }
+        if c.f_k == 4 { step = step * 0.44 }
+        if c.f_k == 5 { c.gang = c.gang + (rnd(c) - 0.5) * 1.4 }
+        c.gx = clamp(c.gx + cos(c.gang) * step, 0.0 - 80.0, 80.0) * k
+        c.gz = clamp(c.gz + sin(c.gang) * step, 0.0 - 80.0, 80.0) * k
+        // the phase counts in gates, the amplitude scaled by the formation's length over 2 pi fr
+        tt = c.f_ph as float
+        amp = c.f_amp * (c.f_t as float) / (TWO_PI * c.f_fr) * (1.0 - conv * 0.5)
+        ax = cos(c.f_a)
+        az = sin(c.f_a)
+        qx = 0.0 - az
+        qz = ax
+        ox = 0.0
+        oz = 0.0
+        if c.f_k == 1 || c.f_k == 3 {
+            wob = 1.0
+            if c.f_k == 3 { wob = 0.35 + tt }
+            s = sin(tt * PI * c.f_fr) * wob
+            ox = qx * s * amp
+            oz = qz * s * amp
+        } else if c.f_k == 2 {
+            s = sin(tt * PI * c.f_fr)
+            ox = qx * s * amp
+            oz = qz * s * amp
+        } else if c.f_k == 4 {
+            a = tt * PI * 2.0
+            ox = qx * sin(a) * amp
+            oz = qz * cos(a) * amp
+        } else if c.f_k == 6 {
+            s = 1.0
+            if tt >= 0.5 { s = 0.0 - 1.0 }
+            ox = qx * s * c.f_amp
+            oz = qz * s * c.f_amp
+        }
+        fx = clamp(c.gx + ox, 0.0 - 84.0, 84.0)
+        fz = clamp(c.gz + oz, 0.0 - 84.0, 84.0)
+        // never ask for a lateral jump bigger than the player can make
+        if gate_count(c) > 0 {
+            pr = gate_at(c, gate_count(c) - 1)
+            ddx = fx - pr.x
+            ddz = fz - pr.z
+            dl = hypot(ddx, ddz)
+            mx = reach * 1.3 + 4.0
+            if dl > mx {
+                fx = pr.x + ddx / dl * mx
+                fz = pr.z + ddz / dl * mx
+            }
+        }
+        c.f_ph = c.f_ph + 1
+        c.f_n = c.f_n - 1
+        // shuttered gates are spread on an even rhythm, so there is always an open one between
+        have = gate_count(c)
+        c.slam_next = l.slam > 0 && have % c.slam_every == 0 && have > 3
+        c.pulse_next = false
+        if l.pulse > 0 && have % c.pulse_every == 0 && have > 4 {
+            prev_pulse = false
+            if have > 0 { prev_pulse = gate_at(c, have - 1).pulse }
+            pend_pulse = false
+            if c.pend != null { pend_pulse = (c.pend as *Gate).pulse }
+            c.pulse_next = !prev_pulse && !pend_pulse
+        }
+        mv = false
+        if l.moving {
+            chance = 0.55
+            if st { chance = 0.6 }
+            mv = rnd(c) < chance
+        }
+        g = add_gate(c, fx, y, fz, mv)
+        // link gates: two in a row on one cable
+        have = gate_count(c)
+        if l.links > 0 && have > 4 && have % c.link_every == 0 && c.pend == null {
+            g.link = list.size(c.links)
+            lk = heap.new(Link)
+            lk.t = 0.0 - 1.0
+            list.add_raw(c.links, lk as ptr)
+            c.pend = g as ptr
+        } else if c.pend != null {
+            first = c.pend as *Gate
+            g.link = first.link
+            first.partner = g as ptr
+            g.partner = first as ptr
+            c.pend = null
+        }
+        c.gy = y
+        i = i + 1
+    }
+    n_have = gate_count(c)
+    a0 = n_have - n - 2
+    if a0 < 0 { a0 = 0 }
+    if st { make_extras(c, a0, n_have) }
+}
+
+// ── What lives in the column ───────────────────────────────────────────
+
+anchor(c: *Column, a: int, b: int) -> *Gate {
+    k = a + rules.pick(c.r as *Rng, rules.maxi(1, b - a))
+    if k > gate_count(c) - 1 { k = gate_count(c) - 1 }
+    if k < 0 { k = 0 }
+    return gate_at(c, k)
+}
+
+index_of(c: *Column, g: *Gate) -> int {
+    k = 0
+    while k < gate_count(c) {
+        if gate_at(c, k) == g { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// how many of something a chunk of `span` gates carries: its share, rounded up
+per_chunk(total: int, divisor: int) -> int {
+    return ceil((total as float) / (rules.maxi(1, divisor) as float)) as int
+}
+
+chunk_div(span: int, per: int) -> int {
+    return ceil((span as float) / (per as float)) as int
+}
+
+// How many of something a window of gates [a, b) carries. A timed mode keeps
+// the original's per-chunk share. A drop spreads what its table asks for over
+// the whole column (the original's per-chunk share gave a 59-gate drop one
+// whirlwind where its table says nine): the running total at each end of the
+// window, rounded, so the windows add up to the table's number exactly.
+quota(c: *Column, total: int, a: int, b: int, per: int) -> int {
+    l = level_of(c)
+    if rules.stream(l) { return per_chunk(total, chunk_div(b - a, per)) }
+    n = rules.maxi(1, l.rings)
+    hi_end = rules.round_half((total as float) * (b as float) / (n as float))
+    lo_end = rules.round_half((total as float) * (a as float) / (n as float))
+    return rules.maxi(0, hi_end - lo_end)
+}
+
+// A drop's hazards: the crows, storms and gusts of the whole column at once,
+// the rest in windows of nine gates, each its share of the table's count.
+spread_extras(c: *Column) {
+    n = gate_count(c)
+    extras_crows(c, 0, n)
+    extras_storms(c, 0, n)
+    extras_gusts(c, 0, n)
+    w = 0
+    while w < n {
+        e = rules.mini(n, w + 9)
+        extras_coins(c, w, e)
+        extras_ups(c, w, e)
+        extras_dashes(c, w, e)
+        extras_mines(c, w, e)
+        extras_vortex(c, w, e)
+        extras_drones(c, w, e)
+        extras_lasers(c, w, e)
+        extras_cores(c, w, e)
+        w = w + 9
+    }
+}
+
+make_extras(c: *Column, a: int, b: int) {
+    extras_crows(c, a, b)
+    extras_storms(c, a, b)
+    extras_gusts(c, a, b)
+    extras_coins(c, a, b)
+    extras_ups(c, a, b)
+    extras_dashes(c, a, b)
+    extras_mines(c, a, b)
+    extras_vortex(c, a, b)
+    extras_drones(c, a, b)
+    extras_lasers(c, a, b)
+    extras_cores(c, a, b)
+}
+
+extras_crows(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    i = 0
+    while i < l.crows {
+        r0 = anchor(c, a, b)
+        o = heap.new(Crow)
+        o.cx = clamp(r0.x + (rnd(c) - 0.5) * 36.0, 0.0 - 82.0, 82.0)
+        o.cz = clamp(r0.z + (rnd(c) - 0.5) * 36.0, 0.0 - 82.0, 82.0)
+        o.cy = clamp(r0.y + (rnd(c) - 0.5) * 40.0, lo, hi)
+        o.rad = 13.0 + rnd(c) * 22.0
+        o.spd = 0.45 + rnd(c) * 0.55
+        o.ph = rnd(c) * TWO_PI
+        o.x = o.cx + cos(o.ph) * o.rad
+        o.z = o.cz + sin(o.ph) * o.rad
+        o.y = o.cy
+        list.add_raw(c.crows, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_storms(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    i = 0
+    while i < l.storms {
+        r0 = anchor(c, a, b)
+        o = heap.new(Storm)
+        o.cx = clamp(r0.x + (rnd(c) - 0.5) * 32.0, 0.0 - 82.0, 82.0)
+        o.cz = clamp(r0.z + (rnd(c) - 0.5) * 32.0, 0.0 - 82.0, 82.0)
+        o.y = clamp(r0.y + (rnd(c) - 0.5) * 40.0, lo, hi)
+        o.drift = 2.0 + rnd(c) * 4.0
+        o.ph = rnd(c) * TWO_PI
+        o.bt = 1.0 + rnd(c) * 3.0
+        o.x = o.cx + sin(o.ph) * o.drift
+        o.z = o.cz
+        list.add_raw(c.storms, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_gusts(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    i = 0
+    while i < l.gusts {
+        r0 = anchor(c, a, b)
+        o = heap.new(Gust)
+        y = clamp(r0.y + (rnd(c) - 0.5) * 30.0, lo, hi)
+        dir = rnd(c) * TWO_PI
+        o.cx = clamp(r0.x + (rnd(c) - 0.5) * 40.0, 0.0 - 80.0, 80.0)
+        o.cz = clamp(r0.z + (rnd(c) - 0.5) * 40.0, 0.0 - 80.0, 80.0)
+        o.y0 = y - 10.0
+        o.y1 = y + 10.0
+        o.dx = cos(dir)
+        o.dz = sin(dir)
+        o.force = 15.0 + rnd(c) * 9.0
+        o.ph = dir
+        list.add_raw(c.gusts, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_coins(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    span = b - a
+    // coins, single sparks or a trail of three strung along the next leg
+    nc = quota(c, l.coins, a, b, 6)
+    i = 0
+    while i < nc {
+        i0 = rules.clampi(a + rules.pick(c.r as *Rng, rules.maxi(1, span - 1)), 0, gate_count(c) - 2)
+        r0 = gate_at(c, i0)
+        r1 = gate_at(c, i0 + 1)
+        dx = r1.x - r0.x
+        dz = r1.z - r0.z
+        ln = hypot(dx, dz)
+        if ln < 0.0001 { ln = 1.0 }
+        nx = 0.0 - dz / ln
+        nz = dx / ln
+        trail = 1
+        if rnd(c) < 0.65 { trail = 3 }
+        lat0 = (rnd(c) - 0.5) * 2.0
+        k = 0
+        while k < trail {
+            t = 0.22 + (k as float) * 0.2
+            lat = lat0 + ((k - 1) as float) * 0.8
+            o = heap.new(Coin)
+            o.x = r0.x + dx * t + nx * lat
+            o.y = r0.y + (r1.y - r0.y) * t
+            o.z = r0.z + dz * t + nz * lat
+            o.by = o.y
+            o.ph = rnd(c) * TWO_PI
+            list.add_raw(c.coins, o as ptr)
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+extras_ups(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    span = b - a
+    // updrafts sit just off the line: a small detour that pays for itself
+    n_up = quota(c, l.ups, a, b, 8)
+    i = 0
+    while i < n_up {
+        r0 = anchor(c, a, b)
+        side = 1.0
+        if rnd(c) < 0.5 { side = 0.0 - 1.0 }
+        d = 9.0 + rnd(c) * 11.0
+        an = rnd(c) * TWO_PI
+        o = heap.new(Updraft)
+        o.x = clamp(r0.x + cos(an) * d * side, 0.0 - 84.0, 84.0)
+        o.y = clamp(r0.y + (rnd(c) - 0.5) * 22.0, lo, hi)
+        o.z = clamp(r0.z + sin(an) * d * side, 0.0 - 84.0, 84.0)
+        o.ph = rnd(c) * TWO_PI
+        list.add_raw(c.ups, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_dashes(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    span = b - a
+    // air dash pads: most on the leg about to be flown, the rest a short swerve off it
+    n_dash = quota(c, l.dash, a, b, 5)
+    i = 0
+    while i < n_dash {
+        k0 = rules.clampi(a + rules.pick(c.r as *Rng, rules.maxi(1, span - 1)), 0, gate_count(c) - 1)
+        r0 = gate_at(c, k0)
+        r1 = gate_at(c, rules.mini(gate_count(c) - 1, k0 + 1))
+        on_line = rnd(c) < 0.65
+        t = 0.35 + rnd(c) * 0.3
+        lat = 0.0
+        if !on_line {
+            sd = 1.0
+            if rnd(c) < 0.5 { sd = 0.0 - 1.0 }
+            lat = sd * (8.0 + rnd(c) * 9.0)
+        }
+        dx = r1.x - r0.x
+        dz = r1.z - r0.z
+        ln = hypot(dx, dz)
+        if ln < 0.0001 { ln = 1.0 }
+        o = heap.new(DashPad)
+        o.x = clamp(r0.x + dx * t - dz / ln * lat, 0.0 - 84.0, 84.0)
+        o.y = r0.y + (r1.y - r0.y) * t
+        o.z = clamp(r0.z + dz * t + dx / ln * lat, 0.0 - 84.0, 84.0)
+        o.ph = rnd(c) * TWO_PI
+        list.add_raw(c.dashes, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_mines(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    span = b - a
+    // drift mines: traffic across the leg, never fewer than two in a chunk that has any
+    n_mine = quota(c, l.mines, a, b, 4)
+    if l.mines > 0 && rules.stream(l) { n_mine = rules.maxi(2, n_mine) }
+    i = 0
+    while i < n_mine {
+        k0 = rules.clampi(a + rules.pick(c.r as *Rng, rules.maxi(1, span - 1)), 0, gate_count(c) - 1)
+        r0 = gate_at(c, k0)
+        r1 = gate_at(c, rules.mini(gate_count(c) - 1, k0 + 1))
+        on_line = rnd(c) < 0.86
+        t = 0.25 + rnd(c) * 0.5
+        _an = rnd(c) * TWO_PI
+        lat = 0.0
+        if !on_line {
+            sd = 1.0
+            if rnd(c) < 0.5 { sd = 0.0 - 1.0 }
+            lat = sd * (6.0 + rnd(c) * 6.0)
+        }
+        dx = r1.x - r0.x
+        dz = r1.z - r0.z
+        ln = hypot(dx, dz)
+        if ln < 0.0001 { ln = 1.0 }
+        o = heap.new(Mine)
+        o.x = clamp(r0.x + dx * t - dz / ln * lat, 0.0 - 80.0, 80.0)
+        o.y = r0.y + (r1.y - r0.y) * t
+        o.z = clamp(r0.z + dz * t + dx / ln * lat, 0.0 - 80.0, 80.0)
+        o.hx = o.x
+        o.hz = o.z
+        // the sweep runs across the leg, a quarter of them turned about
+        dir = atan2(dx / ln, 0.0 - dz / ln)
+        if rnd(c) < 0.25 { dir = dir + PI }
+        o.dx = cos(dir)
+        o.dz = sin(dir)
+        o.sp = 6.0 + rnd(c) * 7.0
+        o.amp = 13.0 + rnd(c) * 11.0
+        o.ph = rnd(c) * TWO_PI
+        list.add_raw(c.mines, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_vortex(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    span = b - a
+    // whirlwinds, far enough off the line that a wide cut avoids them
+    n_vx = quota(c, l.vortex, a, b, 6)
+    i = 0
+    while i < n_vx {
+        r0 = anchor(c, a, b)
+        an = rnd(c) * TWO_PI
+        d = 20.0 + rnd(c) * 16.0
+        o = heap.new(Vortex)
+        o.x = clamp(r0.x + cos(an) * d, 0.0 - 86.0, 86.0)
+        o.y = clamp(r0.y + (rnd(c) - 0.5) * 26.0, lo, hi)
+        o.z = clamp(r0.z + sin(an) * d, 0.0 - 86.0, 86.0)
+        o.ph = rnd(c) * TWO_PI
+        o.spin = 0.9 + rnd(c) * 0.7
+        o.rad = 15.0 + rnd(c) * 5.0
+        list.add_raw(c.vortex, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_drones(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    span = b - a
+    // hunter drones start beside the line and hunt
+    n_dr = quota(c, l.drones, a, b, 7)
+    i = 0
+    while i < n_dr {
+        r0 = anchor(c, a, b)
+        an = rnd(c) * TWO_PI
+        d = 26.0 + rnd(c) * 22.0
+        o = heap.new(Drone)
+        o.x = clamp(r0.x + cos(an) * d, 0.0 - 84.0, 84.0)
+        o.y = clamp(r0.y + (rnd(c) - 0.5) * 30.0, lo, hi)
+        o.z = clamp(r0.z + sin(an) * d, 0.0 - 84.0, 84.0)
+        o.hx = o.x
+        o.hz = o.z
+        o.ph = rnd(c) * TWO_PI
+        o.spd = 9.0 + rnd(c) * 4.5
+        o.spin = rnd(c) * TWO_PI
+        list.add_raw(c.drones, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_lasers(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    span = b - a
+    // laser sweeps: a rotating bar in the middle of the corridor, half a gap below a gate
+    n_ls = quota(c, l.lasers, a, b, 6)
+    i = 0
+    while i < n_ls {
+        r0 = anchor(c, a, b)
+        o = heap.new(Laser)
+        o.len = 17.0 + rnd(c) * 11.0
+        o.x = clamp(r0.x + (rnd(c) - 0.5) * 16.0, 0.0 - 80.0, 80.0)
+        o.y = clamp(r0.y - c.gap * 0.5, lo, hi)
+        o.z = clamp(r0.z + (rnd(c) - 0.5) * 16.0, 0.0 - 80.0, 80.0)
+        o.a = rnd(c) * TWO_PI
+        sg = 1.0
+        if rnd(c) < 0.5 { sg = 0.0 - 1.0 }
+        o.spd = sg * (0.55 + rnd(c) * 0.5)
+        list.add_raw(c.lasers, o as ptr)
+        i = i + 1
+    }
+}
+
+extras_cores(c: *Column, a: int, b: int) {
+    l = level_of(c)
+    lo = c.lo
+    hi = c.hi
+    span = b - a
+    // overdrive cores: a real detour, off the line
+    n_over = l.overs
+    if n_over < 0 {
+        n_over = 0
+        if c.idx >= 5 { n_over = 1 }
+    }
+    n_oc = quota(c, n_over, a, b, 9)
+    i = 0
+    while i < n_oc {
+        r0 = anchor(c, a, b)
+        an = rnd(c) * TWO_PI
+        d = 17.0 + rnd(c) * 13.0
+        o = heap.new(Core)
+        o.x = clamp(r0.x + cos(an) * d, 0.0 - 84.0, 84.0)
+        o.y = clamp(r0.y + (rnd(c) - 0.5) * 14.0, lo, hi)
+        o.z = clamp(r0.z + sin(an) * d, 0.0 - 84.0, 84.0)
+        o.ph = rnd(c) * TWO_PI
+        list.add_raw(c.cores, o as ptr)
+        i = i + 1
+    }
+}
+
+// More column for a timed mode when the player is within 420 m of where it
+// ends; and everything far above him dropped (kept in memory, gone from
+// the lists the frame walks).
+stream_more(c: *Column, player_y: float) {
+    if c.gy > player_y - 420.0 {
+        make_gates(c, 9)
+        trim(c.gates, player_y, 170.0, 0)
+        trim(c.coins, player_y, 120.0, 1)
+        trim(c.ups, player_y, 160.0, 2)
+        trim(c.vortex, player_y, 240.0, 2)
+        trim(c.drones, player_y, 260.0, 2)
+        trim(c.lasers, player_y, 260.0, 2)
+        trim(c.cores, player_y, 240.0, 2)
+        trim(c.dashes, player_y, 240.0, 2)
+        trim(c.mines, player_y, 260.0, 2)
+        trim(c.crows, player_y, 200.0, 2)
+        trim(c.storms, player_y, 200.0, 2)
+        trim(c.gusts, player_y, 200.0, 3)
+    }
+}
+
+// Every kind's y is its second float after the position's first: read each
+// as a plain struct whose `y` is the second field (all of them are laid
+// x, y, z first except the gusts', whose y0 leads).
+trim(items: ptr, player_y: float, above: float, kind: int) {
+    k = list.size(items) - 1
+    while k >= 0 {
+        y = item_y(items, k, kind)
+        if y > player_y + above { list.remove(items, k) }
+        k = k - 1
+    }
+}
+
+item_y(items: ptr, k: int, kind: int) -> float {
+    if kind == 3 { return (list.get_raw(items, k) as *Gust).y0 }
+    // Gate, Coin, Updraft... all carry x, y, z leading
+    return (list.get_raw(items, k) as *Coin).y
+}
