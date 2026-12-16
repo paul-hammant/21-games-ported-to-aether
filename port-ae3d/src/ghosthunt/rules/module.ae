@@ -1,0 +1,985 @@
+// ghosthunt.rules: a hunt's numbers, with no window. The score and what a
+// catch is worth (species x combo x curse x pressure, doubled in salt and
+// in a storm), the three hearts, the flash's recharge, the combo and its
+// five-second fuse, spirit sense and its slow regrowth, the salt pouch,
+// the storm meter, the pressure ladder, the floor's orders (bounties) and
+// what a cleared floor pays: stars, time and heart bonuses, the rank.
+//
+// What happens is said as events (`events(h)`): the words that float up,
+// the sounds, the bursts of light. The game's screen and speakers drain
+// them; a test reads them.
+
+import std.list
+import std.string
+import ghosthunt.bestiary
+import ghosthunt.floors
+
+exports (Hunt, Bounty, Event, PLAY, WIN, LOSE, PAUSE, MENU,
+         EV_TEXT, EV_SOUND, EV_BANNER, EV_BOUNTY, EV_BURST, EV_RING, EV_LIGHT, EV_SHUTTER, EV_HURT, EV_CAPTURE,
+         S_PLAIN, S_GOLD, S_RED, S_MISS, S_HIT,
+         SND_SNAP, SND_MISS, SND_CAPTURE, SND_HURT, SND_WAIL, SND_CHARGE, SND_GROWL, SND_SNARL, SND_SENSE,
+         SND_LOCK, SND_WIN, SND_LOSE, SND_UI, SND_BOUNTY, SND_DENY, SND_BOOM, SND_STORM, SND_SALT, SND_TICK,
+         SND_STIR, SND_READY, SND_RECHARGED, SND_SEANCE, SND_BIRTH, SND_MEND, SND_SCREECH, SND_CROWN, SND_STAR,
+         SND_POLT, SND_GRAIN,
+         CD, EYE, PSPD, SPRINT, SNAP_RANGE, CONE, SENSE_REGEN, STORM_TIME, SALT_R, SALT_LIFE, BATCH,
+         PRES_PTS, pres_pts, pres_spd, pres_fog, pres_name, pres_note, ability_name, ability_words, ability_need,
+         hunt, events, drain_events, say, sound, burst, ring, light, banner,
+         capture_worth, catch_points, combo_next, snap_ready, snap_fired, use_sense, start_storm, end_storm,
+         add_frenzy, salt_spent, hurt, echo_snapped, stolen, siphon, bounty, bounty_tick, bounty_done,
+         set_pressure, step, win_tally, lose, fmt, stars_of, grade_text, abilities_unlocked, max_sense,
+         snap_range, snap_cone, real_left, bounty_count, bounty_at, sorted_bounties)
+
+extern cos(x: float) -> float
+
+const PLAY = 1
+const WIN = 2
+const LOSE = 3
+const PAUSE = 4
+const MENU = 0
+
+// events
+const EV_TEXT = 1        // words float up: words, style, n = the lane (px up from the middle)
+const EV_SOUND = 2       // n = a sound, x = a pitch or a share
+const EV_BANNER = 3      // a plate: words (the title), style (0) and `more` (the note)
+const EV_BOUNTY = 4      // an order done: words
+const EV_BURST = 5       // sparks at x y z, colour, n of them
+const EV_RING = 6        // a ring at x y z, colour, n = 1 flat on the floor
+const EV_LIGHT = 7       // a light flash at x y z, colour
+const EV_SHUTTER = 8     // the flash went off
+const EV_HURT = 9        // a heart lost, x z the thing that hit
+const EV_CAPTURE = 10    // a catch: x y z, colour, n points
+
+const S_PLAIN = 0
+const S_GOLD = 1
+const S_RED = 2
+const S_MISS = 3
+const S_HIT = 4
+
+const SND_SNAP = 1
+const SND_MISS = 2
+const SND_CAPTURE = 3
+const SND_HURT = 4
+const SND_WAIL = 5
+const SND_CHARGE = 6
+const SND_GROWL = 7
+const SND_SNARL = 8
+const SND_SENSE = 9
+const SND_LOCK = 10
+const SND_WIN = 11
+const SND_LOSE = 12
+const SND_UI = 13
+const SND_BOUNTY = 14
+const SND_DENY = 15
+const SND_BOOM = 16
+const SND_STORM = 17
+const SND_SALT = 18
+const SND_TICK = 19
+const SND_STIR = 20
+const SND_READY = 21
+const SND_RECHARGED = 22
+const SND_SEANCE = 23
+const SND_BIRTH = 24
+const SND_MEND = 25
+const SND_SCREECH = 26
+const SND_CROWN = 27
+const SND_STAR = 28
+const SND_POLT = 29
+const SND_GRAIN = 30
+
+// The original's constants: the flash's recharge (s), the eye's height,
+// walking pace (m/s) and the sprint's share, the snap's reach (m) and cone
+// (its cosine: about 11.5 degrees), spirit sense's regrowth (s an eye),
+// the storm (s), the salt circle (m across / 2, s), wisps a batch.
+const CD = 0.8
+const EYE = 1.60
+const PSPD = 5.6
+const SPRINT = 1.5
+const SNAP_RANGE = 26.0
+const CONE = 0.98006658
+const SENSE_REGEN = 13.0
+const STORM_TIME = 7.0
+const SALT_R = 2.3
+const SALT_LIFE = 14.0
+const BATCH = 6
+const WAKE_PTS = 1.35
+const PRES_PTS = 1.6
+
+struct Event {
+    code: int
+    words: string
+    more: string
+    style: int
+    n: int
+    x: float
+    y: float
+    z: float
+    colour: int
+}
+
+struct Bounty {
+    key: string
+    label: string
+    goal: int
+    prog: int
+    done: bool
+    lost: bool
+    bonus: bool
+}
+
+struct Hunt {
+    state: int
+    level: int
+    endless: bool
+    wave: int
+    floor: ptr                 // *Floor
+    curse: ptr                 // *Curse
+    ability: int               // the reload worn: -1 bare hands, 0 .. 2
+    score: int
+    captured: int
+    ghost_total: int
+    floor_total: int
+    released_real: int
+    hearts: int
+    invuln: float
+    grace: float
+    cd: float
+    combo: int
+    combo_t: float
+    combo_max: int
+    senses: int
+    sense_t: float
+    sense_regen: float
+    salt_n: int
+    frenzy: float
+    storm_t: float
+    storm_n: int
+    pres: int
+    woken: bool
+    wake_t: float
+    elapsed: float
+    win_delay: float
+    lose_delay: float
+    wave_spd: float
+    first_snap: bool
+    snap_taught: bool
+    bounties: ptr              // list of *Bounty
+    events: ptr                // list of *Event
+    // the frame's juice, decayed by step
+    shake: float
+    freeze: float
+    slowmo: float
+    bloom_kick: float
+    red_pulse: float
+    screech_flash: float
+    recoil: float
+    // a win's tally
+    stars: int
+    orders_done: int
+    time_bonus: int
+    hp_bonus: int
+    storm_bonus: int
+    rank: string
+}
+
+// ── The pressure ladder (the original's R29) ───────────────────────────
+
+pres_pts(n: int) -> float {
+    match n {
+        1 -> { return 1.2 }
+        2 -> { return 1.35 }
+        3 -> { return 1.6 }
+        _ -> { return 1.0 }
+    }
+}
+
+pres_spd(n: int) -> float {
+    match n {
+        1 -> { return 1.08 }
+        2 -> { return 1.16 }
+        3 -> { return 1.30 }
+        _ -> { return 1.0 }
+    }
+}
+
+pres_fog(n: int) -> float {
+    match n {
+        2 -> { return 1.06 }
+        3 -> { return 1.15 }
+        _ -> { return 1.0 }
+    }
+}
+
+pres_name(n: int) -> string {
+    match n {
+        1 -> { return "THE HOUSE STIRS" }
+        2 -> { return "THE HOUSE WAKES" }
+        3 -> { return "THE HOUSE RAGES" }
+        _ -> { return "A QUIET HOUSE" }
+    }
+}
+
+pres_note(n: int) -> string {
+    match n {
+        1 -> { return "wisps 8% faster - every catch pays x1.2" }
+        2 -> { return "everything aggros - every catch pays x1.35" }
+        3 -> { return "wisps 30% faster - fog closes in - every catch pays x1.6" }
+        _ -> { return "nothing has noticed you yet" }
+    }
+}
+
+// ── Reloads: star-gated gear ───────────────────────────────────────────
+
+ability_name(i: int) -> string {
+    match i {
+        0 -> { return "STEADY HAND" }
+        1 -> { return "DEEP FLASH" }
+        2 -> { return "THIRD EYE" }
+        _ -> { return "BARE HANDS" }
+    }
+}
+
+ability_words(i: int) -> string {
+    match i {
+        0 -> { return "flash cone 70% wider - warm brass beam" }
+        1 -> { return "snap range 26 m -> 38 m - long cold beam" }
+        2 -> { return "four spirit-sense charges - spectral beam" }
+        _ -> { return "the lantern as it came" }
+    }
+}
+
+ability_need(i: int) -> int {
+    match i {
+        0 -> { return 5 }
+        1 -> { return 13 }
+        _ -> { return 22 }
+    }
+}
+
+// How many reloads `stars` unlock.
+abilities_unlocked(stars: int) -> int {
+    n = 0
+    k = 0
+    while k < 3 {
+        if stars >= ability_need(k) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+max_sense(ability: int) -> int {
+    if ability == 2 { return 4 }
+    return 3
+}
+
+snap_range(ability: int) -> float {
+    if ability == 1 { return 38.0 }
+    return SNAP_RANGE
+}
+
+// The cone's cosine: 0.34 rad with the steady hand.
+snap_cone(ability: int) -> float {
+    if ability == 0 { return cos(0.34) }
+    return CONE
+}
+
+// ── Events ─────────────────────────────────────────────────────────────
+
+events(h: *Hunt) -> ptr { return h.events }
+
+push(h: *Hunt, code: int) -> *Event {
+    ev = heap.new(Event)
+    ev.code = code
+    ev.words = ""
+    ev.more = ""
+    list.add_raw(h.events, ev as ptr)
+    return ev
+}
+
+// The events since the last drain, handed over (the caller frees them
+// with drain_events after reading).
+drain_events(h: *Hunt) {
+    k = 0
+    while k < list.size(h.events) {
+        heap.free(list.get_raw(h.events, k) as *Event)
+        k = k + 1
+    }
+    list.clear(h.events)
+}
+
+// Words floating up in lane `lane` (px above the middle; negative below).
+say(h: *Hunt, words: string, style: int, lane: int) {
+    ev = push(h, EV_TEXT)
+    ev.words = words
+    ev.style = style
+    ev.n = lane
+}
+
+sound(h: *Hunt, which: int, x: float) {
+    ev = push(h, EV_SOUND)
+    ev.n = which
+    ev.x = x
+}
+
+burst(h: *Hunt, x: float, y: float, z: float, colour: int, count: int) {
+    ev = push(h, EV_BURST)
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.colour = colour
+    ev.n = count
+}
+
+ring(h: *Hunt, x: float, y: float, z: float, colour: int, flat: bool) {
+    ev = push(h, EV_RING)
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.colour = colour
+    ev.n = 0
+    if flat { ev.n = 1 }
+}
+
+light(h: *Hunt, x: float, y: float, z: float, colour: int) {
+    ev = push(h, EV_LIGHT)
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.colour = colour
+}
+
+banner(h: *Hunt, head: string, title: string, note: string, hot: int) {
+    ev = push(h, EV_BANNER)
+    ev.words = title
+    ev.more = "${head}|${note}"
+    ev.n = hot
+}
+
+// ── A hunt ─────────────────────────────────────────────────────────────
+
+bounty_new(key: string, label: string, goal: int, bonus: bool) -> *Bounty {
+    b = heap.new(Bounty)
+    b.key = key
+    b.label = label
+    b.goal = goal
+    b.prog = 0
+    b.done = false
+    b.lost = false
+    b.bonus = bonus
+    return b
+}
+
+// The floor's orders: clear it, under time, a chain, untouched; then one
+// or two bonus orders by what the floor holds (the original's makeBounties).
+make_bounties(level: int) -> ptr {
+    f = floors.at(level)
+    m = f.mix as *Mix
+    out = list.new()
+    combo_goal = 2
+    if f.ghosts >= 7 { combo_goal = 3 }
+    time_goal = ((f.par as float) * 0.72 + 0.5) as int
+    list.add_raw(out, bounty_new("clear", "CLEAR THE FLOOR", 0, false) as ptr)
+    list.add_raw(out, bounty_new("time", "UNDER ${fmt(time_goal as float)}", time_goal, false) as ptr)
+    list.add_raw(out, bounty_new("combo", "CHAIN x${combo_goal}", combo_goal, false) as ptr)
+    list.add_raw(out, bounty_new("flaw", "NOT TOUCHED", 0, false) as ptr)
+    if level >= 2 { list.add_raw(out, bounty_new("polt", "SHOOT DOWN 3 THROWN", 3, true) as ptr) }
+    if f.ghosts >= 5 { list.add_raw(out, bounty_new("storm", "FIRE A SPIRIT STORM", 1, true) as ptr) }
+    broods = floors.kind_count(m, bestiary.BROOD)
+    if broods > 0 {
+        word = "BROOD"
+        if broods > 1 { word = "BROODS" }
+        list.add_raw(out, bounty_new("brood", "SILENCE ${broods} ${word}", broods, true) as ptr)
+    }
+    hounds = floors.kind_count(m, bestiary.HOUND)
+    if hounds > 0 {
+        drop_last_bonus(out)
+        list.add_raw(out, bounty_new("hound", "CULL ${hounds} HOUNDS", hounds, true) as ptr)
+    } else if f.ghosts >= 8 {
+        list.add_raw(out, bounty_new("salt", "CATCH 2 INSIDE SALT", 2, true) as ptr)
+    }
+    if f.boss {
+        drop_last_bonus(out)
+        list.add_raw(out, bounty_new("boss", "BANISH THE MATRIARCH", 1, true) as ptr)
+    }
+    menders = floors.kind_count(m, bestiary.MENDER)
+    if menders > 0 && !f.boss {
+        drop_last_bonus(out)
+        list.add_raw(out, bounty_new("mend", "SILENCE ${menders} MENDERS", menders, true) as ptr)
+    }
+    return out
+}
+
+drop_last_bonus(out: ptr) {
+    k = list.size(out) - 1
+    while k >= 0 {
+        b = list.get_raw(out, k) as *Bounty
+        if b.bonus {
+            heap.free(b)
+            list.remove(out, k)
+            return
+        }
+        k = k - 1
+    }
+}
+
+// A hunt on floor `level` (or the Vigil's first wave), wearing reload
+// `ability` (-1 for none).
+hunt(level: int, endless: bool, ability: int) -> *Hunt {
+    h = heap.new(Hunt)
+    h.state = PLAY
+    h.level = level
+    h.endless = endless
+    h.ability = ability
+    h.floor = floors.at(level) as ptr
+    if endless { h.curse = floors.quiet() as ptr } else { h.curse = floors.curse_of(level) as ptr }
+    h.wave = 0
+    if endless { h.wave = 1 }
+    h.hearts = 3
+    // floor 1 is a tutorial: eight seconds untouchable, eleven of grace
+    h.invuln = 3.2
+    h.grace = 5.5
+    if level == 0 {
+        h.invuln = 8.0
+        h.grace = 11.0
+    }
+    h.senses = max_sense(ability)
+    h.salt_n = 3
+    if endless { h.salt_n = 2 }
+    h.wave_spd = 1.0
+    h.events = list.new()
+    if endless { h.bounties = list.new() } else { h.bounties = make_bounties(level) }
+    h.rank = ""
+    return h
+}
+
+// ── The flash ──────────────────────────────────────────────────────────
+
+snap_ready(h: *Hunt) -> bool { return h.state == PLAY && h.cd <= 0.0 }
+
+// The shutter went: the recharge starts (longer under a cracked lens).
+snap_fired(h: *Hunt) {
+    c = h.curse as *Curse
+    h.cd = CD * c.cd
+    h.shake = maxf(h.shake, 0.28)
+    h.freeze = maxf(h.freeze, 0.045)
+    h.recoil = 1.0
+    _e = push(h, EV_SHUTTER)
+    sound(h, SND_SNAP, 0.0)
+}
+
+// What a catch of `kind` is worth now, before it is taken: species x the
+// combo it would make x the curse x the pressure, doubled in salt and in
+// a storm (the lock bracket's price tag).
+capture_worth(h: *Hunt, kind: int, held: bool) -> int {
+    c = h.curse as *Curse
+    pts = round100((bestiary.points(kind) as float) * (combo_next(h) as float) * c.pts * pres_pts(h.pres))
+    if held { pts = pts * 2 }
+    if h.storm_t > 0.0 { pts = pts * 2 }
+    return pts
+}
+
+round100(v: float) -> int { return (((v / 100.0) + 0.5) as int) * 100 }
+round50(v: float) -> int { return (((v / 50.0) + 0.5) as int) * 50 }
+
+// The combo a catch now makes: one more while the last is fresh, at most 5.
+combo_next(h: *Hunt) -> int {
+    if h.combo_t > 0.0 {
+        n = h.combo + 1
+        if n > 5 { n = 5 }
+        return n
+    }
+    return 1
+}
+
+// A wisp of `kind` is taken: the combo, the points, the orders and the
+// storm meter. `held` inside salt, `fuse_share` of an ember's fuse left,
+// `sworn` both of a chained pair in one flash. Returns the points.
+catch_points(h: *Hunt, kind: int, bonus: bool, held: bool, fuse_share: float, sworn: bool) -> int {
+    c = h.curse as *Curse
+    s = bestiary.spec(kind)
+    if !bonus { h.captured = h.captured + 1 }
+    h.combo = combo_next(h)
+    h.combo_t = 5.0
+    if h.combo > h.combo_max { h.combo_max = h.combo }
+    b = find_open(h, "combo")
+    if b != null && h.combo >= b.goal { bounty_done(h, "combo") }
+    pts = round100((s.pts as float) * (h.combo as float) * c.pts * pres_pts(h.pres))
+    if held {
+        pts = pts * 2
+        say(h, "SALT-BOUND  x2  +${pts}", S_HIT, 46)
+        bounty_tick(h, "salt")
+    }
+    if s.guard && !s.boss { bounty_tick(h, "hound") }
+    if s.mend > 0.0 { bounty_tick(h, "mend") }
+    if s.boss { bounty_done(h, "boss") }
+    if h.storm_t > 0.0 {
+        pts = pts * 2
+        say(h, "STORM x2  +${pts}", S_HIT, 20)
+    } else {
+        add_frenzy(h, 0.13 + (s.pts as float) / 2600.0)
+    }
+    h.score = h.score + pts
+    if s.fuse > 0.0 {
+        extra = round50((150.0 + fuse_share * 350.0) * c.pts)
+        h.score = h.score + extra
+        say(h, "SNUFFED  +${extra}", S_GOLD, 150)
+        if fuse_share > 0.5 { say(h, "WITH FUSE TO SPARE", S_PLAIN, 0 - 40) } else { say(h, "CAUGHT IT", S_PLAIN, 0 - 40) }
+    }
+    if s.thief {
+        h.score = h.score + 150
+        say(h, "RECOVERED  +150", S_GOLD, 150)
+    }
+    words = "+${pts}"
+    if h.combo > 1 { words = "+${pts}  x${h.combo}" }
+    if h.combo > 1 { say(h, words, S_GOLD, 0) } else { say(h, words, S_PLAIN, 0) }
+    sound(h, SND_CAPTURE, h.combo as float)
+    if sworn {
+        h.score = h.score + 500
+        say(h, "SWORN CUT  +500", S_GOLD, 110)
+        say(h, "BOTH IN ONE FLASH", S_PLAIN, 0 - 40)
+        sound(h, SND_BOUNTY, 0.0)
+        h.bloom_kick = maxf(h.bloom_kick, 0.8)
+    }
+    h.shake = maxf(h.shake, 0.34 + (h.combo as float) * 0.07)
+    h.freeze = maxf(h.freeze, 0.05 + minf(0.05, (h.combo as float) * 0.015))
+    if h.combo >= 3 { h.slowmo = 0.34 }
+    h.first_snap = true
+    if !bonus && h.captured >= h.ghost_total && h.ghost_total > 0 { h.win_delay = 0.85 }
+    return pts
+}
+
+// ── Spirit sense, the storm, the salt ──────────────────────────────────
+
+// Q: every real wisp blazes for 4.2 s. False when there is no eye left.
+use_sense(h: *Hunt) -> bool {
+    if h.state != PLAY || h.senses <= 0 || h.sense_t > 0.0 { return false }
+    h.senses = h.senses - 1
+    h.sense_t = 4.2
+    h.sense_regen = 0.0
+    sound(h, SND_SENSE, 0.0)
+    say(h, "SPIRIT SENSE", S_PLAIN, 70)
+    return true
+}
+
+add_frenzy(h: *Hunt, amount: float) {
+    if h.storm_t > 0.0 { return }
+    was = h.frenzy
+    h.frenzy = minf(1.0, h.frenzy + amount)
+    if was < 1.0 && h.frenzy >= 1.0 {
+        say(h, "SPIRIT STORM READY", S_GOLD, 40)
+        sound(h, SND_READY, 0.0)
+        h.bloom_kick = maxf(h.bloom_kick, 0.35)
+    }
+}
+
+// F: with the meter full, 7 s of half-speed wisps, a lit house and double
+// points. False when it is not ready.
+start_storm(h: *Hunt) -> bool {
+    if h.state != PLAY || h.frenzy < 1.0 || h.storm_t > 0.0 || h.lose_delay > 0.0 { return false }
+    h.storm_t = STORM_TIME
+    h.frenzy = 0.0
+    h.storm_n = h.storm_n + 1
+    bounty_done(h, "storm")
+    h.bloom_kick = maxf(h.bloom_kick, 0.9)
+    h.shake = maxf(h.shake, 0.55)
+    h.freeze = maxf(h.freeze, 0.09)
+    sound(h, SND_STORM, 0.0)
+    banner(h, "THE HOUSE IS LIT", "SPIRIT STORM", "half-speed wisps - every catch x2", 0)
+    return true
+}
+
+end_storm(h: *Hunt) { h.storm_t = 0.0 }
+
+// R: a grain of salt spent. False when the pouch is empty.
+salt_spent(h: *Hunt) -> bool {
+    if h.state != PLAY || h.lose_delay > 0.0 || h.win_delay > 0.0 { return false }
+    if h.salt_n <= 0 {
+        sound(h, SND_DENY, 0.0)
+        say(h, "THE POUCH IS EMPTY", S_RED, 0 - 30)
+        return false
+    }
+    h.salt_n = h.salt_n - 1
+    sound(h, SND_SALT, 0.0)
+    say(h, "SALT SPILLED  -  ${h.salt_n} LEFT", S_PLAIN, 0 - 26)
+    h.first_snap = true
+    return true
+}
+
+// ── Harm ───────────────────────────────────────────────────────────────
+
+// A heart lost to something at (x, z). True when it was the last.
+hurt(h: *Hunt, x: float, z: float) -> bool {
+    h.hearts = h.hearts - 1
+    h.invuln = 2.4
+    b = find(h, "flaw")
+    if b != null { b.done = false }
+    sound(h, SND_HURT, 0.0)
+    h.shake = maxf(h.shake, 0.85)
+    h.freeze = maxf(h.freeze, 0.085)
+    say(h, "-1 SOUL", S_RED, 0 - 96)
+    ev = push(h, EV_HURT)
+    ev.x = x
+    ev.z = z
+    if h.hearts <= 0 {
+        h.lose_delay = 0.75
+        return true
+    }
+    return false
+}
+
+// A mirror's echo snapped: the photo comes back empty.
+echo_snapped(h: *Hunt) {
+    h.score = maxi(0, h.score - 150)
+    h.combo = 0
+    h.combo_t = 0.0
+    say(h, "EMPTY LENS  -150", S_RED, 20)
+    say(h, "AN ECHO", S_MISS, 0 - 40)
+    sound(h, SND_DENY, 0.0)
+    h.shake = maxf(h.shake, 0.24)
+}
+
+// A thief blinked away with 120.
+stolen(h: *Hunt) {
+    h.score = maxi(0, h.score - 120)
+    h.combo = 0
+    h.combo_t = 0.0
+    say(h, "STOLEN  -120", S_RED, 30)
+    say(h, "IT BLINKED AWAY", S_MISS, 0 - 34)
+    sound(h, SND_DENY, 0.0)
+    h.shake = maxf(h.shake, 0.22)
+}
+
+// A leech on the shoulder drinks 90 a second (more under a richer curse),
+// in tens. Returns what it took this frame.
+siphon(h: *Hunt, acc: float, dt: float) -> float {
+    c = h.curse as *Curse
+    a = acc + 90.0 * dt * c.pts
+    if a >= 10.0 {
+        d = a as int
+        h.score = maxi(0, h.score - d)
+        return a - (d as float)
+    }
+    return a
+}
+
+// ── Orders ─────────────────────────────────────────────────────────────
+
+bounty_count(h: *Hunt) -> int { return list.size(h.bounties) }
+bounty_at(h: *Hunt, k: int) -> *Bounty { return list.get_raw(h.bounties, k) as *Bounty }
+
+find(h: *Hunt, key: string) -> *Bounty {
+    k = 0
+    while k < list.size(h.bounties) {
+        b = list.get_raw(h.bounties, k) as *Bounty
+        if b.key == key { return b }
+        k = k + 1
+    }
+    return null
+}
+
+find_open(h: *Hunt, key: string) -> *Bounty {
+    b = find(h, key)
+    if b == null || b.done { return null }
+    return b
+}
+
+bounty(h: *Hunt, key: string) -> *Bounty { return find(h, key) }
+
+// One more toward an order with a goal.
+bounty_tick(h: *Hunt, key: string) {
+    b = find_open(h, key)
+    if b == null { return }
+    b.prog = b.prog + 1
+    if b.prog >= b.goal { bounty_done(h, key) }
+}
+
+// An order done: 250, a toast and a grain of salt back (R29).
+bounty_done(h: *Hunt, key: string) {
+    b = find_open(h, key)
+    if b == null { return }
+    b.done = true
+    ev = push(h, EV_BOUNTY)
+    ev.words = "BOUNTY - ${b.label}"
+    sound(h, SND_BOUNTY, 0.0)
+    h.score = h.score + 250
+    if key == "brood" { h.score = h.score + 400 }
+    if h.salt_n < 3 {
+        h.salt_n = h.salt_n + 1
+        say(h, "A GRAIN OF SALT RETURNED", S_GOLD, 0 - 96)
+        sound(h, SND_GRAIN, 0.0)
+    }
+}
+
+// The orders by what is still worth chasing: live mechanic orders first,
+// then the clock and the chain; done and lost ones last (the plaque shows
+// the first two).
+priority(key: string) -> int {
+    match key {
+        "boss" -> { return 0 }
+        "storm" -> { return 0 }
+        "hound" -> { return 1 }
+        "mend" -> { return 1 }
+        "brood" -> { return 2 }
+        "salt" -> { return 3 }
+        "polt" -> { return 4 }
+        "time" -> { return 5 }
+        "combo" -> { return 6 }
+        "flaw" -> { return 7 }
+        "clear" -> { return 8 }
+        _ -> { return 50 }
+    }
+}
+
+order_rank(b: *Bounty) -> int {
+    r = priority(b.key)
+    if b.done { r = r + 100 }
+    if b.lost { r = r + 150 }
+    return r
+}
+
+// A new list of the orders, most worth chasing first (free the list, not
+// the orders).
+sorted_bounties(h: *Hunt) -> ptr {
+    out = list.new()
+    k = 0
+    while k < list.size(h.bounties) {
+        b = list.get_raw(h.bounties, k) as *Bounty
+        at = list.size(out)
+        j = 0
+        while j < list.size(out) {
+            if order_rank(b) < order_rank(list.get_raw(out, j) as *Bounty) {
+                at = j
+                break
+            }
+            j = j + 1
+        }
+        // insert at `at`
+        list.add_raw(out, b as ptr)
+        i = list.size(out) - 1
+        while i > at {
+            list.set(out, i, list.get_raw(out, i - 1))
+            i = i - 1
+        }
+        list.set(out, at, b as ptr)
+        k = k + 1
+    }
+    return out
+}
+
+// ── The pressure ───────────────────────────────────────────────────────
+
+// Climb the ladder to stage n (never down). True when it climbed.
+set_pressure(h: *Hunt, n: int) -> bool {
+    m = n
+    if m > 3 { m = 3 }
+    if m <= h.pres { return false }
+    h.pres = m
+    if m >= 2 { h.woken = true }
+    hot = m >= 3
+    head = "THE HUNT IS DRAWING IT OUT"
+    if hot { head = "ONE WISP LEFT AND THE HOUSE IS ALL THERE IS" }
+    hot_n = 1
+    if hot { hot_n = 2 }
+    banner(h, head, pres_name(m), pres_note(m), hot_n)
+    if hot {
+        h.red_pulse = maxf(h.red_pulse, 0.9)
+        h.shake = maxf(h.shake, 0.7)
+        h.bloom_kick = maxf(h.bloom_kick, 0.7)
+    } else if m >= 2 {
+        h.red_pulse = maxf(h.red_pulse, 0.42)
+        h.shake = maxf(h.shake, 0.42)
+        h.bloom_kick = maxf(h.bloom_kick, 0.35)
+    } else {
+        h.shake = maxf(h.shake, 0.12)
+        h.bloom_kick = maxf(h.bloom_kick, 0.1)
+    }
+    h.freeze = maxf(h.freeze, 0.05)
+    if m >= 2 { sound(h, SND_BOOM, 0.0) } else { sound(h, SND_STIR, 0.0) }
+    return true
+}
+
+// ── The clock ──────────────────────────────────────────────────────────
+
+// A frame: `rdt` real seconds, `dt` game seconds (slowed by hit-stop and
+// slow motion). Climbs the ladder, runs the storm, regrows spirit sense,
+// lets the combo lapse, ages the juice, and ends the floor when its
+// delay runs out (state becomes WIN or LOSE; a Vigil wave's win is the
+// next wave, h.wave grows and the caller spawns it).
+step(h: *Hunt, rdt: float, dt: float) {
+    h.shake = maxf(0.0, h.shake - dt * 2.4)
+    h.bloom_kick = maxf(0.0, h.bloom_kick - rdt * 2.2)
+    h.red_pulse = maxf(0.0, h.red_pulse - rdt * 1.2)
+    h.screech_flash = maxf(0.0, h.screech_flash - rdt * 1.5)
+    h.recoil = maxf(0.0, h.recoil - rdt * 5.5)
+    if h.state != PLAY { return }
+    c = h.curse as *Curse
+    h.elapsed = h.elapsed + dt
+    h.cd = maxf(0.0, h.cd - rdt)
+    h.invuln = maxf(0.0, h.invuln - dt)
+    h.sense_t = maxf(0.0, h.sense_t - dt)
+    if h.senses < max_sense(h.ability) {
+        h.sense_regen = h.sense_regen + rdt
+        if h.sense_regen >= SENSE_REGEN * (1.0 / c.regen) {
+            h.sense_regen = 0.0
+            h.senses = h.senses + 1
+            sound(h, SND_RECHARGED, 0.0)
+        }
+    }
+    h.grace = maxf(0.0, h.grace - rdt)
+    h.wake_t = maxf(0.0, h.wake_t - rdt)
+    if h.lose_delay <= 0.0 && h.win_delay <= 0.0 { climb(h) }
+    if h.storm_t > 0.0 {
+        h.storm_t = h.storm_t - rdt
+        if h.storm_t <= 0.0 { end_storm(h) }
+    } else if h.frenzy > 0.0 {
+        h.frenzy = maxf(0.0, h.frenzy - rdt * 0.05)
+    }
+    h.combo_t = maxf(0.0, h.combo_t - dt)
+    if h.combo_t <= 0.0 { h.combo = 0 }
+    // the time order is lost the moment the clock passes it
+    tb = find_open(h, "time")
+    if tb != null && !tb.lost && h.elapsed > (tb.goal as float) { tb.lost = true }
+    if h.win_delay > 0.0 {
+        h.win_delay = h.win_delay - rdt
+        if h.win_delay <= 0.0 {
+            if h.endless { next_wave(h) } else { win_tally(h) }
+        }
+    }
+    if h.lose_delay > 0.0 {
+        h.lose_delay = h.lose_delay - rdt
+        if h.lose_delay <= 0.0 { lose(h) }
+    }
+}
+
+// The ladder: a share of the floor caught or a share of its par gone.
+climb(h: *Hunt) {
+    f = h.floor as *Floor
+    if h.endless {
+        if h.pres < 1 && h.wave >= 3 { _a = set_pressure(h, 1) }
+        if h.pres < 2 && h.wave >= 6 { _b = set_pressure(h, 2) }
+        if h.pres < 3 && h.wave >= 10 { _c = set_pressure(h, 3) }
+        return
+    }
+    pr = 0.0
+    if h.ghost_total > 0 { pr = (h.captured as float) / (h.ghost_total as float) }
+    par = f.par as float
+    soft = h.level == 0
+    early = 0.30
+    share = 0.25
+    if soft {
+        early = 0.55
+        share = 0.5
+    }
+    if h.pres < 1 && (h.elapsed > par * early || pr >= share) { _d = set_pressure(h, 1) }
+    if h.pres < 2 && h.elapsed > par * 0.16 && (h.captured >= need(h, 0.55) || h.elapsed > par * 0.68) { _e = set_pressure(h, 2) }
+    if h.pres < 3 && (h.captured >= need(h, 1.0) - 1 || h.elapsed > par * 1.05) { _f = set_pressure(h, 3) }
+}
+
+need(h: *Hunt, share: float) -> int {
+    n = ((h.ghost_total as float) * share + 0.5) as int
+    if n < 2 { n = 2 }
+    return n
+}
+
+// A Vigil wave cleared: 200 a wave, the next one, a heart back every
+// fourth, spirit sense full again.
+next_wave(h: *Hunt) {
+    h.wave = h.wave + 1
+    bonus = 200 * h.wave
+    h.score = h.score + bonus
+    say(h, "WAVE CLEAR  +${bonus}", S_GOLD, 80)
+    h.captured = 0
+    h.win_delay = 0.0
+    h.woken = false
+    ramp = 0.58 + (h.wave as float) * 0.085
+    if ramp > 1.0 { ramp = 1.0 }
+    h.wave_spd = ramp
+    h.grace = 3.5
+    if h.wave == 2 { h.grace = 5.0 }
+    if h.wave <= 2 { h.invuln = maxf(h.invuln, 3.0) }
+    if h.wave % 4 == 1 && h.hearts < 3 {
+        h.hearts = h.hearts + 1
+        say(h, "+1 SOUL", S_GOLD, 60)
+    }
+    h.senses = max_sense(h.ability)
+    h.sense_regen = 0.0
+    sound(h, SND_WAIL, 0.0)
+}
+
+// ── The end of a floor ─────────────────────────────────────────────────
+
+stars_of(done: int) -> int {
+    if done < 1 { return 1 }
+    if done > 3 { return 3 }
+    return done
+}
+
+grade_text(done: int) -> string {
+    match done {
+        0 -> { return "HUNT OVER" }
+        1 -> { return "APPRENTICE HUNTER" }
+        2 -> { return "EXORCIST" }
+        3 -> { return "MASTER HUNTER" }
+        _ -> { return "GHOSTMAREST" }
+    }
+}
+
+// The floor is clear: the clock and flawless orders settled, stars for the
+// orders done (1 to 3), the time, heart and storm bonuses paid, the rank.
+win_tally(h: *Hunt) {
+    f = h.floor as *Floor
+    h.state = WIN
+    tb = find_open(h, "time")
+    if tb != null && h.elapsed <= (tb.goal as float) { bounty_done(h, "time") }
+    if h.hearts == 3 { bounty_done(h, "flaw") }
+    cb = find(h, "clear")
+    if cb != null { cb.done = true }
+    done = 0
+    k = 0
+    while k < list.size(h.bounties) {
+        b = list.get_raw(h.bounties, k) as *Bounty
+        if b.done && !b.bonus { done = done + 1 }
+        k = k + 1
+    }
+    h.orders_done = done
+    h.stars = stars_of(done)
+    h.time_bonus = maxi(0, (((f.par as float) - h.elapsed) * 8.0 + 0.5) as int)
+    h.hp_bonus = h.hearts * 250
+    h.storm_bonus = h.storm_n * 150
+    h.score = h.score + h.time_bonus + h.hp_bonus + h.storm_bonus
+    h.rank = floors.rank_of(h.level, h.score)
+    sound(h, SND_WIN, 0.0)
+}
+
+lose(h: *Hunt) {
+    h.state = LOSE
+    sound(h, SND_LOSE, 0.0)
+    if h.endless { h.rank = floors.rank_of_wave(h.wave) }
+}
+
+// The real wisps still to catch.
+real_left(h: *Hunt) -> int { return h.ghost_total - h.captured }
+
+// m:ss
+fmt(s: float) -> string {
+    t = s as int
+    if t < 0 { t = 0 }
+    m = t / 60
+    ss = t % 60
+    if ss < 10 { return "${m}:0${ss}" }
+    return "${m}:${ss}"
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+maxi(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}

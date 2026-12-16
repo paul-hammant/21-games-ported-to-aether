@@ -1,0 +1,271 @@
+// The hunt's numbers (ghosthunt.rules) held to the original's: what a
+// catch pays, the combo, hearts, the flash's recharge, sense, the storm,
+// salt, the pressure ladder, the orders, a win's tally. No window.
+
+import std.spec
+import std.list
+import ghosthunt.bestiary
+import ghosthunt.floors
+import ghosthunt.rules
+
+started(level: int) -> *Hunt {
+    h = rules.hunt(level, false, 0 - 1)
+    f = floors.at(level)
+    h.ghost_total = f.ghosts
+    return h
+}
+
+catching(fw: @keep ptr) {
+    spec.describe(fw, "catching") {
+        h = started(0)
+        spec.it("a wisp on the foyer pays 100") callback {
+            spec.assert_eq(rules.catch_points(h, bestiary.WISP, false, false, 0.0, false), 100)
+        }
+        spec.it("the next inside five seconds is a x2 chain: 200") callback {
+            spec.assert_eq(rules.catch_points(h, bestiary.WISP, false, false, 0.0, false), 200)
+            spec.assert_eq(h.combo, 2)
+        }
+        spec.it("two caught of four") callback { spec.assert_eq(h.captured, 2) }
+        spec.it("the chain order (x2 on a four-wisp floor) is done") callback { spec.assert_true(rules.bounty(h, "combo").done) }
+        spec.it("an order pays 250: 100 + 200 + 250") callback { spec.assert_eq(h.score, 550) }
+        spec.it("the chain lapses after five seconds") callback {
+            rules.step(h, 5.1, 5.1)
+            spec.assert_eq(h.combo, 0)
+            spec.assert_eq(rules.combo_next(h), 1)
+        }
+        spec.it("in salt a catch pays double") callback {
+            g = started(0)
+            spec.assert_eq(rules.catch_points(g, bestiary.WISP, false, true, 0.0, false), 200)
+        }
+        spec.it("a chain caps at x5") callback {
+            g = started(12)
+            k = 0
+            while k < 7 {
+                _p = rules.catch_points(g, bestiary.WISP, false, false, 0.0, false)
+                k = k + 1
+            }
+            spec.assert_eq(g.combo, 5)
+        }
+        spec.it("a curse multiplies: the library's x1.3 makes a wisp 100 (rounded to hundreds)") callback {
+            g = started(2)
+            spec.assert_eq(rules.capture_worth(g, bestiary.WISP, false), 100)
+            spec.assert_eq(rules.capture_worth(g, bestiary.WARDEN, false), 400)
+        }
+        spec.it("a bonus shard is not counted toward the floor") callback {
+            g = started(0)
+            _p = rules.catch_points(g, bestiary.SHARD, true, false, 0.0, false)
+            spec.assert_eq(g.captured, 0)
+        }
+        spec.it("the last real wisp starts the win's delay") callback {
+            g = started(0)
+            g.captured = 3
+            _p = rules.catch_points(g, bestiary.WISP, false, false, 0.0, false)
+            spec.assert_near(g.win_delay, 0.85, 0.001)
+        }
+        spec.it("a sworn cut pays 500 more") callback {
+            g = started(4)
+            _p = rules.catch_points(g, bestiary.TETHER, false, false, 0.0, true)
+            spec.assert_eq(g.score, 400 + 500)
+        }
+    }
+}
+
+harm(fw: @keep ptr) {
+    spec.describe(fw, "harm") {
+        h = started(1)
+        spec.it("three hearts; a touch takes one and the flawless order") callback {
+            spec.assert_eq(h.hearts, 3)
+            last = rules.hurt(h, 0.0, 0.0)
+            spec.assert_true(!last && h.hearts == 2)
+            spec.assert_near(h.invuln, 2.4, 0.001)
+        }
+        spec.it("the third is the end, after .75 s") callback {
+            _a = rules.hurt(h, 0.0, 0.0)
+            last = rules.hurt(h, 0.0, 0.0)
+            spec.assert_true(last)
+            rules.step(h, 0.8, 0.8)
+            spec.assert_eq(h.state, rules.LOSE)
+        }
+        spec.it("an echo costs 150 and the chain") callback {
+            g = started(3)
+            g.score = 400
+            g.combo = 2
+            g.combo_t = 3.0
+            rules.echo_snapped(g)
+            spec.assert_true(g.score == 250 && g.combo == 0)
+        }
+        spec.it("a thief takes 120, never below nothing") callback {
+            g = started(9)
+            g.score = 50
+            rules.stolen(g)
+            spec.assert_eq(g.score, 0)
+        }
+    }
+}
+
+flash_and_sense(fw: @keep ptr) {
+    spec.describe(fw, "the flash and spirit sense") {
+        h = started(0)
+        spec.it("ready, fired, recharging for .8 s") callback {
+            spec.assert_true(rules.snap_ready(h))
+            rules.snap_fired(h)
+            spec.assert_true(!rules.snap_ready(h))
+            rules.step(h, 0.81, 0.81)
+            spec.assert_true(rules.snap_ready(h))
+        }
+        spec.it("a cracked lens (the tower) takes 70% longer") callback {
+            g = started(7)
+            rules.snap_fired(g)
+            spec.assert_near(g.cd, 1.36, 0.001)
+        }
+        spec.it("three eyes, 4.2 s each") callback {
+            spec.assert_true(rules.use_sense(h))
+            spec.assert_eq(h.senses, 2)
+            spec.assert_true(!rules.use_sense(h))
+        }
+        spec.it("an eye grows back in 13 s") callback {
+            rules.step(h, 13.05, 13.05)
+            spec.assert_eq(h.senses, 3)
+        }
+        spec.it("under the silence (the crypt) twice as slowly") callback {
+            g = started(6)
+            _u = rules.use_sense(g)
+            rules.step(g, 14.0, 14.0)
+            spec.assert_eq(g.senses, 2)
+            rules.step(g, 12.1, 12.1)
+            spec.assert_eq(g.senses, 3)
+        }
+        spec.it("the third eye has four") callback { spec.assert_eq(rules.hunt(0, false, 2).senses, 4) }
+        spec.it("the deep flash reaches 38 m, the steady hand a wider cone") callback {
+            spec.assert_near(rules.snap_range(1), 38.0, 0.001)
+            spec.assert_true(rules.snap_cone(0) < rules.snap_cone(0 - 1))
+        }
+    }
+}
+
+storm_and_salt(fw: @keep ptr) {
+    spec.describe(fw, "the storm and the salt") {
+        h = started(4)
+        spec.it("not ready, no storm") callback { spec.assert_true(!rules.start_storm(h)) }
+        spec.it("catches fill the meter") callback {
+            k = 0
+            while k < 6 {
+                _p = rules.catch_points(h, bestiary.WARDEN, false, false, 0.0, false)
+                k = k + 1
+            }
+            spec.assert_near(h.frenzy, 1.0, 0.0001)
+        }
+        spec.it("full: seven seconds, the order done, double points") callback {
+            spec.assert_true(rules.start_storm(h))
+            spec.assert_near(h.storm_t, 7.0, 0.001)
+            spec.assert_true(rules.bounty(h, "storm").done)
+            spec.assert_eq(rules.capture_worth(h, bestiary.WISP, false) % 200, 0)
+        }
+        spec.it("it ends on real time") callback {
+            rules.step(h, 7.1, 7.1)
+            spec.assert_near(h.storm_t, 0.0, 0.0001)
+        }
+        spec.it("the meter bleeds 5% a second") callback {
+            h.frenzy = 0.5
+            rules.step(h, 2.0, 2.0)
+            spec.assert_near(h.frenzy, 0.4, 0.0001)
+        }
+        g = started(0)
+        spec.it("three grains, then the pouch is empty") callback {
+            spec.assert_true(rules.salt_spent(g) && rules.salt_spent(g) && rules.salt_spent(g))
+            spec.assert_true(!rules.salt_spent(g))
+        }
+        spec.it("an order done gives a grain back") callback {
+            _p = rules.catch_points(g, bestiary.WISP, false, false, 0.0, false)
+            _q = rules.catch_points(g, bestiary.WISP, false, false, 0.0, false)
+            spec.assert_eq(g.salt_n, 1)
+        }
+    }
+}
+
+pressure(fw: @keep ptr) {
+    spec.describe(fw, "the pressure ladder") {
+        h = started(4)
+        spec.it("calm to start") callback { spec.assert_eq(h.pres, 0) }
+        spec.it("a quarter caught stirs it") callback {
+            h.captured = 2
+            rules.step(h, 0.01, 0.01)
+            spec.assert_eq(h.pres, 1)
+        }
+        spec.it("x1.2 on a catch at stage 1") callback { spec.assert_eq(rules.capture_worth(h, bestiary.WARDEN, false), 500) }
+        spec.it("past 68% of par it wakes") callback {
+            rules.step(h, 0.69 * 130.0, 0.69 * 130.0)
+            spec.assert_true(h.pres == 2 && h.woken)
+        }
+        spec.it("one left rages") callback {
+            h.captured = 7
+            rules.step(h, 0.01, 0.01)
+            spec.assert_eq(h.pres, 3)
+        }
+        spec.it("never back down") callback { spec.assert_true(!rules.set_pressure(h, 1)) }
+        spec.it("the foyer waits for half the wisps") callback {
+            g = started(0)
+            g.captured = 1
+            rules.step(g, 0.01, 0.01)
+            spec.assert_eq(g.pres, 0)
+            g.captured = 2
+            rules.step(g, 0.01, 0.01)
+            spec.assert_eq(g.pres, 1)
+        }
+    }
+}
+
+orders(fw: @keep ptr) {
+    spec.describe(fw, "orders and the end") {
+        spec.it("the foyer has four orders") callback { spec.assert_eq(rules.bounty_count(started(0)), 4) }
+        spec.it("the library adds shooting down three thrown") callback { spec.assert_true(rules.bounty(started(2), "polt") != null) }
+        spec.it("the catacombs' bonus slot is the hound cull") callback {
+            h = started(12)
+            spec.assert_true(rules.bounty(h, "hound") != null && rules.bounty(h, "salt") == null)
+        }
+        spec.it("the reliquary's is the matriarch") callback { spec.assert_true(rules.bounty(started(13), "boss") != null) }
+        spec.it("the time order on the foyer: under 0:54") callback { spec.assert_true(rules.bounty(started(0), "time").label == "UNDER 0:54") }
+        spec.it("the plaque leads with the live mechanic orders") callback {
+            h = started(4)
+            s = rules.sorted_bounties(h)
+            first = list.get_raw(s, 0) as *Bounty
+            spec.assert_true(first.key == "storm")
+        }
+        spec.it("a flawless fast clear: three stars, the bonuses") callback {
+            h = started(0)
+            h.elapsed = 40.0
+            h.captured = 4
+            rules.win_tally(h)
+            spec.assert_eq(h.stars, 3)
+            spec.assert_eq(h.time_bonus, 280)
+            spec.assert_eq(h.hp_bonus, 750)
+            spec.assert_eq(h.state, rules.WIN)
+        }
+        spec.it("a slow, touched clear with no chain: one star") callback {
+            h = started(0)
+            h.elapsed = 80.0
+            _l = rules.hurt(h, 0.0, 0.0)
+            rules.win_tally(h)
+            spec.assert_eq(h.stars, 1)
+            spec.assert_eq(h.time_bonus, 0)
+        }
+        spec.it("ranks against the target: S at 1.3 x") callback {
+            spec.assert_true(floors.rank_of(0, 2860) == "S")
+            spec.assert_true(floors.rank_of(0, 2400) == "A")
+            spec.assert_true(floors.rank_of(0, 1760) == "B")
+            spec.assert_true(floors.rank_of(0, 100) == "C")
+        }
+        spec.it("m:ss") callback { spec.assert_true(rules.fmt(75.4) == "1:15") }
+    }
+}
+
+main() {
+    fw = spec.init()
+    catching(fw)
+    harm(fw)
+    flash_and_sense(fw)
+    storm_and_salt(fw)
+    pressure(fw)
+    orders(fw)
+    return spec.run_summary(fw)
+}

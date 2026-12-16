@@ -1,0 +1,542 @@
+// ghosthunt.floors: the house, floor by floor. Fourteen floors (the NOTES
+// count thirteen plus the Reliquary, the boss floor the last round added),
+// each with its size, its wisps' pace, its fog, its pillars, its par, the
+// species it mixes (in the original's own words), the curse it is played
+// under and its palette. The table is a builder:
+//
+//     floor(4, "THE CELLAR", "CELLAR", "cursed") {
+//         size(54.0)  pace(3.0)  fog(0.024)  pillars(12)  par(130)
+//         mix("wisp:3,sprinter:2,warden:1,tether:2,ember:1")
+//         curse("HUNGRY AGGRESSION", "every wisp hunts you from anywhere") {
+//             speed(1.1)  points(1.3)  aggro(999.0)
+//         }
+//         palette(0x081610, 0x14221e, ...)
+//     }
+//
+// Also the Vigil's moods (its weather every four waves) and its wave mix.
+
+import std.list
+import std.string
+import ghosthunt.bestiary
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+exports (Floor, Curse, Mood, Mix, mix_new, mix_add, COUNT, at, count, curse_of, quiet, mood, MOODS, wave_mix, mix_count, mix_kind,
+         real_count, has_kind, kind_count, new_species, rank_target, rank_of, rank_of_wave, pts_text,
+         house, floor, size, pace, fog, pillars, par, polt, seance, seance_all, the_boss, mix,
+         curse, speed, darker, ambient, points, regen, recharge, echo, aggro, fuse, throws, veils, broods,
+         hounds, mends, palette)
+
+const COUNT = 14
+const MOODS = 5
+
+// A floor's (or a wave's) wisps, in the order they come out: up to 32.
+struct Mix {
+    kinds: ptr          // int[32]
+    n: int
+}
+
+mix_new() -> *Mix {
+    m = heap.new(Mix)
+    m.kinds = calloc(32, 4)
+    m.n = 0
+    return m
+}
+
+mix_add(m: *Mix, kind: int) {
+    if m.n >= 32 { return }
+    (m.kinds as int[])[m.n] = kind
+    m.n = m.n + 1
+}
+
+// A curse: the rule a floor is played under, and the multiplier it pays.
+struct Curse {
+    name: string
+    note: string
+    spd: float          // wisps' pace
+    fog: float          // fog density
+    amb: float          // the ambient light
+    pts: float          // score multiplier
+    regen: float        // spirit sense recharge (time multiplier, < 1 slower? see sense_regen)
+    cd: float           // the flash's recharge
+    echo: int           // extra mirror echoes
+    aggro: float        // 0, or every wisp hunts from this far
+    fuse: float         // embers' fuse multiplier
+    polt: float         // poltergeist interval multiplier
+    veil: float         // veil watch multiplier
+    brood: float        // brood interval multiplier
+    hound: float        // hound lunge cycle multiplier
+    mend: float         // mender interval multiplier
+}
+
+struct Floor {
+    number: int         // 0 ..
+    name: string        // THE FOYER
+    short: string       // FOYER
+    diff: string        // calm
+    size: float         // the square room's side, metres
+    speed: float        // a wisp's pace, m/s
+    fog: float          // the original's FogExp2 density
+    pillars: int
+    par: int            // seconds
+    polt: bool          // the ballroom: throws more
+    seance: bool        // a seance table stands here
+    seance_all: bool
+    boss: bool
+    mix_text: string
+    mix: ptr            // *Mix: the kinds, in order
+    ghosts: int         // the real (non-bonus) wisps
+    curse: ptr          // *Curse
+    fogc: int           // palette
+    amb: int
+    sky: int
+    gnd: int
+    key: int
+    floor_col: int
+    wall: int
+    ceil: int
+    rug: int
+    moon: int
+    tint: int
+}
+
+// The Vigil's weather: shares of the floor's own fog, lamp and ambient.
+struct Mood {
+    name: string
+    fog: float
+    fc: int             // the lamp's colour
+    fi: float           // the lamp's strength
+    ai: float           // the ambient's
+    push: int           // a colour the ambient leans to, or -1
+    note: string
+}
+
+var g_floors: ptr = null
+var g_quiet: ptr = null
+
+// ── In the block ───────────────────────────────────────────────────────
+
+curse_new(name: string, note: string) -> *Curse {
+    c = heap.new(Curse)
+    c.name = name
+    c.note = note
+    c.spd = 1.0
+    c.fog = 1.0
+    c.amb = 1.0
+    c.pts = 1.0
+    c.regen = 1.0
+    c.cd = 1.0
+    c.echo = 0
+    c.aggro = 0.0
+    c.fuse = 1.0
+    c.polt = 1.0
+    c.veil = 1.0
+    c.brood = 1.0
+    c.hound = 1.0
+    c.mend = 1.0
+    return c
+}
+
+floor(_ctx: @into ptr, number: int, name: string, short: string, diff: string) -> ptr {
+    f = heap.new(Floor)
+    f.number = number
+    f.name = name
+    f.short = short
+    f.diff = diff
+    f.mix = mix_new() as ptr
+    f.curse = curse_new("A QUIET HOUSE", "no curse - learn the house") as ptr
+    list.add_raw(_ctx, f as ptr)
+    return f as ptr
+}
+
+size(_ctx: ptr, metres: float) { (_ctx as *Floor).size = metres }
+pace(_ctx: ptr, mps: float) { (_ctx as *Floor).speed = mps }
+fog(_ctx: ptr, density: float) { (_ctx as *Floor).fog = density }
+pillars(_ctx: ptr, n: int) { (_ctx as *Floor).pillars = n }
+par(_ctx: ptr, seconds: int) { (_ctx as *Floor).par = seconds }
+polt(_ctx: ptr) { (_ctx as *Floor).polt = true }
+seance(_ctx: ptr) { (_ctx as *Floor).seance = true }
+seance_all(_ctx: ptr) { (_ctx as *Floor).seance_all = true }
+the_boss(_ctx: ptr) { (_ctx as *Floor).boss = true }
+
+// The species in the original's words: "wisp:4,sprinter:1".
+mix(_ctx: ptr, text: string) {
+    f = _ctx as *Floor
+    f.mix_text = text
+    parts = string.split(text, ",")
+    k = 0
+    while k < string.array_size(parts) {
+        pair = string.split(string.array_get(parts, k), ":")
+        if string.array_size(pair) == 2 {
+            kind = bestiary.kind_of(string.array_get(pair, 0))
+            n, _e = string.to_int(string.array_get(pair, 1))
+            j = 0
+            while kind >= 0 && j < n {
+                mix_add(f.mix as *Mix, kind)
+                j = j + 1
+            }
+        }
+        string.array_free(pair)
+        k = k + 1
+    }
+    string.array_free(parts)
+    f.ghosts = real_count(f.mix as *Mix)
+}
+
+curse(_ctx: @into ptr, name: string, note: string) -> ptr {
+    f = _ctx as *Floor
+    c = curse_new(name, note)
+    f.curse = c as ptr
+    return c as ptr
+}
+
+speed(_ctx: ptr, k: float) { (_ctx as *Curse).spd = k }
+darker(_ctx: ptr, fog: float, amb: float) {
+    c = _ctx as *Curse
+    c.fog = fog
+    c.amb = amb
+}
+ambient(_ctx: ptr, k: float) { (_ctx as *Curse).amb = k }
+points(_ctx: ptr, k: float) { (_ctx as *Curse).pts = k }
+regen(_ctx: ptr, k: float) { (_ctx as *Curse).regen = k }
+recharge(_ctx: ptr, k: float) { (_ctx as *Curse).cd = k }
+echo(_ctx: ptr, n: int) { (_ctx as *Curse).echo = n }
+aggro(_ctx: ptr, metres: float) { (_ctx as *Curse).aggro = metres }
+fuse(_ctx: ptr, k: float) { (_ctx as *Curse).fuse = k }
+throws(_ctx: ptr, k: float) { (_ctx as *Curse).polt = k }
+veils(_ctx: ptr, k: float) { (_ctx as *Curse).veil = k }
+broods(_ctx: ptr, k: float) { (_ctx as *Curse).brood = k }
+hounds(_ctx: ptr, k: float) { (_ctx as *Curse).hound = k }
+mends(_ctx: ptr, k: float) { (_ctx as *Curse).mend = k }
+
+// The floor's art direction (the original's THEME row): fog, ambient,
+// sky, ground, key, floor, wall, ceiling, rug, moon, tint.
+palette(_ctx: ptr, fogc: int, amb: int, sky: int, gnd: int, key: int, floor_col: int, wall: int, ceil: int,
+        rug: int, moon: int, tint: int) {
+    f = _ctx as *Floor
+    f.fogc = fogc
+    f.amb = amb
+    f.sky = sky
+    f.gnd = gnd
+    f.key = key
+    f.floor_col = floor_col
+    f.wall = wall
+    f.ceil = ceil
+    f.rug = rug
+    f.moon = moon
+    f.tint = tint
+}
+
+house() -> ptr { return list.new() }
+
+// ── The table ──────────────────────────────────────────────────────────
+
+build() -> ptr {
+    h = house() {
+        floor(0, "THE FOYER", "FOYER", "calm") {
+            size(40.0)  pace(2.2)  fog(0.0155)  pillars(7)  par(75)
+            mix("wisp:4")
+            palette(0x0d0a16, 0x201826, 0x32263f, 0x140b0d, 0xffb070, 0x8a6242, 0x3a5248, 0x403048, 0x8a2a3a, 0x9dc4ff, 0xffd2a0)
+        }
+        floor(1, "THE GALLERY", "GALLERY", "restless") {
+            size(44.0)  pace(2.5)  fog(0.018)  pillars(9)  par(95)
+            mix("wisp:4,sprinter:1")
+            curse("THE DRAUGHT", "the wisps move 30% faster") {
+                speed(1.30)  points(1.15)
+            }
+            palette(0x091613, 0x18242a, 0x233a48, 0x0b1114, 0xffd090, 0x70604c, 0x2c4a62, 0x2a3c4c, 0x24405e, 0xa8d4ff, 0xc4e2ff)
+        }
+        floor(2, "THE LIBRARY", "LIBRARY", "haunted") {
+            size(48.0)  pace(2.7)  fog(0.0205)  pillars(9)  par(115)
+            mix("wisp:3,sprinter:2,lurker:1")
+            curse("SMOTHERED LAMPS", "the mansion is darker - score x1.3") {
+                darker(1.35, 0.42)  points(1.30)
+            }
+            palette(0x160a07, 0x241b15, 0x352a1e, 0x160d07, 0xffa457, 0x7e5230, 0x4a4024, 0x3c2c18, 0x6e3a14, 0xb8c8ff, 0xffc884)
+        }
+        floor(3, "THE NURSERY", "NURSERY", "furious") {
+            size(52.0)  pace(2.9)  fog(0.0225)  pillars(11)  par(130)
+            mix("wisp:2,sprinter:2,splitter:1,mirror:1")
+            curse("SHATTERED GLASS", "every mirror casts one more echo") {
+                speed(1.05)  points(1.35)  echo(1)
+            }
+            palette(0x171016, 0x261921, 0x3d2934, 0x16110f, 0xffb8c8, 0x86605a, 0x50324a, 0x40283a, 0x7a2f52, 0xc0d8ff, 0xffd0dc)
+        }
+        floor(4, "THE CELLAR", "CELLAR", "cursed") {
+            size(54.0)  pace(3.0)  fog(0.024)  pillars(12)  par(130)
+            mix("wisp:3,sprinter:2,warden:1,tether:2,ember:1")
+            curse("HUNGRY AGGRESSION", "every wisp hunts you from anywhere") {
+                speed(1.1)  points(1.3)  aggro(999.0)
+            }
+            palette(0x081610, 0x14221e, 0x1c3229, 0x07110b, 0x9fe0a8, 0x54584a, 0x2c4a3e, 0x22342c, 0x2e5238, 0x8fd8c0, 0xa8f0cc)
+        }
+        floor(5, "THE ATTIC", "ATTIC", "nightmare") {
+            size(56.0)  pace(3.1)  fog(0.025)  pillars(12)  par(135)
+            mix("wisp:2,sprinter:2,splitter:1,lurker:1,mirror:1,tether:2,ember:1")
+            curse("THE FUSE IS LIT", "embers burn twice as fast - score x1.4") {
+                speed(1.1)  points(1.4)  fuse(0.5)
+            }
+            palette(0x0f100f, 0x1e1820, 0x2c2532, 0x0d1111, 0xffc070, 0x765a44, 0x3e3a50, 0x322a3c, 0x5a3448, 0xbcd0ff, 0xffdcae)
+        }
+        floor(6, "THE CRYPT", "CRYPT", "damned") {
+            size(58.0)  pace(3.15)  fog(0.026)  pillars(13)  par(148)
+            mix("wisp:2,sprinter:3,lurker:2,warden:1,mirror:1,tether:2,ember:2")
+            curse("THE SILENCE", "spirit sense recharges twice as slowly") {
+                speed(1.1)  darker(1.15, 0.85)  points(1.4)  regen(0.5)
+            }
+            palette(0x071716, 0x162027, 0x19323e, 0x061317, 0x7fd8ff, 0x50606e, 0x24405c, 0x1a2c3c, 0x1e3a66, 0x8fe6ff, 0x9ce8ff)
+        }
+        floor(7, "THE BELL TOWER", "TOWER", "apocalyptic") {
+            size(62.0)  pace(3.3)  fog(0.027)  pillars(14)  par(168)
+            mix("wisp:2,sprinter:3,lurker:2,warden:2,splitter:1,mirror:1,tether:2,ember:2,leech:1")
+            curse("CRACKED LENS", "the flash takes 70% longer to recharge") {
+                speed(1.1)  darker(1.1, 1.0)  points(1.5)  recharge(1.7)
+            }
+            palette(0x0d1116, 0x30172c, 0x2d2348, 0x0c0a13, 0xd0b0ff, 0x625474, 0x342a5c, 0x261c46, 0x3a2a70, 0xc0a8ff, 0xd4bcff)
+        }
+        floor(8, "THE CHAPEL", "CHAPEL", "unholy") {
+            size(64.0)  pace(3.35)  fog(0.0285)  pillars(15)  par(184)
+            mix("wisp:2,sprinter:3,lurker:2,warden:2,splitter:1,mirror:2,tether:2,ember:2,leech:1,thief:1")
+            curse("THE UNHOLY HOUR", "everything at once - score x1.8") {
+                speed(1.25)  darker(1.3, 0.6)  points(1.8)  regen(0.6)  recharge(1.3)  echo(1)  aggro(999.0)  fuse(0.7)
+            }
+            palette(0x181103, 0x211510, 0x2c230d, 0x0c0603, 0xffa030, 0x6e5238, 0x402c1c, 0x2e2016, 0x8a4a10, 0xffd8a0, 0xffbe6a)
+        }
+        floor(9, "THE BALLROOM", "BALLROOM", "possessed") {
+            size(66.0)  pace(3.25)  fog(0.0255)  pillars(10)  par(190)  polt()
+            mix("wisp:2,sprinter:2,lurker:1,splitter:1,mirror:1,tether:2,ember:1,leech:2,thief:2")
+            curse("THE WALTZ OF HATRED", "the house throws its own furniture - score x1.9") {
+                speed(1.12)  ambient(0.95)  points(1.9)  recharge(1.15)  throws(0.45)
+            }
+            palette(0x15100d, 0x261d15, 0x373726, 0x160e08, 0xffd89a, 0x9c7c50, 0x544236, 0x4a3c2e, 0x70406e, 0xdfe8ff, 0xffe2b4)
+        }
+        floor(10, "THE SEANCE ROOM", "SEANCE", "otherworld") {
+            size(60.0)  pace(3.3)  fog(0.0262)  pillars(13)  par(205)  seance()  seance_all()
+            mix("wisp:2,sprinter:2,lurker:1,splitter:1,mirror:1,tether:2,ember:2,screech:2,veil:2,leech:1")
+            curse("THE OTHER SIDE", "veils fold away twice as fast - score x2") {
+                speed(1.14)  darker(1.15, 0.8)  points(2.0)  regen(0.9)  recharge(1.1)  veils(0.5)
+            }
+            palette(0x06100e, 0x14241f, 0x1b3230, 0x050b0a, 0x8ff0c8, 0x5c4a3a, 0x2a4a44, 0x1e302c, 0x2e4a44, 0xa8ffe0, 0xb4ffe4)
+        }
+        floor(11, "THE ASYLUM", "ASYLUM", "unremembered") {
+            size(68.0)  pace(3.4)  fog(0.0268)  pillars(12)  par(210)
+            mix("wisp:2,sprinter:2,lurker:1,warden:1,splitter:1,mirror:1,tether:2,ember:2,leech:1,thief:1,brood:2")
+            curse("THE HATCHING", "broods birth twice as fast - score x2.2") {
+                speed(1.15)  darker(1.15, 0.78)  points(2.2)  regen(0.85)  recharge(1.1)  broods(0.5)
+            }
+            palette(0x120b06, 0x221a16, 0x30261c, 0x0b0806, 0xffa656, 0x62665c, 0x5c3a24, 0x2e2620, 0x7a3a16, 0xffcf9a, 0xffab58)
+        }
+        floor(12, "THE CATACOMBS", "CATACOMB", "godless") {
+            size(70.0)  pace(3.42)  fog(0.0272)  pillars(13)  par(232)  seance_all()
+            mix("wisp:2,sprinter:2,lurker:2,warden:1,splitter:1,mirror:1,tether:2,hound:3,screech:1,leech:1")
+            curse("THE BONE TIDE", "hounds lunge a third faster - score x2.4") {
+                speed(1.16)  darker(1.16, 0.74)  points(2.4)  regen(0.82)  recharge(1.1)  hounds(0.62)  aggro(999.0)
+            }
+            palette(0x080c0c, 0x181f22, 0x223030, 0x090c0b, 0xd8e0c0, 0x565c58, 0x364440, 0x232a2a, 0x3a5048, 0xa8ffd8, 0xe0ead0)
+        }
+        floor(13, "THE RELIQUARY", "RELIQUARY", "unspoken") {
+            size(64.0)  pace(3.3)  fog(0.0262)  pillars(12)  par(250)  seance_all()  the_boss()
+            mix("wisp:2,sprinter:2,lurker:1,warden:1,splitter:1,mirror:1,tether:2,hound:2,screech:1,mender:2,matriarch:1")
+            curse("THE LAST RITE", "her crown shuts sooner - menders twice as swift - score x2.6") {
+                speed(1.18)  darker(1.08, 0.88)  points(2.6)  regen(0.8)  recharge(1.1)  hounds(0.7)  mends(0.5)  aggro(999.0)
+            }
+            palette(0x0a0812, 0x1a1730, 0x282a4c, 0x0a0810, 0xffc46a, 0x5a5460, 0x42384e, 0x24203a, 0x6a4a18, 0xb0c0ff, 0xffd79a)
+        }
+    }
+    return h
+}
+
+floors() -> ptr {
+    if g_floors == null { g_floors = build() }
+    return g_floors
+}
+
+count() -> int { return list.size(floors()) }
+
+at(n: int) -> *Floor {
+    t = floors()
+    k = n
+    if k < 0 { k = 0 }
+    if k >= list.size(t) { k = list.size(t) - 1 }
+    return list.get_raw(t, k) as *Floor
+}
+
+curse_of(n: int) -> *Curse { return at(n).curse as *Curse }
+
+// No curse: the Vigil's, and the first floor's.
+quiet() -> *Curse {
+    if g_quiet == null { g_quiet = curse_new("A QUIET HOUSE", "no curse - learn the house") as ptr }
+    return g_quiet as *Curse
+}
+
+// ── Mixes ──────────────────────────────────────────────────────────────
+
+mix_count(m: *Mix) -> int { return m.n }
+mix_kind(m: *Mix, i: int) -> int { return (m.kinds as int[])[i] }
+
+// The wisps that count toward a floor's tally: all but the bonus ones.
+real_count(m: *Mix) -> int {
+    n = 0
+    k = 0
+    while k < m.n {
+        if !bestiary.is_bonus(mix_kind(m, k)) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+kind_count(m: *Mix, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < m.n {
+        if mix_kind(m, k) == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+has_kind(m: *Mix, kind: int) -> bool { return kind_count(m, kind) > 0 }
+
+add_kinds(m: *Mix, kind: int, n: int) {
+    k = 0
+    while k < n {
+        if m.n < 14 { mix_add(m, kind) }
+        k = k + 1
+    }
+}
+
+// The Vigil's wave n: every species joins as the night goes on, at most
+// fourteen at once (the original's waveMix).
+wave_mix(n: int) -> *Mix {
+    m = mix_new()
+    w = 3 + (n / 3)
+    if 3 + 4 < w { w = 7 }
+    if n == 1 { w = 2 }
+    add_kinds(m, bestiary.WISP, w)
+    if n >= 2 { add_kinds(m, bestiary.SPRINTER, 1 + (n - 2) / 3) }
+    if n >= 4 { add_kinds(m, bestiary.LURKER, 1 + (n - 4) / 4) }
+    if n >= 6 { add_kinds(m, bestiary.SPLITTER, 1 + (n - 6) / 5) }
+    if n >= 8 { add_kinds(m, bestiary.WARDEN, 1 + (n - 8) / 4) }
+    if n >= 7 {
+        mirrors = 1
+        if n >= 15 { mirrors = 2 }
+        add_kinds(m, bestiary.MIRROR, mirrors)
+    }
+    if n >= 9 { add_kinds(m, bestiary.TETHER, 2) }
+    if n >= 11 { add_kinds(m, bestiary.LEECH, 1 + (n - 11) / 6) }
+    if n >= 13 {
+        thieves = 1
+        if n >= 19 { thieves = 2 }
+        add_kinds(m, bestiary.THIEF, thieves)
+    }
+    if n >= 10 { add_kinds(m, bestiary.SCREECH, 1) }
+    if n >= 12 { add_kinds(m, bestiary.VEIL, 1) }
+    if n >= 15 { add_kinds(m, bestiary.BROOD, 1) }
+    if n >= 16 {
+        hounds = 1
+        if n >= 22 { hounds = 2 }
+        add_kinds(m, bestiary.HOUND, hounds)
+    }
+    if n >= 20 { add_kinds(m, bestiary.MENDER, 1) }
+    return m
+}
+
+// The species floor `n` meets first ("" for none): derived from the
+// mixes, as the original's NEW_SPECIES is, so it can never announce the
+// wrong floor. A floor can introduce two ("SPRINTER + LURKER").
+new_species(n: int) -> string {
+    seen = calloc(KINDS_SEEN, 4) as int[]
+    out = ""
+    f = 0
+    while f <= n && f < count() {
+        m = at(f).mix as *Mix
+        words = ""
+        j = 0
+        while j < m.n {
+            kind = mix_kind(m, j)
+            if seen[kind] == 0 {
+                seen[kind] = 1
+                if kind != bestiary.WISP {
+                    if words == "" { words = bestiary.label(kind) } else { words = "${words} + ${bestiary.label(kind)}" }
+                }
+            }
+            j = j + 1
+        }
+        if f == n { out = words }
+        f = f + 1
+    }
+    free(seen as ptr)
+    return out
+}
+
+const KINDS_SEEN = 17
+
+// ── Ranks ──────────────────────────────────────────────────────────────
+
+// The score that is a floor's target (the original's rankTarget).
+rank_target(n: int) -> int {
+    f = at(n)
+    c = f.curse as *Curse
+    raw = 1200.0 + (f.ghosts as float) * 250.0 * (1.0 + (c.pts - 1.0) * 0.5)
+    return (((raw / 50.0) + 0.5) as int) * 50
+}
+
+// S, A, B or C for a score on floor n ("" for none).
+rank_of(n: int, score: int) -> string {
+    if score <= 0 { return "" }
+    t = rank_target(n) as float
+    s = score as float
+    if s >= t * 1.3 { return "S" }
+    if s >= t * 1.05 { return "A" }
+    if s >= t * 0.8 { return "B" }
+    return "C"
+}
+
+// The Vigil's rank, by the wave reached.
+rank_of_wave(w: int) -> string {
+    if w >= 20 { return "S" }
+    if w >= 14 { return "A" }
+    if w >= 9 { return "B" }
+    return "C"
+}
+
+// A multiplier as the original prints it: 1.3, 2, 2.25 -> "1.3", "2", "2.25".
+pts_text(k: float) -> string {
+    hundredths = ((k * 100.0) + 0.5) as int
+    whole = hundredths / 100
+    frac = hundredths % 100
+    if frac == 0 { return "${whole}" }
+    if frac % 10 == 0 { return "${whole}.${frac / 10}" }
+    if frac < 10 { return "${whole}.0${frac}" }
+    return "${whole}.${frac}"
+}
+
+// ── The Vigil's moods ──────────────────────────────────────────────────
+
+mood_new(name: string, fog: float, fc: int, fi: float, ai: float, push: int, note: string) -> *Mood {
+    m = heap.new(Mood)
+    m.name = name
+    m.fog = fog
+    m.fc = fc
+    m.fi = fi
+    m.ai = ai
+    m.push = push
+    m.note = note
+    return m
+}
+
+var g_moods: ptr = null
+
+mood(i: int) -> *Mood {
+    if g_moods == null {
+        g_moods = list.new()
+        list.add_raw(g_moods, mood_new("CANDLELIGHT", 1.0, 0xffdcae, 1.0, 1.0, 0 - 1, "the mansion as you know it") as ptr)
+        list.add_raw(g_moods, mood_new("BLACKOUT", 1.9, 0xfff0d0, 1.35, 0.34, 0 - 1, "only your flashlight works now") as ptr)
+        list.add_raw(g_moods, mood_new("HOARFROST", 1.25, 0xd8ecff, 0.92, 0.9, 0x5f8fc0, "cold air, longer beams") as ptr)
+        list.add_raw(g_moods, mood_new("BLOOD MOON", 1.1, 0xffb07a, 0.82, 0.85, 0x8a3a3a, "the wisps burn hotter") as ptr)
+        list.add_raw(g_moods, mood_new("FLOODLIT", 0.65, 0xfff2dc, 0.62, 1.7, 0x9fb4d8, "easy to see - easy to be seen") as ptr)
+    }
+    k = ((i % MOODS) + MOODS) % MOODS
+    return list.get_raw(g_moods, k) as *Mood
+}
