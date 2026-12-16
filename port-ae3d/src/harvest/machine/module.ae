@@ -1,0 +1,339 @@
+// harvest.machine: the combine as it is seen, and the two other machines of
+// the valley built from the same solids: the rival farm's blue combine and
+// the grain truck. Models of kit.parts; the rules are harvest.day's.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.parts
+import kit.parts (KitModel)
+import harvest.levels
+import harvest.levels (Skin)
+import harvest.day
+import harvest.day (Day)
+import harvest.valley
+import harvest.valley (Truck, Rival)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+const PIPE_REST = 0.06
+const POUR_X = -13.0            // where the pipe aims at the barn's tower
+const POUR_Y = 11.6
+const POUR_Z = -84.0
+
+struct Combine {
+    model: ptr                  // *KitModel
+    body: int                   // its paint now, as hex: what repaint looks for
+    dark: int
+    trim: int
+    wheel_big: float            // how far each pair of wheels has turned
+    wheel_small: float
+    reel: float
+    reel_boost: float
+    steer: float
+    pipe_yaw: float
+    pipe_pitch: float
+    pipe_swing: float
+    lean: float
+    pitch: float
+    grain: float                // the tank's heap as shown, 0..1
+}
+
+struct Fleet {
+    mine: ptr                   // *Combine
+    theirs: ptr                 // *Combine: the rival's
+    truck: ptr                  // *KitModel
+    truck_gate: float
+    truck_heap: float
+}
+
+// A wheel as a group: a tyre lying along x, a hub, eight lugs.
+wheel(_ctx: ptr, r: float, w: float) {
+    parts.cyl_x(_ctx, 0.0, 0.0, 0.0, r, w, 0x1c1c1f)
+    parts.cyl_x(_ctx, 0.0, 0.0, 0.0, r * 0.45, w + 0.12, 0xc9a23a)
+    t = 0
+    while t < 8 {
+        a = (t as float) / 8.0 * 6.2832
+        parts.box_turned(_ctx, 0.0, cos(a) * r, sin(a) * r, w + 0.06, r * 0.34, 0.22, 0x2a2a2e, -a, 0.0, 0.0)
+        t = t + 1
+    }
+}
+
+// A combine in the three colours of a paint: body, shadow and trim.
+combine(e: *Engine, name: string, body: int, dark: int, trim: int, header: int, header_dark: int) -> *Combine {
+    hw = day.HEADER_HW
+    hz = day.HEADER_Z
+    m = parts.model(e, name) {
+        // chassis, engine block, grille
+        box(0.0, 1.35, -0.3, 4.2, 1.1, 7.4, dark)
+        box(0.0, 2.8, -1.1, 4.4, 1.9, 4.4, body)
+        box(0.0, 2.05, 1.1, 4.5, 0.35, 1.2, body)
+        box(-2.23, 2.8, -1.1, 0.1, 0.5, 4.2, trim)
+        box(2.23, 2.8, -1.1, 0.1, 0.5, 4.2, trim)
+        box(0.0, 3.0, -3.35, 3.4, 1.7, 0.25, body)
+        g = 0
+        while g < 6 {
+            box(0.0, 2.35 + (g as float) * 0.27, -3.5, 2.9, 0.16, 0.16, 0x6d767c)
+            g = g + 1
+        }
+        box(0.0, 3.95, -3.3, 3.6, 0.24, 0.3, trim)
+        box(0.0, 3.72, -4.05, 4.6, 0.26, 1.5, body)
+        box(0.0, 2.0, -4.1, 2.6, 0.7, 0.9, 0x4a5257)
+        box(-0.9, 1.55, -4.5, 0.34, 0.5, 0.34, 0x3a3f42)
+        box(0.0, 1.55, -4.5, 0.34, 0.5, 0.34, 0x3a3f42)
+        box(0.9, 1.55, -4.5, 0.34, 0.5, 0.34, 0x3a3f42)
+        // the ladder, the mudguards, the tail lights
+        box(-2.34, 2.7, -3.6, 0.12, 2.6, 0.12, 0xc9ccd0)
+        box(-1.86, 2.7, -3.6, 0.12, 2.6, 0.12, 0xc9ccd0)
+        r = 0
+        while r < 5 {
+            box(-2.1, 1.7 + (r as float) * 0.5, -3.6, 0.6, 0.09, 0.09, 0xc9ccd0)
+            r = r + 1
+        }
+        box(-2.45, 3.05, -1.7, 1.35, 0.22, 2.5, body)
+        box(2.45, 3.05, -1.7, 1.35, 0.22, 2.5, body)
+        box(-3.05, 2.72, -1.7, 0.22, 0.85, 2.5, dark)
+        box(3.05, 2.72, -1.7, 0.22, 0.85, 2.5, dark)
+        box(0.0, 4.15, -4.3, 3.2, 0.14, 0.9, 0x666d72)
+        box(-1.5, 3.5, -4.86, 0.55, 0.34, 0.2, 0xff3b1f)
+        box(1.5, 3.5, -4.86, 0.55, 0.34, 0.2, 0xff3b1f)
+        // the grain tank: an open box behind the cab
+        box(0.0, 3.86, -1.2, 3.5, 0.24, 3.3, dark)
+        box(-1.68, 4.5, -1.2, 0.24, 1.35, 3.3, body)
+        box(1.68, 4.5, -1.2, 0.24, 1.35, 3.3, body)
+        box(0.0, 4.5, -2.75, 3.6, 1.35, 0.24, body)
+        box(0.0, 4.5, 0.35, 3.6, 1.35, 0.24, body)
+        box(-1.68, 5.2, -1.2, 0.3, 0.16, 3.4, trim)
+        box(1.68, 5.2, -1.2, 0.3, 0.16, 3.4, trim)
+        // the cab: posts, glass, a white roof, the beacon, the driver
+        box(0.0, 3.05, 2.2, 3.0, 0.3, 2.6, dark)
+        box(-1.4, 4.55, 1.0, 0.24, 3.0, 0.24, dark)
+        box(1.4, 4.55, 1.0, 0.24, 3.0, 0.24, dark)
+        box(-1.4, 4.55, 3.4, 0.24, 3.0, 0.24, dark)
+        box(1.4, 4.55, 3.4, 0.24, 3.0, 0.24, dark)
+        box(0.0, 4.55, 3.4, 2.9, 2.7, 0.12, 0x9fd0e6)
+        box(0.0, 4.55, 1.0, 2.9, 2.7, 0.12, 0x9fd0e6)
+        box(-1.45, 4.5, 2.2, 0.12, 2.5, 2.3, 0x9fd0e6)
+        box(1.45, 4.5, 2.2, 0.12, 2.5, 2.3, 0x9fd0e6)
+        box(0.0, 6.25, 3.55, 3.7, 0.34, 0.5, 0xf2ead8)
+        box(0.0, 6.25, 0.85, 3.7, 0.34, 0.5, 0xf2ead8)
+        box(-1.63, 6.25, 2.2, 0.44, 0.34, 3.2, 0xf2ead8)
+        box(1.63, 6.25, 2.2, 0.44, 0.34, 3.2, 0xf2ead8)
+        box(0.0, 6.32, 2.2, 3.8, 0.2, 3.3, 0xf2ead8)
+        box(0.0, 6.65, 1.4, 1.1, 0.5, 1.0, dark)
+        cyl(0.0, 6.7, 3.1, 0.35, 0.5, 0xffb02e)
+        box(0.0, 3.7, 2.0, 0.95, 1.0, 0.75, 0x3f6fb0)
+        box(-0.62, 3.9, 2.4, 0.28, 0.75, 0.28, 0xe8b88a)
+        box(0.0, 4.55, 2.0, 0.72, 0.72, 0.72, 0xe8b88a)
+        box(0.0, 4.94, 2.0, 1.75, 0.13, 1.75, 0xd9b56a)
+        box(0.0, 5.18, 2.0, 0.98, 0.4, 0.98, 0xd9b56a)
+        // lights over the cab and on the nose, the exhaust stack
+        box(0.0, 5.5, 3.4, 2.6, 0.2, 0.3, 0x2b3033)
+        box(-0.9, 5.62, 3.4, 0.6, 0.3, 0.24, 0xf7edc8)
+        box(0.9, 5.62, 3.4, 0.6, 0.3, 0.24, 0xf7edc8)
+        box(-1.25, 3.35, 3.5, 0.55, 0.34, 0.22, 0xf7edc8)
+        box(1.25, 3.35, 3.5, 0.55, 0.34, 0.22, 0xf7edc8)
+        box(2.02, 4.9, 1.15, 0.42, 2.0, 0.42, 0x2a2e31)
+        box(2.02, 5.95, 1.15, 0.6, 0.3, 0.6, 0x2a2e31)
+        // the header: the wide red trough across the front, its knife gold
+        box(0.0, 0.85, hz, hw * 2.0, 0.55, 1.7, header)
+        box(0.0, 2.05, hz - 0.75, hw * 2.0 + 0.4, 1.1, 0.5, header)
+        box(0.0, 0.52, hz + 0.88, hw * 2.0, 0.34, 0.6, 0xffc233)
+        box(0.0, 0.3, hz + 0.7, hw * 2.0 + 0.5, 0.18, 0.2, 0x2a2e31)
+        box(-hw + 0.25, 1.5, hz, 0.55, 2.2, 1.5, header_dark)
+        box(hw - 0.25, 1.5, hz, 0.55, 2.2, 1.5, header_dark)
+        box(0.0, 2.68, hz - 0.75, hw * 2.0 + 0.4, 0.24, 0.56, trim)
+        box(0.0, 1.3, hz - 1.3, 1.3, 0.4, 1.7, dark)
+        box(-2.6, 2.3, hz - 1.0, 0.3, 1.7, 0.3, dark)
+        box(2.6, 2.3, hz - 1.0, 0.3, 1.7, 0.3, dark)
+        // the grain in the tank: a slab that rises as it fills
+        group("grain", 0.0, 3.98, -1.2) {
+            box(0.0, 0.6, 0.0, 3.1, 1.2, 2.9, 0xf0c04a)
+        }
+        // the reel: six bats round an axle, turning into the crop
+        group("reel", 0.0, 2.5, hz + 0.55) {
+            cyl_x(0.0, 0.0, 0.0, 0.12, hw * 2.0 - 0.4, 0x8a8f94)
+            b = 0
+            while b < 6 {
+                a = (b as float) / 6.0 * 6.2832
+                box_turned(0.0, cos(a) * 0.74, sin(a) * 0.74, hw * 2.0 - 0.6, 0.16, 0.66, 0xf2c14a, -a, 0.0, 0.0)
+                b = b + 1
+            }
+        }
+        // the unloading auger: swung out and up to pour
+        group("pipe", -2.05, 4.55, -1.4) {
+            box(0.0, 0.0, 2.1, 0.8, 0.8, 5.6, 0xe8e0c6)
+            box(0.0, 0.0, 4.9, 1.05, 1.05, 0.7, 0x9c9686)
+            box(0.0, -0.6, -0.4, 0.7, 1.2, 0.7, dark)
+        }
+        group("wheel_bl", -2.15, 1.8, -1.7) { wheel(1.8, 1.05) }
+        group("wheel_br", 2.15, 1.8, -1.7) { wheel(1.8, 1.05) }
+        group("wheel_sl", -2.0, 1.05, 2.6) { wheel(1.05, 0.85) }
+        group("wheel_sr", 2.0, 1.05, 2.6) { wheel(1.05, 0.85) }
+    }
+    c = heap.new(Combine)
+    c.model = m as ptr
+    c.body = body
+    c.dark = dark
+    c.trim = trim
+    c.pipe_yaw = PIPE_REST
+    c.pipe_pitch = 0.32
+    return c
+}
+
+// The player's combine in the field green, the rival's in blue, the truck.
+build(e: *Engine) -> *Fleet {
+    f = heap.new(Fleet)
+    f.mine = combine(e, "Combine", 0x37ab2c, 0x1f6e1a, 0xffd63c, 0xf24424, 0xa82c17) as ptr
+    f.theirs = combine(e, "Rival", 0x2f6fd0, 0x153f7d, 0xffe14a, 0x2a3038, 0x171b21) as ptr
+    f.truck = parts.model(e, "Truck") {
+        box(0.0, 1.1, -1.4, 2.7, 0.55, 11.4, 0x2c3238)
+        box(0.0, 2.5, 3.4, 2.6, 2.3, 2.8, 0x1f8f9c)
+        box(0.0, 3.0, 4.72, 2.3, 1.0, 0.2, 0x9fd0e6)
+        box(0.0, 1.95, 5.3, 2.5, 1.35, 1.5, 0x1f8f9c)
+        box(0.0, 1.5, 6.0, 2.7, 0.5, 0.3, 0xf6e8a8)
+        box(0.0, 1.65, -2.6, 3.1, 0.55, 6.6, 0xe9e2cc)
+        box(1.5, 2.6, -2.6, 0.22, 1.5, 6.6, 0xe9e2cc)
+        box(-1.5, 2.6, -2.6, 0.22, 1.5, 6.6, 0xe9e2cc)
+        box(0.0, 2.6, -5.85, 3.1, 1.5, 0.22, 0xe9e2cc)
+        box(0.0, 3.85, 3.4, 0.5, 0.34, 0.5, 0xffb02e)
+        w = 0
+        while w < 4 {
+            z = 4.6
+            if w == 1 { z = -1.0 }
+            if w == 2 { z = -2.4 }
+            if w == 3 { z = -4.4 }
+            cyl_x(1.45, 0.85, z, 0.85, 0.6, 0x1c1c1f)
+            cyl_x(-1.45, 0.85, z, 0.85, 0.6, 0x1c1c1f)
+            w = w + 1
+        }
+        group("heap", 0.0, 1.95, -2.6) {
+            box(0.0, 0.5, 0.0, 2.7, 1.0, 6.2, 0xe8bb3e)
+        }
+        group("gate", 0.0, 1.55, -5.9) {
+            box(0.0, 0.0, -0.75, 3.1, 0.18, 1.5, 0x3c4a52)
+        }
+    } as ptr
+    return f
+}
+
+mine(f: *Fleet) -> *Combine { return f.mine as *Combine }
+
+// The player's combine repainted in a skin.
+paint(f: *Fleet, s: *Skin) {
+    c = f.mine as *Combine
+    m = c.model as *KitModel
+    // the field green as modelled is a shade off the skin table's own
+    body = s.body
+    dark = s.dark
+    if s.stars == 0 {
+        body = 0x37ab2c
+        dark = 0x1f6e1a
+    }
+    parts.repaint(m, c.body, body)
+    parts.repaint(m, c.dark, dark)
+    parts.repaint(m, c.trim, s.trim)
+    c.body = body
+    c.dark = dark
+    c.trim = s.trim
+}
+
+about_x(a: float) -> Quat { return core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0)) }
+about_y(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// Where the pipe's mouth is in the world: where the grain leaves it.
+pipe_tip(c: *Combine) -> Vec3 { return parts.point(c.model as *KitModel, "pipe", 0.0, 0.0, 5.4) }
+
+// Where the exhaust's smoke starts.
+exhaust_tip(c: *Combine) -> Vec3 { return parts.point(c.model as *KitModel, "", 2.02, 6.2, 1.15) }
+
+// A combine posed and placed: at (x, z) heading `heading` at `speed`, its
+// wheel wound to `steer`, its tank `fill` full, its pipe aimed at (ax, ay,
+// az) when `pouring`.
+pose(c: *Combine, x: float, z: float, heading: float, speed: float, steer: float, thr: float, brake: bool,
+     fill: float, pouring: bool, ax: float, ay: float, az: float, clock: float, dt: float) {
+    m = c.model as *KitModel
+    c.wheel_big = c.wheel_big + speed / 1.8 * dt
+    c.wheel_small = c.wheel_small + speed / 1.05 * dt
+    c.steer = num.damp(c.steer, steer * 0.5, 12.0, dt)
+    if c.reel_boost > 0.0 { c.reel_boost = c.reel_boost - dt }
+    reel_rate = 1.4 + num.abs(speed) * 0.6
+    if c.reel_boost > 0.0 { reel_rate = reel_rate + c.reel_boost * 2.4 }
+    if pouring { reel_rate = reel_rate * 0.12 }
+    c.reel = c.reel - dt * reel_rate
+    sp = num.clamp(speed / day.MAXF, -1.0, 1.0)
+    c.lean = num.damp(c.lean, -steer * sp * 0.09, 8.0, dt)
+    brake_dip = 0.0
+    if brake { brake_dip = 0.03 }
+    c.pitch = num.damp(c.pitch, -thr * 0.025 + brake_dip, 6.0, dt)
+    c.grain = num.damp(c.grain, fill, 6.0, dt)
+    // the pipe: swung to its mark while pouring, back along the body after
+    swing_to = 0.0
+    if pouring { swing_to = 1.0 }
+    c.pipe_swing = num.damp(c.pipe_swing, swing_to, 3.4, dt)
+    if pouring {
+        tip = pipe_tip(c)
+        dx = ax - tip.x
+        dy = ay - tip.y
+        dz = az - tip.z
+        yaw = atan2(dx, dz) - heading
+        c.pipe_yaw = num.lerp_angle(c.pipe_yaw, yaw, 1.0 - exp(-5.0 * dt))
+        c.pipe_pitch = num.damp(c.pipe_pitch, -atan2(dy, num.hypot(dx, dz)) - 0.15, 5.0, dt)
+    } else {
+        c.pipe_yaw = num.lerp_angle(c.pipe_yaw, PIPE_REST, 1.0 - exp(-3.0 * dt))
+        c.pipe_pitch = num.damp(c.pipe_pitch, 0.32, 3.0, dt)
+    }
+    parts.turn(m, "pipe", core.quat_mul(about_y(c.pipe_yaw), about_x(c.pipe_pitch)))
+    parts.shift(m, "pipe", 0.0, c.pipe_swing * 0.5, 0.0)
+    parts.turn(m, "reel", about_x(c.reel))
+    parts.turn(m, "wheel_bl", about_x(c.wheel_big))
+    parts.turn(m, "wheel_br", about_x(c.wheel_big))
+    parts.turn(m, "wheel_sl", core.quat_mul(about_y(c.steer), about_x(c.wheel_small)))
+    parts.turn(m, "wheel_sr", core.quat_mul(about_y(c.steer), about_x(c.wheel_small)))
+    // the grain's slab sinks below the tank's floor when the tank is empty
+    parts.shift(m, "grain", 0.0, -1.25 * (1.0 - c.grain), 0.0)
+    bounce = sin(clock * 9.0) * 0.022 * num.abs(sp)
+    facing = core.quat_mul(about_y(heading), core.quat_mul(about_x(c.pitch), core.quat_rotate(c.lean, core.vec3(0.0, 0.0, 1.0))))
+    parts.place(m, core.vec3(x, day.GROUND_Y + bounce, z), facing)
+}
+
+// The fleet for a frame of the day.
+frame(f: *Fleet, d: *Day, dt: float) {
+    c = f.mine as *Combine
+    t = valley.truck_of(d)
+    aim_x = POUR_X
+    aim_y = POUR_Y
+    aim_z = POUR_Z
+    pouring = d.unloading
+    if t != null && t.loading {
+        pouring = true
+        aim_x = t.x - 2.6 * sin(t.yaw)
+        aim_y = 3.4
+        aim_z = t.z - 2.6 * cos(t.yaw)
+    }
+    pose(c, d.x, d.z, d.heading, d.speed, d.steer, d.thr, d.brake, d.tank / d.tank_cap, pouring, aim_x, aim_y, aim_z, d.clock, dt)
+    // the rival: on its circuit, or out of sight under the ground
+    r = valley.rival_of(d)
+    theirs = f.theirs as *Combine
+    if r != null && r.on {
+        pose(theirs, r.x, r.z, r.yaw, r.spd, 0.0, 0.5, false, r.tank / r.cap, false, 0.0, 0.0, 0.0, d.clock, dt)
+    } else {
+        parts.show(theirs.model as *KitModel, false)
+    }
+    tm = f.truck as *KitModel
+    if t != null && t.on {
+        gate_to = 0.0
+        if t.waiting && day.active(d) { gate_to = 1.15 }
+        f.truck_gate = num.damp(f.truck_gate, gate_to, 5.0, dt)
+        f.truck_heap = num.damp(f.truck_heap, num.clamp(t.heap, 0.0, 1.0), 3.0, dt)
+        parts.turn(tm, "gate", about_x(-f.truck_gate))
+        parts.shift(tm, "heap", 0.0, -1.1 * (1.0 - f.truck_heap), 0.0)
+        parts.place(tm, core.vec3(t.x, 0.0, t.z), about_y(t.yaw))
+    } else {
+        parts.show(tm, false)
+    }
+}

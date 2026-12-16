@@ -1,0 +1,139 @@
+// Harvest Day on ae3d. A combine against the daylight: cut the plot, bank
+// the grain at the barn, across 34 fields.
+//
+//     ./build.sh harvest
+//     AE3D_ROOT=ext/ae3d ./build/harvest
+//
+// W/S drive, A/D steer, Space brakes, E unloads at the barn (hold it beside
+// the grain truck), H the air horn, C the camera, Esc pauses.
+// Debug starts: harvest.debug (HARVEST_LEVEL, _GO, _AUTO, _DEMO, ...).
+
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.day
+import harvest.day (Day, Controls)
+import harvest.sim
+import harvest.sim (AutoDrive)
+import harvest.place
+import harvest.place (Place)
+import harvest.field
+import harvest.field (Field)
+import harvest.machine
+import harvest.machine (Fleet)
+import harvest.view
+import harvest.view (View)
+import harvest.debug
+
+struct Game {
+    day: ptr                // *Day
+    auto: ptr               // *AutoDrive
+    place: ptr              // *Place
+    field: ptr              // *Field
+    fleet: ptr              // *Fleet
+    view: ptr               // *View
+    keys: ptr               // *Controls
+}
+
+var g_game: ptr = null
+
+// A field's day made and shown: the crop, the bed, the sky, the machine.
+open(g: *Game, e: *Engine, index: int) {
+    d = sim.field(index, debug.seed())
+    g.day = d as ptr
+    a = sim.auto_new(d)
+    a.on = debug.auto()
+    g.auto = a as ptr
+    l = day.level_of(d)
+    p = g.place as *Place
+    place.bed(p, l)
+    place.sky(p, e, l.sky)
+    field.show(g.field as *Field, d)
+    if debug.has_at() {
+        d.x = debug.at(0, d.x)
+        d.z = debug.at(1, d.z)
+        d.heading = debug.at(2, 180.0) * num.PI / 180.0
+    }
+    if debug.tank() >= 0.0 { d.tank = num.least(debug.tank(), d.tank_cap) }
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    keys = engine.engine_input(e)
+    input.bind_axis(keys, "drive", platform.KEY_W, platform.KEY_S)
+    input.bind_axis(keys, "drive", platform.KEY_UP, platform.KEY_DOWN)
+    input.bind_axis(keys, "steer", platform.KEY_A, platform.KEY_D)
+    input.bind_axis(keys, "steer", platform.KEY_LEFT, platform.KEY_RIGHT)
+    input.bind_key(keys, "brake", platform.KEY_SPACE)
+    input.bind_key(keys, "unload", platform.KEY_E)
+    input.bind_key(keys, "horn", platform.KEY_H)
+    input.bind_key(keys, "camera", platform.KEY_C)
+    g.place = place.build(e) as ptr
+    g.field = field.build(e) as ptr
+    g.fleet = machine.build(e) as ptr
+    g.view = view.new() as ptr
+    g.keys = heap.new(Controls) as ptr
+    open(g, e, debug.level())
+    v = g.view as *View
+    if debug.cam() >= 0 { v.mode = debug.cam() }
+    if debug.go() {
+        d = g.day as *Day
+        sim.begin(d)
+        mode = v.mode
+        view.drop_in(v, d)
+        v.mode = mode
+    }
+    cam = engine.engine_camera(e)
+    core.camera_set_far(cam, 2400.0)
+}
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    d = g.day as *Day
+    dt = num.least(delta, 0.05)
+    keys = engine.engine_input(e)
+    c = g.keys as *Controls
+    a = sim.auto_drive(g.auto as *AutoDrive, d, dt)
+    c.thr = num.clamp(input.axis(keys, "drive") + a.thr, -1.0, 1.0)
+    c.steer = num.clamp(input.axis(keys, "steer") + a.steer, -1.0, 1.0)
+    c.brake = input.held(keys, "brake") || a.brake
+    c.unload = input.pressed(keys, "unload") || a.unload
+    c.hold = input.held(keys, "unload") || a.hold
+    c.horn = input.pressed(keys, "horn") || a.horn
+    if input.pressed(keys, "camera") { view.cycle(g.view as *View) }
+    sim.step(d, c, dt)
+    fx = day.fx_of(d)
+    field.frame(g.field as *Field, d)
+    machine.frame(g.fleet as *Fleet, d, dt)
+    place.frame(g.place as *Place, d, dt)
+    view.apply(g.view as *View, e, d, dt)
+    juice.settle(fx, dt)
+    juice.clear(fx)
+}
+
+main() {
+    g = heap.new(Game)
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Harvest Day")
+    engine.engine_set_camera_input(e, false)
+    engine.engine_set_wind(e, 0.8, 0.5, 5.0, 0.6)
+    engine.engine_set_ssao(e, true, 0.6, 1.2)
+    engine.engine_set_shadow_distance(e, 200.0)
+    holder = engine.object(e, "Harvest", null)
+    engine.script(holder, "harvest", null, start, update)
+    engine.engine_run(e)
+    if debug.auto() || debug.demo() > 0 {
+        d = g.day as *Day
+        println("harvest: field ${day.level_of(d).id + 1} cut ${day.cut_percent(d)}% delivered ${num.fixed(d.delivered, 1)} t score ${d.score} left ${num.clock(d.left)} ending ${d.ending}")
+    }
+    engine.engine_free(e)
+}

@@ -1,0 +1,377 @@
+// harvest.place: the valley the 34 fields share: grass to the horizon, the
+// tilled plot inside its fence, the red barn and its silo to the north, the
+// grain tower the combine empties into, the ring road, bales, trees, a pond,
+// a windmill and a ridge of hills. Built once; the plot's bed and the sky
+// change with the field.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.paint
+import kit.look
+import harvest.levels
+import harvest.levels (Level)
+import harvest.day
+import harvest.day (Day)
+import harvest.work
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Place {
+    bed: ptr                // *Model: the plot's tilled bed, sized to the field
+    mill: ptr               // *KitModel: the windmill
+    heap: ptr               // *KitModel: the grain heap in the tower
+    pad: ptr                // *Model: the barn pad's ring
+    beam: ptr               // *Model: the light over the tower
+    spin: float
+    sky: int
+}
+
+// A flat sheet of a painted picture at height y.
+sheet(e: *Engine, name: string, texture: string, x: float, y: float, z: float, w: float, d: float, tile: float) -> *Model {
+    m = shapes.slab(w, d, w / tile, d / tile)
+    core.model_set_name(m, name)
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_texture(m, texture)
+    core.model_set_position(m, x, y, z)
+    core.model_set_casts_shadow(m, false)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+build(e: *Engine) -> *Place {
+    p = heap.new(Place)
+    grass = paint.picture("harvest://grass", 256, 256) {
+        fill(0x5f9438)
+        blotches(60, 0.10, 0x6fa844, 0.55, 3)
+        blotches(40, 0.07, 0x4e7f2e, 0.5, 11)
+        speckle(0.10, 5)
+    }
+    dirt = paint.picture("harvest://dirt", 256, 256) {
+        fill(0x9a7448)
+        blotches(50, 0.09, 0xab8556, 0.5, 4)
+        blotches(40, 0.06, 0x7f5e39, 0.45, 9)
+        speckle(0.09, 2)
+    }
+    soil = paint.picture("harvest://soil", 256, 256) {
+        fill(0x7a5632)
+        stripes(16, 0.42, 0x5e4026, 0.75)
+        blotches(40, 0.06, 0x8c6840, 0.35, 6)
+        speckle(0.12, 8)
+    }
+    _g = sheet(e, "Grass", grass, 0.0, 0.0, 0.0, 1400.0, 1400.0, 26.0)
+    // the yard inside the fence is bare tilled ground out to the headland
+    _y = sheet(e, "Headland", dirt, 0.0, 0.03, 0.0, 136.0, 136.0, 22.0)
+    // the road north to the barn, and the ring road the truck runs
+    _r = sheet(e, "Barn road", dirt, 0.0, 0.03, -92.0, 44.0, 50.0, 22.0)
+    _n = sheet(e, "Ring road N", dirt, 0.0, 0.025, -75.0, 164.0, 9.0, 22.0)
+    _s = sheet(e, "Ring road S", dirt, 0.0, 0.025, 75.0, 164.0, 9.0, 22.0)
+    _e = sheet(e, "Ring road E", dirt, 75.0, 0.025, 0.0, 9.0, 150.0, 22.0)
+    _w = sheet(e, "Ring road W", dirt, -75.0, 0.025, 0.0, 9.0, 150.0, 22.0)
+    p.bed = sheet(e, "Plot bed", soil, 0.0, 0.05, 0.0, 2.0, 2.0, 0.5) as ptr
+    fence(e)
+    barn(e)
+    p.heap = tower(e) as ptr
+    yard(e)
+    p.mill = windmill(e) as ptr
+    hills(e)
+    // the barn pad: a gold ring on the ground where the tank is emptied
+    ring_tex = paint.picture("harvest://pad", 128, 128) {
+        clear(0xffcf40)
+        ring(0.78, 0.98, 0xffcf40, 1.0)
+    }
+    pad = shapes.slab(19.0, 19.0, 1.0, 1.0)
+    core.model_set_name(pad, "Barn pad")
+    core.model_matte(pad, 1.0, 0.85, 0.3)
+    core.model_set_texture(pad, ring_tex)
+    core.model_set_cutout(pad, 0.5)
+    core.model_set_emissive(pad, 1.0, 0.8, 0.25, 0.0)
+    core.model_set_casts_shadow(pad, false)
+    core.model_set_position(pad, day.UNLOAD_X, 0.12, day.UNLOAD_Z)
+    engine.engine_add_model(e, pad)
+    p.pad = pad as ptr
+    return p
+}
+
+// Posts every 5 m and two rails round the plot at 70 m, open 13 m either
+// side of the middle of the north side (and with gate posts on both).
+fence(e: *Engine) {
+    f = day.FENCE
+    g = day.GATE
+    _m = parts.model(e, "Fence") {
+        jitter(0.10)
+        x = -f
+        while x <= f + 0.01 {
+            block(x, 0.0, f, 0.5, 2.3, 0.5, 0x8a6a42)
+            if num.abs(x) > g - 0.01 { block(x, 0.0, -f, 0.5, 2.3, 0.5, 0x8a6a42) }
+            block(f, 0.0, x, 0.5, 2.3, 0.5, 0x8a6a42)
+            block(-f, 0.0, x, 0.5, 2.3, 0.5, 0x8a6a42)
+            x = x + 5.0
+        }
+        jitter(0.04)
+        h = 0
+        while h < 2 {
+            y = 0.9 + (h as float) * 0.9
+            box(0.0, y, f, f * 2.0, 0.22, 0.16, 0xa98557)
+            box(f, y, 0.0, 0.16, 0.22, f * 2.0, 0xa98557)
+            box(-f, y, 0.0, 0.16, 0.22, f * 2.0, 0xa98557)
+            box(-(f + g) * 0.5, y, -f, f - g, 0.22, 0.16, 0xa98557)
+            box((f + g) * 0.5, y, -f, f - g, 0.22, 0.16, 0xa98557)
+            h = h + 1
+        }
+        block(-g, 0.0, -f, 1.0, 3.6, 1.0, 0xf2ead8)
+        block(g, 0.0, -f, 1.0, 3.6, 1.0, 0xf2ead8)
+        block(-g, 0.0, f, 1.0, 3.6, 1.0, 0xf2ead8)
+        block(g, 0.0, f, 1.0, 3.6, 1.0, 0xf2ead8)
+    }
+}
+
+// The red barn, its doors to the south (toward the plot), and the silo.
+barn(e: *Engine) {
+    bz = day.BARN_Z
+    _b = parts.model(e, "Barn") {
+        jitter(0.03)
+        box(0.0, 6.0, bz, 22.0, 12.0, 16.0, 0xb5352a)
+        box(0.0, 12.3, bz, 23.4, 1.0, 17.4, 0xf2ead8)
+        // a pitched roof: two slabs leaning to a ridge, and a gable under each end
+        box_turned(-6.3, 15.6, bz, 14.6, 0.7, 19.0, 0x5a4a44, 0.0, 0.0, 0.52)
+        box_turned(6.3, 15.6, bz, 14.6, 0.7, 19.0, 0x5a4a44, 0.0, 0.0, -0.52)
+        box(0.0, 19.4, bz, 2.6, 0.9, 19.6, 0xf2ead8)
+        s = 0
+        while s < 5 {
+            w = 20.0 - (s as float) * 4.4
+            box(0.0, 13.4 + (s as float) * 1.25, bz + 7.6, w, 1.3, 0.8, 0xb5352a)
+            box(0.0, 13.4 + (s as float) * 1.25, bz - 7.6, w, 1.3, 0.8, 0xb5352a)
+            s = s + 1
+        }
+        // the hayloft, the doorway and its doors
+        box(0.0, 15.0, bz + 8.5, 4.0, 4.0, 0.5, 0xf2ead8)
+        box(0.0, 15.0, bz + 8.7, 3.0, 3.0, 0.4, 0x2a211c)
+        box(0.0, 4.5, bz + 8.1, 7.4, 9.0, 0.7, 0x2a211c)
+        box(-2.45, 4.3, bz + 8.55, 2.5, 8.6, 0.5, 0x8f2a20)
+        box(2.45, 4.3, bz + 8.55, 2.5, 8.6, 0.5, 0x8f2a20)
+        box(0.0, 9.4, bz + 8.4, 9.0, 1.1, 1.1, 0xf2ead8)
+        box(-4.4, 4.7, bz + 8.4, 1.1, 9.4, 1.1, 0xf2ead8)
+        box(4.4, 4.7, bz + 8.4, 1.1, 9.4, 1.1, 0xf2ead8)
+        i = 0
+        while i < 4 {
+            box(-8.4 + (i as float) * 5.6, 10.6, bz + 8.1, 3.2, 2.6, 0.6, 0xf2ead8)
+            i = i + 1
+        }
+        box(11.2, 3.5, bz, 0.7, 7.0, 6.0, 0xf2ead8)
+        // the silo beside it
+        cyl(18.0, 12.5, bz - 3.0, 3.6, 25.0, 0xcfd6d9)
+        b = 0
+        while b < 5 {
+            cyl(18.0, 3.0 + (b as float) * 5.0, bz - 3.0, 3.72, 0.45, 0xb9c2c6)
+            b = b + 1
+        }
+        cone(18.0, 26.6, bz - 3.0, 3.9, 3.2, 0xa8b2b8)
+    }
+}
+
+// The grain receiving tower the combine empties into, at (-13, -84): four
+// posts, a hopper, a spout, and the heap that grows as loads come in.
+tower(e: *Engine) -> *KitModel {
+    tx = -13.0
+    tz = -84.0
+    _t = parts.model(e, "Tower") {
+        jitter(0.05)
+        block(tx - 1.7, 0.0, tz - 1.7, 0.55, 7.4, 0.55, 0x8a6a42)
+        block(tx + 1.7, 0.0, tz - 1.7, 0.55, 7.4, 0.55, 0x8a6a42)
+        block(tx - 1.7, 0.0, tz + 1.7, 0.55, 7.4, 0.55, 0x8a6a42)
+        block(tx + 1.7, 0.0, tz + 1.7, 0.55, 7.4, 0.55, 0x8a6a42)
+        box(tx, 5.2, tz - 1.7, 4.0, 0.4, 0.4, 0x8a6a42)
+        box(tx, 5.2, tz + 1.7, 4.0, 0.4, 0.4, 0x8a6a42)
+        box(tx - 1.7, 5.2, tz, 0.4, 0.4, 4.0, 0x8a6a42)
+        box(tx + 1.7, 5.2, tz, 0.4, 0.4, 4.0, 0x8a6a42)
+        // the hopper: a funnel of planks, wide at the top
+        box(tx, 8.2, tz - 2.1, 4.6, 2.2, 0.3, 0xb9873f)
+        box(tx, 8.2, tz + 2.1, 4.6, 2.2, 0.3, 0xb9873f)
+        box(tx - 2.1, 8.2, tz, 0.3, 2.2, 4.6, 0xb9873f)
+        box(tx + 2.1, 8.2, tz, 0.3, 2.2, 4.6, 0xb9873f)
+        box(tx, 7.0, tz, 4.2, 0.3, 4.2, 0x9c7134)
+        box(tx, 5.4, tz + 2.1, 1.5, 1.5, 2.6, 0x9c7134)
+        block(tx - 1.9, 0.0, tz + 2.9, 0.5, 5.0, 0.5, 0x8a6a42)
+        block(tx + 1.9, 0.0, tz + 2.9, 0.5, 5.0, 0.5, 0x8a6a42)
+        box(tx, 3.4, tz + 3.05, 3.4, 1.2, 0.2, 0xf2ead8)
+        box(tx + 2.1, 5.6, tz + 2.9, 0.5, 0.6, 0.5, 0xffe6a0)
+    }
+    hp = parts.model(e, "Grain heap") { cone(0.0, 0.75, 0.0, 2.3, 1.5, 0xf0c04a) }
+    parts.place(hp, core.vec3(tx, 7.2, tz), hp.facing)
+    return hp
+}
+
+// Bales, trees, the pond and two stacks: what stands about outside the fence.
+yard(e: *Engine) {
+    _y = parts.model(e, "Yard") {
+        jitter(0.08)
+        k = 0
+        while k < work.YARD_BALES {
+            x = work.bale_x(k)
+            z = work.bale_z(k)
+            turn = (k as float) * 1.3
+            cyl_turned(x, 2.1, z, 2.1, 3.1, 0xdcc06a, 0.0, turn, 1.5707963)
+            k = k + 1
+        }
+        // two stacks of square bales by the barn
+        block(-38.0, 0.0, -86.0, 5.0, 2.0, 3.4, 0xd9b95a)
+        block(-38.0, 2.0, -86.0, 3.4, 1.8, 3.0, 0xcfae52)
+        block(34.0, 0.0, -95.0, 4.4, 2.0, 3.2, 0xd9b95a)
+        block(34.0, 2.0, -95.0, 3.0, 1.6, 2.6, 0xcfae52)
+        jitter(0.14)
+        k = 0
+        while k < work.YARD_TREES {
+            x = work.tree_x(k)
+            z = work.tree_z(k)
+            s = work.tree_size(k)
+            if k % 3 == 2 {
+                // a pine: three cones on a trunk
+                block(x, 0.0, z, 0.9 * s, 3.0 * s, 0.9 * s, 0x6b4a2e)
+                cone(x, 5.0 * s, z, 3.6 * s, 5.0 * s, 0x2f6b34)
+                cone(x, 8.0 * s, z, 2.8 * s, 4.4 * s, 0x35763a)
+                cone(x, 10.8 * s, z, 1.9 * s, 3.6 * s, 0x3d8040)
+            } else {
+                // an oak: a trunk and a crown of balls
+                block(x, 0.0, z, 1.3 * s, 4.6 * s, 1.3 * s, 0x6b4a2e)
+                blob(x, 7.6 * s, z, 4.4 * s, 3.6 * s, 4.4 * s, 0x4f8f3a)
+                blob(x + 2.2 * s, 6.4 * s, z + 1.0 * s, 2.8 * s, 2.4 * s, 2.8 * s, 0x5a9c42)
+                blob(x - 2.0 * s, 6.8 * s, z - 1.2 * s, 2.9 * s, 2.5 * s, 2.9 * s, 0x47823a)
+                blob(x + 0.4 * s, 9.6 * s, z - 0.6 * s, 2.6 * s, 2.2 * s, 2.6 * s, 0x62a548)
+            }
+            k = k + 1
+        }
+        // hedgerows along the pasture's far sides
+        jitter(0.12)
+        hx = -120.0
+        while hx <= 120.0 {
+            blob(hx, 1.4, 132.0, 4.6, 1.9, 2.2, 0x3f7a35)
+            blob(hx, 1.4, -138.0, 4.6, 1.9, 2.2, 0x3f7a35)
+            blob(-134.0, 1.4, hx, 2.2, 1.9, 4.6, 0x3f7a35)
+            blob(136.0, 1.4, hx, 2.2, 1.9, 4.6, 0x3f7a35)
+            hx = hx + 8.0
+        }
+    }
+    // the pond, west of the barn: still water with a reedy rim
+    water = shapes.disc(1.0, 28)
+    core.model_set_name(water, "Pond")
+    core.model_matte(water, 0.16, 0.34, 0.48)
+    core.model_set_pbr(water, 0.0, 0.08)
+    core.model_set_position(water, day.POND_X, 0.07, day.POND_Z)
+    core.model_set_scale(water, day.POND_HW, 1.0, day.POND_HD)
+    core.model_set_casts_shadow(water, false)
+    engine.engine_add_model(e, water)
+    _rim = parts.model(e, "Pond rim") {
+        jitter(0.2)
+        a = 0.0
+        while a < 6.28 {
+            rx = day.POND_X + cos(a) * (day.POND_HW + 0.8)
+            rz = day.POND_Z + sin(a) * (day.POND_HD + 0.8)
+            blob(rx, 0.3, rz, 1.5, 0.5, 1.5, 0x6f7f4a)
+            block(rx + 0.4, 0.0, rz, 0.12, 1.6, 0.12, 0x7d9a4a)
+            a = a + 0.33
+        }
+    }
+}
+
+// A windmill east of the barn, its sails turning.
+windmill(e: *Engine) -> *KitModel {
+    return parts.model(e, "Windmill") {
+        jitter(0.04)
+        mx = 62.0
+        mz = -112.0
+        box(mx, 7.0, mz, 5.4, 14.0, 5.4, 0xe9e2cc)
+        cone(mx, 16.2, mz, 4.4, 4.4, 0x8f3a2a)
+        box(mx, 13.6, mz + 3.0, 0.8, 0.8, 1.6, 0x4a3a2a)
+        group("sails", mx, 13.6, mz + 3.9) {
+            box(0.0, 4.6, 0.0, 1.5, 8.6, 0.16, 0xf2ead8)
+            box(0.0, -4.6, 0.0, 1.5, 8.6, 0.16, 0xf2ead8)
+            box(4.6, 0.0, 0.0, 8.6, 1.5, 0.16, 0xf2ead8)
+            box(-4.6, 0.0, 0.0, 8.6, 1.5, 0.16, 0xf2ead8)
+            cyl_z(0.0, 0.0, 0.0, 0.6, 0.5, 0x4a3a2a)
+        }
+    }
+}
+
+// A ridge of hills round the horizon: cones wide enough to overlap.
+hills(e: *Engine) {
+    _h = parts.model(e, "Hills") {
+        jitter(0.10)
+        k = 0
+        while k < 44 {
+            a = (k as float) / 44.0 * 6.2832
+            r = 520.0 + 60.0 * sin(a * 3.0 + 1.0)
+            h = 70.0 + 46.0 * sin(a * 5.0 + 0.6) + 24.0 * sin(a * 11.0)
+            cone(cos(a) * r, h * 0.5 - 2.0, sin(a) * r, 95.0 + 30.0 * sin(a * 7.0), h, 0x6f8f7a)
+            k = k + 1
+        }
+        k = 0
+        while k < 30 {
+            a = (k as float) / 30.0 * 6.2832 + 0.1
+            r = 400.0 + 40.0 * sin(a * 4.0)
+            h = 34.0 + 20.0 * sin(a * 6.0 + 2.0)
+            cone(cos(a) * r, h * 0.5 - 2.0, sin(a) * r, 80.0, h, 0x5f8a56)
+            k = k + 1
+        }
+    }
+}
+
+// The bed under the plot, a tilled headland 7 m wider than the crop all round.
+bed(p: *Place, l: *Level) {
+    m = p.bed as *Model
+    core.model_set_scale(m, levels.box_x(l) + 7.0, 1.0, levels.box_z(l) + 7.0)
+}
+
+// The field's sky: a clear afternoon, a low gold sun, or night.
+sky(p: *Place, e: *Engine, which: int) {
+    p.sky = which
+    if which == levels.NIGHT {
+        look.set(e) {
+            hour(22.5)
+            exposure(1.6)
+            bloom(0.9, 0.5)
+            fog(120.0, 700.0, 0x18243a)
+            clouds(0.2, 0.6)
+        }
+    } else if which == levels.SUNSET {
+        look.set(e) {
+            hour(17.9)
+            exposure(0.55)
+            bloom(1.0, 0.45)
+            fog(220.0, 1000.0, 0xf0c090)
+            clouds(0.4, 0.8)
+        }
+    } else {
+        look.set(e) {
+            hour(14.3)
+            exposure(0.5)
+            bloom(1.1, 0.35)
+            fog(260.0, 1100.0, 0xcfe0ee)
+            clouds(0.32, 0.8)
+        }
+    }
+}
+
+// The frame's part: the sails turn, the heap in the tower stands as high as
+// the share of the goal delivered, the pad glows as the tank fills.
+frame(p: *Place, d: *Day, dt: float) {
+    p.spin = p.spin + dt * 0.85
+    mill = p.mill as *KitModel
+    parts.turn(mill, "sails", core.quat_rotate(p.spin, core.vec3(0.0, 0.0, 1.0)))
+    parts.place(mill, mill.at, mill.facing)
+    l = day.level_of(d)
+    grown = 0.04 + num.clamp(d.delivered / num.most(1.0, l.target), 0.0, 1.0) * 0.95
+    if l.blitz > 0.0 { grown = 0.04 }
+    hp = p.heap as *KitModel
+    parts.resize(hp, 0.15 + 0.85 * grown)
+    parts.place(hp, hp.at, hp.facing)
+    need = num.clamp((d.tank / d.tank_cap - 0.45) / 0.35, 0.0, 1.0)
+    pulse = 0.5 + 0.5 * sin(d.clock * 3.4)
+    core.model_set_emissive(p.pad as *Model, 1.0, 0.8, 0.25, need * (0.6 + 1.4 * pulse))
+}

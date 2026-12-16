@@ -1,0 +1,328 @@
+// harvest.field: the crop as it is seen: a clump of wheat a cell (4,096 of
+// them, one instanced mesh swaying in the engine's wind), the stubble and
+// scars left where cells have gone, and what is scattered in the plot:
+// boulders, bales, mud, golden sheaves, supply crates.
+//
+// The rules are harvest.plot's; this reads them. Only cells the plot says
+// have changed are rewritten each frame.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import kit.paint
+import harvest.levels
+import harvest.levels (Level)
+import harvest.plot
+import harvest.plot (Plot, Obstacle, Mud, Sheaf, Crate)
+import harvest.day
+import harvest.day (Day)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const MAX_ROCKS = 28
+const MAX_BALES = 6
+const MAX_MUD = 8
+const MAX_SHEAVES = 10
+const MAX_CRATES = 10
+
+struct Field {
+    wheat: ptr              // *KitPool: a clump a cell
+    stubble: ptr            // *KitPool: what is left of a cell
+    rocks: ptr              // *KitPool
+    bales: ptr
+    bands: ptr              // the bales' ties
+    mud: ptr
+    sheaves: ptr
+    sheaf_glow: ptr
+    crates: ptr
+    crate_gems: ptr
+    crate_rings: ptr
+    plot: ptr               // the plot last drawn whole
+    storm_dir: float
+}
+
+// One stalk of a clump: two crossed blades from the ground to `h`, leaning
+// out by (lx, lz), and an ear on top. v runs 0 at the foot to 1 at the tip,
+// which is what the picture (a gradient) and the sway read.
+stalk(mesh: ptr, x: float, z: float, lx: float, lz: float, h: float, w: float) {
+    top_x = x + lx
+    top_z = z + lz
+    k = 0
+    while k < 2 {
+        ax = w
+        az = 0.0
+        if k == 1 {
+            ax = 0.0
+            az = w
+        }
+        n = core.vec3(az / w, 0.35, ax / w)
+        base = core.mesh_vertex_count(mesh)
+        core.mesh_push_vertex(mesh, core.vec3(x - ax, 0.0, z - az), 0.0, 1.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(x + ax, 0.0, z + az), 1.0, 1.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(top_x + ax * 0.6, h * 0.8, top_z + az * 0.6), 1.0, 0.22, n)
+        core.mesh_push_vertex(mesh, core.vec3(top_x - ax * 0.6, h * 0.8, top_z - az * 0.6), 0.0, 0.22, n)
+        core.mesh_push_triangle(mesh, base, base + 1, base + 2)
+        core.mesh_push_triangle(mesh, base, base + 2, base + 3)
+        // the ear: fatter, drooping a little further out
+        ex = top_x + lx * 0.5
+        ez = top_z + lz * 0.5
+        base = core.mesh_vertex_count(mesh)
+        core.mesh_push_vertex(mesh, core.vec3(top_x - ax * 1.9, h * 0.78, top_z - az * 1.9), 0.0, 0.2, n)
+        core.mesh_push_vertex(mesh, core.vec3(top_x + ax * 1.9, h * 0.78, top_z + az * 1.9), 1.0, 0.2, n)
+        core.mesh_push_vertex(mesh, core.vec3(ex + ax * 1.2, h, ez + az * 1.2), 1.0, 0.0, n)
+        core.mesh_push_vertex(mesh, core.vec3(ex - ax * 1.2, h, ez - az * 1.2), 0.0, 0.0, n)
+        core.mesh_push_triangle(mesh, base, base + 1, base + 2)
+        core.mesh_push_triangle(mesh, base, base + 2, base + 3)
+        k = k + 1
+    }
+}
+
+// A clump of wheat a unit across and a unit tall: stalks in a rough ring,
+// each leaning out a little, seen from both sides.
+clump(stalks: int, height: float, lean: float, width: float) -> *Model {
+    m = core.model_new()
+    k = 0
+    while k < stalks {
+        a = (k as float) * 2.399963
+        r = 0.12 + 0.36 * num.abs(sin((k as float) * 1.7 + 0.4))
+        x = cos(a) * r
+        z = sin(a) * r
+        h = height * (0.82 + 0.18 * num.abs(cos((k as float) * 2.3)))
+        stalk(m.mesh, x, z, cos(a) * lean, sin(a) * lean, h, width)
+        k = k + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+build(e: *Engine) -> *Field {
+    f = heap.new(Field)
+    // gold at the ear, deeper at the foot where the canopy shades it
+    straw = paint.picture("harvest://wheat", 8, 64) {
+        gradient(0xffe9a0, 0x8a6420)
+        speckle(0.06, 3)
+    }
+    wheat_mesh = clump(11, 1.0, 0.10, 0.045)
+    core.model_set_double_sided(wheat_mesh, true)
+    wheat = parts.pool(e, "Wheat", wheat_mesh, levels.COUNT)
+    core.model_set_texture(wheat_mesh, straw)
+    core.model_set_sway(wheat_mesh, core.SWAY_GRASS, 0.9, 2.0)
+    f.wheat = wheat as ptr
+    stub_mesh = clump(9, 1.0, 0.22, 0.06)
+    core.model_set_double_sided(stub_mesh, true)
+    stub = parts.pool(e, "Stubble", stub_mesh, levels.COUNT)
+    core.model_set_texture(stub_mesh, straw)
+    core.model_set_casts_shadow(stub_mesh, false)
+    f.stubble = stub as ptr
+    f.rocks = parts.pool(e, "Boulders", shapes.icosahedron(1.0), MAX_ROCKS) as ptr
+    f.bales = parts.pool(e, "Field bales", shapes.frustum(1.0, 1.0, 1.0, 14), MAX_BALES) as ptr
+    f.bands = parts.pool(e, "Bale ties", shapes.frustum(1.0, 1.0, 1.0, 14), MAX_BALES * 2) as ptr
+    mud_tex = paint.picture("harvest://mud", 64, 64) { glow(0x3a2a18, 1.0, 0.75) }
+    mud_mesh = shapes.slab(2.0, 2.0, 1.0, 1.0)
+    core.model_set_cutout(mud_mesh, 0.5)
+    mud = parts.pool(e, "Mud", mud_mesh, MAX_MUD)
+    core.model_set_texture(mud_mesh, mud_tex)
+    core.model_set_pbr(mud_mesh, 0.0, 0.25)
+    core.model_set_casts_shadow(mud_mesh, false)
+    f.mud = mud as ptr
+    // a golden sheaf: a bound bundle, wide at both ends
+    sheaf = shapes.lathe(10) {
+        at(0.0, -0.9)
+        at(0.55, -0.9)
+        at(0.22, 0.0)
+        at(0.62, 0.95)
+        at(0.0, 0.8)
+    }
+    f.sheaves = parts.pool(e, "Sheaves", sheaf, MAX_SHEAVES) as ptr
+    core.model_set_emissive(sheaf, 1.0, 0.75, 0.2, 0.9)
+    glow_mesh = shapes.frustum_open(1.6, 0.9, 1.0, 12)
+    f.sheaf_glow = parts.pool(e, "Sheaf light", glow_mesh, MAX_SHEAVES + MAX_CRATES) as ptr
+    core.model_set_emissive(glow_mesh, 1.0, 0.8, 0.3, 1.2)
+    core.model_set_alpha(glow_mesh, 0.22)
+    core.model_set_blend(glow_mesh, core.BLEND_ADD)
+    core.model_set_double_sided(glow_mesh, true)
+    core.model_set_casts_shadow(glow_mesh, false)
+    f.crates = parts.pool(e, "Crates", shapes.rounded_box(1.5, 1.2, 1.5, 0.12, 2), MAX_CRATES) as ptr
+    gem = shapes.octahedron(0.62)
+    f.crate_gems = parts.pool(e, "Crate gems", gem, MAX_CRATES) as ptr
+    core.model_set_emissive(gem, 1.0, 1.0, 1.0, 1.4)
+    ring = shapes.ring(1.5, 2.3, 20)
+    f.crate_rings = parts.pool(e, "Crate rings", ring, MAX_CRATES) as ptr
+    core.model_set_emissive(ring, 1.0, 1.0, 1.0, 1.0)
+    core.model_set_casts_shadow(ring, false)
+    return f
+}
+
+upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+// One cell as it stands now.
+cell(f: *Field, p: *Plot, k: int) {
+    wheat = f.wheat as *KitPool
+    stub = f.stubble as *KitPool
+    if !plot.is_crop(p, k) {
+        parts.drop(wheat, k)
+        parts.drop(stub, k)
+        return
+    }
+    x = plot.x_of(p, k)
+    z = plot.z_of(p, k)
+    h = plot.height_of(p, k)
+    turn = (p.turn as float[])[k]
+    q = core.quat_rotate(turn * 4.0, core.vec3(0.0, 1.0, 0.0))
+    at = core.vec3(x, day.GROUND_Y, z)
+    // a shade of its own: rows a little deeper, patches a little paler
+    c1 = 0.5 + 0.5 * sin((k as float) * 2.399)
+    shade = 0.82 + 0.30 * (h - 0.6) / 0.4
+    how = plot.state_of(p, k)
+    if how == plot.STANDING {
+        parts.drop(stub, k)
+        if plot.is_lodged(p, k) {
+            // flattened by the storm: laid over downwind, dark and wet
+            lay = core.quat_mul(core.quat_rotate(1.05, core.vec3(0.0, 0.0, -1.0)), q)
+            parts.move(wheat, k, at, core.vec3(2.5, 2.1 * h, 2.5), lay)
+            parts.tint(wheat, k, 0.42 * shade, 0.36 * shade, 0.20)
+        } else {
+            parts.move(wheat, k, at, core.vec3(2.5 + c1 * 0.5, 2.25 * h, 2.5 + c1 * 0.5), q)
+            parts.tint(wheat, k, shade * (0.92 + 0.10 * c1), shade * (0.80 + 0.08 * c1), 0.42 * shade)
+        }
+        return
+    }
+    parts.drop(wheat, k)
+    if how == plot.CUT {
+        // pale stubble, combed the way the header went
+        way = (p.dir as float[])[k]
+        parts.move(stub, k, at, core.vec3(2.6, 0.34, 2.6), core.quat_rotate(way, core.vec3(0.0, 1.0, 0.0)))
+        parts.tint(stub, k, 1.0, 0.93, 0.62)
+    } else if how == plot.PECKED {
+        parts.move(stub, k, at, core.vec3(2.2, 0.5, 2.2), q)
+        parts.tint(stub, k, 0.62, 0.52, 0.30)
+    } else if how == plot.ROOTED {
+        // turned soil: a dark scar
+        parts.move(stub, k, at, core.vec3(2.8, 0.16, 2.8), q)
+        parts.tint(stub, k, 0.20, 0.13, 0.07)
+    } else {
+        // stripped by locusts: black stalks
+        parts.move(stub, k, at, core.vec3(2.2, 0.42, 2.2), q)
+        parts.tint(stub, k, 0.05, 0.04, 0.03)
+    }
+}
+
+// A field's crop and props drawn whole: at the start of a day.
+show(f: *Field, d: *Day) {
+    p = day.plot_of(d)
+    f.plot = p as ptr
+    k = 0
+    while k < levels.COUNT {
+        cell(f, p, k)
+        k = k + 1
+    }
+    plot.changed_clear(p)
+    rocks = f.rocks as *KitPool
+    bales = f.bales as *KitPool
+    bands = f.bands as *KitPool
+    nr = 0
+    nb = 0
+    k = 0
+    while k < list.size(p.obstacles) {
+        o = list.get_raw(p.obstacles, k) as *Obstacle
+        if o.kind == plot.ROCK && nr < MAX_ROCKS {
+            s = o.size
+            grey = 0x8a857c
+            if nr % 3 == 1 { grey = 0x9a958a }
+            if nr % 3 == 2 { grey = 0x77726a }
+            parts.put(rocks, nr, core.vec3(o.x, s * 0.45, o.z), core.vec3(s * 1.1, s * 0.8, s * 1.1), core.quat_rotate(o.turn, core.vec3(0.3, 1.0, 0.2)), grey)
+            nr = nr + 1
+        } else if o.kind == plot.BALE && nb < MAX_BALES {
+            lying = core.quat_mul(core.quat_rotate(o.turn, core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(1.5707963, core.vec3(0.0, 0.0, 1.0)))
+            parts.put(bales, nb, core.vec3(o.x, 2.1, o.z), core.vec3(2.1, 3.1 * o.size, 2.1), lying, 0xdcc06a)
+            parts.put(bands, nb * 2, core.vec3(o.x, 2.1, o.z), core.vec3(2.16, 0.4, 2.16), lying, 0xbb9c48)
+            parts.put(bands, nb * 2 + 1, core.vec3(o.x, 2.1, o.z), core.vec3(2.2, 0.12, 2.2), lying, 0x8a6a32)
+            nb = nb + 1
+        }
+        k = k + 1
+    }
+    parts.drop_from(rocks, nr)
+    parts.drop_from(bales, nb)
+    parts.drop_from(bands, nb * 2)
+    mud = f.mud as *KitPool
+    k = 0
+    while k < list.size(p.muds) && k < MAX_MUD {
+        m = list.get_raw(p.muds, k) as *Mud
+        parts.put(mud, k, core.vec3(m.x, 0.1, m.z), core.vec3(m.r, 1.0, m.r * m.squash), upright(), 0x4e3b22)
+        k = k + 1
+    }
+    parts.drop_from(mud, k)
+}
+
+crate_colour(kind: int) -> int {
+    match kind {
+        0 -> { return 0x4fd8ff }
+        1 -> { return 0xc98bff }
+        _ -> { return 0xffd24a }
+    }
+}
+
+// A frame: the cells that changed, and the pickups bobbing and turning.
+frame(f: *Field, d: *Day) {
+    p = day.plot_of(d)
+    if f.plot != d.plot {
+        show(f, d)
+    } else {
+        i = 0
+        while i < plot.changed_count(p) {
+            cell(f, p, plot.changed_at(p, i))
+            i = i + 1
+        }
+        plot.changed_clear(p)
+    }
+    t = d.clock
+    sheaves = f.sheaves as *KitPool
+    glow = f.sheaf_glow as *KitPool
+    n = 0
+    lights = 0
+    k = 0
+    while k < list.size(p.sheaves) {
+        s = list.get_raw(p.sheaves, k) as *Sheaf
+        k = k + 1
+        if s.taken || n >= MAX_SHEAVES { continue }
+        // riding above the canopy, so it is seen from the cab
+        bob = 2.9 + sin(t * 2.4 + s.phase) * 0.3
+        parts.put(sheaves, n, core.vec3(s.x, bob, s.z), core.vec3(1.45, 1.45, 1.45), core.quat_rotate(t * 1.5 + s.phase, core.vec3(0.0, 1.0, 0.0)), 0xffd24a)
+        parts.put(glow, lights, core.vec3(s.x, 4.0, s.z), core.vec3(1.0, 8.0 + sin(t * 2.0 + s.phase) * 0.5, 1.0), upright(), 0xffe066)
+        n = n + 1
+        lights = lights + 1
+    }
+    parts.drop_from(sheaves, n)
+    crates = f.crates as *KitPool
+    gems = f.crate_gems as *KitPool
+    rings = f.crate_rings as *KitPool
+    n = 0
+    k = 0
+    while k < list.size(p.crates) {
+        c = list.get_raw(p.crates, k) as *Crate
+        k = k + 1
+        if c.taken || n >= MAX_CRATES { continue }
+        ct = t * 1.4 + c.phase
+        col = crate_colour(c.kind)
+        bob = 2.6 + sin(ct) * 0.18
+        parts.put(crates, n, core.vec3(c.x, bob, c.z), core.vec3(1.55, 1.55, 1.55), core.quat_rotate(t * 0.55 + c.phase, core.vec3(0.0, 1.0, 0.0)), 0xe4b478)
+        gs = 1.45 + sin(ct * 3.0) * 0.1
+        parts.put(gems, n, core.vec3(c.x, bob + 2.15 + sin(ct * 1.3) * 0.22, c.z), core.vec3(gs, gs, gs), core.quat_rotate(t * 1.9 + c.phase, core.vec3(0.3, 1.0, 0.2)), col)
+        rs = 1.35 + sin(ct * 2.0) * 0.1
+        parts.put(rings, n, core.vec3(c.x, 2.3, c.z), core.vec3(rs, 1.0, rs), upright(), col)
+        parts.put(glow, lights, core.vec3(c.x, 4.0, c.z), core.vec3(0.9, 7.0, 0.9), upright(), col)
+        n = n + 1
+        lights = lights + 1
+    }
+    parts.drop_from(crates, n)
+    parts.drop_from(gems, n)
+    parts.drop_from(rings, n)
+    parts.drop_from(glow, lights)
+}

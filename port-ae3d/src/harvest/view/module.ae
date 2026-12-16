@@ -1,0 +1,230 @@
+// harvest.view: where the camera is. The original's rigs as functions of the
+// day: a three-quarter chase behind the header, a tactical survey from
+// above, a slow cinematic orbit (the menu's and the end panel's), and the
+// barn's delivery shot. Pure but for apply(), which hands the engine's
+// camera the answer.
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import harvest.levels
+import harvest.levels (Level)
+import harvest.day
+import harvest.day (Day)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+const FOLLOW = 0
+const OVER = 1
+const CINE = 2
+
+// The chase rig: up, back, how far ahead it looks, and off to one side.
+const CAM_Y = 14.6
+const CAM_D = 18.6
+const CAM_A = 9.5
+const CAM_X = 16.4
+const POUR_Z = -84.0
+
+struct View {
+    mode: int
+    px: float                   // where the camera is
+    py: float
+    pz: float
+    lx: float                   // what it looks at
+    ly: float
+    lz: float
+    wx: float                   // where it wants to be, and to look
+    wy: float
+    wz: float
+    wlx: float
+    wly: float
+    wlz: float
+    az: float                   // the chase rig in polar: round the machine,
+    dist: float                 // how far, how high
+    height: float
+    seeded: bool
+    cine: float                 // the orbit's angle
+    fov: float
+    zoom: float
+    dice: ptr                   // *KitRng: the shake's
+}
+
+new() -> *View {
+    v = heap.new(View)
+    v.px = 0.0
+    v.py = 16.0
+    v.pz = 80.0
+    v.ly = 3.0
+    v.dist = CAM_D
+    v.height = CAM_Y
+    v.cine = num.PI
+    v.fov = 58.0
+    v.zoom = 1.0
+    v.dice = rng.seeded(5) as ptr
+    return v
+}
+
+// The next rig: chase, survey, orbit.
+cycle(v: *View) {
+    v.mode = (v.mode + 1) % 3
+}
+
+// The harvest begins: the camera drops in from above and behind.
+drop_in(v: *View, d: *Day) {
+    sn = sin(d.heading)
+    cs = cos(d.heading)
+    v.mode = FOLLOW
+    v.px = d.x - sn * 30.0 + cs * 11.0
+    v.py = 21.0
+    v.pz = d.z - cs * 30.0 - sn * 11.0
+    v.lx = d.x
+    v.ly = 2.6
+    v.lz = d.z
+    v.seeded = false
+}
+
+// Where the camera wants to be this frame, by the day's state.
+want(v: *View, d: *Day, dt: float) {
+    l = day.level_of(d)
+    sn = sin(d.heading)
+    cs = cos(d.heading)
+    mode = v.mode
+    if d.finished { mode = CINE }
+    if d.over { mode = OVER }
+    if !d.started {
+        // the menu's slow orbit of the plot
+        v.cine = v.cine + dt * 0.085
+        r = num.most(levels.box_x(l), levels.box_z(l)) * 0.78 + 34.0
+        v.wx = d.x + sin(v.cine) * r
+        v.wy = 9.5 + sin(v.cine * 1.7) * 2.0
+        v.wz = d.z + cos(v.cine) * r
+        v.wlx = d.x
+        v.wly = 7.5
+        v.wlz = d.z
+    } else if d.unloading || d.unload_hold > 0.0 {
+        // the delivery: the machine, the pour and the heap in one frame
+        drift = sin(d.clock * 0.45) * 1.6
+        v.wx = 19.0 + drift
+        v.wy = 11.5
+        v.wz = POUR_Z + 21.0
+        v.wlx = -6.0
+        v.wly = 7.4
+        v.wlz = POUR_Z + 2.0
+    } else if mode == FOLLOW {
+        sp = num.abs(d.speed)
+        want_d = (CAM_D + sp * 0.26) * v.zoom
+        want_h = CAM_Y + sp * 0.075
+        ahead = CAM_A + sp * 0.30
+        az = atan2(-sn, -cs) + atan2(-CAM_X, want_d)
+        da = num.wrap_angle(az - v.az)
+        if !v.seeded {
+            v.az = az
+            v.dist = want_d
+            v.height = want_h
+            v.seeded = true
+            da = 0.0
+        }
+        la = 5.5 + num.least(3.0, num.abs(da) * 2.0)
+        if d.intro > 0.0 { la = 3.2 }
+        v.az = v.az + da * (1.0 - exp(-la * dt))
+        v.dist = num.damp(v.dist, want_d, 4.0, dt)
+        v.height = num.damp(v.height, want_h, 4.0, dt)
+        v.wx = d.x + sin(v.az) * v.dist
+        v.wy = v.height
+        v.wz = d.z + cos(v.az) * v.dist
+        v.wlx = d.x + sn * ahead - cs * 3.0
+        v.wly = 2.9
+        v.wlz = d.z + cs * ahead + sn * 3.0
+        // near the barn the rig comes round to show the pad and the tower
+        yd = num.hypot(d.x - day.UNLOAD_X, d.z - day.UNLOAD_Z)
+        yard = num.clamp((48.0 - yd) / 24.0, 0.0, 1.0)
+        if yard > 0.001 {
+            side = 1.0
+            if d.x < day.UNLOAD_X { side = -1.0 }
+            v.wx = num.lerp(v.wx, d.x + side * 16.5, yard)
+            v.wy = num.lerp(v.wy, 13.5, yard)
+            v.wz = num.lerp(v.wz, d.z + 19.5, yard)
+            v.wlx = num.lerp(v.wlx, d.x * 0.62 + day.UNLOAD_X * 0.38, yard)
+            v.wly = num.lerp(v.wly, 5.2, yard)
+            v.wlz = num.lerp(v.wlz, d.z * 0.62 + day.UNLOAD_Z * 0.38, yard)
+        }
+    } else if mode == OVER {
+        // a survey that tracks the machine from 118 up
+        v.wx = d.x * 0.55
+        v.wy = 118.0
+        v.wz = d.z * 0.55 + 84.0
+        v.wlx = d.x * 0.72
+        v.wly = 3.0
+        v.wlz = d.z * 0.72 - 16.0
+    } else {
+        // a low, wide, slow pass
+        v.cine = v.cine + dt * 0.22
+        r = 44.0 + sin(v.cine * 0.5) * 6.0
+        v.wx = d.x + sin(v.cine) * r
+        v.wy = 7.5 + sin(v.cine * 0.7) * 2.2
+        v.wz = d.z + cos(v.cine) * r
+        v.wlx = d.x
+        v.wly = 4.6
+        v.wlz = d.z
+    }
+    lam = 3.4
+    look = 4.0
+    if mode == FOLLOW {
+        lam = 7.0
+        look = 9.0
+    }
+    if mode == OVER { lam = 4.2 }
+    if d.unloading { lam = 2.2 }
+    if d.intro > 0.0 { lam = 1.5 }
+    v.px = num.damp(v.px, v.wx, lam, dt)
+    v.py = num.damp(v.py, v.wy, lam, dt)
+    v.pz = num.damp(v.pz, v.wz, lam, dt)
+    v.lx = num.damp(v.lx, v.wlx, look, dt)
+    v.ly = num.damp(v.ly, v.wly, look, dt)
+    v.lz = num.damp(v.lz, v.wlz, look, dt)
+    // never nearer the machine than 13.5 m, nor under 7 up, off the survey
+    if mode != OVER && !d.unloading {
+        dx = v.px - d.x
+        dz = v.pz - d.z
+        dist = num.hypot(dx, dz)
+        if dist < 13.5 {
+            if dist < 0.001 {
+                dx = -sn
+                dz = -cs
+                dist = 1.0
+            }
+            v.px = d.x + dx / dist * 13.5
+            v.pz = d.z + dz / dist * 13.5
+            v.py = num.most(v.py, 7.0)
+            v.seeded = false
+        }
+    }
+    fov = 55.0 + num.least(1.0, num.abs(d.speed) / day.MAXF) * 9.0
+    if mode == OVER {
+        fov = fov - 8.0
+    } else if mode != FOLLOW {
+        fov = fov + 4.0
+    }
+    v.fov = num.damp(v.fov, fov, 3.0, dt)
+}
+
+// The camera moved for a frame, shaken by the day's knocks and rumble, and
+// leaning a little into a turn.
+apply(v: *View, e: *Engine, d: *Day, dt: float) {
+    want(v, d, dt)
+    fx = day.fx_of(d)
+    sway = juice.sway(fx)
+    dice = v.dice as *KitRng
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, v.fov)
+    core.camera_set_position(cam, core.vec3(v.px + rng.between(dice, -sway, sway), v.py + rng.between(dice, -sway, sway) * 1.3, v.pz + rng.between(dice, -sway, sway)))
+    core.camera_look_at(cam, core.vec3(v.lx, v.ly, v.lz))
+    core.camera_set_roll(cam, -d.steer * num.clamp(num.abs(d.speed) / day.MAXF, 0.0, 1.0) * 0.035 + sin(d.clock * 37.0) * fx.shake * 0.02)
+}
