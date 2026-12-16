@@ -1,0 +1,215 @@
+// marble.saves: the bests kept between runs, as the original kept them in
+// localStorage: for each board the best time, the most gems, the best score
+// and whether it was ever cleared without a drop; and the best clean streak.
+// One line a board in a small text file; nothing is written on a scripted
+// run unless MARBLE_SAVE names the file.
+//
+//     12 31.42 2 2650 1        board, time, gems, score, flawless
+
+import std.list
+import std.string
+import std.fs
+import marble.rules
+import marble.boards
+import marble.boards (Board)
+
+struct Best {
+    played: bool
+    t: float
+    g: int
+    s: int
+    f: bool
+}
+
+struct Record {
+    bests: ptr             // list of *Best, one a board
+    streak: int            // the best clean streak
+    clean: int             // the clean streak running now
+}
+
+record(n: int) -> *Record {
+    r = heap.new(Record)
+    r.bests = list.new()
+    i = 0
+    while i < n {
+        list.add_raw(r.bests, heap.new(Best) as ptr)
+        i = i + 1
+    }
+    return r
+}
+
+best(r: *Record, i: int) -> *Best { return list.get_raw(r.bests, i) as *Best }
+count(r: *Record) -> int { return list.size(r.bests) }
+
+// A finished run folded in: the best time, the most gems, the best score,
+// flawless once flawless always. True when the time is a new best.
+finish(r: *Record, i: int, t: float, gems: int, score: int, drops: int) -> bool {
+    b = best(r, i)
+    is_best = !b.played || t < b.t
+    if is_best { b.t = t }
+    if gems > b.g { b.g = gems }
+    if score > b.s { b.s = score }
+    if drops == 0 { b.f = true }
+    b.played = true
+    if drops == 0 {
+        r.clean = r.clean + 1
+        if r.clean > r.streak { r.streak = r.clean }
+    } else { r.clean = 0 }
+    return is_best
+}
+
+stars_for(r: *Record, i: int, b: *Board) -> int {
+    x = best(r, i)
+    if !x.played { return 0 }
+    return rules.stars_at(x.t, b.star3, b.star2)
+}
+
+rank_for(r: *Record, i: int, b: *Board) -> string {
+    x = best(r, i)
+    if !x.played { return "?" }
+    return rules.rank(stars_for(r, i, b), x.g, boards.count_of(b, boards.GEM))
+}
+
+medals_for(r: *Record, i: int, b: *Board) -> int {
+    x = best(r, i)
+    if !x.played { return 0 }
+    n = 0
+    if rules.medal_gold(x.t, b.star3, b.star2) { n = n + 1 }
+    if rules.medal_sweep(x.t, x.g, boards.count_of(b, boards.GEM), b.star2) { n = n + 1 }
+    if x.f { n = n + 1 }
+    return n
+}
+
+// The totals the menu prints: boards cleared, stars, medals, gems, points.
+cleared(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        if best(r, i).played { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+total_stars(r: *Record, t: ptr) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + stars_for(r, i, boards.get(t, i))
+        i = i + 1
+    }
+    return n
+}
+
+total_medals(r: *Record, t: ptr) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + medals_for(r, i, boards.get(t, i))
+        i = i + 1
+    }
+    return n
+}
+
+total_gems(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + best(r, i).g
+        i = i + 1
+    }
+    return n
+}
+
+all_gems(t: ptr) -> int {
+    n = 0
+    i = 0
+    while i < boards.count(t) {
+        n = n + boards.count_of(boards.get(t, i), boards.GEM)
+        i = i + 1
+    }
+    return n
+}
+
+total_points(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + best(r, i).s
+        i = i + 1
+    }
+    return n
+}
+
+// What Continue opens: the first board not cleared (or the last).
+next_unplayed(r: *Record) -> int {
+    i = 0
+    while i < count(r) {
+        if !best(r, i).played { return i }
+        i = i + 1
+    }
+    return count(r) - 1
+}
+
+// ── The file ──────────────────────────────────────────────────────────
+
+text(r: *Record) -> string {
+    out = "streak ${r.streak}\n"
+    i = 0
+    while i < count(r) {
+        b = best(r, i)
+        if b.played {
+            f = 0
+            if b.f { f = 1 }
+            out = "${out}${i + 1} ${b.t} ${b.g} ${b.s} ${f}\n"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// The text read back into a record (lines it cannot read are left out).
+read_text(r: *Record, data: string) {
+    lines = string.split(data, "\n")
+    k = 0
+    while k < string.array_size(lines) {
+        line = string.array_get(lines, k)
+        parts = string.split(line, " ")
+        n = string.array_size(parts)
+        if n == 2 && string.array_get(parts, 0) == "streak" {
+            v, err = string.to_int(string.array_get(parts, 1))
+            if err == "" { r.streak = v }
+        } else if n == 5 {
+            i, e1 = string.to_int(string.array_get(parts, 0))
+            t, e2 = string.to_float(string.array_get(parts, 1))
+            g, e3 = string.to_int(string.array_get(parts, 2))
+            s, e4 = string.to_int(string.array_get(parts, 3))
+            f, e5 = string.to_int(string.array_get(parts, 4))
+            if e1 == "" && e2 == "" && e3 == "" && e4 == "" && e5 == "" && i >= 1 && i <= count(r) {
+                b = best(r, i - 1)
+                b.played = true
+                b.t = t
+                b.g = g
+                b.s = s
+                b.f = f != 0
+            }
+        }
+        string.array_free(parts)
+        k = k + 1
+    }
+    string.array_free(lines)
+}
+
+load(r: *Record, path: string) -> bool {
+    if path == "" { return false }
+    data, err = fs.read(path)
+    if err != "" { return false }
+    read_text(r, data)
+    return true
+}
+
+save(r: *Record, path: string) -> bool {
+    if path == "" { return false }
+    err = fs.write(path, text(r))
+    return err == ""
+}
