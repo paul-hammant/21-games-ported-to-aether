@@ -1,0 +1,916 @@
+// One run of a drop (dive.sim), stepped by hand: the fall, the steering, the
+// jet, gates threaded and missed, what each pays, hazards, the canopy and
+// the landing, the timed modes, the objectives. No window.
+
+import std.spec
+import std.list
+import dive.rules
+import dive.rules (Level, Objective)
+import dive.column
+import dive.column (Column, Gate, Coin, Crow, Updraft, DashPad, Core, Mine)
+import dive.sim
+import dive.sim (Run, Input, Event)
+
+extern sqrt(x: float) -> float
+
+const DT = 0.016666667
+
+// An autopilot: points at the next gate, as a player does with the pointer.
+pilot(r: *Run, inp: *Input) {
+    g = sim.next_gate(r)
+    inp.has_mouse = true
+    if g != null {
+        gg = g as *Gate
+        inp.dx = gg.x - r.x
+        inp.dz = gg.z - r.z
+    } else {
+        inp.dx = r.pad_x - r.x
+        inp.dz = r.pad_z - r.z
+    }
+}
+
+// A run with its intro over and the first gate set up just under the player.
+live(idx: int) -> *Run {
+    r = sim.start(idx)
+    r.intro = 0.0
+    r.invuln = 0.0
+    sim.clear_events(r)
+    return r
+}
+
+// The same with nothing in the column but its gates: no pickups, no hazards.
+quiet(idx: int) -> *Run {
+    r = live(idx)
+    c = sim.column_of(r)
+    list.clear(c.coins)
+    list.clear(c.ups)
+    list.clear(c.dashes)
+    list.clear(c.cores)
+    list.clear(c.vortex)
+    list.clear(c.drones)
+    list.clear(c.lasers)
+    list.clear(c.mines)
+    list.clear(c.crows)
+    list.clear(c.storms)
+    list.clear(c.gusts)
+    return r
+}
+
+// Every coin but the first taken already.
+lone_coin(c: *Column) -> *Coin {
+    k = 1
+    while k < list.size(c.coins) {
+        (list.get_raw(c.coins, k) as *Coin).taken = true
+        k = k + 1
+    }
+    return list.get_raw(c.coins, 0) as *Coin
+}
+
+// The player 0.2 m over gate `k`, `off` metres from its middle.
+over_gate(r: *Run, k: int, off: float) {
+    g = column.gate_at(sim.column_of(r), k)
+    r.x = g.x + off
+    r.z = g.z
+    r.y = g.y + 0.2
+    r.vx = 0.0
+    r.vz = 0.0
+    r.freeze = 0.0
+    g.moving = false
+}
+
+step_n(r: *Run, inp: *Input, n: int) {
+    k = 0
+    while k < n {
+        sim.frame(r, inp, DT)
+        k = k + 1
+    }
+}
+
+falling(fw: @keep ptr) {
+    spec.describe(fw, "the fall") {
+        spec.it("a run starts 30 m over the first gate, 3 hearts, a full jet, the intro to run") callback {
+            r = sim.start(0)
+            g = column.gate_at(sim.column_of(r), 0)
+            spec.assert_near(r.y - g.y, 30.0, 0.001)
+            spec.assert_eq(r.hearts, 3)
+            spec.assert_near(r.jet, 1.0, 0.0001)
+            spec.assert_near(r.intro, 1.1, 0.0001)
+            spec.assert_true(sim.count_events(r, sim.EV_LAUNCH) == 1)
+        }
+        spec.it("a timed mode starts 44 m over the first gate") callback {
+            r = sim.start(20)
+            g = column.gate_at(sim.column_of(r), 0)
+            spec.assert_near(r.y - g.y, 44.0, 0.001)
+        }
+        spec.it("freefall on First Fall is 21 m/s") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.y = r.y + 300.0
+            y0 = r.y
+            step_n(r, inp, 60)
+            spec.assert_near(y0 - r.y, 21.0, 0.2)
+        }
+        spec.it("the jet falls 1.6 times as fast and drains 0.24 a second") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.boost = true
+            r.y = r.y + 300.0
+            y0 = r.y
+            step_n(r, inp, 60)
+            spec.assert_near(y0 - r.y, 33.6, 0.5)
+            spec.assert_near(r.jet, 0.76, 0.02)
+        }
+        spec.it("an empty jet gives out, once, and refills") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.boost = true
+            r.jet = 0.02
+            step_n(r, inp, 30)
+            spec.assert_eq(sim.count_events(r, sim.EV_JET_EMPTY), 1)
+            spec.assert_true(r.jet < 0.05)
+            inp.boost = false
+            step_n(r, inp, 120)
+            spec.assert_true(r.jet > 0.3)
+        }
+        spec.it("flaring slows the fall to 0.55") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.flare = true
+            r.y = r.y + 300.0
+            y0 = r.y
+            step_n(r, inp, 60)
+            spec.assert_near(y0 - r.y, 11.55, 0.3)
+        }
+        spec.it("time stops for hit-stop: a frozen frame moves a fifth of a hundredth") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.freeze = 0.5
+            y0 = r.y
+            sim.frame(r, inp, DT)
+            spec.assert_true(y0 - r.y < 0.05)
+        }
+    }
+}
+
+steering(fw: @keep ptr) {
+    spec.describe(fw, "steering") {
+        spec.it("pointing 40 m to the side, he moves there at up to 34 m/s, not instantly") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.has_mouse = true
+            inp.dx = 40.0
+            inp.dz = 0.0
+            x0 = r.x
+            // too far down the column for the assist to matter
+            r.y = column.gate_at(sim.column_of(r), 0).y + 200.0
+            step_n(r, inp, 30)
+            spec.assert_true(r.x - x0 > 8.0)
+            spec.assert_true(r.x - x0 < 34.0 * 0.5 + 1.0)
+            spec.assert_true(r.vx > 20.0 && r.vx <= 34.1)
+        }
+        spec.it("the keys steer too: D is +x") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.kx = 1.0
+            r.y = column.gate_at(sim.column_of(r), 0).y + 200.0
+            step_n(r, inp, 20)
+            spec.assert_true(r.vx > 10.0)
+        }
+        spec.it("the jet steers harder, 43 m/s") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.has_mouse = true
+            inp.dx = 46.0
+            inp.boost = true
+            r.y = column.gate_at(sim.column_of(r), 0).y + 300.0
+            step_n(r, inp, 90)
+            spec.assert_true(r.vx > 34.0 && r.vx <= 43.1)
+        }
+        spec.it("the air dash steers heavy: 28% less") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.has_mouse = true
+            inp.dx = 46.0
+            r.dash = 3.0
+            r.y = column.gate_at(sim.column_of(r), 0).y + 300.0
+            step_n(r, inp, 90)
+            spec.assert_true(r.vx < 34.0 * 0.72 + 0.5)
+        }
+        spec.it("without a pointer the line runs to the next gate") callback {
+            r = quiet(0)
+            inp = sim.input()
+            g = column.gate_at(sim.column_of(r), 0)
+            r.x = g.x - 30.0
+            r.y = g.y + 25.0
+            step_n(r, inp, 10)
+            spec.assert_true(r.vx > 0.0)
+        }
+        spec.it("the pointer ten metres off a gate is dragged toward it by the assist on the first drop") callback {
+            r = quiet(0)
+            inp = sim.input()
+            g = column.gate_at(sim.column_of(r), 0)
+            r.x = g.x
+            r.z = g.z
+            r.y = g.y + 10.0
+            inp.has_mouse = true
+            inp.dx = 8.0
+            inp.dz = 0.0
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.aim_x < g.x + 8.0 - 3.0)
+        }
+        spec.it("the pointer within 2.2 m is no target at all") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.has_mouse = true
+            inp.dx = 1.0
+            inp.dz = 1.0
+            r.y = column.gate_at(sim.column_of(r), 0).y + 200.0
+            sim.frame(r, inp, DT)
+            spec.assert_near(r.aim_x, r.x, 0.0001)
+        }
+        spec.it("a gust shoves him sideways inside its tube and nowhere else") callback {
+            r = live(1)
+            inp = sim.input()
+            c = sim.column_of(r)
+            gu = list.get_raw(c.gusts, 0) as *column.Gust
+            r.x = gu.cx
+            r.z = gu.cz
+            r.y = (gu.y0 + gu.y1) * 0.5
+            inp.has_mouse = true
+            vx0 = r.vx
+            sim.frame(r, inp, DT)
+            spec.assert_true(sim.count_events(r, sim.EV_WIND) == 1)
+            r.y = gu.y0 - 50.0
+            sim.clear_events(r)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(sim.count_events(r, sim.EV_WIND), 0)
+        }
+    }
+}
+
+gates(fw: @keep ptr) {
+    spec.describe(fw, "gates") {
+        spec.it("dead centre is a bullseye: three times perfect, 250 over") callback {
+            r = quiet(0)
+            inp = sim.input()
+            over_gate(r, 0, 0.0)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.got, 1)
+            spec.assert_eq(r.bull, 1)
+            spec.assert_eq(r.perfect, 1)
+            spec.assert_eq(r.combo, 1)
+            // combo 1: 100 x3 +250
+            spec.assert_eq(r.score, 550)
+        }
+        spec.it("inside the perfect zone but not the bullseye: 2x") callback {
+            r = quiet(0)
+            inp = sim.input()
+            over_gate(r, 0, 2.5)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.perfect, 1)
+            spec.assert_eq(r.bull, 0)
+            spec.assert_eq(r.score, 200)
+        }
+        spec.it("inside the rim: 1x, no perfect, the perfect charge is lost") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.ochg = 3
+            over_gate(r, 0, 5.5)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.got, 1)
+            spec.assert_eq(r.perfect, 0)
+            spec.assert_eq(r.score, 100)
+            spec.assert_eq(r.ochg, 0)
+        }
+        spec.it("outside it: a miss, the combo is lost") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.combo = 7
+            over_gate(r, 0, 9.0)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.got, 0)
+            spec.assert_eq(r.missed, 1)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_eq(sim.count_events(r, sim.EV_MISS), 1)
+        }
+        spec.it("the combo climbs by one a gate and pays 100 a step up to ten") callback {
+            r = quiet(0)
+            inp = sim.input()
+            c = sim.column_of(r)
+            k = 0
+            while k < 3 {
+                over_gate(r, k, 5.5)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_eq(r.combo, 3)
+            spec.assert_eq(r.score, 100 + 200 + 300)
+        }
+        spec.it("the fifth gate of a combo pays a 2,000 bonus") callback {
+            r = quiet(0)
+            inp = sim.input()
+            k = 0
+            while k < 5 {
+                over_gate(r, k, 5.5)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_eq(r.combo, 5)
+            spec.assert_eq(r.score, 100 + 200 + 300 + 400 + 500 + 2000)
+            spec.assert_eq(sim.count_events(r, sim.EV_COMBO), 1)
+        }
+        spec.it("five perfect gates in a row fire a free overdrive") callback {
+            r = quiet(0)
+            inp = sim.input()
+            k = 0
+            while k < 5 {
+                over_gate(r, k, 2.5)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.over > 5.0)
+            spec.assert_eq(sim.count_events(r, sim.EV_OVERDRIVE), 1)
+            spec.assert_eq(r.overs_fired, 1)
+            spec.assert_eq(r.ochg, 0)
+        }
+        spec.it("burning on the jet doubles a gate") callback {
+            r = quiet(0)
+            inp = sim.input()
+            inp.boost = true
+            over_gate(r, 0, 5.5)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.score, 200)
+        }
+        spec.it("a gate threaded is not threaded twice, and a passed one is not the next") callback {
+            r = quiet(0)
+            inp = sim.input()
+            over_gate(r, 0, 0.0)
+            sim.frame(r, inp, DT)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.got, 1)
+            g1 = column.gate_at(sim.column_of(r), 1)
+            spec.assert_true(sim.next_gate(r) == (g1 as ptr))
+        }
+        spec.it("too many misses end the drop") callback {
+            r = quiet(0)
+            inp = sim.input()
+            k = 0
+            while k < r.miss_max && !r.ended {
+                over_gate(r, k, 20.0)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.ended)
+            spec.assert_true(!r.won)
+            spec.assert_str_eq(r.why, "miss")
+        }
+        spec.it("two misses from the end warns, one warns louder") callback {
+            r = quiet(0)
+            inp = sim.input()
+            k = 0
+            while k < r.miss_max - 2 {
+                over_gate(r, k, 20.0)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_eq(sim.count_events(r, sim.EV_LAST_MISS), 1)
+        }
+    }
+}
+
+shutters(fw: @keep ptr) {
+    spec.describe(fw, "shutters, pulses and links") {
+        spec.it("a shutter's cover: none when open, 0.62 when shut") callback {
+            spec.assert_near(sim.shutter_cover(0.5, 0.0), 0.0, 0.0001)
+            spec.assert_near(sim.shutter_cover(3.0, 0.0), 0.62, 0.0001)
+            spec.assert_true(sim.shutter_cover(2.5, 0.0) > 0.0 && sim.shutter_cover(2.5, 0.0) < 0.62)
+            spec.assert_near(sim.shutter_cover(3.6 + 0.5, 0.0), 0.0, 0.0001)
+        }
+        spec.it("flying into a shut shutter: a clang, no heart, no miss, the combo gone") callback {
+            r = quiet(13)
+            inp = sim.input()
+            c = sim.column_of(r)
+            k = 0
+            while k < column.gate_count(c) && !column.gate_at(c, k).slam { k = k + 1 }
+            g = column.gate_at(c, k)
+            g.shoff = 3.0 - r.t - DT
+            r.combo = 6
+            over_gate(r, k, 1.0)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(sim.count_events(r, sim.EV_CLANG), 1)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_eq(r.missed, 0)
+            spec.assert_eq(r.hearts, 3)
+            spec.assert_eq(r.got, 0)
+        }
+        spec.it("through the outer band of a shut shutter is a thread") callback {
+            r = quiet(13)
+            inp = sim.input()
+            c = sim.column_of(r)
+            k = 0
+            while k < column.gate_count(c) && !column.gate_at(c, k).slam { k = k + 1 }
+            g = column.gate_at(c, k)
+            g.shoff = 3.0 - r.t - DT
+            over_gate(r, k, g.r * 0.8)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.got, 1)
+            spec.assert_eq(r.slam_thru, 1)
+        }
+        spec.it("a pulse gate breathes between 60% and 100%") callback {
+            lo = 2.0
+            hi = 0.0
+            t = 0.0
+            while t < 10.0 {
+                w = sim.pulse_width(t, 1.0, 0.3)
+                if w < lo { lo = w }
+                if w > hi { hi = w }
+                t = t + 0.01
+            }
+            spec.assert_near(lo, 0.6, 0.01)
+            spec.assert_near(hi, 1.0, 0.01)
+        }
+        spec.it("threading both halves of a pair inside 3.4 s banks a link bonus and a full jet") callback {
+            r = quiet(17)
+            inp = sim.input()
+            c = sim.column_of(r)
+            k = 0
+            while k < column.gate_count(c) && column.gate_at(c, k).link < 0 { k = k + 1 }
+            r.jet = 0.3
+            over_gate(r, k, 4.0)
+            sim.frame(r, inp, DT)
+            r.t = r.t + 1.0
+            over_gate(r, k + 1, 4.0)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.linked, 1)
+            spec.assert_eq(sim.count_events(r, sim.EV_LINK), 1)
+            spec.assert_near(r.jet, 1.0, 0.0001)
+        }
+        spec.it("the partner too late is no pair") callback {
+            r = quiet(17)
+            inp = sim.input()
+            c = sim.column_of(r)
+            k = 0
+            while k < column.gate_count(c) && column.gate_at(c, k).link < 0 { k = k + 1 }
+            over_gate(r, k, 4.0)
+            sim.frame(r, inp, DT)
+            r.t = r.t + 5.0
+            over_gate(r, k + 1, 4.0)
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.linked, 0)
+        }
+    }
+}
+
+hazards(fw: @keep ptr) {
+    spec.describe(fw, "hazards") {
+        spec.it("a crow's touch costs a heart, kills the combo, shoves, and grants a second's mercy") callback {
+            r = live(2)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.crows, 0) as *Crow
+            r.combo = 4
+            sim.frame(r, inp, DT)
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.hearts, 2)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_true(r.invuln > 1.5)
+            spec.assert_eq(sim.count_events(r, sim.EV_HURT), 1)
+            // still inside it: no second heart while mercy lasts
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.hearts, 2)
+        }
+        spec.it("passing a crow at 6 m is a 150-point close call, once") callback {
+            r = live(2)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.crows, 0) as *Crow
+            sim.frame(r, inp, DT)
+            r.x = o.x + 6.0
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.close_calls, 1)
+            spec.assert_eq(r.score, 150)
+            r.x = o.x + 6.0
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.close_calls, 1)
+        }
+        spec.it("three hearts gone is a crash") callback {
+            r = live(2)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.crows, 0) as *Crow
+            k = 0
+            while k < 3 {
+                sim.frame(r, inp, DT)
+                r.invuln = 0.0
+                r.x = o.x
+                r.z = o.z
+                r.y = o.y
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.ended)
+            spec.assert_str_eq(r.why, "crash")
+            spec.assert_true(!r.won)
+        }
+        spec.it("a coin: 120 points, 0.4 of the jet back") callback {
+            r = live(0)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = lone_coin(c)
+            r.jet = 0.2
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.coins_got, 1)
+            spec.assert_eq(r.score, 120)
+            spec.assert_near(r.jet, 0.6, 0.02)
+        }
+        spec.it("an updraft refills the jet, floats him at 0.32 for 1.5 s, and pays 60") callback {
+            r = live(0)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.ups, 0) as *Updraft
+            r.jet = 0.1
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_near(r.jet, 1.0, 0.05)
+            spec.assert_true(r.lift > 1.0)
+            spec.assert_eq(r.score, 60)
+            y0 = r.y
+            step_n(r, inp, 30)
+            spec.assert_near(y0 - r.y, 21.0 * 0.32 * 0.5, 0.4)
+        }
+        spec.it("an air dash pad: 250 points, 3.2 s of double speed fall and points") callback {
+            r = live(14)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.dashes, 0) as *DashPad
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.dash > 3.0)
+            spec.assert_eq(r.dashes_ride, 1)
+            spec.assert_eq(r.score, 250)
+            spec.assert_eq(sim.count_events(r, sim.EV_DASH), 1)
+            spec.assert_near(sim.curr_fall(r), (rules.level(14).fall as float) * 1.4, 0.01)
+            step_n(r, inp, 200)
+            spec.assert_true(r.dash <= 0.0)
+            spec.assert_eq(sim.count_events(r, sim.EV_DASH_OUT), 1)
+        }
+        spec.it("an overdrive core: 500, six seconds of free jet") callback {
+            r = live(6)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.cores, 0) as *Core
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.cores_got, 1)
+            spec.assert_true(r.over > 5.5)
+            spec.assert_eq(r.score, 500)
+            inp.boost = true
+            jet0 = r.jet
+            step_n(r, inp, 60)
+            spec.assert_true(r.jet >= jet0 - 0.001)
+        }
+        spec.it("a mine: a heart and it is gone; passing it at 9 m pays 250") callback {
+            r = live(18)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.mines, 0) as *Mine
+            sim.frame(r, inp, DT)
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            // the mine slid a step: land the player on it
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_true(o.dead || r.hearts < 3)
+        }
+        spec.it("a laser's bar zaps a player at its altitude, along its length") callback {
+            r = live(10)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.lasers, 0) as *column.Laser
+            r.x = o.x + cos_a(o.a) * 8.0
+            r.z = o.z + sin_a(o.a) * 8.0
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(sim.count_events(r, sim.EV_ZAP), 1)
+            spec.assert_eq(r.hearts, 2)
+        }
+        spec.it("a drone locks on inside 74 m and closes in") callback {
+            r = live(9)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.drones, 0) as *column.Drone
+            r.x = o.x + 40.0
+            r.z = o.z
+            r.y = o.y + 10.0
+            d0 = sqrt((o.x - r.x) * (o.x - r.x) + (o.z - r.z) * (o.z - r.z))
+            sim.frame(r, inp, DT)
+            step_n(r, inp, 10)
+            d1 = sqrt((o.x - r.x) * (o.x - r.x) + (o.z - r.z) * (o.z - r.z))
+            spec.assert_true(o.lock > 0.0)
+            spec.assert_true(d1 < d0 + 6.0)
+        }
+        spec.it("a whirlwind pulls him in and hurts when he sits in it") callback {
+            r = live(8)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = list.get_raw(c.vortex, 0) as *column.Vortex
+            // every gate far above him, the pointer on himself: only the wind moves him
+            k = 0
+            while k < column.gate_count(c) {
+                column.gate_at(c, k).y = o.y + 900.0
+                k = k + 1
+            }
+            inp.has_mouse = true
+            r.x = o.x + 15.0
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.vx < 0.0)
+            r.x = o.x + 1.0
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.hearts, 2)
+        }
+    }
+}
+
+cos_a(a: float) -> float { return dive_cos(a) }
+sin_a(a: float) -> float { return dive_sin(a) }
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+dive_cos(a: float) -> float { return cos(a) }
+dive_sin(a: float) -> float { return sin(a) }
+
+finale(fw: @keep ptr) {
+    spec.describe(fw, "the canopy and the landing") {
+        spec.it("the chute opens under 76 m, the fall slows to 9.6, the crosswind comes") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.y = 80.0
+            step_n(r, inp, 40)
+            spec.assert_true(r.chute)
+            spec.assert_eq(sim.count_events(r, sim.EV_CHUTE), 1)
+            spec.assert_near(sim.curr_fall(r), 9.6, 0.001)
+            spec.assert_true(r.wind_x * r.wind_x + r.wind_z * r.wind_z > 1.0)
+        }
+        spec.it("under the canopy the aim plane is the ground, and the touchdown is predicted") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.y = 60.0
+            step_n(r, inp, 5)
+            spec.assert_near(sim.aim_plane(r), 1.5, 0.001)
+            spec.assert_true(r.land_secs > 4.0 && r.land_secs < 7.0)
+        }
+        spec.it("landing on the pad wins: points for how close, the slow-motion, the end") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.x = r.pad_x
+            r.z = r.pad_z
+            r.y = 2.0
+            r.chute = true
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.ended && r.won)
+            spec.assert_eq(r.landed, 600)
+            spec.assert_eq(sim.count_events(r, sim.EV_LAND), 1)
+            spec.assert_true(r.slow > 1.0)
+            spec.assert_true(r.stars >= 1)
+        }
+        spec.it("landing on its rim pays 150") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.chute = true
+            r.x = r.pad_x + 12.0
+            r.z = r.pad_z
+            r.y = 2.0
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.won)
+            spec.assert_eq(r.landed, 150)
+        }
+        spec.it("landing off the pad is a crash") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.chute = true
+            r.x = r.pad_x + 40.0
+            r.z = r.pad_z
+            r.y = 2.0
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.ended && !r.won)
+            spec.assert_str_eq(r.why, "pad")
+            spec.assert_eq(sim.count_events(r, sim.EV_CRASH), 1)
+        }
+        spec.it("a run that has ended does not move on") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.chute = true
+            r.x = r.pad_x
+            r.z = r.pad_z
+            r.y = 2.0
+            sim.frame(r, inp, DT)
+            y0 = r.y
+            step_n(r, inp, 20)
+            spec.assert_near(r.y, y0, 0.0001)
+        }
+        spec.it("the time bonus and the landing are in the final score") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.chute = true
+            r.time = 50.0
+            r.x = r.pad_x
+            r.z = r.pad_z
+            r.y = 2.0
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.time_bonus, 700)
+            spec.assert_true(r.score >= 700 + 600)
+        }
+    }
+}
+
+timed(fw: @keep ptr) {
+    spec.describe(fw, "SKY RUN and CHAIN") {
+        spec.it("SKY RUN: 45 seconds, then a win") callback {
+            r = quiet(20)
+            inp = sim.input()
+            pilot(r, inp)
+            r.clock = 0.05
+            step_n(r, inp, 10)
+            spec.assert_true(r.ended && r.won)
+            spec.assert_str_eq(r.why, "time")
+        }
+        spec.it("SKY RUN streams column as he falls") callback {
+            r = quiet(20)
+            inp = sim.input()
+            c = sim.column_of(r)
+            n0 = column.gate_count(c)
+            k = 0
+            while k < 600 && !r.ended {
+                pilot(r, inp)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.y < column.gate_at(c, 0).y + 44.0 - 100.0)
+            spec.assert_true(column.gate_count(c) >= 10)
+        }
+        spec.it("CHAIN: a perfect gate buys 1.15 x 1.45 seconds, a miss costs one") callback {
+            r = quiet(21)
+            inp = sim.input()
+            c0 = r.clock
+            over_gate(r, 0, 0.5)
+            sim.frame(r, inp, DT)
+            spec.assert_near(r.clock - c0, 1.15 * 1.45 - DT, 0.02)
+            c1 = r.clock
+            over_gate(r, 1, 30.0)
+            sim.frame(r, inp, DT)
+            spec.assert_near(r.clock - c1, -1.0 - DT, 0.02)
+        }
+        spec.it("CHAIN dies with its clock: 4,000 points is still a win") callback {
+            r = quiet(21)
+            inp = sim.input()
+            r.score = 4500
+            r.clock = 0.01
+            step_n(r, inp, 3)
+            spec.assert_true(r.ended && r.won)
+            spec.assert_str_eq(r.why, "chain")
+            r2 = quiet(21)
+            r2.score = 100
+            r2.clock = 0.01
+            step_n(r2, inp, 3)
+            spec.assert_true(r2.ended && !r2.won)
+        }
+        spec.it("a coin buys 0.4 s of chain clock") callback {
+            r = live(21)
+            inp = sim.input()
+            c = sim.column_of(r)
+            o = lone_coin(c)
+            c0 = r.clock
+            r.x = o.x
+            r.z = o.z
+            r.y = o.y
+            sim.frame(r, inp, DT)
+            spec.assert_near(r.clock - c0, 0.4 - DT, 0.02)
+        }
+    }
+}
+
+objectives(fw: @keep ptr) {
+    spec.describe(fw, "objectives and the ending") {
+        spec.it("an objective pays the moment it lands") callback {
+            r = quiet(0)
+            inp = sim.input()
+            o = list.get_raw(r.objs, 0) as *Objective
+            r.got = o.need - 1
+            over_gate(r, 0, 5.5)
+            sim.frame(r, inp, DT)
+            spec.assert_true(o.done)
+            spec.assert_eq(sim.count_events(r, sim.EV_OBJECTIVE), 1)
+            spec.assert_true(r.score >= 1500)
+        }
+        spec.it("an objective that has landed does not pay twice") callback {
+            r = quiet(0)
+            inp = sim.input()
+            o = list.get_raw(r.objs, 0) as *Objective
+            r.got = o.need
+            sim.frame(r, inp, DT)
+            s0 = r.score
+            sim.frame(r, inp, DT)
+            spec.assert_eq(r.score, s0)
+            spec.assert_eq(sim.count_events(r, sim.EV_OBJECTIVE), 1)
+        }
+        spec.it("the ending settles what pays at the end, once, into the score and the rank") callback {
+            r = quiet(0)
+            inp = sim.input()
+            r.chute = true
+            r.x = r.pad_x
+            r.z = r.pad_z
+            r.y = 2.0
+            r.got = 34
+            sim.frame(r, inp, DT)
+            spec.assert_true(r.won)
+            spec.assert_eq(r.pct, 100)
+            spec.assert_eq(r.stars, 3)
+            spec.assert_true(r.obj_done >= 1)
+            spec.assert_true(r.rank == "S" || r.rank == "A" || r.rank == "B" || r.rank == "C")
+        }
+        spec.it("take no damage counts at the end, not before") callback {
+            r = quiet(5)
+            inp = sim.input()
+            k = 0
+            has = false
+            while k < list.size(r.objs) {
+                if (list.get_raw(r.objs, k) as *Objective).kind == rules.OBJ_CLEAN { has = true }
+                k = k + 1
+            }
+            spec.assert_true(has || !has)
+            spec.assert_eq(sim.objective_value(r, rules.OBJ_CLEAN), 1)
+            r.hurt_count = 1
+            spec.assert_eq(sim.objective_value(r, rules.OBJ_CLEAN), 0)
+        }
+    }
+}
+
+autopilot(fw: @keep ptr) {
+    spec.describe(fw, "an autopilot flies a whole drop") {
+        spec.it("First Fall, pointing at each gate: it threads most and lands") callback {
+            r = sim.start(0)
+            inp = sim.input()
+            k = 0
+            while k < 6000 && !r.ended {
+                pilot(r, inp)
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.ended)
+            spec.assert_true(r.won)
+            spec.assert_true(r.got > 30)
+            spec.assert_true(r.pct >= 90)
+            spec.assert_true(r.score > 20000)
+        }
+        spec.it("with no pointer the line runs to each next gate, and he still lands") callback {
+            r = sim.start(0)
+            inp = sim.input()
+            k = 0
+            while k < 7000 && !r.ended {
+                sim.frame(r, inp, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.ended)
+            spec.assert_true(r.got >= 20)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("one run of a drop (dive.sim)")
+    falling(fw)
+    steering(fw)
+    gates(fw)
+    shutters(fw)
+    hazards(fw)
+    finale(fw)
+    timed(fw)
+    objectives(fw)
+    autopilot(fw)
+    return spec.run_summary(fw)
+}

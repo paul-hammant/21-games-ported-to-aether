@@ -1,0 +1,1257 @@
+// dive.sim: one run of a drop, with no engine: the player's fall and steering,
+// the jet, the canopy and the landing, every gate crossed and every hazard
+// met, the score, the combo and the objectives. A frame is `sim.frame(run,
+// input, dt)`; what happened in it is a list of events the view, the HUD and
+// the sound read (sim.next_event). Held to the original's numbers by
+// tests/dive/test_sim.ae.
+//
+//     run = sim.start(0)                       // drop 1, First Fall
+//     sim.frame(run, input, 1.0 / 60.0)        // the player's input as a struct
+//     while sim.has_event(run) { ev = sim.next_event(run) ... }
+
+import std.list
+import std.string
+import dive.rules
+import dive.rules (Level, Rng, Objective)
+import dive.column
+import dive.column (Column, Gate, Coin, Updraft, DashPad, Vortex, Crow, Storm, Gust, Drone, Laser, Core, Mine, Link)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern fmod(x: float, y: float) -> float
+
+// ── The events ─────────────────────────────────────────────────────────
+
+const EV_GATE = 1          // a gate threaded: n 0 plain, 1 perfect, 2 bullseye; a the points
+const EV_MISS = 2          // a gate missed
+const EV_COIN = 3
+const EV_UPDRAFT = 4
+const EV_DASH = 5
+const EV_OVERDRIVE = 6     // n 1 from a core, 0 from five perfect gates
+const EV_HURT = 7
+const EV_CLOSE = 8         // a near miss; a the points; text what
+const EV_CLANG = 9         // flew into a shut shutter
+const EV_LINK = 10
+const EV_COMBO = 11        // a the bonus
+const EV_OBJECTIVE = 12    // n the objective; a the points
+const EV_CHUTE = 13
+const EV_LAND = 14
+const EV_CRASH = 15
+const EV_END = 16          // the run is over (n 1 won)
+const EV_JET_EMPTY = 17
+const EV_THUNDER = 18      // a storm's bolt
+const EV_ZAP = 19
+const EV_MINE = 20
+const EV_DRONE_HIT = 21
+const EV_VORTEX = 22
+const EV_LAST_MISS = 23    // n misses left
+const EV_DASH_OUT = 24
+const EV_OVERDRIVE_OUT = 25
+const EV_WIND = 26         // the corridor's whoosh
+const EV_SUCTION = 27
+const EV_LOCK = 28         // a drone's lock-on chirp
+const EV_HUM = 29          // a laser charging nearby
+const EV_TICK = 30         // the timed clock's last seconds; n 1 when it is the last three
+const EV_CHAIN = 31        // the chain clock moved; a the seconds, up or down
+const EV_WARN = 32         // you are about to miss the gate
+const EV_LAUNCH = 33
+
+struct Event {
+    kind: int
+    x: float
+    y: float
+    z: float
+    a: float
+    n: int
+    text: string
+}
+
+// ── The player's input ─────────────────────────────────────────────────
+
+struct Input {
+    has_mouse: bool            // the pointer has been moved
+    dx: float                  // where the pointer points on the plane at the aim height, from the player
+    dz: float
+    kx: float                  // the arrow keys, -1..1
+    kz: float
+    boost: bool                // the jet (the button, Space)
+    flare: bool                // Shift
+}
+
+input() -> *Input {
+    i = heap.new(Input)
+    i.has_mouse = false
+    return i
+}
+
+// ── A run ──────────────────────────────────────────────────────────────
+
+struct Run {
+    level: ptr
+    idx: int
+    col: ptr
+    r: ptr                     // the run's own generator (thunder, the crosswind)
+    objs: ptr
+    gap: float
+    miss_max: int
+    assist: float
+    par: int
+    pad_x: float
+    pad_z: float
+    // the player
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    rot_x: float
+    rot_z: float
+    hearts: int
+    invuln: float
+    combo: int
+    best_combo: int
+    score: int
+    jet: float
+    boost: bool
+    flare: bool
+    chute: bool
+    chute_t: float
+    wind_x: float
+    wind_z: float
+    squash: float
+    landed: int
+    jet_empty: bool
+    lift: float
+    vcool: float
+    lcool: float
+    perfect: int
+    over: float
+    ochg: int
+    dash: float
+    // counters
+    cores_got: int
+    close_calls: int
+    overs_fired: int
+    dashes_ride: int
+    slam_thru: int
+    bull: int
+    linked: int
+    pulse_thru: int
+    coins_got: int
+    got: int
+    missed: int
+    hurt_count: int
+    // time
+    t: float                   // seconds since the run began
+    time: float                // seconds of play (not the intro's)
+    intro: float
+    freeze: float
+    slow: float
+    trauma: float
+    clock: float               // a timed mode's seconds left
+    clang_t: float
+    wt: float
+    warn: bool
+    last_clock: int
+    // the run's end
+    ended: bool
+    won: bool
+    why: string
+    perfect_landing: bool
+    stars: int
+    pct: int
+    rank: string
+    obj_done: int
+    obj_bonus: int
+    time_bonus: int
+    new_best: bool
+    // what the HUD and view read each frame
+    fall: float
+    aim_x: float
+    aim_z: float
+    aim_y: float
+    on_target: bool
+    next_gate: ptr
+    land_x: float
+    land_z: float
+    land_dist: float
+    land_secs: float
+    land_good: bool
+    land_on: bool
+    events: ptr
+    hint_t: float
+    thunder_near: float
+}
+
+level_of(r: *Run) -> *Level { return r.level as *Level }
+column_of(r: *Run) -> *Column { return r.col as *Column }
+rng_of(r: *Run) -> *Rng { return r.r as *Rng }
+
+fresh_counters(r: *Run) {
+    r.hearts = rules.HEARTS
+    r.invuln = 2.6
+    r.combo = 0
+    r.best_combo = 0
+    r.score = 0
+    r.jet = 1.0
+    r.boost = false
+    r.flare = false
+    r.chute = false
+    r.chute_t = 0.0
+    r.squash = 0.0
+    r.landed = 0
+    r.jet_empty = false
+    r.lift = 0.0
+    r.vcool = 0.0
+    r.lcool = 0.0
+    r.perfect = 0
+    r.over = 0.0
+    r.ochg = 0
+    r.dash = 0.0
+    r.cores_got = 0
+    r.close_calls = 0
+    r.overs_fired = 0
+    r.dashes_ride = 0
+    r.slam_thru = 0
+    r.bull = 0
+    r.linked = 0
+    r.pulse_thru = 0
+    r.coins_got = 0
+    r.got = 0
+    r.missed = 0
+    r.hurt_count = 0
+    r.t = 0.0
+    r.time = 0.0
+    r.intro = 1.1
+    r.freeze = 0.0
+    r.slow = 0.0
+    r.trauma = 0.55
+    r.ended = false
+    r.won = false
+    r.why = ""
+    r.vx = 0.0
+    r.vz = 0.0
+    r.rot_x = 0.0
+    r.rot_z = 0.0
+}
+
+// A run of drop `idx`, the player 30 m above the first gate (44 in a timed
+// mode), the intro's second on the clock.
+start(idx: int) -> *Run {
+    l = rules.level(idx)
+    c = column.column(idx)
+    r = heap.new(Run)
+    r.level = l as ptr
+    r.idx = idx
+    r.col = c as ptr
+    r.r = rules.rng(idx * 131 + 7) as ptr
+    r.gap = c.gap
+    r.miss_max = rules.miss_max(l, idx)
+    r.assist = rules.assist(l, idx)
+    r.par = rules.par(l)
+    r.events = list.new()
+    fresh_counters(r)
+    r.objs = rules.objectives(l, idx, rules.rng(idx * 17 + 3))
+    first = column.gate_at(c, 0)
+    r.x = first.x
+    r.z = first.z
+    r.y = first.y + 30.0
+    if rules.stream(l) { r.y = first.y + 44.0 }
+    r.clock = rules.ENDLESS_TIME
+    if l.chain { r.clock = rules.CHAIN_TIME }
+    r.last_clock = 0 - 1
+    r.hint_t = 2.6
+    if idx == 0 { r.hint_t = 6.0 }
+    r.pad_x = 0.0
+    r.pad_z = 0.0
+    if !rules.stream(l) {
+        last = column.gate_at(c, column.gate_count(c) - 1)
+        a = rules.next(rng_of(r)) * 6.283185307
+        d = 16.0 + rules.next(rng_of(r)) * 16.0
+        r.pad_x = rules.clampf(last.x + cos(a) * d, 0.0 - 72.0, 72.0)
+        r.pad_z = rules.clampf(last.z + sin(a) * d, 0.0 - 72.0, 72.0)
+    }
+    r.fall = rules.fall_speed(l, false, false, false, false, false)
+    r.aim_y = r.y - 18.0
+    r.aim_x = r.x
+    r.aim_z = r.z
+    r.next_gate = null
+    r.new_best = false
+    r.rank = ""
+    r.stars = 0
+    r.pct = 0
+    ev(r, EV_LAUNCH, r.x, r.y, r.z, 0.0, 0, "")
+    return r
+}
+
+// ── Events ─────────────────────────────────────────────────────────────
+
+ev(r: *Run, kind: int, x: float, y: float, z: float, a: float, n: int, text: string) {
+    e = heap.new(Event)
+    e.kind = kind
+    e.x = x
+    e.y = y
+    e.z = z
+    e.a = a
+    e.n = n
+    e.text = string.copy(text)
+    list.add_raw(r.events, e as ptr)
+}
+
+has_event(r: *Run) -> bool { return list.size(r.events) > 0 }
+
+// The oldest event, taken off the list (the caller frees it with free_event).
+next_event(r: *Run) -> *Event {
+    e = list.get_raw(r.events, 0) as *Event
+    list.remove(r.events, 0)
+    return e
+}
+
+free_event(e: *Event) { heap.free(e) }
+
+// How many events of a kind wait (a test's way of reading what happened).
+count_events(r: *Run, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(r.events) {
+        if (list.get_raw(r.events, k) as *Event).kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+clear_events(r: *Run) {
+    while list.size(r.events) > 0 { free_event(next_event(r)) }
+}
+
+hypot(a: float, b: float) -> float { return sqrt(a * a + b * b) }
+
+dist3(ax: float, ay: float, az: float, bx: float, by: float, bz: float) -> float {
+    return sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by) + (az - bz) * (az - bz))
+}
+
+shake(r: *Run, amount: float, cap: float) {
+    r.trauma = rules.minf(r.trauma + amount, cap)
+}
+
+// ── What the player is doing ───────────────────────────────────────────
+
+boosting(r: *Run) -> bool {
+    return r.boost && (r.jet > 0.0 || r.over > 0.0) && !r.chute
+}
+
+// The fall speed now.
+curr_fall(r: *Run) -> float {
+    jetted = r.boost && r.jet > 0.0
+    return rules.fall_speed(level_of(r), r.chute, r.flare, jetted, r.dash > 0.0, r.lift > 0.0)
+}
+
+// The first gate not yet threaded or passed, or null.
+next_gate(r: *Run) -> ptr {
+    c = column_of(r)
+    k = 0
+    while k < column.gate_count(c) {
+        g = column.gate_at(c, k)
+        if !g.got && !g.passed { return g as ptr }
+        k = k + 1
+    }
+    return null
+}
+
+// The height the pointer's plane is cast at: the thing aimed at (the next
+// gate, or the pad under the chute).
+aim_plane(r: *Run) -> float {
+    l = level_of(r)
+    if r.chute && !rules.stream(l) { return 1.5 }
+    g = next_gate(r)
+    if g != null { return (g as *Gate).y }
+    return r.y - 18.0
+}
+
+// ── One frame ──────────────────────────────────────────────────────────
+
+// A frame: slow and hit-stop applied to `dt`, then the step. A finished run
+// does not step (the view plays its ending).
+frame(r: *Run, inp: *Input, dt: float) {
+    rdt = dt
+    if r.freeze > 0.0 {
+        r.freeze = r.freeze - dt
+        rdt = dt * 0.07
+    }
+    if r.slow > 0.0 {
+        r.slow = r.slow - dt
+        rdt = rdt * 0.34
+    }
+    if r.ended { return }
+    step(r, inp, rdt)
+    if r.intro <= 0.0 { r.time = r.time + rdt }
+}
+
+// Objectives tick live and pay the instant they land.
+update_objectives(r: *Run) {
+    k = 0
+    while k < list.size(r.objs) {
+        o = list.get_raw(r.objs, k) as *Objective
+        o.cur = rules.mini(o.need, objective_value(r, o.kind))
+        if !o.done && !o.end_only && o.cur >= o.need {
+            o.done = true
+            o.paid = true
+            r.score = r.score + o.pts
+            shake(r, 0.28, 1.0)
+            ev(r, EV_OBJECTIVE, r.x, r.y, r.z, o.pts as float, k, o.text)
+        }
+        k = k + 1
+    }
+}
+
+objective_value(r: *Run, kind: int) -> int {
+    match kind {
+        0 -> { return r.coins_got }
+        1 -> { return r.perfect }
+        2 -> { return r.best_combo }
+        3 -> { return r.got }
+        4 -> { return r.close_calls }
+        5 -> {
+            if r.hurt_count == 0 { return 1 }
+            return 0
+        }
+        6 -> { return r.overs_fired }
+        7 -> { return r.dashes_ride }
+        8 -> { return r.slam_thru }
+        9 -> { return r.bull }
+        10 -> { return r.linked }
+        _ -> { return r.pulse_thru }
+    }
+}
+
+// Where the run is steering for, from the pointer, the keys and the gate
+// ahead: the point on the plane at the aim height.
+aim(r: *Run, inp: *Input, ng: ptr) {
+    l = level_of(r)
+    tx = r.x
+    tz = r.z
+    if inp.has_mouse {
+        od = hypot(inp.dx, inp.dz)
+        if od > 2.2 {
+            cl = rules.minf(od, 46.0) / od
+            tx = r.x + inp.dx * cl
+            tz = r.z + inp.dz * cl
+        }
+    } else if !r.chute && ng != null {
+        // until the pointer moves once, the line runs to the next gate
+        tx = (ng as *Gate).x
+        tz = (ng as *Gate).z
+    }
+    kx = inp.kx
+    kz = inp.kz
+    if kx != 0.0 || kz != 0.0 {
+        ln = hypot(kx, kz)
+        tx = r.x + kx / ln * 30.0
+        tz = r.z + kz / ln * 30.0
+    }
+    // with no gates left the pad is the target
+    if ng == null && !r.chute && !rules.stream(l) && kx == 0.0 && kz == 0.0 {
+        tx = tx * 0.3 + r.pad_x * 0.7
+        tz = tz * 0.3 + r.pad_z * 0.7
+        pdx = tx - r.x
+        pdz = tz - r.z
+        pod = hypot(pdx, pdz)
+        if pod > 2.2 {
+            cl = rules.minf(pod, 52.0) / pod
+            tx = r.x + pdx * cl
+            tz = r.z + pdz * cl
+        }
+    }
+    // the assist pulls the aim toward the gate in the last 42 m
+    if ng != null && !r.chute {
+        g = ng as *Gate
+        dy = rules.absf(g.y - r.y)
+        if dy < 42.0 {
+            t = rules.clampf(1.0 - dy / 42.0, 0.0, 1.0) * r.assist * 0.9
+            tx = tx + (g.x - tx) * t
+            tz = tz + (g.z - tz) * t
+        }
+    }
+    r.aim_x = tx
+    r.aim_z = tz
+}
+
+step(r: *Run, inp: *Input, dt: float) {
+    l = level_of(r)
+    c = column_of(r)
+    py = r.y
+    fall = curr_fall(r)
+    r.fall = fall
+    r.t = r.t + dt
+    if r.intro > 0.0 { r.intro = r.intro - dt }
+    if r.hint_t > 0.0 { r.hint_t = r.hint_t - dt }
+    r.boost = inp.boost
+    r.flare = inp.flare
+    ng = next_gate(r)
+    r.next_gate = ng
+    r.aim_y = aim_plane(r)
+    aim(r, inp, ng)
+    tx = r.aim_x
+    tz = r.aim_z
+    // ---- steering: the velocity chases the aim, a snappier lerp than the original's drift
+    ddx = tx - r.x
+    ddz = tz - r.z
+    dd = hypot(ddx, ddz)
+    des_x = 0.0
+    des_z = 0.0
+    if dd > 1.4 {
+        top = 34.0
+        if r.boost && r.jet > 0.0 { top = 43.0 }
+        if r.chute {
+            if r.flare { top = top * 1.45 } else { top = top * 1.02 }
+        }
+        sp = rules.minf(top, dd * 4.2)
+        if r.flare && !r.chute { sp = sp * 0.7 }
+        if r.dash > 0.0 { sp = sp * 0.72 }
+        des_x = ddx / dd * sp
+        des_z = ddz / dd * sp
+    }
+    rate = 12.0
+    if r.flare { rate = 7.0 }
+    k = 1.0 - exp(0.0 - dt * rate)
+    r.vx = r.vx + (des_x - r.vx) * k
+    r.vz = r.vz + (des_z - r.vz) * k
+    // ---- gusts: a corridor bites only inside its tube
+    i = 0
+    while i < list.size(c.gusts) {
+        g = list.get_raw(c.gusts, i) as *Gust
+        i = i + 1
+        if py < g.y0 || py > g.y1 { continue }
+        gx = r.x - g.cx
+        gz = r.z - g.cz
+        along = gx * g.dx + gz * g.dz
+        perp = rules.absf(0.0 - gx * g.dz + gz * g.dx)
+        if perp > 11.0 || rules.absf(along) > 29.0 { continue }
+        r.vx = r.vx + g.dx * g.force * dt
+        r.vz = r.vz + g.dz * g.force * dt
+        ev(r, EV_WIND, r.x, r.y, r.z, g.dx, 0, "")
+    }
+    // ---- the jet pack
+    on_jet = boosting(r)
+    if on_jet && r.over <= 0.0 {
+        r.jet = r.jet - dt * 0.24
+    } else {
+        r.jet = r.jet + dt * 0.17
+    }
+    r.jet = rules.clampf(r.jet, 0.0, 1.0)
+    if r.boost && r.jet <= 0.0 && !r.jet_empty {
+        r.jet_empty = true
+        ev(r, EV_JET_EMPTY, r.x, r.y, r.z, 0.0, 0, "")
+    }
+    if r.jet > 0.25 { r.jet_empty = false }
+    // ---- integrate
+    prev_y = r.y
+    r.x = rules.clampf(r.x + r.vx * dt, 0.0 - 96.0, 96.0)
+    r.z = rules.clampf(r.z + r.vz * dt, 0.0 - 96.0, 96.0)
+    r.y = r.y - fall * dt
+    r.squash = rules.maxf(0.0, r.squash - dt * 3.0)
+    tilt_x = 0.0
+    if !r.chute { tilt_x = rules.clampf(r.vz * 0.018, 0.0 - 0.32, 0.32) }
+    tilt_z = rules.clampf(0.0 - r.vx * 0.02, 0.0 - 0.34, 0.34)
+    follow = rules.minf(1.0, dt * 8.0)
+    r.rot_x = r.rot_x + (tilt_x - r.rot_x) * follow
+    r.rot_z = r.rot_z + (tilt_z - r.rot_z) * follow
+    if r.invuln > 0.0 { r.invuln = r.invuln - dt }
+    // ---- the chute opens under 76 m, a crosswind comes with it
+    if !r.chute && py < rules.CHUTE_Y && !rules.stream(l) {
+        r.chute = true
+        r.chute_t = 0.0
+        wa = rules.next(rng_of(r)) * 6.283185307
+        wm = 1.05 + (r.idx as float) * 0.16
+        r.wind_x = cos(wa) * wm
+        r.wind_z = sin(wa) * wm
+        shake(r, 0.0, 1.0)
+        ev(r, EV_CHUTE, r.x, r.y, r.z, 0.0, 0, "")
+    }
+    if r.chute {
+        r.chute_t = r.chute_t + dt
+        gk = sin(r.t * 1.15)
+        r.vx = r.vx + r.wind_x * gk * dt
+        r.vz = r.vz + r.wind_z * gk * dt
+        // where the touchdown will be: p + v t + a t^2 / 2
+        tr = rules.maxf(0.0, (r.y - 1.8) / rules.maxf(fall, 0.1))
+        r.land_x = rules.clampf(r.x + r.vx * tr + r.wind_x * gk * tr * tr * 0.5, 0.0 - 160.0, 160.0)
+        r.land_z = rules.clampf(r.z + r.vz * tr + r.wind_z * gk * tr * tr * 0.5, 0.0 - 160.0, 160.0)
+        r.land_secs = tr
+        r.land_dist = hypot(r.land_x - r.pad_x, r.land_z - r.pad_z)
+        r.land_good = r.land_dist < rules.PAD_HIT * 0.55
+        r.land_on = r.land_dist < rules.PAD_HIT
+    }
+    // ---- the air dash wears off
+    if r.dash > 0.0 {
+        r.dash = r.dash - dt
+        if r.dash <= 0.0 {
+            r.dash = 0.0
+            ev(r, EV_DASH_OUT, r.x, r.y, r.z, 0.0, 0, "")
+        }
+    }
+    gates_step(r, c, l, dt, prev_y)
+    if r.ended { return }
+    // ---- the warning that a gate is about to be missed
+    warn_step(r, ng, tx, tz, fall, dt)
+    hazards_step(r, c, l, dt, fall)
+    if r.ended { return }
+    // ---- a timed mode: the clock, the streaming column
+    if rules.stream(l) {
+        r.clock = r.clock - dt
+        if l.chain {
+            if r.clock <= 0.0 {
+                r.clock = 0.0
+                end_run(r, r.score >= rules.CHAIN_T1, "chain")
+                return
+            }
+        } else if r.clock <= 0.0 || r.y < rules.SKY_RUN_FLOOR {
+            r.clock = rules.maxf(0.0, r.clock)
+            end_run(r, true, "time")
+            return
+        }
+        column.stream_more(c, r.y)
+        cs = ((r.clock + 0.9999) as int)
+        if cs != r.last_clock {
+            if r.last_clock >= 0 && cs <= 10 && cs > 0 {
+                n = 0
+                if cs <= 3 { n = 1 }
+                ev(r, EV_TICK, r.x, r.y, r.z, 0.0, n, "")
+            }
+            r.last_clock = cs
+        }
+    }
+    update_objectives(r)
+    // ---- touchdown
+    if r.y <= 2.4 && !r.ended { touch_down(r, l) }
+}
+
+// ── Gates ──────────────────────────────────────────────────────────────
+
+gates_step(r: *Run, c: *Column, l: *Level, dt: float, prev_y: float) {
+    k = 0
+    while k < column.gate_count(c) {
+        g = column.gate_at(c, k)
+        k = k + 1
+        if g.pop > 0.0 {
+            g.pop = g.pop - dt * 6.2
+            continue
+        }
+        if g.fade > 0.0 {
+            g.fade = g.fade - dt * 1.7
+            continue
+        }
+        if g.moving {
+            g.x = g.bx + cos(r.t * g.spd + g.ph) * g.amp
+            g.z = g.bz + sin(r.t * g.spd + g.ph) * g.amp
+        }
+        // a pulse gate breathes between 60% and 100% of its radius
+        if g.pulse {
+            w = pulse_width(r.t, g.pspd, g.ph)
+            g.r = g.rb * w
+        }
+        if g.flash > 0.0 { g.flash = g.flash - dt * 3.0 }
+        // a shutter: open 2.4 s, telegraph 0.35 s, shut 0.85 s of a 3.6 s cycle; the lid
+        // covers the middle 62%, so the outer band is always a way through
+        if g.slam && !g.got { g.shut = shutter_cover(r.t, g.shoff) }
+        g.spin = g.spin + dt * 1.1
+        if !g.got && !g.passed && prev_y >= g.y && r.y < g.y {
+            g.passed = true
+            cross_gate(r, c, l, g)
+            if r.ended { return }
+        }
+    }
+}
+
+// A pulse gate's share of its radius at time t: 0.6 to 1.
+pulse_width(t: float, speed: float, phase: float) -> float {
+    return 0.6 + 0.4 * (0.5 + 0.5 * sin(t * speed * 2.4 + phase))
+}
+
+// The share of the radius a shutter covers at time t of its cycle.
+shutter_cover(t: float, offset: float) -> float {
+    period = 3.6
+    cyc = fmod(t + offset, period)
+    cover = 0.0
+    if cyc > period - 1.2 {
+        if cyc > period - 0.85 { cover = 1.0 } else { cover = (cyc - (period - 1.2)) / 0.35 }
+    }
+    return cover * 0.62
+}
+
+cross_gate(r: *Run, c: *Column, l: *Level, g: *Gate) {
+    d = hypot(r.x - g.x, r.z - g.z)
+    // flew into a shut shutter: no heart, no miss, but the combo is gone
+    if g.slam && g.shut > 0.22 && d < g.shut * g.r * 1.02 {
+        g.flash = 1.4
+        r.combo = 0
+        shake(r, 0.5, 1.0)
+        r.freeze = rules.maxf(r.freeze, 0.055)
+        r.squash = 1.0
+        nx = (r.x - g.x) / rules.maxf(d, 0.0001)
+        nz = (r.z - g.z) / rules.maxf(d, 0.0001)
+        r.vx = r.vx + nx * 14.0
+        r.vz = r.vz + nz * 14.0
+        fresh = r.t - r.clang_t > 0.9
+        if fresh { r.clang_t = r.t }
+        n = 0
+        if fresh { n = 1 }
+        ev(r, EV_CLANG, g.x + nx * d, g.y, g.z + nz * d, g.shut * g.r, n, "")
+        update_objectives(r)
+        return
+    }
+    if d < g.r * 0.95 {
+        thread(r, c, l, g, d)
+    } else {
+        miss_gate(r, c, l, g)
+    }
+}
+
+thread(r: *Run, c: *Column, l: *Level, g: *Gate, d: float) {
+    g.got = true
+    g.flash = 1.3
+    g.pop = 1.0
+    perf_r = g.r * rules.perfect_share(r.idx)
+    bull_r = g.r * rules.bull_share(r.idx)
+    perf = d < perf_r
+    bull = d < bull_r
+    r.got = r.got + 1
+    r.combo = r.combo + 1
+    if r.combo > r.best_combo { r.best_combo = r.combo }
+    if g.slam { r.slam_thru = r.slam_thru + 1 }
+    if g.pulse { r.pulse_thru = r.pulse_thru + 1 }
+    // a link pair: both halves inside 3.4 s banks a bonus and a full jet
+    if g.link >= 0 {
+        lk = list.get_raw(c.links, g.link) as *Link
+        p = g.partner as *Gate
+        if !lk.done {
+            if p != null && p.got && r.t - lk.t < rules.LINK_WINDOW {
+                lk.done = true
+                lk.t = 0.0 - 99.0
+                r.linked = r.linked + 1
+                bonus = rules.link_bonus(r.combo)
+                r.score = r.score + bonus
+                r.jet = 1.0
+                shake(r, 0.4, 1.0)
+                ev(r, EV_LINK, (g.x + p.x) * 0.5, g.y, (g.z + p.z) * 0.5, bonus as float, 0, "")
+            } else {
+                lk.t = r.t
+            }
+        }
+    }
+    if perf {
+        r.perfect = r.perfect + 1
+        if bull { r.bull = r.bull + 1 }
+        r.ochg = r.ochg + 1
+        if r.ochg >= rules.PERF_CHARGE {
+            r.ochg = 0
+            start_overdrive(r, false)
+        }
+    } else {
+        r.ochg = 0
+    }
+    // every five gates the frame answers back
+    cb = rules.combo_bonus(r.combo)
+    if cb > 0 {
+        r.score = r.score + cb
+        shake(r, 0.34, 1.0)
+        ev(r, EV_COMBO, r.x, r.y, r.z, cb as float, r.combo, "")
+    }
+    burning = (r.boost && r.jet > 0.0 && !r.chute) || r.over > 0.0 || r.dash > 0.0
+    pts = rules.gate_points(r.combo, perf, bull, burning)
+    r.score = r.score + pts
+    if bull { r.score = r.score + 250 }
+    if l.chain {
+        add = rules.CHAIN_ADD
+        if perf { add = add * 1.45 }
+        r.clock = r.clock + add
+        ev(r, EV_CHAIN, g.x, g.y, g.z, add, 1, "")
+    }
+    shake(r, 0.14, 0.6)
+    if perf { shake(r, 0.16, 0.6) }
+    fz = 0.03
+    if perf { fz = 0.07 }
+    r.freeze = rules.maxf(r.freeze, fz)
+    kind = 0
+    if bull { kind = 2 } else if perf { kind = 1 }
+    ev(r, EV_GATE, g.x, g.y, g.z, pts as float, kind, "")
+    update_objectives(r)
+}
+
+miss_gate(r: *Run, c: *Column, l: *Level, g: *Gate) {
+    shake(r, 0.24, 1.0)
+    r.missed = r.missed + 1
+    r.ochg = 0
+    g.fade = 1.0
+    had = r.combo
+    r.combo = 0
+    ev(r, EV_MISS, g.x, g.y, g.z, g.r, had, "")
+    if l.chain {
+        r.clock = rules.maxf(0.0, r.clock + rules.CHAIN_MISS)
+        ev(r, EV_CHAIN, g.x, g.y, g.z, rules.CHAIN_MISS, 0 - 1, "")
+    }
+    left = r.miss_max - r.missed
+    if left == 1 || left == 2 { ev(r, EV_LAST_MISS, g.x, g.y, g.z, 0.0, left, "") }
+    if left <= 0 { end_run(r, false, "miss") }
+}
+
+start_overdrive(r: *Run, from_core: bool) {
+    if r.over > 0.0 {
+        r.over = rules.OVERDRIVE_SECONDS
+        return
+    }
+    r.over = rules.OVERDRIVE_SECONDS
+    r.jet = 1.0
+    r.jet_empty = false
+    r.overs_fired = r.overs_fired + 1
+    if from_core { r.cores_got = r.cores_got + 1 }
+    shake(r, 0.32, 1.0)
+    r.freeze = rules.maxf(r.freeze, 0.06)
+    n = 0
+    if from_core { n = 1 }
+    ev(r, EV_OVERDRIVE, r.x, r.y, r.z, 0.0, n, "")
+}
+
+start_dash(r: *Run) {
+    if r.dash > 0.0 {
+        r.dash = rules.DASH_SECONDS
+        r.score = r.score + 120
+        return
+    }
+    r.dash = rules.DASH_SECONDS
+    r.score = r.score + 250
+    r.dashes_ride = r.dashes_ride + 1
+    r.jet = rules.clampf(r.jet + 0.18, 0.0, 1.0)
+    r.jet_empty = false
+    shake(r, 0.3, 1.0)
+    r.freeze = rules.maxf(r.freeze, 0.05)
+    ev(r, EV_DASH, r.x, r.y, r.z, 250.0, 0, "")
+}
+
+// A hit: a heart, the combo, a shove away from `from`.
+hurt(r: *Run, fx: float, fz: float) {
+    if r.invuln > 0.0 || r.ended { return }
+    r.hearts = r.hearts - 1
+    r.hurt_count = r.hurt_count + 1
+    r.combo = 0
+    r.invuln = 1.7
+    r.freeze = 0.09
+    shake(r, 0.8, 1.3)
+    r.squash = 1.0
+    dx = r.x - fx
+    dz = r.z - fz
+    d = rules.maxf(hypot(dx, dz), 0.0001)
+    r.vx = r.vx + dx / d * 16.0
+    r.vz = r.vz + dz / d * 16.0
+    ev(r, EV_HURT, fx, r.y, fz, r.hearts as float, 0, "")
+    if r.hearts <= 0 { end_run(r, false, "crash") }
+}
+
+// ── The warning ────────────────────────────────────────────────────────
+
+// Shouts only when the gate is really going to be missed: where the player
+// will cross its plane, with the steering he can still do in the time left.
+warn_step(r: *Run, ng: ptr, tx: float, tz: float, fall: float, dt: float) {
+    r.warn = false
+    if ng == null || r.chute || r.ended || r.intro > 0.0 || r.time <= 1.6 { return }
+    g = ng as *Gate
+    dy = r.y - g.y
+    if dy > 0.0 && dy < fall * 0.9 {
+        t = dy / rules.maxf(fall, 1.0)
+        ck = rules.minf(1.0, t * 2.4)
+        px = r.x + r.vx * t + (tx - r.x) * ck
+        pz = r.z + r.vz * t + (tz - r.z) * ck
+        dv = hypot(px - g.x, pz - g.z)
+        da = hypot(tx - g.x, tz - g.z)
+        if dv > g.r * 1.1 && da > g.r * 1.1 {
+            r.warn = true
+            if r.t - r.wt > 0.7 {
+                r.wt = r.t
+                ev(r, EV_WARN, g.x, g.y, g.z, 0.0, 0, "")
+            }
+        }
+    }
+}
+
+// ── Hazards and pickups ────────────────────────────────────────────────
+
+close_call(r: *Run, pts: int, words: string, at_x: float, at_y: float, at_z: float) {
+    if r.ended { return }
+    r.score = r.score + pts
+    r.close_calls = r.close_calls + 1
+    ev(r, EV_CLOSE, at_x, at_y, at_z, pts as float, 0, words)
+}
+
+hazards_step(r: *Run, c: *Column, l: *Level, dt: float, fall: float) {
+    crows_step(r, c, dt)
+    storms_step(r, c, dt)
+    if r.ended { return }
+    coins_step(r, c, l, dt)
+    dashes_step(r, c)
+    updrafts_step(r, c, dt)
+    vortices_step(r, c, dt)
+    if r.ended { return }
+    drones_step(r, c, dt, fall)
+    lasers_step(r, c, dt)
+    cores_step(r, c, dt)
+    mines_step(r, c, dt)
+}
+
+crows_step(r: *Run, c: *Column, dt: float) {
+    t = r.t
+    // ---- crows: a ring of flight about a point; touch is a heart, passing close 150
+    i = 0
+    while i < list.size(c.crows) {
+        o = list.get_raw(c.crows, i) as *Crow
+        i = i + 1
+        a = t * o.spd + o.ph
+        o.x = o.cx + cos(a) * o.rad
+        o.z = o.cz + sin(a) * o.rad
+        o.y = o.cy + sin(t * 2.0 + o.ph) * 2.2
+        d = dist3(o.x, o.y, o.z, r.x, r.y, r.z)
+        if d < 3.1 {
+            hurt(r, o.x, o.z)
+        } else if d < 7.5 && !o.near {
+            o.near = true
+            close_call(r, 150, "CLOSE!", o.x, o.y, o.z)
+        } else if d > 12.0 {
+            o.near = false
+        }
+    }
+}
+
+storms_step(r: *Run, c: *Column, dt: float) {
+    t = r.t
+    // ---- storm clouds: they drift, flash, and kill within 6 m
+    i = 0
+    while i < list.size(c.storms) {
+        o = list.get_raw(c.storms, i) as *Storm
+        i = i + 1
+        o.x = o.cx + sin(t * 0.3 + o.ph) * o.drift
+        o.z = o.cz
+        o.bt = o.bt - dt
+        if o.bt <= 0.0 {
+            o.bt = 1.6 + rules.next(rng_of(r)) * 3.4
+            o.flash = 0.2
+            near_bolt = dist3(o.x, o.y, o.z, r.x, r.y, r.z) < 160.0
+            n = 0
+            if near_bolt {
+                n = 1
+                shake(r, 0.22, 1.0)
+            }
+            ev(r, EV_THUNDER, o.x, o.y, o.z, 0.0, n, "")
+        }
+        if o.flash > 0.0 { o.flash = o.flash - dt }
+        d = dist3(o.x, o.y, o.z, r.x, r.y, r.z)
+        if d < 6.0 {
+            hurt(r, o.x, o.z)
+        } else if d < 11.5 && !o.near {
+            o.near = true
+            shake(r, 0.22, 1.0)
+            close_call(r, 200, "THUNDERHEAD", o.x, o.y, o.z)
+        } else if d > 17.0 {
+            o.near = false
+        }
+    }
+    if r.ended { return }
+}
+
+coins_step(r: *Run, c: *Column, l: *Level, dt: float) {
+    t = r.t
+    // ---- coins: pulled in from 22 m, taken inside 8; they refill the jet
+    i = 0
+    while i < list.size(c.coins) {
+        o = list.get_raw(c.coins, i) as *Coin
+        i = i + 1
+        if o.taken { continue }
+        dx = o.x - r.x
+        dy = o.y - r.y
+        dz = o.z - r.z
+        d2 = dx * dx + dy * dy + dz * dz
+        if d2 < 484.0 {
+            m = rules.minf(1.0, dt * (1.0 - d2 / 484.0) * 8.0)
+            o.x = o.x - dx * m
+            o.z = o.z - dz * m
+            o.by = o.by - dy * m
+            o.y = o.by
+        }
+        if d2 < 64.0 {
+            o.taken = true
+            r.coins_got = r.coins_got + 1
+            pts = rules.coin_points(r.combo, r.over > 0.0)
+            r.score = r.score + pts
+            if l.chain {
+                r.clock = r.clock + 0.4
+                ev(r, EV_CHAIN, o.x, o.y, o.z, 0.4, 1, "")
+            }
+            r.jet = rules.clampf(r.jet + 0.4, 0.0, 1.0)
+            ev(r, EV_COIN, o.x, o.y, o.z, pts as float, rules.mini(r.combo, 6), "")
+        }
+    }
+}
+
+dashes_step(r: *Run, c: *Column) {
+    // ---- air dash pads
+    i = 0
+    while i < list.size(c.dashes) {
+        o = list.get_raw(c.dashes, i) as *DashPad
+        i = i + 1
+        if o.taken { continue }
+        dx = o.x - r.x
+        dy = o.y - r.y
+        dz = o.z - r.z
+        if dx * dx + dz * dz < 70.0 && rules.absf(dy) < 9.0 {
+            o.taken = true
+            start_dash(r)
+        }
+    }
+}
+
+updrafts_step(r: *Run, c: *Column, dt: float) {
+    // ---- updrafts: a jet refill and 1.5 s of float
+    if r.lift > 0.0 { r.lift = r.lift - dt }
+    i = 0
+    while i < list.size(c.ups) {
+        o = list.get_raw(c.ups, i) as *Updraft
+        i = i + 1
+        if o.used { continue }
+        dx = o.x - r.x
+        dy = o.y - r.y
+        dz = o.z - r.z
+        if dx * dx + dy * dy * 0.55 + dz * dz < 44.0 {
+            o.used = true
+            r.jet = 1.0
+            r.lift = 1.5
+            r.jet_empty = false
+            r.score = r.score + 60
+            ev(r, EV_UPDRAFT, o.x, o.y, o.z, 60.0, 0, "")
+        }
+    }
+}
+
+vortices_step(r: *Run, c: *Column, dt: float) {
+    t = r.t
+    // ---- whirlwinds: suction that drags you off the line, a heart if you sit in it
+    if r.vcool > 0.0 { r.vcool = r.vcool - dt }
+    i = 0
+    while i < list.size(c.vortex) {
+        o = list.get_raw(c.vortex, i) as *Vortex
+        i = i + 1
+        dx = o.x - r.x
+        dz = o.z - r.z
+        d = hypot(dx, dz)
+        if d < 30.0 { ev(r, EV_SUCTION, o.x, o.y, o.z, d, 0, "") }
+        if d < 26.0 && rules.absf(o.y - r.y) < 40.0 {
+            mult = 20.0
+            if d < 4.0 { mult = 6.0 }
+            pull = (1.0 - d / 26.0) * mult * dt
+            dd = rules.maxf(d, 0.0001)
+            r.vx = r.vx + dx / dd * pull * 3.0
+            r.vz = r.vz + dz / dd * pull * 3.0
+            if d < o.rad * 0.55 && r.vcool <= 0.0 {
+                r.vcool = 1.4
+                hurt(r, o.x, o.z)
+                ev(r, EV_VORTEX, o.x, o.y, o.z, 0.0, 0, "")
+            }
+        }
+    }
+}
+
+cores_step(r: *Run, c: *Column, dt: float) {
+    t = r.t
+    // ---- overdrive: free jet and double points for six seconds
+    if r.over > 0.0 {
+        r.over = r.over - dt
+        if r.over <= 0.0 { ev(r, EV_OVERDRIVE_OUT, r.x, r.y, r.z, 0.0, 0, "") }
+    }
+    i = 0
+    while i < list.size(c.cores) {
+        o = list.get_raw(c.cores, i) as *Core
+        i = i + 1
+        if o.taken { continue }
+        oy = o.y + sin(t * 1.8 + o.ph) * 1.1
+        if dist3(o.x, oy, o.z, r.x, r.y, r.z) < 6.3 {
+            o.taken = true
+            r.score = r.score + 500
+            start_overdrive(r, true)
+        }
+    }
+}
+
+mines_step(r: *Run, c: *Column, dt: float) {
+    t = r.t
+    // ---- drift mines: out and back along a line, a heart on touch, 250 for slipping past
+    i = 0
+    while i < list.size(c.mines) {
+        o = list.get_raw(c.mines, i) as *Mine
+        i = i + 1
+        if o.dead { continue }
+        s = sin(t * o.sp * 0.09 + o.ph) * o.amp
+        mx = rules.clampf(o.hx + o.dx * s, 0.0 - 88.0, 88.0)
+        mz = rules.clampf(o.hz + o.dz * s, 0.0 - 88.0, 88.0)
+        my = o.y + sin(t * 0.9 + o.ph) * 1.6
+        d = dist3(mx, my, mz, r.x, r.y, r.z)
+        o.x = mx
+        o.z = mz
+        if d < 4.4 {
+            o.dead = true
+            shake(r, 0.7, 1.0)
+            r.freeze = rules.maxf(r.freeze, 0.07)
+            ev(r, EV_MINE, mx, my, mz, 0.0, 0, "")
+            hurt(r, mx, mz)
+            continue
+        }
+        if d < 9.5 && !o.near {
+            o.near = true
+            close_call(r, 250, "CLOSE!", mx, my, mz)
+        } else if d > 14.0 {
+            o.near = false
+        }
+    }
+}
+
+drones_step(r: *Run, c: *Column, dt: float, fall: float) {
+    i = 0
+    while i < list.size(c.drones) {
+        o = list.get_raw(c.drones, i) as *Drone
+        i = i + 1
+        o.spin = o.spin + dt * 22.0
+        if o.cool > 0.0 { o.cool = o.cool - dt }
+        dx = r.x - o.x
+        dy = r.y - o.y
+        dz = r.z - o.z
+        dist = sqrt(dx * dx + dy * dy + dz * dz)
+        hunting = dist < 74.0 && !r.chute && !r.ended
+        want = 0.0
+        if hunting { want = 1.0 }
+        o.lock = o.lock + (want - o.lock) * rules.minf(1.0, dt * 3.0)
+        if hunting {
+            ln = rules.maxf(hypot(dx, dz), 0.0001)
+            o.x = o.x + dx / ln * o.spd * dt
+            o.z = o.z + dz / ln * o.spd * dt
+            // it matches your fall speed loosely, so it hangs near you
+            o.y = o.y + (0.0 - fall * 0.92 - dy * 0.6) * dt * 0.9
+            if o.cool <= 0.0 {
+                o.cool = 0.55
+                ev(r, EV_LOCK, o.x, o.y, o.z, 0.0, 0, "")
+            }
+        } else {
+            hx = o.hx - o.x
+            hz = o.hz - o.z
+            hl = hypot(hx, hz)
+            if hl > 2.0 {
+                o.x = o.x + hx / hl * 4.0 * dt
+                o.z = o.z + hz / hl * 4.0 * dt
+            }
+            o.y = o.y + sin(r.t * 1.3 + o.ph) * 0.6 * dt * 6.0
+        }
+        d3 = dist3(o.x, o.y, o.z, r.x, r.y, r.z)
+        if d3 < 3.6 && o.cool <= 0.0 {
+            hurt(r, o.x, o.z)
+            o.cool = 1.6
+            // knocked off: it scatters away so it cannot chain-kill you
+            hl2 = rules.maxf(hypot(dx, dz), 0.0001)
+            o.x = o.x - dx / hl2 * 14.0
+            o.z = o.z - dz / hl2 * 14.0
+            ev(r, EV_DRONE_HIT, o.x, o.y, o.z, 0.0, 0, "")
+        } else if d3 < 9.0 && !o.near {
+            o.near = true
+            close_call(r, 60, "CLOSE CALL", o.x, o.y, o.z)
+        } else if d3 > 16.0 {
+            o.near = false
+        }
+    }
+}
+
+lasers_step(r: *Run, c: *Column, dt: float) {
+    if r.lcool > 0.0 { r.lcool = r.lcool - dt }
+    i = 0
+    while i < list.size(c.lasers) {
+        o = list.get_raw(c.lasers, i) as *Laser
+        i = i + 1
+        o.a = o.a + o.spd * dt
+        dy = r.y - o.y
+        if rules.absf(dy) < 3.2 {
+            dx = r.x - o.x
+            dz = r.z - o.z
+            ca = cos(o.a)
+            sa = sin(o.a)
+            along = dx * ca + dz * sa
+            perp = rules.absf(0.0 - dx * sa + dz * ca)
+            if along > 0.0 && along < o.len && perp < 2.4 && r.lcool <= 0.0 {
+                r.lcool = 1.5
+                hurt(r, r.x, r.z)
+                ev(r, EV_ZAP, r.x, o.y, r.z, 0.0, 0, "")
+            }
+        }
+        if rules.absf(dy) < 70.0 { ev(r, EV_HUM, o.x, o.y, o.z, 0.0, 0, "") }
+    }
+}
+
+// ── The landing, and the end ───────────────────────────────────────────
+
+touch_down(r: *Run, l: *Level) {
+    dpad = hypot(r.x - r.pad_x, r.z - r.pad_z)
+    if dpad < rules.PAD_HIT {
+        r.y = 1.8
+        r.chute = false
+        r.landed = rules.landing_points(dpad)
+        r.slow = 1.5
+        r.perfect_landing = dpad < 3.5
+        ev(r, EV_LAND, r.x, r.y, r.z, dpad, r.landed, "")
+        end_run(r, true, "landed")
+    } else {
+        r.y = 1.0
+        r.trauma = 1.0
+        ev(r, EV_CRASH, r.x, r.y, r.z, dpad, 0, "")
+        end_run(r, false, "pad")
+    }
+}
+
+// The run's over: objectives settled, the stars, the time bonus, the rank.
+end_run(r: *Run, win: bool, why: string) {
+    if r.ended { return }
+    r.ended = true
+    r.won = win
+    r.why = string.copy(why)
+    l = level_of(r)
+    // the end-of-drop objectives are settled before the stars, so what they pay counts
+    done = 0
+    bonus = 0
+    k = 0
+    while k < list.size(r.objs) {
+        o = list.get_raw(r.objs, k) as *Objective
+        o.cur = rules.mini(o.need, objective_value(r, o.kind))
+        if !o.done && o.cur >= o.need { o.done = true }
+        if o.done {
+            done = done + 1
+            if !o.paid {
+                o.paid = true
+                bonus = bonus + o.pts
+            }
+        }
+        k = k + 1
+    }
+    r.score = r.score + bonus
+    r.obj_done = done
+    r.obj_bonus = bonus
+    st = rules.stream(l)
+    r.pct = 0
+    if !st && l.rings > 0 { r.pct = rules.round_half((r.got as float) / (l.rings as float) * 100.0) }
+    r.time_bonus = 0
+    if win && !st { r.time_bonus = rules.time_bonus(r.time) }
+    r.stars = 0
+    if win {
+        r.score = r.score + r.time_bonus + r.landed
+        if st { r.stars = rules.stars_for_score(l, r.score) } else { r.stars = rules.stars_for_drop(r.pct) }
+        r.rank = rules.grade(r.stars, r.pct, rules.HEARTS - r.hurt_count, r.score, r.par, done, list.size(r.objs))
+    } else {
+        r.trauma = 1.1
+    }
+    n = 0
+    if win { n = 1 }
+    ev(r, EV_END, r.x, r.y, r.z, 0.0, n, why)
+}
