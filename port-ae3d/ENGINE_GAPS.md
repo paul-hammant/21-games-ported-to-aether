@@ -11,3 +11,16 @@ name.
 
 Still so at this pin. `aether.sh` builds against a patched copy under
 `build/deps/aephysics`, made once.
+
+## marble: an instanced model does not follow its parent
+
+A model with instancing on (`core.model_enable_instancing`) and a parent set
+(`core.model_set_parent`) draws its instances where their own transforms put
+them in the world: the parent's turn is not applied. Marble Labyrinth hangs
+the whole plate under one pivot that the tilt turns; the shelves, drawn as
+one instanced cube, stayed level while the plate tipped through them (seen
+in `shots/marble/p3-board3` before the change). Smallest program: a pivot
+model turned 10 degrees about x, an instanced cube with two instances parented
+to it, and a plain cube parented beside them; the plain cube turns, the
+instances do not. The port draws a model a shelf instead (a board has 4 to
+about 20 merged shelves), so the count stays small.
