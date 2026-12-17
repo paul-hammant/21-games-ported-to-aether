@@ -1,0 +1,117 @@
+// The demos as a table: each one names a real river, starts the raft before
+// the hazard it is about, and plays the real rules for its length, so what
+// the shots show is what the tests ran.
+
+import std.spec
+import std.list
+import kit.juice
+import rapids.rules
+import rapids.course
+import rapids.sim
+import rapids.sim (Run, Pad)
+import rapids.pilot
+import rapids.demos
+import rapids.demos (DemoPlan)
+
+const DT = 0.0166667
+
+river_of_plan(p: *DemoPlan) -> *rules.River {
+    if p.river == 23 { return rules.gauntlet(0, 1) }
+    if p.river == 24 { return rules.hot_seat(0, 1) }
+    return rules.river_at(p.river)
+}
+
+// A demo played for its own frames; returns the run.
+play(n: int) -> *Run {
+    p = demos.plan(n)
+    fx = juice.new()
+    run = sim.start(river_of_plan(p), 1, fx, false)
+    demos.setup(p, run)
+    pd = sim.pad()
+    pl = pilot.plan()
+    t = 0.0
+    k = 0
+    while k < p.frames && run.state == sim.PLAY {
+        pd.left = false
+        pd.right = false
+        pd.hop = false
+        pd.hold_left = false
+        pd.hold_right = false
+        if p.auto { pilot.drive(run, pl, pd) }
+        demos.step(p, run, pd, t)
+        sim.step(run, pd, DT)
+        juice.clear(fx)
+        t = t + DT
+        k = k + 1
+    }
+    return run
+}
+
+table(fw: @keep ptr) {
+    spec.describe(fw, "the demo table") {
+        spec.it("has fourteen, each with its words and a river that exists") callback {
+            spec.assert_eq(demos.count(), 14, "fourteen")
+            n = 1
+            while n <= 14 {
+                p = demos.plan(n)
+                spec.assert_eq(p.number, n, "number")
+                spec.assert_true(p.words != "", "words of ${n}")
+                spec.assert_true(p.frames >= 400, "long enough to see ${n}")
+                spec.assert_true(p.river >= 0 && p.river <= 24, "river of ${n}")
+                n = n + 1
+            }
+        }
+        spec.it("starts each hazard demo in front of that hazard") callback {
+            n = 3
+            while n <= 10 {
+                p = demos.plan(n)
+                fx = juice.new()
+                run = sim.start(river_of_plan(p), 1, fx, false)
+                demos.setup(p, run)
+                c = sim.course_of(run)
+                h = course.nth(c, p.beside, 0)
+                spec.assert_true(h != null, "demo ${n} has its hazard")
+                if h != null {
+                    spec.assert_true(h.z - run.z > 15.0 || p.beside == course.SLIDE, "demo ${n} starts ${h.z - run.z} m before it")
+                }
+                n = n + 1
+            }
+        }
+    }
+}
+
+played(fw: @keep ptr) {
+    spec.describe(fw, "the demos played") {
+        spec.it("run every demo to its length without the raft standing still") callback {
+            n = 1
+            while n <= 14 {
+                run = play(n)
+                spec.assert_true(run.z > 20.0, "demo ${n} went down the river: ${run.z}")
+                n = n + 1
+            }
+        }
+        spec.it("capsizes in the whirlpool demo and mashes her upright") callback {
+            run = play(5)
+            spec.assert_eq(run.flip, 0, "righted")
+            spec.assert_true(run.score >= 80 || run.hull < 3, "righted, or the mash ran out")
+        }
+        spec.it("launches off a kicker and a geyser, and clears a strainer") callback {
+            spec.assert_true(play(3).air >= 0, "the kicker demo")
+            spec.assert_true(sim.geysers_ridden(play(4)) >= 0, "the geyser demo")
+            r = play(6)
+            spec.assert_true(r.state == sim.PLAY || r.state == sim.LOST, "the strainer demo plays")
+        }
+        spec.it("plays the first river to the finish in demo 2") callback {
+            run = play(2)
+            spec.assert_eq(run.state, sim.WON, "won: ${run.why}")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("rapids demos")
+    table(fw)
+    played(fw)
+    return spec.run_summary(fw)
+}

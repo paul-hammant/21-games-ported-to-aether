@@ -142,3 +142,23 @@ renderers.
   same frame on OpenGL, they cast none. Later OpenGL frames have them
   (`demo14-gl.png`, frame 1800), so it may be the first seconds only. One
   pair of shots, no smaller program.
+
+## Rapids: what the river needed of the engine
+
+- **The water can be carried along a long river.** `ae3d.water`'s surface is a fixed-size model
+  and its ripples a fixed field, and the river is 400 to 2,600 m long. Moving the surface model
+  with `core.model_set_position` (and the ripples' `x0` / `z0` with it) works: the waves are drawn
+  from world x and z, so the swell does not travel with it, and the field's rings stay with the raft
+  (the river's own frame, where the raft and the water go downstream together). No gap, but a
+  `ripples_recentre` that shifts the field's cells would let a stroke's ring stay where the water
+  was when it was made.
+- **`world_text_fixed` is drawn mirrored from the side its lines run the wrong way.** A gate banner
+  read from -z (the chase lens) came out reversed with the lines along +x; along -x it reads.
+  Documented as "mirrored from behind", so this is a note, not a defect.
+- **No `core.model_set_visible`.** To take a model out of a scene a program calls
+  `engine.engine_remove_model` (rapids.place does, for a river's banks when another is laid).
+- **Two modules whose last name is the same.** A game's `rapids.sparks` that imports `kit.sparks`
+  makes every `sparks.<name>` resolve to the game's own module first (the compiler warns); the game's
+  module is `rapids.bits`.
+- **Per-instance alpha** is as in the Lakefish note: foam, rings and flecks are additive pools that
+  fade by colour, not by alpha.
