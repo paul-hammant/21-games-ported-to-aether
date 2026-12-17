@@ -1,0 +1,420 @@
+// The mountain standing in a headless engine (made, never run): the models
+// every mountain builds, the keys and what the rider reads from them, the
+// rider and the course posed from the ride, the shock rings, the sounds the
+// rules ask for, the screens' cards. The real modules, a frame at a time.
+
+import std.spec
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.parts
+import kit.parts (KitModel)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.sfx
+import kit.sfx (KitSfx)
+import powder.levels
+import powder.land
+import powder.course
+import powder.run
+import powder.run (Run, Controls)
+import powder.sim
+import powder.stage
+import powder.stage (Stage)
+import powder.props
+import powder.props (Props)
+import powder.figures
+import powder.figures (Pose)
+import powder.shocks
+import powder.shocks (Shocks)
+import powder.dust
+import powder.controls
+import powder.sound
+import powder.sound (Sounds)
+import powder.rig
+import powder.rig (Rig)
+import powder.save
+import powder.screens
+import powder.screens (Screens)
+import powder.demos
+import powder.demos (Plan)
+
+main() {
+    fw = spec.init()
+    e = engine.engine_new()
+    fx = juice.new()
+    dust = dust.build(null as *Engine)
+    shocks = shocks.new(null as *Engine)
+    spec.describe(fw, "the mountains in the engine") {
+        spec.it("builds each kind of mountain and puts its parts in") callback {
+            li = 0
+            while li < levels.MOUNTAINS {
+                st = stage.open(e, li, false, fx, dust, shocks)
+                c = stage.course_of(st)
+                p = st.props as *Props
+                gm = p.gates as *KitModel
+                spec.assert_eq(parts.part_count(gm), course.gate_count(c) * 4)
+                spec.assert_true(parts.kind_count(gm) >= 1)
+                spec.assert_true(st.rider != null)
+                spec.assert_true(stage.ride(st).mode == run.PLAY)
+                stage.close(st)
+                li = li + 4
+            }
+        }
+        spec.it("stands a forest of eight parts to a tree and a rock of two") callback {
+            st = stage.open(e, 6, false, fx, dust, shocks)
+            c = stage.course_of(st)
+            trees = 0
+            rocks = 0
+            k = 0
+            while k < course.obstacle_count(c) {
+                if course.obstacle_at(c, k).tree { trees = trees + 1 } else { rocks = rocks + 1 }
+                k = k + 1
+            }
+            spec.assert_true(trees > 200)
+            spec.assert_true(rocks > 0)
+            stage.close(st)
+        }
+        spec.it("closes one mountain and opens the next again and again") callback {
+            i = 0
+            while i < 4 {
+                st = stage.open(e, i, i % 2 == 1, fx, dust, shocks)
+                stage.close(st)
+                i = i + 1
+            }
+        }
+        spec.it("a duel brings the rival's model") callback {
+            st = stage.open(e, 1, true, fx, dust, shocks)
+            spec.assert_true(st.rival != null)
+            r = stage.ride(st)
+            stage.frame(st, 0.016, 0.0)
+            spec.assert_true((st.rpose as *Pose).visible)
+            r.rv_z = r.z - 400.0
+            stage.frame(st, 0.016, 0.0)
+            spec.assert_true(!(st.rpose as *Pose).visible)
+            stage.close(st)
+            solo = stage.open(e, 1, false, fx, dust, shocks)
+            spec.assert_true(solo.rival == null)
+            stage.close(solo)
+        }
+    }
+    spec.describe(fw, "the rider in the world") {
+        spec.it("is posed where the ride says, yawed with the travel and leaning into a carve") callback {
+            st = stage.open(e, 0, false, fx, dust, shocks)
+            r = stage.ride(st)
+            r.x = 3.0
+            r.z = 50.0
+            r.y = land.height(stage.mount(st), 3.0, 50.0)
+            r.heading = 0.8
+            r.va = 0.3
+            stage.frame(st, 0.016, 0.0)
+            ps = st.pose as *Pose
+            spec.assert_near(ps.x, 3.0, 0.0001)
+            spec.assert_near(ps.y, r.y, 0.0001)
+            spec.assert_near(ps.yaw, 0.8, 0.0001)
+            k = 0
+            while k < 30 {
+                stage.frame(st, 0.016, 0.0)
+                k = k + 1
+            }
+            spec.assert_true(ps.roll < 0.0 - 0.1)
+            stage.close(st)
+        }
+        spec.it("spins and flips with the ride in the air") callback {
+            st = stage.open(e, 0, false, fx, dust, shocks)
+            r = stage.ride(st)
+            r.grounded = false
+            r.spin = 3.0
+            r.flip = 1.2
+            r.va = 0.0
+            stage.frame(st, 0.016, 0.0)
+            ps = st.pose as *Pose
+            spec.assert_near(ps.yaw, 3.0, 0.0001)
+            spec.assert_near(ps.pitch, 1.2, 0.0001)
+            stage.close(st)
+        }
+        spec.it("blinks while the board is protected after a fall") callback {
+            st = stage.open(e, 0, false, fx, dust, shocks)
+            r = stage.ride(st)
+            r.inv = 2.0
+            seen_on = 0
+            seen_off = 0
+            k = 0
+            while k < 40 {
+                r.time_run = (k as float) * 0.016
+                stage.frame(st, 0.016, 0.0)
+                if (st.pose as *Pose).visible { seen_on = seen_on + 1 } else { seen_off = seen_off + 1 }
+                k = k + 1
+            }
+            spec.assert_true(seen_on > 5 && seen_off > 5)
+            stage.close(st)
+        }
+        spec.it("crouches while an ollie is charged") callback {
+            st = stage.open(e, 0, false, fx, dust, shocks)
+            r = stage.ride(st)
+            r.charging = true
+            r.charge = 1.0
+            k = 0
+            while k < 30 {
+                stage.frame(st, 0.016, 0.0)
+                k = k + 1
+            }
+            spec.assert_true((st.pose as *Pose).crouch > 0.7)
+            stage.close(st)
+        }
+    }
+    spec.describe(fw, "the rings of snow") {
+        spec.it("spreads a ring for a burst named ring_ and takes it away after half a second") callback {
+            sh = shocks.new(null as *Engine)
+            f = juice.new()
+            juice.burst(f, "ring_gold", 1.0, 2.0, 3.0, 5.0)
+            juice.burst(f, "spray", 1.0, 2.0, 3.0, 5.0)
+            shocks.hear(sh, f)
+            spec.assert_eq(shocks.active(sh), 1)
+            spec.assert_eq(sh.started, 1)
+            k = 0
+            while k < 20 {
+                shocks.step(sh, 0.016)
+                k = k + 1
+            }
+            spec.assert_eq(shocks.active(sh), 1)
+            while k < 50 {
+                shocks.step(sh, 0.016)
+                k = k + 1
+            }
+            spec.assert_eq(shocks.active(sh), 0)
+        }
+        spec.it("knows its colours by name") callback {
+            spec.assert_eq(shocks.colour_of("gold"), 0xffd23e)
+            spec.assert_eq(shocks.colour_of("gate_1"), 0xff7a3e)
+            spec.assert_eq(shocks.colour_of("nonsense"), 0xffffff)
+        }
+    }
+    spec.describe(fw, "the particles and sounds the rules name") {
+        spec.it("every burst the rules say has a kind that throws it") callback {
+            m = levels.get(15)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            sim.begin(r)
+            // a ride's worth of events, from the pilot over mountains with everything
+            names = ["spray", "mist", "spark_cyan", "spark_gold", "spark_green", "spark_red", "spray_gold", "ring_white", "ring_gold", "ring_cyan", "ring_green", "ring_red", "ring_ice", "ring_gate_0", "ring_gate_1"]
+            k = 0
+            while k < 15 {
+                juice.burst(f, names[k], 0.0, 0.0, 0.0, 3.0)
+                k = k + 1
+            }
+            sparks.hear(dust, f)
+            spec.assert_eq(dust.unknown, 0)
+            spec.assert_true(sparks.thrown(dust, "spray") >= 3)
+        }
+        spec.it("every sound the rules ask for has a voice") callback {
+            snd = sound.build(null as *Engine)
+            names = ["gate", "miss", "tick", "trick", "chain", "ring", "orb", "flow_tick", "grind", "duel", "bigair", "jump", "pop", "land", "crash", "perfect", "powder", "boost", "ice", "wind", "bonus", "flow", "win", "lose"]
+            f = juice.new()
+            k = 0
+            while k < 24 {
+                juice.sound(f, names[k], 1.0)
+                k = k + 1
+            }
+            sfx.hear(sound.kit_of(snd), f)
+            spec.assert_eq(sound.kit_of(snd).unknown, 0)
+        }
+        spec.it("plays the sounds the rules said while it rides") callback {
+            m = levels.get(0)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            sim.begin(r)
+            snd = sound.build(null as *Engine)
+            g = course.gate_at(c, 0)
+            r.x = g.x
+            r.z = g.z - 0.2
+            r.prev_z = r.z
+            r.y = land.height(m, r.x, r.z)
+            r.speed = 20.0
+            r.go_timer = 0.0
+            sim.step(r, sim.keys(), 1.0 / 60.0)
+            sound.frame(snd, r, 0.016)
+            spec.assert_true(sfx.played(sound.kit_of(snd), "gate") >= 1)
+        }
+        spec.it("quickens the music as the clock runs down") callback {
+            spec.assert_near(sound.tempo(60.0), 88.0, 0.01)
+            spec.assert_true(sound.tempo(5.0) > 120.0)
+            spec.assert_near(sound.tempo(0.0), 134.0, 0.01)
+        }
+    }
+    spec.describe(fw, "the keys") {
+        keys = engine.engine_input(e)
+        controls.bind(keys)
+        spec.it("every action is the game's own, bound") callback {
+            spec.assert_true(input.action_named(keys, "pw_steer") != null)
+            spec.assert_true(input.action_named(keys, "pw_lift") != null)
+            spec.assert_true(input.action_named(keys, "pw_ollie") != null)
+            spec.assert_true(input.action_named(keys, "pw_grab") != null)
+            spec.assert_true(input.action_named(keys, "pw_pause") != null)
+            spec.assert_true(input.action_named(keys, "pw_restart") != null)
+        }
+        spec.it("left and right, up and the grab read as the rider's keys") callback {
+            k = sim.keys()
+            input.inject_key(keys, platform.KEY_LEFT, true)
+            input.inject_key(keys, platform.KEY_W, true)
+            input.inject_key(keys, platform.KEY_LEFT_SHIFT, true)
+            input.poll_frame(keys, 0.016)
+            controls.read(keys, k)
+            spec.assert_true(k.left && !k.right)
+            spec.assert_true(k.up && !k.down)
+            spec.assert_true(k.grab)
+            input.inject_key(keys, platform.KEY_LEFT, false)
+            input.inject_key(keys, platform.KEY_W, false)
+            input.inject_key(keys, platform.KEY_LEFT_SHIFT, false)
+            input.inject_key(keys, platform.KEY_D, true)
+            input.inject_key(keys, platform.KEY_S, true)
+            input.poll_frame(keys, 0.016)
+            controls.read(keys, k)
+            spec.assert_true(k.right && !k.left)
+            spec.assert_true(k.down && !k.up)
+            input.inject_key(keys, platform.KEY_D, false)
+            input.inject_key(keys, platform.KEY_S, false)
+        }
+        spec.it("the ollie key is an edge down and an edge up") callback {
+            k = sim.keys()
+            input.inject_key(keys, platform.KEY_SPACE, true)
+            input.poll_frame(keys, 0.016)
+            controls.read(keys, k)
+            spec.assert_true(k.press && !k.release)
+            input.poll_frame(keys, 0.016)
+            controls.read(keys, k)
+            spec.assert_true(!k.press)
+            input.inject_key(keys, platform.KEY_SPACE, false)
+            input.poll_frame(keys, 0.016)
+            controls.read(keys, k)
+            spec.assert_true(k.release)
+        }
+    }
+    spec.describe(fw, "the chase camera") {
+        spec.it("sits behind and above the rider and looks down the mountain") callback {
+            m = levels.get(0)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            cam = rig.rig()
+            r.z = 100.0
+            r.y = land.height(m, 0.0, 100.0)
+            rig.update(cam, r, 0.016, false)
+            spec.assert_true(cam.pz < r.z - 4.0)
+            spec.assert_true(cam.py > r.y + 1.0)
+            spec.assert_true(cam.lz > r.z + 5.0)
+            spec.assert_near(cam.px, 0.0, 0.3)
+        }
+        spec.it("pulls back and up in the air and wider with speed") callback {
+            m = levels.get(0)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            r.z = 100.0
+            r.y = land.height(m, 0.0, 100.0)
+            ground = rig.rig()
+            air = rig.rig()
+            a = 0
+            while a < 60 {
+                rig.update(ground, r, 0.016, false)
+                a = a + 1
+            }
+            r.grounded = false
+            r.vy = 6.0
+            a = 0
+            while a < 60 {
+                rig.update(air, r, 0.016, false)
+                a = a + 1
+            }
+            spec.assert_true(air.fov > ground.fov)
+            fast = run.open(m, c, f, false)
+            fast.speed = 40.0
+            fast.z = 100.0
+            fast.y = r.y
+            wide = rig.rig()
+            a = 0
+            while a < 120 {
+                rig.update(wide, fast, 0.016, false)
+                a = a + 1
+            }
+            spec.assert_true(wide.fov > ground.fov + 6.0)
+        }
+        spec.it("tucking widens the lens") callback {
+            m = levels.get(0)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            r.y = land.height(m, 0.0, 0.0)
+            a = rig.rig()
+            b = rig.rig()
+            n = 0
+            while n < 120 {
+                rig.update(a, r, 0.016, false)
+                rig.update(b, r, 0.016, true)
+                n = n + 1
+            }
+            spec.assert_true(b.fov > a.fov + 3.0)
+        }
+        spec.it("cranes up and back for the tumble") callback {
+            m = levels.get(0)
+            c = course.build(m)
+            f = juice.new()
+            r = run.open(m, c, f, false)
+            r.z = 100.0
+            r.y = land.height(m, 0.0, 100.0)
+            r.mode = run.CRASH
+            a = rig.rig()
+            n = 0
+            while n < 60 {
+                rig.update(a, r, 0.016, false)
+                n = n + 1
+            }
+            normal = rig.rig()
+            r.mode = run.PLAY
+            n = 0
+            while n < 60 {
+                rig.update(normal, r, 0.016, false)
+                n = n + 1
+            }
+            spec.assert_true(a.py > normal.py + 1.0)
+            spec.assert_true(a.pz < normal.pz - 1.0)
+        }
+    }
+    spec.describe(fw, "the demos table") {
+        spec.it("every demo names a mountain and feature that exist") callback {
+            i = 1
+            while i <= demos.count() {
+                p = demos.plan(i)
+                spec.assert_eq(p.number, i)
+                if p.mountain >= 0 {
+                    spec.assert_true(p.mountain < levels.MOUNTAINS)
+                    if p.feature != "" {
+                        c = course.build(levels.get(p.mountain))
+                        spec.assert_true(demos.start_z(p, c) >= 0.0)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        spec.it("holds a key between its two times and no other") callback {
+            p = demos.plan(1)
+            spec.assert_true(demos.held(p, demos.RIGHT, 0.5))
+            spec.assert_true(!demos.held(p, demos.RIGHT, 1.2))
+            spec.assert_true(demos.held(p, demos.LEFT, 2.0))
+            spec.assert_true(!demos.held(p, demos.LEFT, 0.5))
+        }
+        spec.it("a demo out of range does nothing") callback {
+            p = demos.plan(999)
+            spec.assert_eq(p.number, 0)
+            spec.assert_true(!p.script && !p.auto)
+        }
+    }
+    engine.engine_free(e)
+    return spec.run_summary(fw)
+}

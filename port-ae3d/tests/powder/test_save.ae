@@ -1,0 +1,111 @@
+// powder.save: what a won ride writes down, and reads back.
+
+import std.spec
+import std.fs
+import kit.juice
+import powder.levels
+import powder.course
+import powder.run
+import powder.run (Run)
+import powder.save
+import powder.save (Save)
+
+won_run(li: int, score: int, stars: int, rank: int, bails: int, left: float) -> *Run {
+    m = levels.get(li)
+    c = course.build(m)
+    fx = juice.new()
+    r = run.open(m, c, fx, false)
+    r.score = score
+    r.stars = stars
+    r.rank = rank
+    r.bails = bails
+    r.time = left
+    r.won = true
+    return r
+}
+
+records(fw: @keep ptr) {
+    spec.describe(fw, "the record") {
+        spec.it("starts empty with only the first mountain open") callback {
+            s = save.open("build/powder.tmp/none")
+            spec.assert_eq(save.total_stars(s), 0)
+            spec.assert_true(save.unlocked(s, 0, false))
+            spec.assert_true(!save.unlocked(s, 1, false))
+            spec.assert_true(save.unlocked(s, 5, true))
+            spec.assert_eq(save.rank(s, 0), 0 - 1)
+            spec.assert_eq(save.career_score(s), 0)
+        }
+        spec.it("a win opens the next mountain and keeps the stars, score, rank and time") callback {
+            s = save.open("build/powder.tmp/none")
+            r = won_run(0, 7000, 3, 5, 0, 30.0)
+            k = save.record_win(s, r, 0)
+            spec.assert_true(k.new_best)
+            spec.assert_eq(save.stars(s, 0), 3)
+            spec.assert_eq(save.best_score(s, 0), 7000)
+            spec.assert_eq(save.rank(s, 0), 5)
+            spec.assert_true(save.was_clean(s, 0))
+            spec.assert_true(save.unlocked(s, 1, false))
+            spec.assert_near(save.best_time(s, 0), levels.get(0).time - 30.0, 0.11)
+        }
+        spec.it("keeps the better of two rides, never the worse") callback {
+            s = save.open("build/powder.tmp/none")
+            _a = save.record_win(s, won_run(0, 7000, 3, 5, 0, 30.0), 0)
+            k = save.record_win(s, won_run(0, 4000, 1, 2, 2, 10.0), 0)
+            spec.assert_true(!k.new_best)
+            spec.assert_eq(save.stars(s, 0), 3)
+            spec.assert_eq(save.best_score(s, 0), 7000)
+            spec.assert_eq(save.rank(s, 0), 5)
+            spec.assert_near(save.best_time(s, 0), levels.get(0).time - 30.0, 0.11)
+        }
+        spec.it("does not call a bailed ride clean, and counts a duel won") callback {
+            s = save.open("build/powder.tmp/none")
+            _a = save.record_win(s, won_run(1, 5000, 2, 3, 1, 20.0), 1)
+            spec.assert_true(!save.was_clean(s, 1))
+            m5 = won_run(4, 5000, 2, 3, 0, 20.0)
+            m5.missed = 2
+            _c = save.record_win(s, m5, 4)
+            spec.assert_true(!save.was_clean(s, 4))
+            r = won_run(2, 5000, 2, 3, 0, 20.0)
+            r.duel = true
+            _b = save.record_win(s, r, 2)
+            spec.assert_eq(s.duels, 1)
+        }
+        spec.it("adds the best scores into the career") callback {
+            s = save.open("build/powder.tmp/none")
+            _a = save.record_win(s, won_run(0, 5000, 2, 3, 0, 20.0), 0)
+            _b = save.record_win(s, won_run(1, 3000, 1, 1, 0, 5.0), 1)
+            spec.assert_eq(save.career_score(s), 8000)
+            spec.assert_eq(save.total_stars(s), 3)
+        }
+        spec.it("writes to its files and reads the same back") callback {
+            s = save.open("build/powder.tmp/rec")
+            _a = save.record_win(s, won_run(0, 5000, 2, 3, 0, 20.0), 0)
+            _b = save.record_win(s, won_run(3, 9000, 3, 4, 2, 8.0), 3)
+            spec.assert_true(save.flush(s))
+            t = save.open("build/powder.tmp/rec")
+            spec.assert_eq(save.stars(t, 0), 2)
+            spec.assert_eq(save.best_score(t, 3), 9000)
+            spec.assert_eq(save.rank(t, 3), 4)
+            spec.assert_true(save.was_clean(t, 0))
+            spec.assert_true(!save.was_clean(t, 3))
+            spec.assert_eq(save.career_score(t), 14000)
+            _x = fs.delete("build/powder.tmp/rec.save")
+            _y = fs.delete("build/powder.tmp/rec.extra")
+        }
+        spec.it("ignores a file that is not its own") callback {
+            _w = fs.write("build/powder.tmp/bad.save", "harvest 1 5 0 0\n9 9 9 9\n")
+            _v = fs.write("build/powder.tmp/bad.extra", "garbage\nxx yy\n")
+            s = save.open("build/powder.tmp/bad")
+            spec.assert_eq(save.total_stars(s), 0)
+            spec.assert_eq(save.rank(s, 0), 0 - 1)
+            _x = fs.delete("build/powder.tmp/bad.save")
+            _y = fs.delete("build/powder.tmp/bad.extra")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    records(fw)
+    return spec.run_summary(fw)
+}

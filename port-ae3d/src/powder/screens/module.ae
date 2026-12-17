@@ -1,0 +1,433 @@
+// powder.screens: the title, the mountain select, the pause menu and its
+// settings, how to play and the end card, as the engine's menus
+// (ae3d.menu): lists in panels whose rows the game draws itself (a
+// mountain's card: its number and name, stars, rank, best score and time, or
+// the lock). A click on a card starts that mountain. Over the same night
+// blue the original's CSS was, with its gold buttons.
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import kit.num
+import powder.levels
+import powder.levels (Mountain)
+import powder.run
+import powder.run (Run)
+import powder.course
+import powder.ranks
+import powder.goals
+import powder.save
+import powder.save (Save)
+
+struct Screens {
+    save: ptr            // *Save
+    all: bool
+    duel: bool           // the mode chosen: solo or a duel
+    title: ptr
+    title_ride: int
+    title_duel: int
+    title_select: int
+    title_how: int
+    title_quit: int
+    title_career: int
+    how: ptr
+    how_back: int
+    select: ptr
+    select_list: ptr
+    select_mode: int
+    select_back: int
+    select_total: int
+    pause: ptr
+    pause_resume: int
+    pause_restart: int
+    pause_select: int
+    pause_settings: int
+    pause_quit: int
+    settings: ptr
+    set_volume: int
+    set_music: int
+    set_fps: int
+    set_back: int
+    end: ptr
+    end_kick: int
+    end_title: int
+    end_stars: int
+    end_bar: int
+    end_l1: int
+    end_l2: int
+    end_l3: int
+    end_l4: int
+    end_l5: int
+    end_l6: int
+    end_menu: int
+    end_retry: int
+    end_next: int
+    // what the frame's clicks asked for
+    want_ride: bool
+    want_duel: bool
+    want_mountain: int   // a card clicked (-1 none)
+    want_next: bool
+    want_retry: bool
+    want_select: bool
+    want_quit: bool
+    settings_changed: bool
+}
+
+night_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.03, 0.06, 0.14, 0.32),
+        panel: hud.rgba(0.07, 0.11, 0.20, 0.96),
+        panel_line: hud.rgba(1.0, 0.82, 0.30, 0.55),
+        face: hud.rgba(0.14, 0.22, 0.38, 1.0),
+        face_hover: hud.rgba(0.20, 0.32, 0.54, 1.0),
+        face_down: hud.rgba(0.09, 0.15, 0.27, 1.0),
+        text: hud.rgba(0.93, 0.97, 1.0, 1.0),
+        text_dim: hud.rgba(0.62, 0.77, 1.0, 1.0),
+        accent: hud.rgba(1.0, 0.82, 0.24, 1.0),
+        field: hud.rgba(0.04, 0.07, 0.14, 1.0)
+    }
+}
+
+cream() -> Vec4 { return hud.rgba(0.93, 0.97, 1.0, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.62, 0.77, 1.0, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.82, 0.24, 1.0) }
+mint() -> Vec4 { return hud.rgba(0.49, 1.0, 0.75, 1.0) }
+off() -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, 0.18) }
+
+// The colour of a run rank's letter.
+rank_colour(rank: int) -> Vec4 {
+    if rank >= ranks.S { return hud.rgba(1.0, 0.82, 0.24, 1.0) }
+    if rank == ranks.A { return hud.rgba(0.49, 1.0, 0.75, 1.0) }
+    if rank == ranks.B { return hud.rgba(0.62, 0.89, 1.0, 1.0) }
+    if rank == ranks.C { return hud.rgba(0.87, 0.91, 1.0, 1.0) }
+    if rank == ranks.D { return hud.rgba(0.76, 0.66, 0.54, 1.0) }
+    return hud.rgba(1.0, 0.54, 0.48, 1.0)
+}
+
+// A mountain's card in the select list: number, name, stars, rank, the
+// bests; or the lock.
+draw_card(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    sv = sc.save as *Save
+    s = hud.px(o, 1.0)
+    face = hud.rgba(0.13, 0.21, 0.37, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.19, 0.30, 0.52, 1.0) }
+    if (state & menu.ROW_PRESSED) != 0 { face = hud.rgba(0.08, 0.14, 0.26, 1.0) }
+    hud.round_rect(o, x, y, w, h, 8.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 1.5 * s, gold()) }
+    m = levels.get(row)
+    open = save.unlocked(sv, row, sc.all)
+    nc = cream()
+    if !open { nc = hud.rgba(0.5, 0.58, 0.72, 1.0) }
+    _a = hud.text(o, x + 16.0 * s, y + 8.0 * s, 18.0 * s, "${row + 1}. ${m.name}", nc)
+    if !open {
+        _b = hud.text(o, x + 16.0 * s, y + 33.0 * s, 13.0 * s, "locked: finish the mountain before it", dim())
+        return
+    }
+    st = save.stars(sv, row)
+    k = 0
+    while k < 3 {
+        c = off()
+        if k < st { c = gold() }
+        hud.circle(o, x + 24.0 * s + (k as float) * 20.0 * s, y + 43.0 * s, 7.0 * s, hud.style(c))
+        k = k + 1
+    }
+    best = "not ridden yet"
+    if save.best_score(sv, row) > 0 {
+        best = "best ${save.best_score(sv, row)}   ${num.fixed(save.best_time(sv, row), 1)} s"
+        if save.was_clean(sv, row) { best = "${best}   clean" }
+    }
+    _c = hud.text(o, x + 96.0 * s, y + 35.0 * s, 13.0 * s, best, dim())
+    rk = save.rank(sv, row)
+    if rk >= 0 {
+        _d = hud.text_box(o, x, y + 8.0 * s, w - 18.0 * s, 30.0 * s, ranks.letter(rk), rank_colour(rk), hud.ALIGN_RIGHT)
+    }
+}
+
+screens(e: *Engine, sv: *Save, all: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.save = sv as ptr
+    sc.all = all
+    sc.want_mountain = 0 - 1
+    menu.set_theme(engine.engine_menus(e), night_theme())
+
+    title = menu.menu_new("title")
+    menu.set_closable(title, false)
+    menu.set_panel(title, hud.CENTRE, 0.0, 70.0, 520.0, 460.0)
+    _t1 = menu.label(title, "POWDER", hud.CENTRE, 0.0, 0.0 - 170.0, 480.0, 70.0)
+    _t2 = menu.label(title, "carve it, pop it, chain it: 17 mountains", hud.CENTRE, 0.0, 0.0 - 118.0, 480.0, 34.0)
+    sc.title_career = menu.label(title, "", hud.CENTRE, 0.0, 0.0 - 80.0, 480.0, 30.0)
+    sc.title_ride = menu.button(title, "RIDE", hud.CENTRE, 0.0, 0.0 - 30.0, 300.0, 44.0)
+    sc.title_duel = menu.button(title, "DUEL: race a rival", hud.CENTRE, 0.0, 24.0, 300.0, 44.0)
+    sc.title_select = menu.button(title, "Pick a mountain", hud.CENTRE, 0.0, 78.0, 300.0, 44.0)
+    sc.title_how = menu.button(title, "How to play", hud.CENTRE, 0.0, 132.0, 300.0, 44.0)
+    sc.title_quit = menu.button(title, "Quit", hud.CENTRE, 0.0, 186.0, 300.0, 44.0)
+    sc.title = title as ptr
+
+    how = menu.menu_new("how to play")
+    menu.set_panel(how, hud.CENTRE, 0.0, 0.0, 700.0, 470.0)
+    _h0 = menu.label(how, "HOW TO PLAY", hud.CENTRE, 0.0, 0.0 - 200.0, 660.0, 44.0)
+    y = 0.0 - 156.0
+    k = 0
+    while k < 9 {
+        _h = menu.label(how, how_line(k), hud.CENTRE, 0.0, y, 660.0, 32.0)
+        y = y + 34.0
+        k = k + 1
+    }
+    sc.how_back = menu.button(how, "Back", hud.CENTRE, 0.0, 200.0, 200.0, 36.0)
+    sc.how = how as ptr
+
+    sel = menu.menu_new("mountain select")
+    menu.set_panel(sel, hud.CENTRE, 0.0, 0.0, 720.0, 640.0)
+    _s0 = menu.label(sel, "PICK A MOUNTAIN", hud.CENTRE, 0.0, 0.0 - 294.0, 680.0, 44.0)
+    sc.select_total = menu.label(sel, "", hud.CENTRE, 0.0, 0.0 - 256.0, 680.0, 32.0)
+    sc.select_list = menu.scroll_list(sel, hud.CENTRE, 0.0, 6.0, 680.0, 450.0) {
+        rows(levels.MOUNTAINS, 64.0)
+        gap(4.0)
+        draw_rows(draw_card, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+    } as ptr
+    sc.select_mode = menu.button(sel, "Mode: SOLO RUN", hud.CENTRE, 0.0 - 170.0, 290.0, 300.0, 36.0)
+    sc.select_back = menu.button(sel, "Back", hud.CENTRE, 170.0, 290.0, 200.0, 36.0)
+    sc.select = sel as ptr
+
+    pause = menu.menu_new("pause")
+    menu.set_panel(pause, hud.CENTRE, 0.0, 0.0, 340.0, 360.0)
+    _p = menu.label(pause, "PAUSED", hud.CENTRE, 0.0, 0.0 - 150.0, 300.0, 30.0)
+    sc.pause_resume = menu.button(pause, "Resume", hud.CENTRE, 0.0, 0.0 - 96.0, 240.0, 36.0)
+    sc.pause_restart = menu.button(pause, "Restart  (R)", hud.CENTRE, 0.0, 0.0 - 52.0, 240.0, 36.0)
+    sc.pause_select = menu.button(pause, "Mountains", hud.CENTRE, 0.0, 0.0 - 8.0, 240.0, 36.0)
+    sc.pause_settings = menu.button(pause, "Settings", hud.CENTRE, 0.0, 36.0, 240.0, 36.0)
+    sc.pause_quit = menu.button(pause, "Quit", hud.CENTRE, 0.0, 80.0, 240.0, 36.0)
+    sc.pause = pause as ptr
+
+    st = menu.menu_new("settings")
+    menu.set_panel(st, hud.CENTRE, 0.0, 0.0, 420.0, 300.0)
+    _s = menu.label(st, "SETTINGS", hud.CENTRE, 0.0, 0.0 - 118.0, 380.0, 30.0)
+    sc.set_volume = menu.slider(st, "Volume", hud.CENTRE, 0.0, 0.0 - 70.0, 360.0, 34.0, 0.0, 1.0, 1.0, 0.1)
+    sc.set_music = menu.toggle(st, "Music", hud.CENTRE, 0.0, 0.0 - 28.0, 360.0, 34.0, true)
+    sc.set_fps = menu.toggle(st, "Frame rate", hud.CENTRE, 0.0, 14.0, 360.0, 34.0, false)
+    sc.set_back = menu.button(st, "Back", hud.CENTRE, 0.0, 100.0, 200.0, 36.0)
+    sc.settings = st as ptr
+
+    end = menu.menu_new("end")
+    menu.set_closable(end, false)
+    menu.set_panel(end, hud.CENTRE, 0.0, 0.0, 760.0, 580.0)
+    sc.end_kick = menu.label(end, "", hud.CENTRE, 0.0, 0.0 - 256.0, 720.0, 34.0)
+    sc.end_title = menu.label(end, "FINISH!", hud.CENTRE, 0.0, 0.0 - 204.0, 720.0, 66.0)
+    sc.end_stars = menu.label(end, "", hud.CENTRE, 0.0, 0.0 - 150.0, 720.0, 40.0)
+    sc.end_bar = menu.label(end, "", hud.CENTRE, 0.0, 0.0 - 112.0, 720.0, 34.0)
+    sc.end_l1 = menu.label(end, "", hud.CENTRE, 0.0, 0.0 - 66.0, 720.0, 44.0)
+    sc.end_l2 = menu.label(end, "", hud.CENTRE, 0.0, 0.0 - 22.0, 720.0, 32.0)
+    sc.end_l3 = menu.label(end, "", hud.CENTRE, 0.0, 20.0, 720.0, 32.0)
+    sc.end_l4 = menu.label(end, "", hud.CENTRE, 0.0, 62.0, 720.0, 32.0)
+    sc.end_l5 = menu.label(end, "", hud.CENTRE, 0.0, 104.0, 720.0, 32.0)
+    sc.end_l6 = menu.label(end, "", hud.CENTRE, 0.0, 150.0, 720.0, 32.0)
+    sc.end_menu = menu.button(end, "Mountains", hud.CENTRE, 0.0 - 220.0, 232.0, 200.0, 42.0)
+    sc.end_retry = menu.button(end, "Retry  (R)", hud.CENTRE, 0.0, 232.0, 200.0, 42.0)
+    sc.end_next = menu.button(end, "Next", hud.CENTRE, 220.0, 232.0, 200.0, 42.0)
+    sc.end = end as ptr
+    return sc
+}
+
+how_line(k: int) -> string {
+    if k == 0 { return "Left and right carve; up tucks for speed (Space, held, charges an ollie)" }
+    if k == 1 { return "In the air: left and right spin, up and down flip, Shift grabs" }
+    if k == 2 { return "Land square: a spin off by 72 degrees or more is a bail, minus four seconds" }
+    if k == 3 { return "Thread the numbered gates, eat the orb lines, ride through the rings" }
+    if k == 4 { return "Land on the steel rails to grind: keep the marker centred with left and right" }
+    if k == 5 { return "Gold ramps throw you into slow-mo big air; crevasses and logs want an ollie" }
+    if k == 6 { return "Fill the flow bar for nine seconds of double points; a miss or a bail breaks it" }
+    if k == 7 { return "Sector gantries add nine seconds; beat the clock, or a rival in a duel" }
+    return "R restarts, P or Escape pauses.  A pad: stick carves, A ollies, X grabs"
+}
+
+menus_of(e: *Engine) -> *MenuStack { return engine.engine_menus(e) }
+
+open(m: ptr, e: *Engine, focus: int) {
+    menus = engine.engine_menus(e)
+    if menu.top(menus) == (m as *Menu) { return }
+    menu.push(menus, m as *Menu)
+    menu.set_focus(m as *Menu, focus)
+}
+
+open_title(sc: *Screens, e: *Engine) {
+    sv = sc.save as *Save
+    menu.set_label(sc.title as *Menu, sc.title_career, "career score ${num.thousands(save.career_score(sv))}   duels won ${sv.duels}   stars ${save.total_stars(sv)}/${levels.MOUNTAINS * 3}")
+    open(sc.title, e, sc.title_ride)
+}
+
+open_pause(sc: *Screens, e: *Engine) {
+    if menu.is_open(engine.engine_menus(e)) { return }
+    open(sc.pause, e, sc.pause_resume)
+}
+
+open_select(sc: *Screens, e: *Engine) {
+    sv = sc.save as *Save
+    mode = "SOLO RUN"
+    if sc.duel { mode = "DUEL: race a rival" }
+    menu.set_label(sc.select as *Menu, sc.select_mode, "Mode: ${mode}")
+    menu.set_label(sc.select as *Menu, sc.select_total, "stars ${save.total_stars(sv)}/${levels.MOUNTAINS * 3}   career ${num.thousands(save.career_score(sv))}")
+    open(sc.select, e, sc.select_back)
+}
+
+// How the end card reads a ride.
+open_end(sc: *Screens, e: *Engine, r: *Run, sv: *Save, li: int, better: bool, has_next: bool) {
+    m = sc.end as *Menu
+    mt = levels.get(li)
+    c = run.course_of(r)
+    kick = "MOUNTAIN ${li + 1}  -  ${mt.name}"
+    if r.duel { kick = "${kick}  -  DUEL vs ${r.rv_name}" }
+    menu.set_label(m, sc.end_kick, kick)
+    title = ""
+    if r.won {
+        title = "MADE IT DOWN"
+        if r.stars == 3 { title = "POWERRIDE!" } else if r.stars == 2 { title = "FINISH!" }
+        if run.duel_won(r) { title = "DUEL WON!" }
+    } else if r.how == "BEATEN" {
+        title = "${r.rv_name} BEAT YOU"
+    } else {
+        title = "TIME UP!"
+    }
+    menu.set_label(m, sc.end_title, title)
+    stars = "-"
+    if r.won { stars = "${r.stars} OF 3 STARS" }
+    menu.set_label(m, sc.end_stars, stars)
+    bar = ""
+    if r.won {
+        if r.score >= mt.t3 { bar = "3 STAR TARGET BEATEN" } else if r.score >= mt.t2 { bar = "NEXT STAR AT ${mt.t3}" } else { bar = "NEXT STAR AT ${mt.t2}" }
+    } else {
+        bar = "you got ${num.round(run.progress(r) * 100.0)}% down   2 STARS at ${mt.t2}"
+    }
+    menu.set_label(m, sc.end_bar, bar)
+    clean = ""
+    if r.clean_bonus > 0 { clean = "   NO BAILS +${r.clean_bonus}" }
+    menu.set_label(m, sc.end_l1, "RANK ${ranks.letter(r.rank)}     SCORE ${r.score}${clean}")
+    menu.set_label(m, sc.end_l2, "gates ${r.gates}/${course.gate_count(c)}    tricks ${r.tricks}    best chain x${r.max_combo}    bails ${r.bails}")
+    l3 = "orbs ${r.orbs}/${course.orb_count(c)}"
+    if course.ring_count(c) > 0 { l3 = "${l3}    rings ${r.rings}/${course.ring_count(c)}" }
+    if course.big_count(c) > 0 { l3 = "${l3}    big airs ${r.bigs}/${course.big_count(c)}" }
+    if course.crev_count(c) > 0 { l3 = "${l3}    crevasses ${course.crev_count(c)}" }
+    menu.set_label(m, sc.end_l3, l3)
+    fl = "none"
+    if r.flow_time > 0.0 { fl = "${num.fixed(r.flow_time, 1)} s" }
+    l4 = "FLOW STATE ${fl}"
+    if r.time_bonus > 0 { l4 = "${l4}    time bonus +${r.time_bonus}" }
+    if r.duel { l4 = "${l4}    duel ${duel_words(r)}" }
+    menu.set_label(m, sc.end_l4, l4)
+    l5 = "best ${save.best_score(sv, li)}"
+    if r.won { l5 = "run time ${num.fixed(run.used(r), 1)} s   best time ${num.fixed(save.best_time(sv, li), 1)} s   ${l5}" }
+    if better { l5 = "NEW BEST!   ${l5}" }
+    menu.set_label(m, sc.end_l5, l5)
+    l6 = "tuck on the straights, ollie the logs, keep the chain alive.   R drops straight back in"
+    if r.won && r.score >= mt.t3 { l6 = "mountain legend" }
+    if r.won && r.score < mt.t3 && r.score >= mt.t2 { l6 = "one more star: bigger spins, PERFECT landings" }
+    menu.set_label(m, sc.end_l6, l6)
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.end_retry)
+    if has_next { menu.set_focus(m, sc.end_next) }
+}
+
+duel_words(r: *Run) -> string {
+    if run.duel_won(r) { return "WON +1500" }
+    return "LOST"
+}
+
+// ── Reading them ───────────────────────────────────────────────────────
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+top_is(e: *Engine, m: ptr) -> bool { return menu.top(engine.engine_menus(e)) == (m as *Menu) }
+
+volume(sc: *Screens) -> float { return menu.value(sc.settings as *Menu, sc.set_volume) }
+music_on(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_music) }
+show_fps(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_fps) }
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+altered(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.changed(m, id) }
+
+// The frame's clicks, left in the want_ fields.
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    sc.want_ride = false
+    sc.want_duel = false
+    sc.want_mountain = 0 - 1
+    sc.want_next = false
+    sc.want_retry = false
+    sc.want_select = false
+    sc.want_quit = false
+    sc.settings_changed = false
+    t = sc.title as *Menu
+    if clicked(menus, t, sc.title_ride) {
+        _a = menu.pop(menus)
+        sc.duel = false
+        sc.want_ride = true
+    }
+    if clicked(menus, t, sc.title_duel) {
+        _b = menu.pop(menus)
+        sc.duel = true
+        sc.want_ride = true
+    }
+    if clicked(menus, t, sc.title_select) {
+        _c = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, t, sc.title_how) {
+        menu.push(menus, sc.how as *Menu)
+        menu.set_focus(sc.how as *Menu, sc.how_back)
+    }
+    if clicked(menus, t, sc.title_quit) { sc.want_quit = true }
+    if clicked(menus, sc.how as *Menu, sc.how_back) { _d = menu.pop(menus) }
+    sm = sc.select as *Menu
+    if top_is(e, sc.select) {
+        picked = menu.picked(sc.select_list as *Scroll)
+        if picked >= 0 {
+            sv = sc.save as *Save
+            if save.unlocked(sv, picked, sc.all) {
+                _f = menu.pop(menus)
+                sc.want_mountain = picked
+            }
+        }
+    }
+    if clicked(menus, sm, sc.select_mode) {
+        sc.duel = !sc.duel
+        mode = "SOLO RUN"
+        if sc.duel { mode = "DUEL: race a rival" }
+        menu.set_label(sm, sc.select_mode, "Mode: ${mode}")
+    }
+    if clicked(menus, sm, sc.select_back) { _g = menu.pop(menus) }
+    pm = sc.pause as *Menu
+    if clicked(menus, pm, sc.pause_resume) { _h = menu.pop(menus) }
+    if clicked(menus, pm, sc.pause_restart) {
+        _i = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, pm, sc.pause_select) {
+        _j = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, pm, sc.pause_settings) {
+        menu.push(menus, sc.settings as *Menu)
+        menu.set_focus(sc.settings as *Menu, sc.set_volume)
+    }
+    if clicked(menus, pm, sc.pause_quit) { sc.want_quit = true }
+    stm = sc.settings as *Menu
+    if altered(menus, stm, sc.set_volume) || altered(menus, stm, sc.set_music) || altered(menus, stm, sc.set_fps) { sc.settings_changed = true }
+    if clicked(menus, stm, sc.set_back) { _k = menu.pop(menus) }
+    em = sc.end as *Menu
+    if clicked(menus, em, sc.end_next) {
+        _l = menu.pop(menus)
+        sc.want_next = true
+    }
+    if clicked(menus, em, sc.end_retry) {
+        _m = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, em, sc.end_menu) {
+        _n = menu.pop(menus)
+        sc.want_select = true
+    }
+}

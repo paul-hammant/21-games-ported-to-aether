@@ -178,3 +178,49 @@ more.
 to a mixer already playing on the audio thread. Not shown to break anything
 (the crashes first blamed on it were the port's own, AETHER_GAPS), but the
 port makes its mixer itself and plays it last, as Ghosthunt does.
+
+## Powder: the procedural sky is dark near the horizon on the side away from the sun
+
+A mountain run looks down a long slope with the sun behind the rider, so the
+sky in the middle of the picture is the engine's procedural sky low over the
+horizon on the anti-solar side. `skypalette` can tint it (the tint keeps the
+sky's own brightness, so it cannot lighten it) and `engine_set_sky_overcast`
+the same, so a whiteout's sky is a dark grey wedge between light fogged
+banks (shots/powder, mountain 5). Clear mountains are fine (a deep blue).
+The port picks the hour from the sun's height in the original's table and
+uses a high noon hour for the foggy ones; neither lightens it.
+
+- **Smallest program:** `engine_set_time_of_day(e, 12.6)`, `engine_set_fog`
+  with a light colour, a camera looking along a long downhill. The fog
+  whitens the ground and trees but not the sky.
+- **In ae3d:** a fog that melts the sky's horizon band into the fog colour
+  (as the original's painted sky did), or a `sky_horizon(colour)` setter.
+
+## Powder: the sun's side is not settable
+
+`sky.sun_direction(hours)` leans the sun's arc south and fixes its azimuth
+(z = -0.40 of the direction for every hour); a game that wants its sun on
+the left or the right (the original's `az`, -1.0 to 0.75) can only pick an
+hour for the height. Powder picks the hour by elevation and takes the
+afternoon for a negative azimuth.
+
+## Powder: colours the palette takes are not all in one space
+
+`skypalette.fog` and `tint` take a colour as it shows (sRGB, 0 to 1);
+`sun` and `ambient` are light values. Passing a linearised fog colour (as
+`kit.look.colour` does for its own call) darkens the horizon. Worth a line in
+`docs/sky-palette.md`.
+
+## Powder: a particle near the lens is a flat disc
+
+`ae3d.particles` draws every particle a camera-facing disc with a hard edge
+and no soft fade, so snow thrown 4 m from a chase camera is a white ball
+the size of a head. The port keeps the sizes small (0.11 m for spray) and
+adds more of them.
+
+## Powder: kit.parts has no alpha and no nested groups
+
+A translucent banner (a sector gantry, a gate's curtain) cannot be one part;
+the port hides the whole group when the lens closes on it. A rider's arm
+cannot follow its torso's lean because a group is not nested in another, so
+the torso and the arms are moved by the same offset.

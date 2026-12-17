@@ -33,6 +33,8 @@ import powder.figures (Pose, Kit)
 import powder.shocks
 import powder.shocks (Shocks)
 import powder.dust
+import ae3d.ribbons
+import ae3d.ribbons (Ribbon)
 
 struct Stage {
     e: ptr
@@ -51,7 +53,9 @@ struct Stage {
     dust: ptr
     li: int
     t: float
-    models: ptr          // every KitModel built, to release
+    tracks: ptr          // list of *Ribbon: the board's tracks, the next one begun after a jump
+    track: int           // the ribbon being laid
+    was_ground: bool
 }
 
 // The models of a KitModel taken out of the engine and freed.
@@ -84,6 +88,7 @@ open(e: *Engine, li: int, duel: bool, fx: *KitJuice, dust: *KitSparks, shocks: *
     s.day = shine.apply(e, m) as ptr
     s.snow = snow.build(e, m) as ptr
     snow.edges(e, m, s.snow as *Snow)
+    snow.patches(e, m, c, s.snow as *Snow)
     s.props = props.build(e, m, c) as ptr
     k = figures.kit(0)
     figures.pick(k, li)
@@ -95,6 +100,22 @@ open(e: *Engine, li: int, duel: bool, fx: *KitJuice, dust: *KitSparks, shocks: *
         s.rival = figures.rider(e, "Rival", rk) as ptr
         s.rpose = figures.pose_new() as ptr
     }
+    s.tracks = list.new()
+    n = 0
+    while n < 3 {
+        tr = ribbons.ribbon(0.62) {
+            ribbon_ground(snow.ground, m as ptr)
+            ribbon_colour(0.72, 0.8, 0.95)
+            ribbon_opacity(0.55)
+            ribbon_feather(0.5)
+            ribbon_fade(9.0)
+            ribbon_step(1.2)
+            ribbon_most(200)
+        }
+        engine.engine_add_model(e, ribbons.ribbon_model(tr))
+        list.add_raw(s.tracks, tr as ptr)
+        n = n + 1
+    }
     r = run.open(m, c, fx, duel)
     s.r = r as ptr
     sim.begin(r)
@@ -104,6 +125,14 @@ open(e: *Engine, li: int, duel: bool, fx: *KitJuice, dust: *KitSparks, shocks: *
 // The mountain taken away.
 close(s: *Stage) {
     e = s.e as *Engine
+    k = 0
+    while k < list.size(s.tracks) {
+        tr = list.get_raw(s.tracks, k) as *Ribbon
+        engine.engine_remove_model(e, ribbons.ribbon_model(tr))
+        ribbons.ribbon_free(tr)
+        k = k + 1
+    }
+    list.free(s.tracks)
     run.free(s.r as *Run)
     release(e, s.rider as *KitModel)
     if s.rival != null { release(e, s.rival as *KitModel) }
@@ -120,7 +149,7 @@ course_of(s: *Stage) -> *Course { return s.c as *Course }
 
 // A frame of what the ride shows: the props that move, the rider and the
 // rival posed, the rings of snow spread.
-frame(s: *Stage, dt: float) {
+frame(s: *Stage, dt: float, cam_z: float) {
     s.t = s.t + dt
     r = ride(s)
     m = mount(s)
@@ -128,6 +157,7 @@ frame(s: *Stage, dt: float) {
     p = s.props as *Props
     props.animate(p, c, s.t)
     props.beacons(p, c)
+    props.banners(p, c, cam_z)
     props.cats(p, m, c)
     pose = s.pose as *Pose
     figures.from_run(pose, r, dt)
@@ -143,6 +173,20 @@ frame(s: *Stage, dt: float) {
         rp.scarf = 0.8
         figures.place(s.rival as *KitModel, rp)
     }
+    lay_track(s, r)
+    ribbons.ribbons_advance(dt)
     shocks.hear(s.shocks as *Shocks, r.fx as *KitJuice)
     shocks.step(s.shocks as *Shocks, dt)
+}
+
+// The board's track in the snow: laid while it rides the snow, a new ribbon
+// begun after every jump so the track does not cross the air.
+lay_track(s: *Stage, r: *Run) {
+    on = r.grounded && r.mode == run.PLAY && r.speed > 5.0 && r.grind == null
+    if on && !s.was_ground {
+        s.track = (s.track + 1) % 3
+        ribbons.ribbon_clear(list.get_raw(s.tracks, s.track) as *Ribbon)
+    }
+    if on { ribbons.ribbon_extend(list.get_raw(s.tracks, s.track) as *Ribbon, r.x, r.z) }
+    s.was_ground = on
 }

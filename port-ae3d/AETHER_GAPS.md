@@ -107,3 +107,15 @@ function name and a parameter name); the diagnostics say so clearly.
   importing only `kit.parts`. Renamed `dungeon.props`.
 - A borrowed `ptr` parameter cannot be stored in a field (E0902): copy what
   it points at (the relic levels, the boon draft).
+
+## Powder: small things met
+
+- A module-level `x: bool = false` is not a declaration; `var x = false` is
+  (the parse error names neither).
+- A function that returns a struct built with a literal (`Kit { j: 1, ... }`)
+  returns it by value, but a caller's pointer parameter (`*Kit`) then rejects
+  it ("expected *Kit, got Kit"); the port returns `heap.new(Kit)`.
+- Inside `chrome.card(...) { text(...) }` the bare `text` is `hudvg.text`
+  only when the whole call is in a `hudvg.draw(ui) { ... }` block; a helper
+  function called from there that makes its own `chrome.card` block must say
+  `hudvg.text(_ctx, ...)` (the error is "Undefined function 'text'").

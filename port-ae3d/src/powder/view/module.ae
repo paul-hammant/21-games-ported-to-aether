@@ -1,12 +1,16 @@
-// powder.view: the window's side of Powder: one frame of the game: the keys
-// or the pilot read, the ride stepped, the stage posed, the camera set, what
-// the ride said turned into particles, rings and overlays. (The menus and
-// the hud come in powder.panels.)
+// powder.view: the window's side of Powder: one frame of the game: the menus
+// and what their clicks asked for, the keys, the pad or the pilot read, the
+// ride stepped, the stage posed, the camera set, what the ride said turned
+// into sparks, rings, sounds and overlays, the hud drawn, a finished ride
+// written into the record and the end card opened.
 
 import std.list
+import std.os
+import std.string
 import ae3d.core
 import ae3d.engine
 import ae3d.input
+import ae3d.platform
 import kit.num
 import kit.juice
 import kit.juice (KitJuice)
@@ -14,13 +18,16 @@ import kit.chrome
 import kit.chrome (KitChrome)
 import kit.sparks
 import kit.sparks (KitSparks)
+import kit.campaign (KitRecord)
 import powder.levels
 import powder.levels (Mountain)
 import powder.land
+import powder.course
 import powder.run
 import powder.run (Run, Controls)
 import powder.sim
 import powder.stage
+import powder.props
 import powder.stage (Stage)
 import powder.shocks
 import powder.shocks (Shocks)
@@ -30,7 +37,20 @@ import powder.rig (Rig)
 import powder.pilot
 import powder.pilot (Pilot)
 import powder.controls
+import powder.screens
+import powder.screens (Screens)
+import powder.gamehud
+import powder.save
+import powder.save (Save)
+import powder.sound
+import powder.sound (Sounds)
+import powder.demos
+import powder.demos (Plan)
 import powder.debug
+
+const TITLE = 0
+const PLAY = 1
+const END = 2
 
 struct View {
     e: ptr
@@ -42,8 +62,22 @@ struct View {
     rig: ptr
     keys: ptr            // *Controls
     pilot: ptr
-    paused: bool
+    scr: ptr             // *Screens
+    snd: ptr             // *Sounds
+    sv: ptr              // *Save
+    plan: ptr            // *Plan
+    mode: int
+    li: int              // the mountain standing
+    duel: bool
+    ended_at: float
+    shown: bool
+    scripted: bool
+    quit: bool
+    t: float
     frames: int
+    fps: float
+    log_at: float
+    first: bool          // the first frame's staging is done
 }
 
 view(e: *Engine) -> *View {
@@ -57,20 +91,64 @@ view(e: *Engine) -> *View {
     v.rig = rig.rig() as ptr
     v.keys = sim.keys() as ptr
     v.pilot = pilot.pilot() as ptr
+    v.snd = sound.build(e) as ptr
+    v.plan = demos.plan(debug.demo()) as ptr
+    pl = v.plan as *Plan
+    v.scripted = debug.demo() > 0 || debug.level() >= 0
+    path = "powder"
+    sp = os.getenv("POWDER_SAVE")
+    if sp != null {
+        path = string.copy(sp)
+        v.scripted = false
+    }
+    v.sv = save.open(path) as ptr
+    v.scr = screens.screens(e, v.sv as *Save, debug.all_unlocked()) as ptr
+    v.duel = debug.duel() || pl.duel
     li = debug.level()
-    if li < 0 { li = 0 }
-    open(v, e, li, debug.duel())
+    if pl.mountain >= 0 { li = pl.mountain }
+    if li < 0 { li = save.first_playable(v.sv as *Save, debug.all_unlocked()) }
+    open(v, e, li)
+    first = pl.first
+    if first == "" && debug.level() < 0 && debug.demo() == 0 { first = "title" }
+    sc = os.getenv("POWDER_SCREEN")
+    if sc != null { first = string.copy(sc) }
+    start_with(v, e, first)
     return v
 }
 
+// What a debug start or a demo wants shown first.
+start_with(v: *View, e: *Engine, first: string) {
+    scr = v.scr as *Screens
+    if first == "title" {
+        v.mode = TITLE
+        screens.open_title(scr, e)
+    } else if first == "select" {
+        v.mode = TITLE
+        screens.open_select(scr, e)
+    } else if first == "pause" {
+        screens.open_pause(scr, e)
+    } else if first == "win" || first == "lose" {
+        stage_end(v, first == "win")
+    } else {
+        v.mode = PLAY
+    }
+}
+
+stage_of(v: *View) -> *Stage { return v.st as *Stage }
+ride_of(v: *View) -> *Run { return stage.ride(stage_of(v)) }
+
 // Mountain `li` stood up and its ride begun.
-open(v: *View, e: *Engine, li: int, duel: bool) {
+open(v: *View, e: *Engine, li: int) {
     if v.st != null { stage.close(v.st as *Stage) }
-    st = stage.open(e, li, duel, v.fx as *KitJuice, v.dust as *KitSparks, v.shocks as *Shocks)
+    v.li = li
+    st = stage.open(e, li, v.duel, v.fx as *KitJuice, v.dust as *KitSparks, v.shocks as *Shocks)
     v.st = st as ptr
     r = stage.ride(st)
-    r.auto = debug.auto()
+    r.auto = debug.auto() || (v.plan as *Plan).auto
     z = debug.pos()
+    pl = v.plan as *Plan
+    pz = demos.start_z(pl, stage.course_of(st))
+    if pz >= 0.0 { z = pz }
     if z >= 0.0 {
         r.z = z
         r.prev_z = z
@@ -79,30 +157,144 @@ open(v: *View, e: *Engine, li: int, duel: bool) {
     }
     sp = debug.speed()
     if sp >= 0.0 { r.speed = sp }
+    if pl.speed >= 0.0 { r.speed = pl.speed }
+    tl = debug.time_left()
+    if pl.time_left >= 0.0 { tl = pl.time_left }
+    if tl >= 0.0 { r.time = tl }
+    if debug.flow() || pl.flow { run.flow_add(r, 1.2) }
+    if debug.near() || pl.near {
+        m = stage.mount(st)
+        r.z = m.len - 30.0
+        r.prev_z = r.z
+        r.y = land.height(m, 0.0, r.z)
+        r.score = m.t2 + 200
+        r.gates = num.ceil_int((m.gates as float) * 0.7)
+        r.go_timer = 0.1
+    }
     (v.rig as *Rig).started = false
+    v.shown = false
+    v.ended_at = 0.0
+    v.mode = PLAY
+}
+
+// A finished ride made up for the win and lose screens.
+stage_end(v: *View, won: bool) {
+    st = stage_of(v)
+    r = stage.ride(st)
+    m = stage.mount(st)
+    c = stage.course_of(st)
+    r.go_timer = 0.0
+    k = 0
+    while k < course.gate_count(c) * 4 / 5 {
+        course.gate_at(c, k).state = course.HIT
+        k = k + 1
+    }
+    r.gates = k
+    r.tricks = 9
+    r.max_combo = 5
+    r.orbs = course.orb_count(c) * 3 / 4
+    r.flow_time = 11.4
+    r.score = m.t2 + 900
+    r.time = 14.0
+    if won {
+        r.z = m.len + 9.0
+        run.finish(r, true, "WIN")
+    } else {
+        r.z = m.len * 0.62
+        r.time = 0.0
+        r.score = m.t2 / 2
+        run.finish(r, false, "TIME")
+    }
+    v.mode = END
+    finish(v, true)
+}
+
+// The ride ended: the record, the end card.
+finish(v: *View, staged: bool) {
+    e = v.e as *Engine
+    r = ride_of(v)
+    sv = v.sv as *Save
+    v.shown = true
+    v.mode = END
+    scr = v.scr as *Screens
+    better = false
+    if r.won {
+        k = save.record_win(sv, r, v.li)
+        better = k.new_best
+        if !v.scripted && !staged { _s = save.flush(sv) }
+    }
+    has_next = r.won && v.li + 1 < levels.MOUNTAINS
+    screens.open_end(scr, e, r, sv, v.li, better, has_next)
 }
 
 frame(v: *View, e: *Engine, dt0: float) {
     dt = num.least(dt0, 0.05)
     v.frames = v.frames + 1
-    st = v.st as *Stage
+    v.t = v.t + dt
+    v.fps = v.fps + (1.0 / num.most(0.001, dt0) - v.fps) * 0.06
+    scr = v.scr as *Screens
+    keys = engine.engine_input(e)
+    // the menus' clicks
+    screens.update(scr, e)
+    if scr.settings_changed {
+        sound.set_music((v.snd as *Sounds), screens.music_on(scr))
+    }
+    if scr.want_quit {
+        engine.engine_stop(e)
+        return
+    }
+    if scr.want_ride {
+        v.duel = scr.duel
+        open(v, e, save.first_playable(v.sv as *Save, debug.all_unlocked()))
+    }
+    if scr.want_mountain >= 0 {
+        v.duel = scr.duel
+        open(v, e, scr.want_mountain)
+    }
+    if scr.want_retry { open(v, e, v.li) }
+    if scr.want_next { open(v, e, v.li + 1) }
+    if scr.want_select { screens.open_select(scr, e) }
+    menu_open = screens.is_open(e)
+    if !menu_open {
+        if input.pressed(keys, "pw_pause") && v.mode == PLAY { screens.open_pause(scr, e) }
+        if input.pressed(keys, "pw_restart") && (v.mode == PLAY || v.mode == END) { open(v, e, v.li) }
+    }
+    menu_open = screens.is_open(e)
+    st = stage_of(v)
     r = stage.ride(st)
     k = v.keys as *Controls
-    keys = engine.engine_input(e)
     fx = v.fx as *KitJuice
-    if r.auto || debug.auto() {
-        pilot.fly(v.pilot as *Pilot, r, k, dt)
-    } else {
-        controls.read(keys, k)
+    pl = v.plan as *Plan
+    cam_rig = v.rig as *Rig
+    snd = v.snd as *Sounds
+    live = v.mode == PLAY && !menu_open
+    if live {
+        sim.idle(k)
+        if pl.script {
+            demos.drive(pl, r, k, v.pilot as *Pilot, dt)
+        } else if r.auto {
+            pilot.fly(v.pilot as *Pilot, r, k, dt)
+        } else {
+            controls.read(keys, k)
+        }
+        sim.step(r, k, dt)
+        if r.mode == run.OVER && !v.shown {
+            v.ended_at = v.ended_at + dt
+            wait = 0.6
+            if r.won { wait = 0.9 }
+            if v.ended_at >= wait { finish(v, false) }
+        }
     }
-    sim.step(r, k, dt)
-    stage.frame(st, dt)
-    // the rules' words to the screen and the snow
+    stage.frame(st, dt, cam_rig.pz)
+    if v.mode == TITLE || (menu_open && v.mode != PLAY) {
+        rig.menu(cam_rig, stage.mount(st), 110.0, v.t)
+    } else {
+        rig.update(cam_rig, r, dt, k.up && live)
+    }
+    sound.frame(snd, r, dt)
     chrome.hear(v.chrome as *KitChrome, fx)
     sparks.hear(v.dust as *KitSparks, fx)
     chrome.step(v.chrome as *KitChrome, dt)
-    cam_rig = v.rig as *Rig
-    rig.update(cam_rig, r, dt, k.up)
     cam = engine.engine_camera(e)
     sway = juice.sway(fx)
     sx = (wob(v.frames * 7919) - 0.5) * sway
@@ -111,14 +303,27 @@ frame(v: *View, e: *Engine, dt0: float) {
     core.camera_look_at(cam, core.vec3(cam_rig.lx, cam_rig.ly, cam_rig.lz))
     core.camera_set_roll(cam, cam_rig.roll)
     core.camera_set_fov(cam, cam_rig.fov)
-    core.camera_set_far(cam, 3400.0)
+    core.camera_set_far(cam, core.env_float("POWDER_FAR", 9000.0))
     juice.settle(fx, dt)
     juice.clear(fx)
+    show_hud = debug.hud() && v.mode != TITLE
+    if show_hud && !(menu_open && v.mode == TITLE) && v.mode != END { gamehud.draw(e, r, cam_rig, dt, screens.show_fps(scr), num.round(v.fps)) }
+    if v.mode != TITLE { props.labels(engine.engine_hud(e), stage.mount(st), stage.course_of(st), r.z) }
     chrome.overlays(v.chrome as *KitChrome, e)
+    if debug.log() && v.t - v.log_at >= 1.0 {
+        v.log_at = v.t
+        println("powder: t ${num.fixed(v.t, 1)} z ${num.fixed(r.z, 1)} x ${num.fixed(r.x, 1)} v ${num.fixed(r.speed, 1)} score ${r.score} gates ${r.gates} left ${num.fixed(r.time, 1)} flow ${num.fixed(r.flow, 2)} mode ${r.mode} fps ${num.round(v.fps)}")
+    }
 }
 
 // A repeatable wobble from a counter, 0 to 1.
 wob(n: int) -> float {
     s = ((n * 1103515245 + 12345) & 2147483647)
     return ((s >> 8) & 65535) as float / 65536.0
+}
+
+// What a headless run reports at its end: how the ride stands.
+report(v: *View) {
+    r = ride_of(v)
+    println("powder: mountain ${v.li + 1} mode ${r.mode} won ${r.won} stars ${r.stars} rank ${r.rank} score ${r.score} gates ${r.gates} tricks ${r.tricks} bails ${r.bails} z ${num.round(r.z)} left ${num.fixed(r.time, 1)}")
 }

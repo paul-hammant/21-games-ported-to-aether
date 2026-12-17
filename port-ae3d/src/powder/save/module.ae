@@ -1,0 +1,137 @@
+// powder.save: a rider's record: for each mountain its stars, best score,
+// best time and run rank, whether it was ridden clean, and the duels won,
+// kept in `powder.save` and `powder.extra` beside the program (the original
+// kept them in localStorage). kit.campaign holds the stars, scores and
+// times; the rank, the clean flag and the duel count are this module's.
+
+import std.fs
+import std.string
+import kit.num
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import powder.levels
+import powder.levels (Mountain)
+import powder.run
+import powder.run (Run)
+import powder.course
+
+extern calloc(count: int, size: int) -> ptr
+
+struct Save {
+    camp: ptr            // *KitCampaign
+    rank: ptr            // int[mountains]: best run rank + 1 (0 none)
+    clean: ptr           // int[mountains]: 1 if ridden with no bail and no missed gate
+    duels: int
+    extra_path: string
+}
+
+// The record from its files (fresh when there are none). `path` is the
+// stem: "powder" for the game's own.
+open(path: string) -> *Save {
+    s = heap.new(Save)
+    s.camp = campaign.fresh("powder", levels.MOUNTAINS) as ptr
+    camp = s.camp as *KitCampaign
+    camp.path = "${path}.save"
+    s.extra_path = "${path}.extra"
+    s.rank = calloc(levels.MOUNTAINS, 4)
+    s.clean = calloc(levels.MOUNTAINS, 4)
+    text, err = fs.read(camp.path)
+    if err == "" { _ok = campaign.read(camp, text) }
+    extra, err2 = fs.read(s.extra_path)
+    if err2 == "" { read_extra(s, extra) }
+    return s
+}
+
+camp_of(s: *Save) -> *KitCampaign { return s.camp as *KitCampaign }
+
+stars(s: *Save, i: int) -> int { return campaign.stars(camp_of(s), i) }
+best_score(s: *Save, i: int) -> int { return campaign.best(camp_of(s), i) }
+total_stars(s: *Save) -> int { return campaign.total_stars(camp_of(s)) }
+
+// The fastest ride in seconds (0 none): the original kept the least time used.
+best_time(s: *Save, i: int) -> float {
+    left = campaign.spare(camp_of(s), i)
+    if left <= 0.0 && stars(s, i) == 0 { return 0.0 }
+    return levels.get(i).time - left
+}
+
+rank(s: *Save, i: int) -> int {
+    if i < 0 || i >= levels.MOUNTAINS { return 0 - 1 }
+    return (s.rank as int[])[i] - 1
+}
+
+was_clean(s: *Save, i: int) -> bool {
+    if i < 0 || i >= levels.MOUNTAINS { return false }
+    return (s.clean as int[])[i] != 0
+}
+
+// The career: the best scores added up.
+career_score(s: *Save) -> int {
+    n = 0
+    i = 0
+    while i < levels.MOUNTAINS {
+        n = n + best_score(s, i)
+        i = i + 1
+    }
+    return n
+}
+
+unlocked(s: *Save, i: int, everything: bool) -> bool { return campaign.unlocked(camp_of(s), i, everything) }
+
+// The mountain to offer first.
+first_playable(s: *Save, everything: bool) -> int { return campaign.first_playable(camp_of(s), everything) }
+
+// A win written in: the bests, the rank, the clean flag, a duel won.
+record_win(s: *Save, r: *Run, li: int) -> KitRecord {
+    m = levels.get(li)
+    left = r.time
+    k = campaign.record(camp_of(s), li, r.stars, r.score, left, run.goals_met(r))
+    if r.rank + 1 > (s.rank as int[])[li] { (s.rank as int[])[li] = r.rank + 1 }
+    if r.missed == 0 && r.bails == 0 { (s.clean as int[])[li] = 1 }
+    if run.duel_won(r) { s.duels = s.duels + 1 }
+    _m = m
+    return k
+}
+
+write_extra(s: *Save) -> string {
+    out = "powder 1 ${s.duels}\n"
+    i = 0
+    while i < levels.MOUNTAINS {
+        out = "${out}${(s.rank as int[])[i]} ${(s.clean as int[])[i]}\n"
+        i = i + 1
+    }
+    return out
+}
+
+read_extra(s: *Save, text: string) {
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    if n >= 1 {
+        head = string.split(string.array_get(lines, 0), " ")
+        if string.array_size(head) >= 3 && string.array_get(head, 0) == "powder" {
+            d, e1 = string.to_int(string.array_get(head, 2))
+            if e1 == "" { s.duels = num.most_int(0, d) }
+            i = 0
+            while i < levels.MOUNTAINS && i + 1 < n {
+                row = string.split(string.array_get(lines, i + 1), " ")
+                if string.array_size(row) >= 2 {
+                    rk, e2 = string.to_int(string.array_get(row, 0))
+                    cl, e3 = string.to_int(string.array_get(row, 1))
+                    if e2 == "" { (s.rank as int[])[i] = num.clamp_int(rk, 0, 6) }
+                    if e3 == "" { (s.clean as int[])[i] = num.clamp_int(cl, 0, 1) }
+                }
+                string.array_free(row)
+                i = i + 1
+            }
+        }
+        string.array_free(head)
+    }
+    string.array_free(lines)
+}
+
+// Written to the files. False if it could not be.
+flush(s: *Save) -> bool {
+    ok = campaign.save(camp_of(s))
+    err = fs.write(s.extra_path, write_extra(s))
+    return ok && err == ""
+}

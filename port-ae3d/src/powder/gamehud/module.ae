@@ -1,0 +1,468 @@
+// powder.gamehud: what is drawn over the snow in a ride, in points on
+// ae3d.hudvg through kit.chrome: the mountain's card and the piste map (a
+// tick for every gate, rail, log, snowcat, crevasse, big air ramp and sector,
+// the rider and the rival on it), the clock, the score against its stars,
+// the counters, the speed and the ollie's charge, the flow bar, the three
+// goals, the chain, the live trick and the spin dial, the rail's balance,
+// the call-outs, the next gate's pointer, the avalanche's gap, the duel's
+// chip, the crosswind's arrows and the hint.
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import powder.levels
+import powder.levels (Mountain)
+import powder.run
+import powder.run (Run, Grind)
+import powder.course
+import powder.course (Course)
+import powder.tricks
+import powder.tricks (Trick)
+import powder.goals
+import powder.chase
+import powder.duel
+import powder.rig
+import powder.rig (Rig)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+ink() -> Vec4 { return rgba(0.93, 0.97, 1.0, 1.0) }
+soft() -> Vec4 { return rgba(0.62, 0.77, 1.0, 1.0) }
+gold() -> Vec4 { return rgba(1.0, 0.82, 0.24, 1.0) }
+mint() -> Vec4 { return rgba(0.49, 1.0, 0.75, 1.0) }
+alarm() -> Vec4 { return rgba(1.0, 0.42, 0.42, 1.0) }
+glass() -> Vec4 { return rgba(0.05, 0.09, 0.18, 0.78) }
+cyan() -> Vec4 { return rgba(0.49, 0.94, 1.0, 1.0) }
+violet() -> Vec4 { return rgba(0.88, 0.69, 1.0, 1.0) }
+
+// The colour a land call-out takes by its tone.
+land_colour(tone: int) -> Vec4 {
+    if tone == run.TONE_GOOD { return mint() }
+    if tone == run.TONE_WARN { return gold() }
+    if tone == run.TONE_BAD { return rgba(1.0, 0.54, 0.48, 1.0) }
+    if tone == run.TONE_ICE { return cyan() }
+    if tone == run.TONE_GOLD { return gold() }
+    return ink()
+}
+
+// Words at a place in a card's frame, left, centred or right.
+say(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.colour(t as ptr, col)
+}
+
+say_right(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.right(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+say_centre(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+// A small card with a label over its value.
+chip(_ctx: ptr, x: float, y: float, w: float, label: string, value: string, colour: Vec4) {
+    chrome.card(x, y, w, 46.0, glass()) {
+        say(10.0, 7.0, 13.0, label, soft())
+        say(10.0, 21.0, 20.0, value, colour)
+    }
+}
+
+// A mark on the piste map at a share of the mountain.
+tick(_ctx: ptr, x0: float, w: float, share: float, y: float, h: float, colour: Vec4) {
+    t = hudvg.panel(_ctx, x0 + w * num.clamp(share, 0.0, 1.0) - 1.0, y, 2.0, h)
+    hudvg.fill(t as ptr, colour)
+}
+
+// The piste map: the progress, then a mark for what is on it.
+piste_map(_ctx: ptr, x0: float, y: float, w: float, r: *Run) {
+    m = run.mount(r)
+    c = run.course_of(r)
+    track = hudvg.panel(_ctx, x0, y + 6.0, w, 6.0)
+    hudvg.radius(track as ptr, 3.0)
+    hudvg.fill(track as ptr, rgba(1.0, 1.0, 1.0, 0.16))
+    fill = hudvg.panel(_ctx, x0, y + 6.0, w * run.progress(r), 6.0)
+    hudvg.radius(fill as ptr, 3.0)
+    hudvg.fill(fill as ptr, rgba(0.49, 0.78, 1.0, 0.9))
+    k = 0
+    while k < course.gate_count(c) {
+        g = course.gate_at(c, k)
+        col = rgba(1.0, 1.0, 1.0, 0.45)
+        if g.state == course.HIT { col = mint() }
+        if g.state == course.MISSED { col = alarm() }
+        tick(_ctx, x0, w, g.z / m.len, y + 3.0, 12.0, col)
+        k = k + 1
+    }
+    k = 0
+    while k < course.rail_count(c) {
+        tick(_ctx, x0, w, course.rail_at(c, k).z / m.len, y, 9.0, cyan())
+        k = k + 1
+    }
+    k = 0
+    while k < course.log_count(c) {
+        tick(_ctx, x0, w, course.log_at(c, k).z / m.len, y, 9.0, gold())
+        k = k + 1
+    }
+    k = 0
+    while k < course.crev_count(c) {
+        tick(_ctx, x0, w, course.crev_at(c, k).z / m.len, y, 9.0, rgba(0.18, 0.50, 1.0, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < course.big_count(c) {
+        tick(_ctx, x0, w, course.big_at(c, k).z / m.len, y, 9.0, rgba(1.0, 0.76, 0.2, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < course.cat_count(c) {
+        tick(_ctx, x0, w, course.cat_at(c, k).z / m.len, y, 9.0, rgba(1.0, 0.54, 0.24, 1.0))
+        k = k + 1
+    }
+    k = 0
+    while k < course.sector_count(c) {
+        s = course.sector_at(c, k)
+        col = rgba(1.0, 0.78, 0.2, 1.0)
+        if s.done { col = mint() }
+        tick(_ctx, x0, w, s.z / m.len, y - 1.0, 16.0, col)
+        k = k + 1
+    }
+    if r.duel {
+        rv = hudvg.circle(_ctx, x0 + w * num.clamp(r.rv_z / m.len, 0.0, 1.0), y + 9.0, 4.5)
+        hudvg.fill(rv as ptr, violet())
+    }
+    dot = hudvg.circle(_ctx, x0 + w * run.progress(r), y + 9.0, 5.5)
+    hudvg.fill(dot as ptr, rgba(1.0, 1.0, 1.0, 1.0))
+    hudvg.stroke(dot as ptr, 1.5, rgba(0.1, 0.2, 0.4, 1.0))
+}
+
+// The three goals as a card of rows.
+goals_card(_ctx: ptr, x: float, y: float, r: *Run) {
+    chrome.card(x, y, 214.0, 84.0, glass()) {
+        k = 0
+        while k < 3 {
+            id = r.goal[k]
+            col = ink()
+            if r.goal_done[k] { col = mint() }
+            if r.goal_lost[k] { col = rgba(1.0, 0.54, 0.48, 1.0) }
+            mark = "-"
+            if r.goal_done[k] { mark = "OK" }
+            if r.goal_lost[k] { mark = "X" }
+            say(10.0, 7.0 + (k as float) * 25.0, 13.5, "${mark}  ${goals.label(id)}", col)
+            say_right(204.0, 7.0 + (k as float) * 25.0, 13.5, goals.progress(r, id), soft())
+            k = k + 1
+        }
+    }
+}
+
+// The spin dial: a ring that fills with the spin, green when it would land
+// square, gold in between, red when it would bail.
+dial(_ctx: ptr, cx: float, cy: float, r: *Run) {
+    t = r.tr as *Trick
+    tricks.read(t, r.spin, r.flip, r.grab_t, r.grab_key, r.air_max)
+    off = tricks.spin_off(t)
+    col = alarm()
+    if off <= 20.0 { col = mint() } else if off <= 72.0 { col = gold() }
+    share = num.clamp(num.abs(t.spin_deg) / 1080.0, 0.0, 1.0)
+    bg = hudvg.circle(_ctx, cx, cy, 52.0)
+    hudvg.fill(bg as ptr, rgba(0.05, 0.09, 0.18, 0.55))
+    track = hudvg.ring(_ctx, cx, cy, 44.0)
+    hudvg.thickness(track as ptr, 7.0)
+    hudvg.colour(track as ptr, rgba(1.0, 1.0, 1.0, 0.14))
+    arc = hudvg.ring(_ctx, cx, cy, 44.0)
+    hudvg.thickness(arc as ptr, 7.0)
+    hudvg.from(arc as ptr, 0.0 - 0.25)
+    hudvg.to(arc as ptr, 0.0 - 0.25 + share * 0.999)
+    hudvg.round_caps(arc as ptr)
+    hudvg.colour(arc as ptr, col)
+    deg = t.n * 180
+    word = "SPIN"
+    if t.n > 0 {
+        word = "OFF ${num.round(off)}"
+        if off <= 20.0 { word = "SNAP IT" }
+    } else if r.flip != 0.0 {
+        word = "FLIP"
+    }
+    big = "-"
+    if t.n > 0 { big = "${deg}" }
+    tb = hudvg.text(_ctx, cx, cy - 12.0, 26.0, big)
+    hudvg.centre(tb as ptr)
+    hudvg.colour(tb as ptr, col)
+    ts = hudvg.text(_ctx, cx, cy + 14.0, 13.0, word)
+    hudvg.centre(ts as ptr)
+    hudvg.colour(ts as ptr, soft())
+}
+
+// The rail balance meter: a marker on a bar, a centre band.
+balance(_ctx: ptr, cx: float, y: float, g: *Grind) {
+    chrome.card(cx - 160.0, y, 320.0, 50.0, glass()) {
+        band = hudvg.panel(_ctx, 160.0 - 24.0, 18.0, 48.0, 14.0)
+        hudvg.radius(band as ptr, 7.0)
+        hudvg.fill(band as ptr, rgba(0.49, 1.0, 0.75, 0.30))
+        b = num.clamp(g.bal, 0.0 - 1.35, 1.35)
+        col = mint()
+        if num.abs(g.bal) > 0.85 { col = alarm() } else if num.abs(g.bal) > 0.34 { col = gold() }
+        mk = hudvg.circle(_ctx, 160.0 + b / 1.35 * 150.0, 25.0, 9.0)
+        hudvg.fill(mk as ptr, col)
+        say_centre(160.0, 3.0, 12.0, "RAIL BALANCE   hold left and right", cyan())
+    }
+}
+
+// The frame's HUD.
+draw(e: *Engine, r: *Run, cam: *Rig, dt: float, show_fps: bool, fps: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    m = run.mount(r)
+    c = run.course_of(r)
+    cm = core_cam(e)
+    low = r.time < 15.0
+    tcol = ink()
+    if low { tcol = alarm() }
+    stars = 0
+    if r.score >= m.t2 { stars = 1 }
+    if r.score >= m.t3 { stars = 2 }
+    target = m.t2
+    if r.score >= m.t2 { target = m.t3 }
+    flowing = r.flow_t > 0.0
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            // the mountain and its map
+            chrome.card(14.0, 14.0, 292.0, 60.0, glass()) {
+                text(12.0, 7.0, 15.0, "${m.name}  -  MOUNTAIN ${m.id + 1}") { colour(gold()) }
+                piste_map(12.0, 32.0, 268.0, r)
+            }
+            goals_card(14.0, 84.0, r)
+            // the clock, the score against its stars, the counters
+            x0 = s.w * 0.5 - 250.0
+            chip(x0, 14.0, 92.0, "TIME", "${num.ceil_int(r.time)}", tcol)
+            chip(x0 + 100.0, 14.0, 200.0, "SCORE / ${target}", "${r.score}", ink())
+            k = 0
+            while k < 2 {
+                px = x0 + 270.0 + (k as float) * 18.0
+                col = rgba(1.0, 1.0, 1.0, 0.18)
+                if k < stars { col = gold() }
+                pip = hudvg.circle(px, 37.0, 6.0)
+                hudvg.fill(pip as ptr, col)
+                k = k + 1
+            }
+            chip(x0 + 316.0, 14.0, 86.0, "GATES", "${r.gates}/${course.gate_count(c)}", ink())
+            xx = x0 + 410.0
+            if course.orb_count(c) > 0 {
+                chip(xx, 14.0, 80.0, "ORBS", "${r.orbs}/${course.orb_count(c)}", cyan())
+                xx = xx + 88.0
+            }
+            if course.ring_count(c) > 0 {
+                chip(xx, 14.0, 80.0, "RINGS", "${r.rings}/${course.ring_count(c)}", gold())
+                xx = xx + 88.0
+            }
+            chip(xx, 14.0, 74.0, "TRICKS", "${r.tricks}", ink())
+            // the speed and the ollie's charge
+            chrome.card(s.w - 176.0, 14.0, 162.0, 78.0, glass()) {
+                text(80.0, 26.0, 38.0, "${run.kmh(r)}") {
+                    centre()
+                    colour(ink())
+                }
+                text(80.0, 52.0, 12.5, "KM/H") {
+                    centre()
+                    colour(soft())
+                }
+                chrome.meter(12.0, 66.0, 138.0, 6.0, (r.speed - 8.0) / 34.0, rgba(0.49, 0.78, 1.0, 1.0))
+            }
+            if r.charging {
+                chrome.card(s.w - 176.0, 100.0, 162.0, 34.0, glass()) {
+                    text(10.0, 4.0, 12.5, "OLLIE") { colour(soft()) }
+                    chrome.meter(10.0, 21.0, 142.0, 7.0, r.charge, rgba(1.0, 0.82, 0.24, 1.0))
+                }
+            }
+            // flow
+            fy = 70.0
+            fw = 400.0
+            fl = "FLOW"
+            fcol = rgba(0.49, 0.78, 1.0, 1.0)
+            if flowing {
+                fl = "FLOW STATE  x2  ${num.fixed(r.flow_t, 1)}s"
+                fcol = gold()
+            } else if r.flow >= 0.82 {
+                fl = "ALMOST: ONE MORE"
+                fcol = gold()
+            }
+            if r.flow > 0.02 || flowing {
+                chrome.card(s.w * 0.5 - fw * 0.5, fy, fw, 36.0, glass()) {
+                    text(12.0, 3.0, 13.0, fl) { colour(fcol) }
+                    text(fw - 12.0, 3.0, 13.0, "${num.round(num.clamp(r.flow, 0.0, 1.0) * 100.0)}%") {
+                        right()
+                        colour(soft())
+                    }
+                    chrome.meter(12.0, 22.0, fw - 24.0, 8.0, r.flow, fcol)
+                }
+            }
+            // the rival, the avalanche, the wind
+            ry = 100.0
+            if r.duel {
+                gap = duel.gap(r)
+                words = "${num.round(0.0 - gap)}m TO CATCH"
+                col = ink()
+                if gap >= 0.0 { words = "YOU LEAD BY ${num.round(gap)}m" }
+                if gap > 6.0 { col = mint() } else if gap < 0.0 - 6.0 { col = alarm() }
+                chrome.card(s.w - 250.0, 140.0, 236.0, 50.0, rgba(0.18, 0.08, 0.30, 0.80)) {
+                    text(10.0, 6.0, 13.0, "DUEL  ${r.rv_name}") { colour(violet()) }
+                    text(10.0, 24.0, 16.0, words) { colour(col) }
+                }
+            }
+            if m.ava > 0 {
+                d = num.most(0.0, r.ava_gap)
+                dcol = rgba(1.0, 0.55, 0.40, 1.0)
+                if d < 18.0 { dcol = alarm() }
+                ay = 140.0
+                if r.duel { ay = 198.0 }
+                chrome.card(s.w - 250.0, ay, 236.0, 50.0, rgba(0.24, 0.07, 0.05, 0.80)) {
+                    text(10.0, 6.0, 13.0, "AVALANCHE") { colour(dcol) }
+                    text(226.0, 6.0, 13.0, "${num.round(d)}m") {
+                        right()
+                        colour(dcol)
+                    }
+                    chrome.meter(10.0, 30.0, 216.0, 8.0, d / 70.0, dcol)
+                }
+            }
+            wd = run.wind_dir(r)
+            if wd != 0.0 {
+                arrow = "<<"
+                if wd > 0.0 { arrow = ">>" }
+                chrome.pill(ui, s.k, s.w * 0.5, 116.0, 14.0, "${arrow}  CROSSWIND  ${arrow}", rgba(0.05, 0.09, 0.18, 0.80), cyan())
+            }
+            // the call-outs
+            if r.msg_t > 0.0 && r.msg != "" {
+                a = num.clamp(r.msg_t / 0.35, 0.0, 1.0)
+                text(s.w * 0.5, s.h * 0.30, 38.0, r.msg) {
+                    centre()
+                    colour(rgba(1.0, 0.95, 0.75, a))
+                    outline(3.0, rgba(0.05, 0.1, 0.25, 0.8 * a))
+                }
+            }
+            if r.land_t > 0.0 && r.land_text != "" {
+                a = num.clamp(r.land_t / 0.4, 0.0, 1.0)
+                col = land_colour(r.land_tone)
+                text(s.w * 0.5, s.h * 0.74, 26.0, r.land_text) {
+                    centre()
+                    colour(rgba(col.x, col.y, col.z, a))
+                    outline(2.5, rgba(0.03, 0.07, 0.18, 0.8 * a))
+                }
+            }
+            // the trick in the air, and the grind
+            if r.grind != null {
+                gd = r.grind as *Grind
+                balance(s.w * 0.5, s.h * 0.60, gd)
+                text(s.w * 0.5, s.h * 0.60 - 28.0, 17.0, "GRIND  +${num.round(gd.t * 280.0)}") {
+                    centre()
+                    colour(cyan())
+                    outline(2.0, rgba(0.03, 0.07, 0.18, 0.8))
+                }
+            } else if !r.grounded && r.air > 0.12 && (num.abs(r.spin) > 0.12 || num.abs(r.flip) > 0.12 || r.grab_t > 0.0) {
+                t = r.tr as *Trick
+                tricks.read(t, r.spin, r.flip, r.grab_t, r.grab_key, r.air_max)
+                words = "AIR"
+                if t.parts > 0 { words = t.words }
+                text(s.w * 0.5, s.h * 0.62, 24.0, words) {
+                    centre()
+                    colour(ink())
+                    outline(2.5, rgba(0.03, 0.07, 0.18, 0.8))
+                }
+                text(s.w * 0.5, s.h * 0.62 + 30.0, 15.0, "${t.pts} PTS   ${num.fixed(r.air, 1)}s") {
+                    centre()
+                    colour(soft())
+                    outline(2.0, rgba(0.03, 0.07, 0.18, 0.8))
+                }
+            }
+            if !r.grounded && r.grind == null && r.air > 0.18 && num.abs(r.spin) > 0.05 {
+                dial(s.w - 90.0, s.h - 100.0, r)
+            }
+            // the chain
+            if r.combo > 1 {
+                words = "CHAIN x${r.combo}"
+                if r.combo >= 3 { words = "${words}   x${num.fixed(tricks.chain_mult(r.combo), 1)}" }
+                chrome.card(s.w * 0.5 - 130.0, s.h - 74.0, 260.0, 52.0, glass()) {
+                    text(130.0, 5.0, 24.0, words) {
+                        centre()
+                        colour(gold())
+                    }
+                    chrome.meter(14.0, 38.0, 232.0, 6.0, r.combo_t / 7.0, gold())
+                }
+            }
+            // the first seconds: what the mountain is about, and the keys
+            if r.time_run < 4.4 && r.msg_t <= 0.0 {
+                chrome.pill(ui, s.k, s.w * 0.5, 160.0, 15.0, levels.idea(m), rgba(0.05, 0.09, 0.18, 0.82), gold())
+            }
+            if r.hint_t > 0.0 {
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 38.0, 13.0, "A D carve   W tuck   SPACE hold = ollie   in the air: A D spin   W S flip   SHIFT grab", rgba(0.05, 0.09, 0.18, 0.70), soft())
+            }
+            if show_fps {
+                text(s.w - 12.0, s.h - 26.0, 13.0, "${fps}") {
+                    right()
+                    colour(soft())
+                }
+            }
+            // the rims: a red one when hurt, a warm one in flow, a cool one in the slow motion
+            if r.hurt > 0.01 { rim(s.w, s.h, rgba(1.0, 0.2, 0.1, 0.55 * num.clamp(r.hurt, 0.0, 1.0))) }
+            if flowing { rim(s.w, s.h, rgba(1.0, 0.8, 0.3, 0.22)) }
+            if r.slow_t > 0.0 { rim(s.w, s.h, rgba(0.4, 0.7, 1.0, 0.25)) }
+            if m.ava > 0 && chase.menace(r) > 0.05 { rim(s.w, s.h, rgba(1.0, 1.0, 1.0, 0.35 * chase.menace(r))) }
+        }
+    }
+    gate_pointer(e, r, s)
+    _x = cm
+    _y = dt
+    _z = cam
+}
+
+// A band of colour round the edge of the screen.
+rim(_ctx: ptr, w: float, h: float, col: Vec4) {
+    t = 26.0
+    a = hudvg.panel(_ctx, 0.0, 0.0, w, t)
+    hudvg.fill(a as ptr, col)
+    b = hudvg.panel(_ctx, 0.0, h - t, w, t)
+    hudvg.fill(b as ptr, col)
+    l = hudvg.panel(_ctx, 0.0, t, t, h - 2.0 * t)
+    hudvg.fill(l as ptr, col)
+    rr = hudvg.panel(_ctx, w - t, t, t, h - 2.0 * t)
+    hudvg.fill(rr as ptr, col)
+}
+
+core_cam(e: *Engine) -> *Camera { return engine.engine_camera(e) }
+
+// A pointer at the edge of the screen toward the next gate, when it is not in view.
+gate_pointer(e: *Engine, r: *Run, s: KitScreen) {
+    if r.mode != run.PLAY { return }
+    c = run.course_of(r)
+    g = course.next_gate(c)
+    if g == null { return }
+    dz = g.z - r.z
+    if dz < 0.0 - 4.0 || dz > 150.0 { return }
+    cam = engine.engine_camera(e)
+    at = core.camera_world_to_screen(cam, core.vec3(g.x, r.y + 2.2, g.z), s.w as int, s.h as int)
+    on = at.w > 0.001 && at.x > 64.0 && at.x < s.w - 64.0 && at.y > 64.0 && at.y < s.h - 64.0
+    if on { return }
+    ui = s.ui as *Hud
+    side = "<< GATE"
+    cx = 90.0
+    if at.x > s.w * 0.5 || at.w <= 0.001 && g.x > r.x {
+        side = "GATE >>"
+        cx = s.w - 90.0
+    }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.pill(ui, s.k, cx, s.h * 0.5, 15.0, side, rgba(0.05, 0.09, 0.18, 0.85), gold())
+        }
+    }
+}

@@ -1,0 +1,278 @@
+// powder.demos: scripted plays of the game that need no keyboard: a table of
+// them, each a block that says where on which mountain to start, what the
+// rider does and when (keys held over stretches of the ride's own clock), or
+// that the pilot rides it. Shot on both renderers by `demo.sh`, and run
+// under coverage. `POWDER_NEEDS=1` prints `<frames> ENV=value ...` for the
+// demo `POWDER_DEMO=n` (the frames to run and the variables a shot wants).
+//
+//     demo("a kicker, spun and grabbed") {
+//         mountain(3)  at("kicker", 0, 24.0)  speed(24.0)
+//         auto()                                  // the pilot rides it
+//         frames(300)
+//     }
+
+import std.list
+import std.string
+import kit.num
+import powder.levels
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run, Controls)
+import powder.pilot
+import powder.pilot (Pilot)
+
+const LEFT = 0
+const RIGHT = 1
+const UP = 2
+const DOWN = 3
+const GRAB = 4
+const OLLIE = 5
+
+struct Hold {
+    key: int
+    from: float
+    to: float
+}
+
+struct Plan {
+    number: int
+    words: string
+    frames: int
+    mountain: int
+    duel: bool
+    pos: float
+    speed: float
+    time_left: float
+    flow: bool
+    near: bool
+    auto: bool
+    script: bool         // inputs from the holds below
+    first: string        // a screen to open first
+    feature: string      // start `ahead` metres before this feature
+    which: int
+    ahead: float
+    env: string          // extra variables a shot wants
+    holds: ptr           // list of *Hold
+}
+
+var g_plans: ptr = null
+
+all() -> ptr {
+    if g_plans == null { g_plans = table() }
+    return g_plans
+}
+
+count() -> int { return list.size(all()) }
+
+// Demo `n` (1 first); a plan that does nothing for 0 or out of range.
+plan(n: int) -> *Plan {
+    if n >= 1 && n <= count() { return list.get_raw(all(), n - 1) as *Plan }
+    p = fresh(0, "")
+    return p
+}
+
+fresh(number: int, words: string) -> *Plan {
+    p = heap.new(Plan)
+    p.number = number
+    p.words = words
+    p.frames = 240
+    p.mountain = 0 - 1
+    p.pos = 0.0 - 1.0
+    p.speed = 0.0 - 1.0
+    p.time_left = 0.0 - 1.0
+    p.first = ""
+    p.feature = ""
+    p.ahead = 40.0
+    p.holds = list.new()
+    return p
+}
+
+// ── The table ──────────────────────────────────────────────────────────
+
+table() -> ptr {
+    return plans() {
+        demo("first tracks: a carve down the first slope, weaving") {
+            mountain(0)  speed(18.0)  frames(300)
+            hold(RIGHT, 0.2, 1.1)  hold(LEFT, 1.4, 2.6)  hold(RIGHT, 2.9, 3.8)  hold(UP, 4.0, 5.5)
+        }
+        demo("the pilot rides the first mountain to the flag") {
+            mountain(0)  auto()  frames(2800)
+        }
+        demo("a tuck: speed climbs to the top of the speedometer") {
+            mountain(1)  pos(300.0)  speed(20.0)  frames(420)
+            hold(UP, 0.0, 9.0)
+        }
+        demo("an ollie over a log, held a half second") {
+            mountain(1)  at("log", 0, 34.0)  speed(24.0)  frames(240)
+            hold(OLLIE, 0.55, 1.1)
+        }
+        demo("a kicker, a half spin and a grab, landed square") {
+            mountain(2)  at("kicker", 0, 22.0)  speed(24.0)  auto()  frames(260)
+        }
+        demo("a flip off a kicker with a grab") {
+            mountain(2)  at("kicker", 1, 22.0)  speed(26.0)  frames(260)
+            hold(UP, 0.9, 1.5)  hold(GRAB, 1.0, 1.8)
+        }
+        demo("blue ice: the edge lets go") {
+            mountain(3)  at("ice", 0, 30.0)  speed(24.0)  frames(240)
+            hold(RIGHT, 0.2, 1.4)
+        }
+        demo("a patch of powder pays 150") {
+            mountain(0)  at("powder", 0, 30.0)  speed(22.0)  frames(200)
+        }
+        demo("a crosswind band shoves you across") {
+            mountain(4)  at("wind", 0, 34.0)  speed(22.0)  frames(260)
+        }
+        demo("the rail: land on it and grind") {
+            mountain(10)  at("rail", 0, 26.0)  speed(22.0)  auto()  frames(300)
+        }
+        demo("a gold ramp: slow-motion big air") {
+            mountain(14)  at("big", 0, 30.0)  speed(28.0)  auto()  frames(360)
+        }
+        demo("a crevasse, ollied") {
+            mountain(15)  at("crev", 0, 36.0)  speed(24.0)  auto()  frames(260)
+        }
+        demo("a snowcat across the piste") {
+            mountain(5)  at("cat", 0, 40.0)  speed(24.0)  auto()  frames(260)
+        }
+        demo("the avalanche behind") {
+            mountain(7)  pos(500.0)  speed(24.0)  auto()  frames(300)
+        }
+        demo("moonlight run at night") {
+            mountain(8)  pos(240.0)  speed(24.0)  auto()  frames(240)
+        }
+        demo("a duel against a named rival") {
+            mountain(1)  duel()  auto()  frames(600)
+        }
+        demo("flow state: points doubled in gold") {
+            mountain(2)  pos(200.0)  speed(26.0)  flow()  auto()  frames(300)
+        }
+        demo("a sector gantry: plus nine seconds") {
+            mountain(0)  near_kind("sector", 0, 40.0)  speed(26.0)  auto()  frames(300)
+        }
+        demo("whiteout in the fog") {
+            mountain(4)  pos(300.0)  speed(24.0)  auto()  frames(240)
+        }
+        demo("the title") {
+            mountain(0)  first_screen("title")  frames(200)
+        }
+        demo("the mountain select") {
+            mountain(0)  first_screen("select")  frames(200)
+        }
+        demo("the end card of a win") {
+            mountain(0)  first_screen("win")  frames(200)
+        }
+        demo("the end card of a time up") {
+            mountain(2)  first_screen("lose")  frames(200)
+        }
+        demo("the pause menu") {
+            mountain(0)  pos(200.0)  speed(24.0)  first_screen("pause")  frames(200)
+        }
+        demo("the pilot rides the last mountain") {
+            mountain(16)  auto()  frames(3600)
+        }
+    }
+}
+
+// ── The table's words ──────────────────────────────────────────────────
+
+plans() -> ptr { return list.new() }
+
+demo(_ctx: @into ptr, words: string) -> ptr {
+    p = fresh(list.size(_ctx) + 1, words)
+    list.add_raw(_ctx, p as ptr)
+    return p as ptr
+}
+
+mountain(_ctx: ptr, i: int) { (_ctx as *Plan).mountain = i }
+pos(_ctx: ptr, z: float) { (_ctx as *Plan).pos = z }
+speed(_ctx: ptr, v: float) { (_ctx as *Plan).speed = v }
+time_left(_ctx: ptr, s: float) { (_ctx as *Plan).time_left = s }
+frames(_ctx: ptr, n: int) { (_ctx as *Plan).frames = n }
+duel(_ctx: ptr) { (_ctx as *Plan).duel = true }
+flow(_ctx: ptr) { (_ctx as *Plan).flow = true }
+near(_ctx: ptr) { (_ctx as *Plan).near = true }
+auto(_ctx: ptr) { (_ctx as *Plan).auto = true }
+first_screen(_ctx: ptr, name: string) { (_ctx as *Plan).first = name }
+
+// Start `ahead` metres up the slope of the `which`-th feature of a kind
+// ("kicker", "log", "rail", "big", "crev", "cat", "wind", "ice", "powder", "sector").
+at(_ctx: ptr, kind: string, which: int, ahead: float) {
+    p = _ctx as *Plan
+    p.feature = kind
+    p.which = which
+    p.ahead = ahead
+}
+
+near_kind(_ctx: ptr, kind: string, which: int, ahead: float) { at(_ctx, kind, which, ahead) }
+
+// A key held from the ride's clock `from` to `to` seconds.
+hold(_ctx: ptr, key: int, from: float, to: float) {
+    p = _ctx as *Plan
+    h = heap.new(Hold)
+    h.key = key
+    h.from = from
+    h.to = to
+    list.add_raw(p.holds, h as ptr)
+    p.script = true
+}
+
+// ── Playing one ────────────────────────────────────────────────────────
+
+// Where on the mountain a plan starts: the z of its feature less the lead,
+// or its own pos (-1 none).
+start_z(p: *Plan, c: *Course) -> float {
+    f = p.feature
+    z = 0.0 - 1.0
+    if f == "kicker" && p.which < course.kicker_count(c) { z = course.kicker_at(c, p.which).z }
+    if f == "log" && p.which < course.log_count(c) { z = course.log_at(c, p.which).z }
+    if f == "rail" && p.which < course.rail_count(c) { z = course.rail_at(c, p.which).z }
+    if f == "big" && p.which < course.big_count(c) { z = course.big_at(c, p.which).z }
+    if f == "crev" && p.which < course.crev_count(c) { z = course.crev_at(c, p.which).z }
+    if f == "cat" && p.which < course.cat_count(c) { z = course.cat_at(c, p.which).z }
+    if f == "wind" && p.which < course.wind_count(c) { z = course.wind_at(c, p.which).z }
+    if f == "ice" && p.which < course.ice_count(c) { z = course.ice_at(c, p.which).z }
+    if f == "powder" && p.which < course.powder_count(c) { z = course.powder_at(c, p.which).z }
+    if f == "sector" && p.which < course.sector_count(c) { z = course.sector_at(c, p.which).z }
+    if z < 0.0 { return p.pos }
+    return num.most(0.0, z - p.ahead)
+}
+
+// Whether a hold is on at ride time `t`.
+held(p: *Plan, key: int, t: float) -> bool {
+    k = 0
+    while k < list.size(p.holds) {
+        h = list.get_raw(p.holds, k) as *Hold
+        if h.key == key && t >= h.from && t < h.to { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// A frame of the plan's inputs, on the ride's own clock. A plan that is
+// `auto` as well as holding keys lets the pilot ride and the holds add to it.
+drive(p: *Plan, r: *Run, k: *Controls, pl: *Pilot, dt: float) {
+    if p.auto { pilot.fly(pl, r, k, dt) }
+    t = r.time_run
+    if held(p, LEFT, t) { k.left = true }
+    if held(p, RIGHT, t) { k.right = true }
+    if held(p, UP, t) { k.up = true }
+    if held(p, DOWN, t) { k.down = true }
+    if held(p, GRAB, t) { k.grab = true }
+    // the ollie key: down at the start of its hold, up at its end
+    n = 0
+    while n < list.size(p.holds) {
+        h = list.get_raw(p.holds, n) as *Hold
+        if h.key == OLLIE {
+            if t >= h.from && t - dt < h.from { k.press = true }
+            if t >= h.to && t - dt < h.to { k.release = true }
+        }
+        n = n + 1
+    }
+}
+
+// What a shot of the plan wants: the frames to run and the variables.
+needs(p: *Plan) -> string {
+    return "${p.frames} POWDER_DEMO=${p.number}"
+}

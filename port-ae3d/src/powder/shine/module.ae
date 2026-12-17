@@ -34,6 +34,8 @@ hour_of(m: *Mountain) -> float {
         // the moon is the sun's hour plus twelve: aim it by the same search
         return 12.0 + sun_hour(m.el, 0.0 - m.az) - 24.0 + 24.0
     }
+    // a whiteout is lit from a high, flat sky: a low sun makes the sky dark
+    if m.fog > 0 { return 12.6 }
     return sun_hour(m.el, m.az)
 }
 
@@ -61,12 +63,27 @@ sun_hour(el: float, az: float) -> float {
 // A hex colour pulled toward another by t.
 mix_channel(a: float, b: float, t: float) -> float { return a + (b - a) * t }
 
+// The colour the fog melts everything into, as it shows (0 to 1).
+fog_rgb(m: *Mountain) -> Vec3 {
+    fr = ch(m.fogc, 16)
+    fg = ch(m.fogc, 8)
+    fb = ch(m.fogc, 0)
+    if m.night == 0 {
+        k = 0.52
+        if m.fog > 0 { k = 0.0 }
+        fr = mix_channel(fr, ch(m.hor, 16), k)
+        fg = mix_channel(fg, ch(m.hor, 8), k)
+        fb = mix_channel(fb, ch(m.hor, 0), k)
+    }
+    return core.vec3(fr, fg, fb)
+}
+
 // The light of mountain `m` on the engine. The caller frees the palette
 // with skypalette.palette_free.
 apply(e: *Engine, m: *Mountain) -> *Palette {
     night = m.night > 0
     foggy = m.fog > 0
-    hour = hour_of(m)
+    hour = core.env_float("POWDER_HOUR", hour_of(m))
     sun_r = lin(m.sun, 16)
     sun_g = lin(m.sun, 8)
     sun_b = lin(m.sun, 0)
@@ -89,11 +106,10 @@ apply(e: *Engine, m: *Mountain) -> *Palette {
     if foggy { far = 190.0 }
     if night { near = 40.0 }
     if night { far = 190.0 }
-    if !night && !foggy {
-        fr = mix_channel(fr, ch(m.hor, 16), 0.52)
-        fg = mix_channel(fg, ch(m.hor, 8), 0.52)
-        fb = mix_channel(fb, ch(m.hor, 0), 0.52)
-    }
+    fc = fog_rgb(m)
+    fr = fc.x
+    fg = fc.y
+    fb = fc.z
     sat = 1.14
     if foggy { sat = 1.05 }
     if night { sat = 1.16 }
@@ -112,6 +128,7 @@ apply(e: *Engine, m: *Mountain) -> *Palette {
     }
     engine.engine_set_time_of_day(e, hour)
     skypalette.palette_apply(day, e, hour)
+    if foggy && !night { engine.engine_set_sky_overcast(e, 0.9, core.vec3(ch(m.hor, 16), ch(m.hor, 8), ch(m.hor, 0))) }
     expo = core.env_float("POWDER_EXPO", 0.7)
     if night { expo = 0.35 }
     if foggy && !night { expo = 0.0 - 0.1 }
