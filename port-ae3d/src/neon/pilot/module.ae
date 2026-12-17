@@ -1,0 +1,130 @@
+// neon.pilot: the original's test autopilot (window.__neon.auto), which the
+// demos and the suites drive a run with. Every 0.06 s it looks 55 m up the
+// road, finds the lanes the nearest threats close, and steps toward the
+// nearest open one; it heads for a ramp's deck, and jumps a hole in its lane.
+// It is the original's "dumb bot": it does not answer a drone's lock, a phase
+// wall's timing or a sentry, and that is kept (NOTES.md, round 28).
+
+import std.list
+import neon.track
+import neon.run
+import neon.run (Run, Ent, Gap)
+
+struct Pilot {
+    t: float
+    smart: bool                    // also dodges a locked drone's lane and a solid phase wall
+    moves: int                     // lane steps it has made
+    jumps: int
+}
+
+pilot_new() -> *Pilot {
+    p = heap.new(Pilot)
+    return p
+}
+
+// The pilot's turn of a frame of `dt`; it presses the run's keys itself.
+drive(p: *Pilot, r: *Run, dt: float) {
+    if r.state != run.PLAY { return }
+    p.t = p.t + dt
+    if p.t < 0.06 { return }
+    p.t = 0.0
+    want = run.cur_lane(r)
+    ramp_lane = -1
+    // the near threats, as (ds, lanes) pairs
+    k = 0
+    while k < run.ent_count(r) {
+        e = run.ent_at(r, k)
+        ds = e.s - r.travel
+        if e.kind == run.RAMP && ds > -4.0 && ds < 70.0 { ramp_lane = run.round_i(e.lane_f) }
+        k = k + 1
+    }
+    if ramp_lane >= 0 { want = ramp_lane }
+    if ramp_lane < 0 {
+        // nearest first: for each threat within 55 m, the lanes everything
+        // within 6 m of it closes; step off them if we are on one
+        nearest = 999.0
+        guard = 0
+        done = -1.0
+        while guard < 12 {
+            guard = guard + 1
+            nearest = 999.0
+            k = 0
+            while k < run.ent_count(r) {
+                e = run.ent_at(r, k)
+                ds = e.s - r.travel
+                if is_obstacle(p, e) && ds >= 0.0 && ds <= 55.0 && ds > done && ds < nearest { nearest = ds }
+                k = k + 1
+            }
+            if nearest > 70.0 { break }
+            done = nearest
+            bl = 0
+            k = 0
+            while k < run.ent_count(r) {
+                m = run.ent_at(r, k)
+                ds = m.s - r.travel
+                if is_obstacle(p, m) && ds >= 0.0 && ds <= 55.0 && run.absf(ds - nearest) <= 6.0 { bl = bl | lanes_of(m) }
+                k = k + 1
+            }
+            if (bl & (1 << want)) != 0 {
+                best = -1
+                bd = 99
+                l = 0
+                while l < track.LANES {
+                    if (bl & (1 << l)) == 0 {
+                        d = l - want
+                        if d < 0 { d = 0 - d }
+                        if d < bd {
+                            bd = d
+                            best = l
+                        }
+                    }
+                    l = l + 1
+                }
+                if best >= 0 { want = best }
+            }
+        }
+        // a hole in its lane: jump it
+        g = 0
+        while g < run.gap_count(r) {
+            gp = run.gap_at(r, g)
+            ds = gp.s0 - r.travel
+            if ds > 2.0 && ds < 14.0 && run.cur_lane(r) == want {
+                run.press_jump(r)
+                p.jumps = p.jumps + 1
+            }
+            g = g + 1
+        }
+    }
+    if want != run.cur_lane(r) {
+        dir = 1
+        if want < run.cur_lane(r) { dir = -1 }
+        run.move(r, dir)
+        p.moves = p.moves + 1
+    }
+}
+
+// What the pilot steers around: everything but orbs, and (the original's
+// bot) not the things it cannot read.
+is_obstacle(p: *Pilot, e: *Ent) -> bool {
+    if e.kind == run.ORB || e.kind == run.RAMP || e.kind == run.CP || e.kind == run.NITRO { return false }
+    if e.kind == run.SHIELD || e.kind == run.OD || e.kind == run.MAGNET || e.kind == run.PCORE || e.kind == run.WARP { return false }
+    if e.kind == run.GAPMARK || e.kind == run.SCRAPE || e.kind == run.TURRET { return false }
+    if e.kind == run.PHASE && !e.solid && !p.smart { return true }
+    return true
+}
+
+// The lanes a thing closes, as bits.
+lanes_of(e: *Ent) -> int {
+    if e.kind == run.GATE || e.kind == run.SPIKE || e.kind == run.PHASE {
+        w = run.maxi(1, e.lanes)
+        return run.lane_bits(run.round_i(e.lane_f - ((w - 1) as float) / 2.0), w)
+    }
+    if e.kind == run.SWEEPER { return run.lane_bits(run.round_i(e.pos - 0.5), 2) }
+    if e.kind == run.DRONE && e.lock >= 0.0 { return 1 << run.round_i(e.lock_lane) }
+    lane = e.lane_f
+    if e.has_now { lane = e.lane_now }
+    k = run.round_i(lane)
+    if k < 0 { k = 0 }
+    if k > track.LANES - 1 { k = track.LANES - 1 }
+    return 1 << k
+}

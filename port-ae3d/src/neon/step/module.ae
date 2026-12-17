@@ -1,0 +1,1102 @@
+// neon.step: a run moved one frame (the rules half of the original's
+// frame()): the speed model, heat, the boost gauge, the lane dash and the
+// jump, the road written ahead, every thing on it moved and answered (drones
+// lock and fire, mines hunt, sentries charge and loose lances, sweepers
+// slide, phase walls blink, rakes rise), the interceptor, the tractor beam,
+// checkpoints, the danger of the lane ahead, every collision, the timers,
+// and the threat strip. No engine: neon.view draws what this leaves.
+
+import std.list
+import kit.juice
+import neon.track
+import neon.sectors
+import neon.sectors (Sector)
+import neon.run
+import neon.run (Run, Ent, Gap, Rival)
+import neon.beats
+
+extern sin(x: float) -> float
+extern exp(x: float) -> float
+
+// What the player is doing this frame (edges are given by run.move and
+// run.press_jump as the keys go down).
+struct Steer {
+    boost: bool                    // Shift held
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// One frame of `dt` seconds (the frame's own time; the run's slowed time is
+// worked out here).
+frame(r: *Run, dt0: float, boost_held: bool) {
+    dt = dt0
+    if dt > 0.05 { dt = 0.05 }
+    r.elapsed = r.elapsed + dt
+    if r.hit_stop > 0.0 {
+        r.hit_stop = r.hit_stop - dt
+        dt = run.minf(dt, 0.006)
+    }
+    s = run.sec(r)
+    if r.state == run.DYING {
+        r.time_scale = run.damp(r.time_scale, 0.22, 3.4, dt)
+        r.dead_t = r.dead_t + dt
+        if r.wreck >= 0.0 { r.wreck = r.wreck + dt }
+        if r.dead_t > 1.75 { r.state = run.OVER }
+    } else if r.state == run.OVER {
+        r.time_scale = run.damp(r.time_scale, 0.15, 2.0, dt)
+    } else if r.state == run.WON {
+        r.time_scale = run.damp(r.time_scale, 0.45, 2.2, dt)
+        r.dead_t = r.dead_t + dt
+        if r.dead_t > 1.1 { r.state = run.OVER }
+    } else if r.state != run.PAUSE {
+        target = 1.0
+        if r.teach_t > 1.7 { target = 0.55 }
+        r.time_scale = run.damp(r.time_scale, target, 6.0, dt)
+    }
+    if r.state == run.PAUSE { return }
+    sdt = dt * r.time_scale
+    playing = r.state == run.PLAY
+    live = playing || r.state == run.MENU
+    speed_model(r, dt, live)
+    dz = r.speed * sdt
+    if playing {
+        r.travel = r.travel + dz
+        r.run_t = r.run_t + dt
+        r.score = r.score + dz * 0.5 * (1.0 + ((r.combo - 1) as float) * 0.08) * run.od_mul(r) * run.heat_mul(r)
+        if r.boosting || r.nitro > 0.0 {
+            run.add_heat(r, dt * 9.0)
+        } else if r.slip > 0.0 || r.speed > 40.0 {
+            run.add_heat(r, dt * 3.2)
+        } else {
+            r.heat = run.maxf(0.0, r.heat - dt * 4.2)
+        }
+        if r.debug_heat > 0.0 { r.heat = r.debug_heat }
+        if r.heat > r.peak_heat { r.peak_heat = r.heat }
+        if r.combo > r.best_combo { r.best_combo = r.combo }
+        if r.speed > r.top_speed { r.top_speed = r.speed }
+        mile = (r.travel / 500.0) as int
+        if mile > r.mile {
+            r.mile = mile
+            r.score = r.score + 200.0
+            run.sound(r, "checkpoint", 0.0)
+            run.pop(r, "${mile * 500} M  +200", 0x5ef2ff)
+            run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 1.5, 0x5ef2ff, 2.6)
+        }
+        if s.ta {
+            r.t_left = r.t_left - dt
+            if r.t_left <= 0.0 {
+                r.t_left = 0.0
+                run.win(r, true)
+            }
+        }
+    } else if r.state == run.MENU {
+        r.travel = r.travel + dz
+        // the hero car wanders between the middle lanes and hops now and then
+        want = 2.0 + sin(r.elapsed * 0.45) * 0.9
+        lt = run.round_i(want)
+        if lt < 1 { lt = 1 }
+        if lt > 3 { lt = 3 }
+        r.lane_to = lt as float
+        if !r.air && sin(r.elapsed * 0.8) > 0.997 { run.do_jump(r) }
+    }
+    if playing {
+        r.inv = run.maxf(0.0, r.inv - dt)
+        if r.shield_pop > 0.0 { r.shield_pop = run.maxf(0.0, r.shield_pop - dt) }
+        if r.od > 0.0 { r.od = run.maxf(0.0, r.od - dt) }
+        if r.phase > 0.0 {
+            r.phase = run.maxf(0.0, r.phase - dt)
+            if run.rnd(r) < 0.5 { run.emit(r, 0xc34bff, run.car_x(r) + (run.rnd(r) - 0.5) * 2.4, run.ground_y(r) + 0.3 + run.rnd(r) * 1.2, (run.rnd(r) - 0.5) * 3.0, 1) }
+        }
+    }
+    boost_gauge(r, dt, boost_held && playing)
+    lateral(r, dt)
+    if playing { jumping(r, dt) }
+    if r.state == run.MENU { menu_jump(r, dt) }
+    if playing {
+        beats.fill(r)
+        if sectors.has_finish(s) && r.travel >= s.len { run.win(r, false) }
+    }
+    move_things(r, dt, sdt, playing)
+    prune_gaps(r)
+    if playing {
+        if s.rival && !run.riv(r).on { rival_start(r, 86.0) }
+        if s.endless && r.travel > 2500.0 && !run.riv(r).on { rival_start(r, 86.0) }
+    }
+    rival(r, dt, sdt, playing)
+    tractor(r, dt, dz)
+    if playing {
+        checkpoints(r)
+        if r.nitro > 0.0 { r.nitro = run.maxf(0.0, r.nitro - dt) }
+    }
+    lane_danger = 0.0
+    if playing {
+        lane_danger = danger(r)
+        collide(r)
+    }
+    target = 0.0
+    if playing { target = run.clampf(lane_danger, 0.0, 1.0) }
+    r.danger = run.damp(r.danger, target * target * 0.5, 8.0, dt)
+    if r.combo_t > 0.0 {
+        r.combo_t = r.combo_t - dt
+        if r.combo_t <= 0.0 { r.combo = 1 }
+    }
+    if r.chain_t > 0.0 {
+        r.chain_t = r.chain_t - dt
+        if r.chain_t <= 0.0 { r.chain = 0 }
+    }
+    if r.teach_t > 0.0 { r.teach_t = r.teach_t - dt }
+    r.shake = run.maxf(0.0, r.shake - dt * 1.9)
+    if playing { badges(r) }
+    threat_strip(r, playing)
+}
+
+// The cruise: each sector opens at about 105 km/h scaled by its base and
+// climbs across the level and the first 26 seconds; boost is +26 m/s on top,
+// the nitro up to +15. The menu rolls at 24.
+speed_model(r: *Run, dt: float, live: bool) {
+    if live {
+        s = run.sec(r)
+        prog = 0.0
+        if r.goal > 1.0 { prog = run.minf(1.0, r.travel / r.goal) }
+        spin = run.clampf(r.run_t / 26.0, 0.0, 1.0)
+        s0 = 24.0 + s.base * 12.0
+        s1 = s0 + 12.0 + s.base * 14.0
+        base = run.lerp(s0, s1, run.clampf(prog * 0.62 + spin * 0.38, 0.0, 1.0))
+        if r.state == run.MENU { base = 24.0 }
+        target = base
+        if r.boosting { target = target + 26.0 }
+        if r.nitro > 0.0 { target = target + 15.0 * run.clampf(r.nitro, 0.0, 1.0) }
+        rate = 0.75
+        if r.boosting || r.nitro > 0.0 { rate = 2.6 }
+        r.speed = run.damp(r.speed, target, rate, dt)
+    } else {
+        r.speed = run.damp(r.speed, 0.0, 2.2, dt)
+    }
+}
+
+// Shift burns the gauge (0.28 a second); it refills at 0.14 a second.
+// Overdrive holds it open for free.
+boost_gauge(r: *Run, dt: float, held: bool) {
+    od_on = r.od > 0.0
+    r.boost_held = held || (od_on && run.playing(r))
+    was = r.boosting
+    r.boosting = (r.boost_held || (r.debug_boost && run.playing(r))) && (od_on || r.boost > 0.02)
+    if r.boosting {
+        if !od_on { r.boost = run.maxf(0.0, r.boost - dt * 0.28) }
+        if !was {
+            run.sound(r, "boost", 0.0)
+            run.shake(r, 0.5)
+            r.hit_stop = 0.05
+            run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 1.4, 0x5ef2ff, 5.0)
+            run.emit(r, 0x5ef2ff, run.car_x(r), run.car_y(r), 2.6, 16)
+        }
+    } else if !od_on {
+        r.boost = run.minf(1.0, r.boost + dt * 0.14)
+    }
+}
+
+// The lane dash: settles in about 0.16 s.
+lateral(r: *Run, dt: float) {
+    px = r.x
+    r.x = run.damp(r.x, track.lane_x(r.lane_to), 26.0, dt)
+    r.lane_vel = (r.x - px) / run.maxf(dt, 0.0001)
+    r.cam_kick = run.damp(r.cam_kick, 0.0, 7.0, dt)
+    r.squash = run.maxf(0.0, r.squash - dt * 4.5)
+    if r.go_t > 0.0 { r.go_t = r.go_t - dt }
+}
+
+// Up at 10.4 m/s under 26 m/s²; landing pays for orbs taken in the air.
+jumping(r: *Run, dt: float) {
+    r.jump_buf = run.maxf(0.0, r.jump_buf - dt)
+    if r.jump_buf > 0.0 && !r.air { run.do_jump(r) }
+    fall(r, dt)
+}
+
+menu_jump(r: *Run, dt: float) { fall(r, dt) }
+
+fall(r: *Run, dt: float) {
+    was_air = r.air
+    r.vy = r.vy - run.GRAV * dt
+    r.jump_y = r.jump_y + r.vy * dt
+    if r.jump_y > 1.4 { r.air_t = r.air_t + dt }
+    if r.jump_y <= 0.0 {
+        r.jump_y = 0.0
+        r.vy = 0.0
+        r.air = false
+        if was_air && run.playing(r) {
+            land_bonus(r)
+            run.sound(r, "land", 0.0)
+            run.emit(r, 0xff5fc0, run.car_x(r), run.ground_y(r) + 0.15, 0.4, 14)
+            run.ring(r, run.car_x(r), run.ground_y(r) + 0.06, 0.8, 0xff5fc0, 2.2)
+            run.shake(r, 0.28)
+        }
+    }
+}
+
+// Orbs taken in the air pay 90 each and 140 a second of air on landing.
+land_bonus(r: *Run) {
+    n = r.air_orbs
+    if n <= 0 { return }
+    gain = (n * 90 + ((r.air_t * 140.0) as int)) as float * run.od_mul(r)
+    r.score = r.score + gain
+    run.sound(r, "checkpoint", 0.0)
+    run.pop(r, "AIR x${n}  +${gain as int}", 0xffd75e)
+    run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 0.6, 0xffd75e, 4.2)
+    run.shake(r, 0.3)
+    r.air_orbs = 0
+    r.air_t = 0.0
+}
+
+// ── Everything on the road, moved ──────────────────────────────────────
+
+move_things(r: *Run, dt: float, sdt: float, playing: bool) {
+    k = list.size(r.ents) - 1
+    while k >= 0 {
+        e = list.get_raw(r.ents, k) as *Ent
+        z = r.travel - e.s
+        if e.v_abs != 0.0 { e.s = e.s + e.v_abs * sdt }
+        if e.kind == run.TRAFFIC && playing {
+            // a lane change now and then, slow enough to read
+            if e.want < 0.0 && z > -92.0 && z < -26.0 && run.rnd(r) < dt * 0.5 {
+                d = 1
+                if run.rnd(r) < 0.5 { d = -1 }
+                t = run.round_i(e.lane_f) + d
+                if t < 0 { t = 0 }
+                if t > track.LANES - 1 { t = track.LANES - 1 }
+                if t != run.round_i(e.lane_f) { e.want = t as float }
+            }
+            if e.want >= 0.0 {
+                e.lane_f = run.damp(e.lane_f, e.want, 0.9, sdt)
+                if run.absf(e.lane_f - e.want) < 0.02 { e.want = run.NONE }
+            }
+        }
+        // behind the car: gone (traffic sooner, it overtakes nothing)
+        gone = 26.0
+        if e.kind == run.TRAFFIC { gone = 16.0 }
+        if z > gone {
+            list.remove(r.ents, k)
+            heap.free(e)
+        } else {
+            move_one(r, e, z, dt, sdt, playing)
+        }
+        k = k - 1
+    }
+}
+
+move_one(r: *Run, e: *Ent, z: float, dt: float, sdt: float, playing: bool) {
+    lf = e.lane_f
+    if e.kind == run.POD {
+        lf = run.clampf(e.lane_f + sin(r.elapsed * e.spd + e.ph) * e.amp, 0.0, 4.0)
+    } else if e.kind == run.DRONE {
+        if e.lock < 0.0 {
+            lf = run.damp(lf, r.lane_to, 0.55, sdt)
+            e.lane_f = lf
+        } else {
+            lf = e.lock_lane
+            e.lane_f = lf
+        }
+        if playing && !e.fired {
+            ds0 = e.s - r.travel
+            if e.lock < 0.0 && ds0 < 52.0 {
+                e.lock = 0.0
+                e.lock_lane = run.cur_lane(r) as float
+                run.sound(r, "lock", 0.0)
+            } else if e.lock >= 0.0 {
+                e.lock = e.lock + dt
+                if e.lock >= 1.05 {
+                    e.fired = true
+                    e.fired_t = r.elapsed
+                    run.sound(r, "near", 0.0)
+                    if track.lane_of(r.x) == run.round_i(e.lock_lane) && track.HOVER + r.jump_y < 3.2 {
+                        _h = run.hit(r, "Vaporised by a drone")
+                    } else {
+                        run.near_miss(r, "DODGED")
+                    }
+                }
+            }
+        }
+    } else if e.kind == run.MINE && playing {
+        ds1 = e.s - r.travel
+        if !e.armed {
+            if ds1 < 64.0 && ds1 > -3.0 {
+                e.armed = true
+                e.hunt = 0.55 + run.diff_now(r) * 0.95
+                run.sound(r, "lock", 0.0)
+            }
+        } else if ds1 > 20.0 {
+            // it hunts until 20 m out, then commits: the last lane change is yours
+            lf = run.damp(lf, run.clampf(r.lane_to, 0.0, 4.0), e.hunt, sdt)
+            e.lane_f = lf
+        }
+    } else if e.kind == run.TURRET && playing && z > -150.0 {
+        e.c = e.c + dt
+        if !e.charging && e.c > 0.8 && z < -12.0 {
+            e.charging = true
+            e.aim = run.cur_lane(r) as float
+            run.sound(r, "lock", 0.0)
+        }
+        if e.charging && e.c > 1.85 {
+            e.charging = false
+            e.c = -0.9
+            e.flash = 0.22
+            bs = e.s + 4.0
+            b = run.ent_new(r, run.BOLT, bs, e.aim)
+            b.v_abs = -30.0
+            b.s0 = bs
+            run.sound(r, "zap", 0.0)
+            ex, ey, ez = place_of(r, e)
+            run.emit(r, 0xd06aff, ex, ey + e.y, ez, 10)
+        }
+        if e.flash > 0.0 { e.flash = e.flash - dt }
+    } else if e.kind == run.TRAFFIC {
+        lf = e.lane_f + sin(r.elapsed * 0.7 + e.blink) * 0.06
+    } else if e.kind == run.SWEEPER && playing {
+        e.pos = e.pos + e.dir * e.spd * sdt
+        lo = 1.0
+        hi = (track.LANES - 2) as float
+        if e.pos > hi {
+            e.pos = hi
+            e.dir = -1.0
+        }
+        if e.pos < lo {
+            e.pos = lo
+            e.dir = 1.0
+        }
+        e.lane_f = e.pos
+        e.off_x = track.lane_x(e.pos)
+        e.has_off = true
+        if !e.warned && z > -120.0 && z < -60.0 {
+            e.warned = true
+            run.sound(r, "lock", 0.0)
+        }
+    } else if e.kind == run.ONCOM {
+        lf = e.lane_f + sin(r.elapsed * 0.9 + e.ph) * 0.05
+    } else if e.kind == run.PHASE {
+        cyc = fmodf(r.elapsed + e.ph, e.per)
+        was = e.solid
+        e.solid = cyc < e.per * 0.52
+        if was != e.solid && z > -70.0 && z < 4.0 { run.sound(r, "phase", 0.0) }
+    } else if e.kind == run.SPIKE {
+        ds2 = e.s - r.travel
+        e.up = run.clampf((96.0 - ds2) / 52.0, 0.0, 1.0)
+    } else if e.kind == run.ORB || e.kind == run.SHIELD || e.kind == run.OD || e.kind == run.MAGNET || e.kind == run.PCORE {
+        e.spin = e.spin + dt * 2.4
+    }
+    e.lane_now = lf
+    e.has_now = true
+}
+
+extern fmod(x: float, y: float) -> float
+fmodf(a: float, b: float) -> float {
+    if b <= 0.0 { return 0.0 }
+    return fmod(a, b)
+}
+
+// Where a thing on the road is in the world: (x, y on the tarmac, z).
+place_of(r: *Run, e: *Ent) -> (float, float, float) {
+    off = track.lane_x(e.lane_now)
+    if !e.has_now { off = track.lane_x(e.lane_f) }
+    if e.has_off { off = e.off_x }
+    return (track.road_x(e.s) + off, track.surface_y(e.s, off), r.travel - e.s)
+}
+
+// Holes more than 40 m behind are forgotten.
+prune_gaps(r: *Run) {
+    k = list.size(r.gaps) - 1
+    while k >= 0 {
+        g = list.get_raw(r.gaps, k) as *Gap
+        if g.s1 <= r.travel - 40.0 {
+            list.remove(r.gaps, k)
+            heap.free(g)
+        }
+        k = k - 1
+    }
+}
+
+// ── The interceptor ────────────────────────────────────────────────────
+
+rival_start(r: *Run, gap: float) {
+    v = run.riv(r)
+    v.on = true
+    v.gap = gap
+    v.lane_f = 2.0
+    v.want = 2.0
+    v.st = run.RIV_APPROACH
+    v.st_t = 2.4
+    v.lost_t = 0.0
+    v.slip_t = 0.0
+    v.warn_t = 0.0
+    v.passed = false
+    run.banner(r, "INTERCEPTOR", "IT WILL NOT LET YOU PASS")
+    run.sound(r, "siren", 0.0)
+}
+
+// Where the interceptor is: (x, y, z, its s).
+rival_place(r: *Run) -> (float, float, float, float) {
+    v = run.riv(r)
+    rs = r.travel + v.gap
+    off = track.lane_x(run.clampf(v.lane_f, 0.0, 4.0))
+    return (track.road_x(rs) + off, track.surface_y(rs, off), 0.0 - v.gap, rs)
+}
+
+// It always closes on you; it blocks your lane, pulls away, holds beside
+// you. Boost, overdrive and its own slipstream shake it off; level with your
+// door it puts you into the wall unless a shield or overdrive takes it.
+rival(r: *Run, dt: float, sdt: float, playing: bool) {
+    v = run.riv(r)
+    if !v.on { return }
+    v.st_t = v.st_t - dt
+    aggro = run.clampf(run.sec(r).base + 0.35, 0.0, 1.0)
+    if v.st_t <= 0.0 {
+        q = run.rnd(r)
+        if v.gap > 34.0 {
+            v.st = run.RIV_APPROACH
+            v.st_t = 1.6 + run.rnd(r) * 1.4
+        } else if q < 0.34 + aggro * 0.34 {
+            v.st = run.RIV_BLOCK
+            v.st_t = 2.2 + run.rnd(r) * 1.2
+            v.want = run.cur_lane(r) as float
+            run.sound(r, "lock", 0.0)
+        } else if q < 0.62 {
+            v.st = run.RIV_PULL
+            v.st_t = 1.6 + run.rnd(r)
+        } else {
+            v.st = run.RIV_HOLD
+            v.st_t = 1.4 + run.rnd(r) * 1.6
+            d = 1.0
+            if run.rnd(r) < 0.5 { d = -1.0 }
+            v.want = run.clampf((run.cur_lane(r) as float) + d, 0.0, 4.0)
+        }
+    }
+    d = 0.0 - (1.6 + aggro * 5.0)
+    if v.st == run.RIV_PULL { d = d + 16.0 }
+    if v.st == run.RIV_APPROACH { d = d + 5.5 }
+    if v.st == run.RIV_BLOCK { d = d + 2.0 }
+    if r.boosting { d = d - 17.0 }
+    if r.od > 0.0 { d = d - 9.0 }
+    if r.slip > 0.0 { d = d - 7.0 }
+    v.gap = v.gap + d * dt
+    if v.st != run.RIV_BLOCK && run.rnd(r) < dt * 0.7 {
+        w = 1.0
+        if run.rnd(r) < 0.5 { w = -1.0 }
+        v.want = run.clampf((run.round_i(v.want) as float) + w, 0.0, 4.0)
+    }
+    rate = 1.5
+    if v.st == run.RIV_BLOCK { rate = 3.4 }
+    v.lane_f = run.damp(v.lane_f, v.want, rate, sdt)
+    if playing && v.gap < -4.0 && v.gap > -22.0 && v.st == run.RIV_BLOCK {
+        v.warn_t = v.warn_t - dt
+        if v.warn_t <= 0.0 {
+            v.warn_t = 0.85
+            run.sound(r, "alarm", 0.0)
+            run.pop(r, "MOVE  -  IT IS ON YOUR TAIL", 0xff5e7a)
+        }
+    } else {
+        v.warn_t = 0.0
+    }
+    r.riv_closest = run.minf(r.riv_closest, run.absf(v.gap))
+    if !playing { return }
+    ex, _ey, _ez, _rs = rival_place(r)
+    dxr = ex - run.car_x(r)
+    h = track.HOVER + r.jump_y
+    if run.absf(v.gap) < 4.4 && run.absf(dxr) < 1.55 && h < 2.6 {
+        if r.shield > 0.0 || r.od > 0.0 {
+            r.shield = 0.0
+            r.od = 0.0
+            r.inv = 1.1
+            v.gap = -34.0
+            v.st = run.RIV_PULL
+            v.st_t = 2.0
+            run.sound(r, "shieldbreak", 0.0)
+            run.flash(r, 0.4)
+            run.shake(r, 0.8)
+            run.pop(r, "SIDESWIPED", 0xff5e7a)
+            run.emit_car(r, 0xff2038, 26)
+        } else {
+            _h = run.hit(r, "Taken out by the interceptor")
+        }
+        return
+    }
+    if !v.passed && v.gap < -2.0 && run.absf(dxr) < 3.2 {
+        v.passed = true
+        run.near_miss(r, "SIDE BY SIDE")
+    }
+    if v.gap > 2.0 { v.passed = false }
+    in_slip = v.gap > 5.0 && v.gap < 34.0 && run.absf(dxr) < 1.9
+    if in_slip {
+        if r.slip <= 0.0 {
+            run.sound(r, "slip", 0.0)
+            run.pop(r, "SLIPSTREAM", 0x9ff6ff)
+        }
+        r.slip = 0.35
+        r.boost = run.minf(1.0, r.boost + dt * 0.42)
+        r.score = r.score + dt * 90.0 * run.od_mul(r)
+        v.slip_t = v.slip_t + dt
+        if v.slip_t > 2.5 {
+            v.slip_t = 0.0
+            gain = 260.0 * run.od_mul(r)
+            r.score = r.score + gain
+            run.pop(r, "DRAFT  +${gain as int}", 0xffd75e)
+            run.sound(r, "checkpoint", 0.0)
+        }
+    } else if r.slip > 0.0 {
+        r.slip = run.maxf(0.0, r.slip - dt * 2.0)
+    }
+    if v.gap > 120.0 {
+        v.lost_t = v.lost_t + dt
+        if v.lost_t > 1.6 {
+            v.lost_t = 0.0
+            r.score = r.score + 500.0 * run.od_mul(r)
+            r.riv_kills = r.riv_kills + 1
+            run.banner(r, "INTERCEPTOR SHAKEN", "+500")
+            run.sound(r, "win", 0.0)
+            v.gap = 96.0
+            v.st = run.RIV_APPROACH
+            v.st_t = 2.0
+        }
+    } else if v.gap < -26.0 {
+        v.gap = 88.0
+        v.st = run.RIV_APPROACH
+        v.st_t = 2.2
+    }
+}
+
+// ── The tractor beam, checkpoints ──────────────────────────────────────
+
+// Eight seconds of every orb within 62 m bent toward your lane and hurried in.
+tractor(r: *Run, dt: float, dz: float) {
+    if r.mag <= 0.0 { return }
+    r.mag = run.maxf(0.0, r.mag - dt)
+    k = 0
+    while k < list.size(r.ents) {
+        e = list.get_raw(r.ents, k) as *Ent
+        if e.kind == run.ORB {
+            ds = e.s - r.travel
+            if ds >= -2.0 && ds <= 62.0 {
+                f = 1.0 - ds / 62.0
+                e.lane_f = run.damp(e.lane_f, r.lane_to, 3.6 * f, dt)
+                e.s = e.s - dz * 0.85 * f
+            }
+        }
+        k = k + 1
+    }
+}
+
+// The checkpoint gates are put on the road 230 m before they are reached.
+checkpoints(r: *Run) {
+    n = run.cp_count(r)
+    while r.cp_n < n {
+        at = r.cp1
+        if r.cp_n == 1 { at = r.cp2 }
+        if r.travel <= at - 230.0 { return }
+        _e = run.ent_new(r, run.CP, at, 2.0)
+        r.cp_n = r.cp_n + 1
+    }
+}
+
+checkpoint(r: *Run) {
+    s = run.sec(r)
+    gain = run.round_i(1200.0 * run.od_mul(r) * run.heat_mul(r))
+    r.score = r.score + (gain as float)
+    run.add_heat(r, 22.0)
+    r.cp_hit = r.cp_hit + 1
+    r.boost = 1.0
+    r.combo = run.mini(9, r.combo + 2)
+    r.combo_t = 3.6
+    r.nitro = run.maxf(r.nitro, 1.4)
+    if s.ta { r.t_left = run.minf(r.t_max, r.t_left + 7.0) }
+    of = run.cp_count(r)
+    if of == 0 { of = 1 }
+    sub = "BOOST REFILLED"
+    if s.ta { sub = "+7 SECONDS" }
+    run.banner(r, "CHECKPOINT  ${r.cp_hit}/${of}", sub)
+    run.pop(r, "+${gain}", 0xffd75e)
+    run.sound(r, "checkpoint", 0.0)
+    run.sound(r, "tier", 7.0)
+    run.flash(r, 0.28)
+    run.shake(r, 0.55)
+    r.hit_stop = 0.06
+    run.emit_car(r, 0xffd75e, 42)
+    run.emit_car(r, 0xffffff, 18)
+    run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 0.4, 0xffd75e, 5.4)
+}
+
+// A ramp taken: thrown up at 19.5 m/s.
+launch_ramp(r: *Run) {
+    r.vy = run.RAMP_V
+    r.air = true
+    r.jump_buf = 0.0
+    r.air_orbs = 0
+    r.air_t = 0.0
+    r.boost = run.minf(1.0, r.boost + 0.35)
+    gain = 120.0 * run.od_mul(r)
+    r.score = r.score + gain
+    run.shake(r, 0.55)
+    r.hit_stop = 0.045
+    run.sound(r, "launch", 0.0)
+    run.sound(r, "jump", 0.0)
+    run.flash(r, 0.22)
+    run.pop(r, "LAUNCH  +${gain as int}", 0x5ef2ff)
+    run.emit(r, 0x5ef2ff, run.car_x(r), run.ground_y(r) + 0.8, 0.0, 26)
+    run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 0.5, 0x5ef2ff, 6.0)
+}
+
+// ── The danger ahead, collisions ───────────────────────────────────────
+
+// How close the nearest threat in the car's own path is, 0..1.
+danger(r: *Run) -> float {
+    d = 0.0
+    cx = run.car_x(r)
+    k = 0
+    while k < list.size(r.ents) {
+        e = list.get_raw(r.ents, k) as *Ent
+        skip = e.kind == run.ORB || e.kind == run.RAMP || e.kind == run.NITRO || e.kind == run.CP || e.kind == run.WARP
+        ds = e.s - r.travel
+        if !skip && ds > 0.0 && ds < 60.0 {
+            ex, _y, _z = place_of(r, e)
+            half = 2.0
+            if e.kind == run.SWEEPER { half = e.w / 2.0 }
+            if run.absf(ex - cx) < half { d = run.maxf(d, 1.0 - ds / 48.0) }
+        }
+        k = k + 1
+    }
+    return d
+}
+
+collide(r: *Run) {
+    h = track.HOVER + r.jump_y
+    bottom = h - 0.42
+    if run.over_void(r) && h < 0.72 {
+        _v = run.hit(r, "Fell into the void")
+    }
+    s = run.sec(r)
+    cx = run.car_x(r)
+    k = 0
+    stop = false
+    while k < list.size(r.ents) && !stop {
+        e = list.get_raw(r.ents, k) as *Ent
+        k = k + 1
+        if e.dead { continue }
+        ds = e.s - r.travel
+        ex, ey, ez = place_of(r, e)
+        dx = ex - cx
+        // a warning blip (an alarm for head-on traffic) once a threat is in your lane
+        if sectors_is_hazard_kind(e.kind) && !e.warned && ds > 6.0 && ds < 56.0 && run.absf(dx) < 2.0 && r.jump_y < 1.2 {
+            e.warned = true
+            if e.kind == run.ONCOM { run.sound(r, "alarm", 0.0) } else { run.sound(r, "warn", 0.0) }
+        }
+        if run.absf(ds) > 3.6 { continue }
+        if e.kind == run.MINE {
+            if r.boosting && ds > 0.0 && ds < 12.0 && run.absf(dx) < 2.5 {
+                e.dead = true
+                mine_blast(r, ex, ey, ez, false)
+                gain = 180.0 * run.od_mul(r)
+                r.score = r.score + gain
+                r.boost = run.maxf(0.0, r.boost - 0.10)
+                r.combo = run.mini(9, r.combo + 1)
+                r.combo_t = 2.8
+                r.hit_stop = 0.035
+                run.shake(r, 0.34)
+                run.pop(r, "SHATTERED  +${gain as int}", 0xffb020)
+                run.sound(r, "mine", 0.0)
+            } else if run.absf(ds) < 2.5 && run.absf(dx) < 1.55 {
+                e.dead = true
+                mine_blast(r, ex, ey, ez, true)
+                if run.hit(r, "Cut down by a seeker mine") { stop = true }
+            } else if !e.near && ds < -2.4 && run.absf(dx) < 3.4 {
+                e.near = true
+                mine_blast(r, ex, ey, ez, false)
+                run.near_miss(r, "MINE EVADED")
+            }
+        } else if e.kind == run.BOLT {
+            if ds < 2.6 && ds > -3.4 && run.absf(dx) < 1.6 {
+                e.dead = true
+                bolt_burst(r, ex, ey + 1.15, ez)
+                if run.hit(r, "Vaporised by a sentry lance") { stop = true }
+            } else if !e.near && ds < -3.4 && run.absf(dx) < 3.2 {
+                e.near = true
+                bolt_burst(r, ex, ey + 1.15, ez)
+                run.near_miss(r, "DODGED FIRE")
+            }
+        } else if e.kind == run.MAGNET {
+            if run.absf(ds) < 2.2 && run.absf(dx) < 1.9 && run.absf(h - e.y) < 2.4 {
+                e.dead = true
+                r.mag = 8.0
+                run.sound(r, "power", 0.0)
+                run.sound(r, "tier", 6.0)
+                run.flash(r, 0.24)
+                run.shake(r, 0.3)
+                run.banner(r, "TRACTOR BEAM", "ORBS COME TO YOU")
+                r.score = r.score + 150.0
+                run.emit(r, 0xa45cff, ex, ey + e.y, ez, 28)
+                run.ring(r, ex, ey + 0.1, ez, 0xa45cff, 3.4)
+            }
+        } else if e.kind == run.SCRAPE {
+            if run.absf(ds) < 2.2 {
+                if r.jump_y > 0.62 {
+                    e.dead = true
+                    run.flash(r, 0.5)
+                    if run.hit(r, "Scraped off by a gantry") { stop = true }
+                } else if !e.used && ds < -1.4 {
+                    e.used = true
+                    skim = r.jump_y > 0.16
+                    base_gain = 140.0
+                    word = "UNDER  +"
+                    if skim {
+                        base_gain = 220.0
+                        word = "LOW PASS  +"
+                    }
+                    gain = run.round_i(base_gain * run.od_mul(r))
+                    r.score = r.score + (gain as float)
+                    if skim { run.add_heat(r, 7.0) } else { run.add_heat(r, 4.0) }
+                    run.sound(r, "slip", 0.0)
+                    run.pop(r, "${word}${gain}", 0x9ffcff)
+                    if s.ta { r.t_left = run.minf(r.t_max, r.t_left + 0.3) }
+                    run.emit(r, 0x9ffcff, cx, run.ground_y(r) + run.SCRAPE_CLEAR, -0.4, 12)
+                }
+            }
+        } else if e.kind == run.WARP {
+            if !e.used && run.absf(ds) < 2.4 {
+                d_exit = run.absf(dx - e.dx)
+                from = e.lane_f
+                to = e.lane_b
+                if d_exit < run.absf(dx) {
+                    from = e.lane_b
+                    to = e.lane_f
+                }
+                e.used = true
+                gain = run.round_i(260.0 * run.od_mul(r) * run.heat_mul(r))
+                r.score = r.score + (gain as float)
+                r.combo = run.mini(9, r.combo + 1)
+                r.combo_t = 2.8
+                run.add_heat(r, 10.0)
+                r.boost = run.minf(1.0, r.boost + 0.42)
+                run.sound(r, "phase", 0.0)
+                run.sound(r, "checkpoint", 0.0)
+                run.flash(r, 0.30)
+                run.shake(r, 0.42)
+                r.hit_stop = 0.05
+                r.squash = 1.0
+                r.lane_to = to
+                r.x = track.lane_x(to)
+                y0 = run.ground_y(r)
+                px1 = track.road_x(e.s) + track.lane_x(from)
+                px2 = track.road_x(e.s) + track.lane_x(to)
+                run.emit(r, 0xff2ea6, px1, y0 + 1.5, ez, 16)
+                run.emit(r, 0x9ffcff, px2, y0 + 1.5, ez, 16)
+                run.ring(r, px1, y0 + 1.5, ez, 0xff2e9a, 4.2)
+                run.ring(r, px2, y0 + 1.5, ez, 0x9ffcff, 4.2)
+                run.pop(r, "WARP  +${gain}", 0xd6f4ff)
+            }
+        } else if e.kind == run.SWEEPER {
+            if run.absf(ds) < 1.5 && run.absf(dx) < e.w / 2.0 + 0.15 && h < 2.3 {
+                _h = run.hit(r, "Cut down by a sweeper")
+                stop = true
+            } else if !e.near && ds < -1.2 && run.absf(dx) < e.w / 2.0 + 1.6 {
+                e.near = true
+                run.near_miss(r, "SLID PAST")
+            }
+        } else if e.kind == run.SPIKE {
+            if run.absf(ds) < 1.15 && e.up > 0.35 && run.absf(dx) < e.w / 2.0 + 0.2 && bottom < 0.92 {
+                if r.phase > 0.0 {
+                    spike_shatter(r, e, ex, ey, ez)
+                } else {
+                    run.emit_car(r, 0xffd020, 22)
+                    if run.hit(r, "Skewered by a spike rake") { stop = true }
+                }
+            } else if !e.near && ds < -1.2 && run.absf(dx) < e.w / 2.0 + 1.4 {
+                e.near = true
+                if bottom > 0.92 {
+                    r.score = r.score + 60.0
+                    run.near_miss(r, "FLEW THE RAKE")
+                } else {
+                    run.near_miss(r, "CLOSE CALL")
+                }
+            }
+        } else if e.kind == run.PCORE {
+            if run.absf(ds) < 2.2 && run.absf(dx) < 1.9 && run.absf(h - e.y) < 2.4 {
+                e.dead = true
+                r.phase = 6.5
+                run.sound(r, "power", 0.0)
+                run.sound(r, "tier", 8.0)
+                run.flash(r, 0.22)
+                run.shake(r, 0.3)
+                run.banner(r, "PHASE CORE", "IMPACTS SHATTER INSTEAD OF HITTING")
+                r.score = r.score + 150.0
+                run.emit(r, 0xc34bff, ex, ey + e.y, ez, 30)
+                run.ring(r, ex, ey + 0.1, ez, 0xc34bff, 3.4)
+            }
+        } else if e.kind == run.SHIELD || e.kind == run.OD {
+            if run.absf(ds) < 2.2 && run.absf(dx) < 1.9 && run.absf(h - e.y) < 2.4 {
+                e.dead = true
+                run.sound(r, "power", 0.0)
+                run.shake(r, 0.16)
+                if e.kind == run.SHIELD {
+                    r.shield = 1.0
+                    r.shield_pop = 0.5
+                    run.pop(r, "SHIELD UP", 0xffd75e)
+                    run.emit(r, 0xffd25e, ex, ey + e.y, ez, 20)
+                    run.ring(r, ex, ey + 0.1, ez, 0xffd25e, 2.2)
+                    r.score = r.score + 60.0
+                } else {
+                    r.od = 4.2
+                    r.boost = 1.0
+                    run.pop(r, "OVERDRIVE", 0xff8ad2)
+                    run.emit(r, 0xff2ea6, ex, ey + e.y, ez, 26)
+                    run.ring(r, ex, ey + 0.1, ez, 0xff2ea6, 3.0)
+                    run.shake(r, 0.4)
+                    run.banner(r, "OVERDRIVE", "DOUBLE SCORE")
+                }
+            }
+        } else if e.kind == run.PHASE {
+            if run.absf(ds) < 1.1 {
+                if e.solid {
+                    if run.absf(dx) < e.w / 2.0 + 0.1 { _h = run.hit(r, "Caught by a phase wall") }
+                } else if !e.passed && run.absf(dx) < e.w / 2.0 + 0.1 {
+                    e.passed = true
+                    gain = 150.0 * run.od_mul(r)
+                    r.score = r.score + gain
+                    r.boost = run.minf(1.0, r.boost + 0.22)
+                    r.combo = run.mini(9, r.combo + 1)
+                    r.combo_t = 2.8
+                    run.sound(r, "phase", 0.0)
+                    run.pop(r, "PHASED  +${gain as int}", 0x5ef2ff)
+                    run.emit_car(r, 0x5ef2ff, 18)
+                    run.ring(r, cx, run.ground_y(r) + 0.1, 0.0, 0x5ef2ff, 3.0)
+                }
+            }
+        } else if e.kind == run.TRAFFIC {
+            if run.absf(ds) < 3.5 && run.absf(dx) < 1.62 && h < 2.6 {
+                _h = run.hit(r, "Rear-ended a rival")
+                stop = true
+            } else if !e.near && ds < -2.6 && run.absf(dx) < 3.1 {
+                e.near = true
+                r.score = r.score + 70.0
+                r.boost = run.minf(1.0, r.boost + 0.07)
+                run.near_miss(r, "OVERTAKE")
+            }
+        } else if e.kind == run.ORB {
+            grab = 1.8
+            reach = 2.0
+            if r.mag > 0.0 {
+                grab = 3.4
+                reach = 3.2
+            }
+            if run.absf(ds) < reach && run.absf(dx) < grab && run.absf(h - e.y) < 2.6 {
+                e.dead = true
+                take_orb(r, ex, ey + e.y, ez)
+            }
+        } else if e.kind == run.GATE {
+            if run.absf(ds) < 1.05 && run.absf(dx) < e.w / 2.0 + 0.18 && bottom < 0.98 {
+                _h = run.hit(r, "Slammed a barrier")
+                stop = true
+            } else if !e.near && ds < -0.6 && run.absf(dx) < e.w / 2.0 + 1.5 && bottom > 0.98 {
+                e.near = true
+                run.near_miss(r, "AIR BARRIER")
+            } else if !e.near2 && ds < -0.6 && run.absf(dx) < 2.3 && bottom <= 0.98 {
+                e.near2 = true
+                run.near_miss(r, "CLOSE CALL")
+            }
+        } else if e.kind == run.POD {
+            if run.absf(ds) < 1.4 && run.absf(dx) < 1.0 && h < 3.4 {
+                _h = run.hit(r, "Clipped a pod")
+                stop = true
+            } else if !e.near && ds < -1.2 && run.absf(dx) < 2.3 {
+                e.near = true
+                run.near_miss(r, "CLOSE CALL")
+            }
+        } else if e.kind == run.ONCOM {
+            if run.absf(ds) < 3.0 && run.absf(dx) < 1.72 && h < 2.6 {
+                _h = run.hit(r, "Head-on collision")
+                stop = true
+            } else if !e.near && ds < -2.4 && run.absf(dx) < 3.0 {
+                e.near = true
+                r.score = r.score + 90.0 * run.od_mul(r)
+                r.boost = run.minf(1.0, r.boost + 0.09)
+                run.near_miss(r, "HEAD-ON")
+            }
+        } else if e.kind == run.RAMP {
+            if !e.used && run.absf(ds) < 4.2 && r.jump_y < 1.1 && run.absf(dx) < e.w / 2.0 + 0.45 {
+                e.used = true
+                launch_ramp(r)
+            }
+        } else if e.kind == run.NITRO {
+            if !e.used && run.absf(ds) < 5.0 && run.absf(dx) < 1.6 && r.jump_y < 1.3 {
+                e.used = true
+                r.nitro = 1.5
+                r.boost = run.minf(1.0, r.boost + 0.34)
+                r.combo = run.mini(9, r.combo + 1)
+                r.combo_t = 3.0
+                gain = run.round_i(200.0 * run.od_mul(r) * run.heat_mul(r))
+                r.score = r.score + (gain as float)
+                run.add_heat(r, 9.0)
+                run.sound(r, "nitro", 0.0)
+                run.pop(r, "NITRO  +${gain}", 0x9ffcff)
+                run.flash(r, 0.16)
+                run.shake(r, 0.44)
+                r.hit_stop = 0.045
+                run.emit_car(r, 0x9ffcff, 28)
+                run.ring(r, cx, run.ground_y(r) + 0.1, 0.6, 0x5ef2ff, 4.4)
+            }
+        } else if e.kind == run.CP {
+            if !e.used && ds < 1.2 {
+                e.used = true
+                checkpoint(r)
+            }
+        }
+        if r.state != run.PLAY { stop = true }
+    }
+    // the dead taken off the road
+    k = list.size(r.ents) - 1
+    while k >= 0 {
+        e = list.get_raw(r.ents, k) as *Ent
+        if e.dead {
+            list.remove(r.ents, k)
+            heap.free(e)
+        }
+        k = k - 1
+    }
+}
+
+// The kinds a warning blips for: the threats bar the warp gate.
+sectors_is_hazard_kind(kind: int) -> bool {
+    if kind == run.WARP || kind == run.GAPMARK || kind == run.BOLT { return false }
+    return run.is_threat(kind)
+}
+
+take_orb(r: *Run, x: float, y: float, z: float) {
+    s = run.sec(r)
+    if r.jump_y > 1.4 { r.air_orbs = r.air_orbs + 1 }
+    r.orb_count = r.orb_count + 1
+    r.combo_t = 2.8
+    r.combo = run.mini(9, r.combo + 1)
+    gain = run.round_i(25.0 * (r.combo as float) * run.heat_mul(r))
+    r.score = r.score + (gain as float)
+    run.add_heat(r, 1.1)
+    r.boost = run.minf(1.0, r.boost + 0.085)
+    if s.ta {
+        add = 1.15 + run.minf(0.9, (r.combo as float) * 0.12)
+        r.t_left = run.minf(r.t_max, r.t_left + add)
+        if r.combo == 3 || r.combo == 6 { run.pop(r, "+${tenths(add)}S", 0x5ef2ff) }
+    }
+    run.sound(r, "orb", (r.combo - 1) as float)
+    if r.combo >= 3 && r.combo % 2 == 1 { run.sound(r, "tier", r.combo as float) }
+    run.emit(r, 0x5ef2ff, x, y, z, 12)
+    run.ring(r, x, track.surface_y(r.travel, r.x) + 0.1, z, 0x66f0ff, 1.6)
+    run.shake(r, 0.08)
+    if r.combo > 1 && r.combo % 3 == 1 { run.pop(r, "COMBO x${r.combo}", 0xffb020) }
+    if s.orb_goal > 0 && r.orb_count == s.orb_goal {
+        run.pop(r, "ORB GOAL MET", 0xffd75e)
+        run.sound(r, "checkpoint", 0.0)
+    }
+}
+
+tenths(v: float) -> string {
+    t = run.round_i(v * 10.0)
+    return "${t / 10}.${t % 10}"
+}
+
+mine_blast(r: *Run, x: float, y: float, z: float, big: bool) {
+    n = 24
+    if big { n = 40 }
+    run.emit(r, 0xff2038, x, y, z, n)
+    run.emit(r, 0xffd75e, x, y, z, n / 3)
+    rad = 4.0
+    if big { rad = 6.0 }
+    run.ring(r, x, track.surface_y(r.travel, 0.0) + 0.12, z, 0xff2038, rad)
+    if big {
+        run.shake(r, 1.0)
+        run.flash(r, 0.3)
+        r.hit_stop = 0.08
+    } else {
+        run.shake(r, 0.3)
+    }
+}
+
+bolt_burst(r: *Run, x: float, y: float, z: float) {
+    run.emit(r, 0xd06aff, x, y, z, 18)
+    run.emit(r, 0xffffff, x, y, z, 6)
+    run.ring(r, x, track.surface_y(r.travel, 0.0) + 0.1, z, 0xc34bff, 3.6)
+    run.shake(r, 0.3)
+}
+
+spike_shatter(r: *Run, e: *Ent, x: float, y: float, z: float) {
+    e.dead = true
+    run.emit(r, 0xffd020, x, y + 0.6, z, 34)
+    run.ring(r, x, y + 0.1, z, 0xc34bff, 4.6)
+    gain = run.round_i(240.0 * run.od_mul(r) * run.heat_mul(r))
+    r.score = r.score + (gain as float)
+    r.combo = run.mini(9, r.combo + 1)
+    r.combo_t = 2.8
+    run.pop(r, "SHATTERED  +${gain}", 0xd68cff)
+    run.sound(r, "mine", 0.0)
+    run.shake(r, 0.4)
+    r.hit_stop = 0.04
+}
+
+// ── Badges ticked live; the threat strip ───────────────────────────────
+
+// A badge met during the run chimes, pays 800 and is ticked on the HUD.
+badges(r: *Run) {
+    s = run.sec(r)
+    k = 0
+    while k < 3 {
+        bit = 1 << k
+        if (r.obj_done & bit) == 0 && sectors.badge_met(s, k, r.orb_count, r.best_chain, r.peak_heat, r.travel) {
+            r.obj_done = r.obj_done | bit
+            name, _d, _w = sectors.badge(s, k)
+            run.sound(r, "tier", 8.0)
+            run.sound(r, "checkpoint", 0.0)
+            run.pop(r, "OBJECTIVE  ${name}", 0xffd75e)
+            r.score = r.score + 800.0
+            run.flash(r, 0.14)
+            run.ring(r, run.car_x(r), run.ground_y(r) + 0.1, 0.6, 0xffd75e, 4.6)
+        }
+        k = k + 1
+    }
+}
+
+// For each lane, the nearest threat within 115 m: 2 inside 44 m, 1 beyond.
+threat_strip(r: *Run, playing: bool) {
+    dist = r.th_dist as float[]
+    kinds = r.th_kind as int[]
+    l = 0
+    while l < track.LANES {
+        dist[l] = 999.0
+        kinds[l] = 0
+        l = l + 1
+    }
+    if !playing { return }
+    k = 0
+    while k < list.size(r.ents) {
+        e = list.get_raw(r.ents, k) as *Ent
+        k = k + 1
+        if e.kind == run.RAMP || e.kind == run.TURRET || !run.is_threat(e.kind) { continue }
+        ds = e.s - r.travel
+        if ds < -2.0 || ds > 115.0 { continue }
+        sev = 1
+        if ds < 44.0 { sev = 2 }
+        lo = 0
+        hi = track.LANES - 1
+        if e.kind == run.SWEEPER {
+            lo = run.round_i(e.pos - 0.5)
+            hi = run.round_i(e.pos + 0.5)
+        } else if e.kind != run.GAPMARK && e.kind != run.SCRAPE {
+            w = 1
+            if e.kind == run.GATE || e.kind == run.PHASE { w = run.maxi(1, e.lanes) }
+            lane = e.lane_f
+            if e.has_now { lane = e.lane_now }
+            lo = run.round_i(lane - ((w - 1) as float) / 2.0)
+            if e.kind == run.GATE || e.kind == run.PHASE { lo = run.round_i(e.lane_f - ((w - 1) as float) / 2.0) }
+            hi = lo + w - 1
+        }
+        l = lo
+        while l <= hi {
+            if l >= 0 && l < track.LANES && sev > kinds[l] {
+                kinds[l] = sev
+                dist[l] = run.minf(dist[l], ds)
+            }
+            l = l + 1
+        }
+    }
+}

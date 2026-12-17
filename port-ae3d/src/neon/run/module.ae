@@ -1,0 +1,1012 @@
+// neon.run: a run down the highway as numbers, with no engine: the car's
+// lane, height and speed, the heat economy, the combo and the near-miss
+// chain, the shield, overdrive, the tractor beam and the phase core, the
+// things on the road (each an Ent at `s` metres along it) and the holes in
+// it, what a hit does, dying and winning. neon.beats writes the road ahead;
+// neon.step moves it all a frame. What happens is said through kit.juice
+// (banners, pops, sounds, bursts, rings, flashes) for the view to show.
+// The original's G, ents, gaps and the functions that touch them
+// (index.html), held to by tests/neon/test_run.ae.
+
+import std.list
+import std.string
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import neon.track
+import neon.sectors
+import neon.sectors (Sector)
+
+extern exp(x: float) -> float
+extern floor(x: float) -> float
+extern fabs(x: float) -> float
+
+// ── What a run is doing ────────────────────────────────────────────────
+
+const MENU = 0
+const PLAY = 1
+const PAUSE = 2
+const DYING = 3
+const WON = 4
+const OVER = 5
+
+const JUMP_V = 10.4
+const GRAV = 26.0
+const RAMP_V = 19.5
+const SPAWN_AHEAD = 330.0          // the road is written this far ahead of the car
+
+// What juice events the game adds to kit.juice's own.
+const RING = 20                    // a ring of light on the tarmac: x, y, z, tone the colour, amount the radius
+const DUCK = 21                    // the music ducked: amount how low
+
+// ── Things on the road ─────────────────────────────────────────────────
+
+const ORB = 1
+const GATE = 2
+const POD = 3
+const GAPMARK = 4
+const TRAFFIC = 5
+const DRONE = 6
+const PHASE = 7
+const SHIELD = 8
+const OD = 9
+const PCORE = 10
+const MAGNET = 11
+const RAMP = 12
+const ONCOM = 13
+const SWEEPER = 14
+const NITRO = 15
+const MINE = 16
+const TURRET = 17
+const BOLT = 18
+const SPIKE = 19
+const SCRAPE = 20
+const WARP = 21
+const CP = 22
+const KINDS = 23
+
+const SWEEP_W = 5.546              // 2 * LANE_W * 0.94
+const SCRAPE_CLEAR = 1.55
+const RAMP_LANES = 3
+const NONE = -1.0
+
+struct Ent {
+    kind: int
+    s: float                       // metres along the road
+    lane_f: float                  // the lane (fractions between)
+    lane_b: float                  // a warp gate's other ring
+    lanes: int                     // a gate's or a rake's width in lanes
+    w: float                       // its width in metres
+    y: float                       // its height over the tarmac
+    v_abs: float                   // its own speed along the road (traffic +, oncoming -)
+    spin: float
+    amp: float                     // a sliding pod's swing
+    spd: float
+    ph: float
+    blink: float
+    want: float                    // a lane it is moving to, NONE for none
+    lock: float                    // a drone's lock time, NONE before it locks
+    lock_lane: float
+    fired: bool
+    fired_t: float
+    per: float                     // a phase wall's cycle
+    solid: bool
+    used: bool
+    armed: bool
+    hunt: float
+    c: float                       // a sentry's charge clock
+    charging: bool
+    aim: float
+    flash: float
+    dir: float                     // a sweeper's way
+    pos: float
+    off_x: float                   // an offset across that overrides the lane (a sweeper)
+    has_off: bool
+    up: float                      // a rake's teeth, 0 sunk to 1 up
+    dx: float                      // a warp gate's second ring, metres across
+    lane_now: float                // where it is this frame (lane_f wobbled)
+    has_now: bool
+    near: bool
+    near2: bool
+    warned: bool
+    passed: bool
+    dead: bool
+    air: bool                      // an orb in the air (a ramp's or a rake's arc)
+    s0: float
+    trail_t: float
+}
+
+struct Gap {
+    s0: float
+    s1: float
+}
+
+// The interceptor: gap > 0 is ahead of you, < 0 behind.
+struct Rival {
+    on: bool
+    gap: float
+    lane_f: float
+    want: float
+    st: int
+    st_t: float
+    lost_t: float
+    warn_t: float
+    slip_t: float
+    passed: bool
+}
+
+const RIV_APPROACH = 0
+const RIV_BLOCK = 1
+const RIV_PULL = 2
+const RIV_HOLD = 3
+
+struct Run {
+    si: int                        // the sector
+    sector: ptr                    // *Sector
+    state: int
+    won: bool
+    time_up: bool
+    goal: float
+    travel: float
+    run_t: float
+    speed: float
+    score: float
+    orb_count: int
+    lane_to: float
+    lane_vel: float
+    x: float
+    jump_y: float
+    vy: float
+    air: bool
+    boost: float
+    boosting: bool
+    boost_held: bool
+    time_scale: float
+    dead_t: float
+    next_spawn: float
+    last_haz_s: float
+    pat_n: int
+    jump_buf: float
+    combo: int
+    combo_t: float
+    hit_stop: float
+    cause: string
+    danger: float
+    shield: float
+    shield_pop: float
+    inv: float
+    od: float
+    t_left: float
+    t_max: float
+    chain: int
+    chain_t: float
+    best_chain: int
+    flawless: bool
+    hits: int
+    mile: int
+    teach_t: float
+    best_combo: int
+    top_speed: float
+    mag: float
+    slip: float
+    riv_kills: int
+    riv_closest: float
+    phase: float
+    nitro: float
+    cp_n: int
+    cp_hit: int
+    cp1: float                     // the checkpoints, metres (0 for none)
+    cp2: float
+    heat: float
+    peak_heat: float
+    air_orbs: int
+    air_t: float
+    go_t: float
+    cam_kick: float
+    squash: float
+    shake: float
+    wreck: float                   // seconds since the wreck began, NONE while whole
+    elapsed: float
+    badges: int                    // bits met this run
+    obj_done: int                  // bits ticked live this run
+    th_dist: ptr                   // float[5]: the nearest threat in each lane
+    th_kind: ptr                   // int[5]: what it is
+    ents: ptr                      // list of *Ent
+    gaps: ptr                      // list of *Gap
+    rival: ptr                     // *Rival
+    fx: ptr                        // *KitJuice
+    rng: ptr                       // *KitRng
+    seen: ptr                      // *Seen: threats met before (the save's)
+    debug_gate: bool               // every threat a gate (the original's #gates)
+    debug_boost: bool              // the throttle held open (#boost)
+    debug_heat: float              // the gauge pinned (#heatN)
+}
+
+// The threats a player has been taught, kept with the save.
+struct Seen {
+    names: ptr                     // list of string
+    changed: bool
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+seen_new() -> *Seen {
+    s = heap.new(Seen)
+    s.names = list.new()
+    return s
+}
+
+has_seen(s: *Seen, kind: string) -> bool {
+    k = 0
+    while k < list.size(s.names) {
+        v, _e = list.get_string(s.names, k)
+        if v == kind { return true }
+        k = k + 1
+    }
+    return false
+}
+
+mark_seen(s: *Seen, kind: string) {
+    if has_seen(s, kind) { return }
+    list.add(s.names, string.copy(kind))
+    s.changed = true
+}
+
+// ── Small arithmetic ───────────────────────────────────────────────────
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+damp(a: float, b: float, l: float, dt: float) -> float { return lerp(a, b, 1.0 - exp(0.0 - l * dt)) }
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+mini(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+maxi(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+absf(v: float) -> float { return fabs(v) }
+round_i(v: float) -> int { return floor(v + 0.5) as int }
+sign(v: float) -> float {
+    if v > 0.0 { return 1.0 }
+    if v < 0.0 { return -1.0 }
+    return 0.0
+}
+
+// ── Making one ─────────────────────────────────────────────────────────
+
+run_new(seed: int) -> *Run {
+    r = heap.new(Run)
+    r.ents = list.new()
+    r.gaps = list.new()
+    r.rival = heap.new(Rival) as ptr
+    r.fx = juice.new() as ptr
+    r.rng = rng.seeded(seed) as ptr
+    r.seen = seen_new() as ptr
+    r.th_dist = calloc(5, 8)
+    r.th_kind = calloc(5, 4)
+    r.state = MENU
+    r.cause = ""
+    r.wreck = NONE
+    r.time_scale = 1.0
+    reset(r, 0)
+    return r
+}
+
+fx(r: *Run) -> *KitJuice { return r.fx as *KitJuice }
+gen(r: *Run) -> *KitRng { return r.rng as *KitRng }
+rnd(r: *Run) -> float { return rng.unit(r.rng as *KitRng) }
+rnd_below(r: *Run, n: int) -> int { return rng.below(r.rng as *KitRng, n) }
+sec(r: *Run) -> *Sector { return r.sector as *Sector }
+riv(r: *Run) -> *Rival { return r.rival as *Rival }
+seen(r: *Run) -> *Seen { return r.seen as *Seen }
+playing(r: *Run) -> bool { return r.state == PLAY }
+ent_count(r: *Run) -> int { return list.size(r.ents) }
+ent_at(r: *Run, k: int) -> *Ent { return list.get_raw(r.ents, k) as *Ent }
+gap_count(r: *Run) -> int { return list.size(r.gaps) }
+gap_at(r: *Run, k: int) -> *Gap { return list.get_raw(r.gaps, k) as *Gap }
+th_dist(r: *Run, lane: int) -> float { return (r.th_dist as float[])[lane] }
+th_kind(r: *Run, lane: int) -> int { return (r.th_kind as int[])[lane] }
+
+// Everything put back for a fresh run of sector `si` (the original's resetRun).
+reset(r: *Run, si: int) {
+    k = 0
+    while k < list.size(r.ents) {
+        heap.free(list.get_raw(r.ents, k) as *Ent)
+        k = k + 1
+    }
+    list.clear(r.ents)
+    k = 0
+    while k < list.size(r.gaps) {
+        heap.free(list.get_raw(r.gaps, k) as *Gap)
+        k = k + 1
+    }
+    list.clear(r.gaps)
+    s = sectors.at(si)
+    r.si = s.index
+    r.sector = s as ptr
+    r.goal = s.len
+    r.travel = 0.0
+    r.run_t = 0.0
+    r.speed = 13.0
+    r.score = 0.0
+    r.orb_count = 0
+    r.lane_to = 2.0
+    r.lane_vel = 0.0
+    r.x = 0.0
+    r.jump_y = 0.0
+    r.vy = 0.0
+    r.air = false
+    r.boost = 1.0
+    r.boosting = false
+    r.time_scale = 1.0
+    r.dead_t = 0.0
+    r.next_spawn = 104.0
+    r.last_haz_s = 62.0
+    if s.warm {
+        r.next_spawn = 92.0
+        r.last_haz_s = 58.0
+    }
+    r.pat_n = 0
+    r.jump_buf = 0.0
+    r.combo = 1
+    r.combo_t = 0.0
+    r.hit_stop = 0.0
+    r.cause = ""
+    r.danger = 0.0
+    r.won = false
+    r.time_up = false
+    r.shield = 0.0
+    r.shield_pop = 0.0
+    r.inv = 0.0
+    r.od = 0.0
+    r.chain = 0
+    r.chain_t = 0.0
+    r.best_chain = 0
+    r.flawless = true
+    r.hits = 0
+    r.mile = 0
+    r.teach_t = 0.0
+    r.best_combo = 0
+    r.top_speed = 0.0
+    r.mag = 0.0
+    r.slip = 0.0
+    r.riv_kills = 0
+    r.riv_closest = 999.0
+    r.nitro = 0.0
+    r.cp_n = 0
+    r.cp_hit = 0
+    r.phase = 0.0
+    r.heat = 0.0
+    r.peak_heat = 0.0
+    r.t_max = 42.0
+    r.t_left = 0.0
+    if s.ta {
+        r.t_max = s.time
+        r.t_left = s.time
+    }
+    r.cp1 = 0.0
+    r.cp2 = 0.0
+    if sectors.has_finish(s) && s.len > 1500.0 {
+        r.cp1 = s.len * 0.33
+        r.cp2 = s.len * 0.66
+    }
+    r.air_orbs = 0
+    r.air_t = 0.0
+    r.cam_kick = 0.0
+    r.squash = 0.0
+    r.go_t = 0.0
+    r.shake = 0.0
+    r.wreck = NONE
+    r.badges = 0
+    r.obj_done = 0
+    rv = riv(r)
+    rv.on = false
+    // the opening: an orb ribbon straight down the middle, then the first hazard
+    orb_line(r, 52.0, 2.0, 7, 6.4)
+    orb_line(r, 96.0, 1.0, 4, 6.4)
+}
+
+cp_count(r: *Run) -> int {
+    if r.cp1 > 0.0 { return 2 }
+    return 0
+}
+
+// ── What the rules say ─────────────────────────────────────────────────
+
+// The car in the world, now.
+car_x(r: *Run) -> float { return track.road_x(r.travel) + r.x }
+car_y(r: *Run) -> float { return track.surface_y(r.travel, r.x) + track.HOVER + r.jump_y }
+ground_y(r: *Run) -> float { return track.surface_y(r.travel, r.x) }
+
+// A floating word, in a colour (sRGB hex).
+pop(r: *Run, text: string, hex: int) { juice.popup(fx(r), text, car_x(r), car_y(r), 0.0, hex) }
+banner(r: *Run, a: string, b: string) { juice.banner(fx(r), a, b) }
+sound(r: *Run, name: string, amount: float) { juice.sound(fx(r), name, amount) }
+flash(r: *Run, amount: float) { juice.say(fx(r), juice.FLASH, "", "", 0.0, 0.0, 0.0, 0xffffff, amount) }
+shake(r: *Run, amount: float) { r.shake = maxf(r.shake, amount) }
+duck(r: *Run, amount: float, seconds: float) { juice.say(fx(r), DUCK, "", "", seconds, 0.0, 0.0, 0, amount) }
+ring(r: *Run, x: float, y: float, z: float, hex: int, radius: float) { juice.say(fx(r), RING, "", "", x, y, z, hex, radius) }
+
+// A burst of sparks of a colour: named by colour family, as neon.view draws them.
+spark_name(hex: int) -> string {
+    match hex {
+        0x5ef2ff -> { return "cyan" }
+        0x66e6ff -> { return "cyan" }
+        0x66f0ff -> { return "cyan" }
+        0x8ff4ff -> { return "ice" }
+        0x9ffcff -> { return "ice" }
+        0xff5ec8 -> { return "pink" }
+        0xff5fc0 -> { return "pink" }
+        0xff2ea6 -> { return "pink" }
+        0xffd75e -> { return "gold" }
+        0xffd25e -> { return "gold" }
+        0xffd020 -> { return "gold" }
+        0xff8a00 -> { return "orange" }
+        0xffb020 -> { return "orange" }
+        0xffb04a -> { return "orange" }
+        0xff2038 -> { return "red" }
+        0xc34bff -> { return "violet" }
+        0xa45cff -> { return "violet" }
+        0xd06aff -> { return "violet" }
+        0xffffff -> { return "white" }
+        _ -> { return "white" }
+    }
+}
+emit(r: *Run, hex: int, x: float, y: float, z: float, count: int) { juice.burst(fx(r), spark_name(hex), x, y, z, count as float) }
+emit_car(r: *Run, hex: int, count: int) { emit(r, hex, car_x(r), car_y(r), 0.0, count) }
+
+od_mul(r: *Run) -> float {
+    if r.od > 0.0 { return 2.0 }
+    return 1.0
+}
+heat_mul(r: *Run) -> float { return sectors.heat_mul(r.heat) }
+
+// The difficulty now: the sector's base, plus up to 0.34 across its length.
+diff_now(r: *Run) -> float {
+    g = maxf(r.goal, 1.0)
+    if r.goal <= 0.0 { g = 1.0 }
+    prog = r.travel / g
+    if r.goal <= 0.0 { prog = 0.0 }
+    return clampf(sec(r).base + minf(0.34, prog * 0.34), 0.0, 1.0)
+}
+
+// Heat added (it only climbs while playing); a tier crossed is announced.
+add_heat(r: *Run, n: float) {
+    if !playing(r) { return }
+    before = r.heat
+    r.heat = clampf(r.heat + n, 0.0, 100.0)
+    k = 0
+    while k < sectors.heat_tier_count() {
+        v, name, sub = sectors.heat_tier(k)
+        if before < (v as float) && r.heat >= (v as float) {
+            banner(r, name, sub)
+            sound(r, "tier", (k + 6) as float)
+            sound(r, "checkpoint", 0.0)
+            flash(r, 0.18 + (k as float) * 0.05)
+            shake(r, 0.35 + (k as float) * 0.1)
+            emit_car(r, 0xff8a00, 26 + k * 8)
+            ring(r, car_x(r), ground_y(r) + 0.1, 0.6, 0xff6a2e, 5.2)
+        }
+        k = k + 1
+    }
+}
+
+// A near miss: the chain climbs (x1 alone, up to x6 in a row).
+near_miss(r: *Run, label: string) {
+    if r.chain_t > 0.0 { r.chain = mini(6, r.chain + 1) } else { r.chain = 1 }
+    r.chain_t = 3.4
+    mult = r.chain
+    gain = round_i(50.0 * (mult as float) * od_mul(r) * heat_mul(r))
+    r.score = r.score + (gain as float)
+    add_heat(r, 4.0 + (mult as float) * 1.6)
+    r.boost = minf(1.0, r.boost + 0.05 + (mult as float) * 0.012)
+    if sec(r).ta { r.t_left = minf(r.t_max, r.t_left + 0.4 + (mult as float) * 0.05) }
+    r.best_chain = maxi(r.best_chain, mult)
+    sound(r, "near", mult as float)
+    r.shake = maxf(0.24, 0.16 + (mult as float) * 0.05)
+    text = "${label}  +${gain}"
+    if mult > 1 { text = "${text}  x${mult}" }
+    hex = 0xffb020
+    if mult > 2 { hex = 0xff5ec8 }
+    pop(r, text, hex)
+    emit(r, 0xffd75e, car_x(r), car_y(r), 0.4, 10)
+}
+
+// First time a threat ever appears anywhere: name it.
+teach(r: *Run, kind: string) {
+    if r.travel < 70.0 || r.state != PLAY { return }
+    sn = seen(r)
+    if has_seen(sn, kind) { return }
+    title, words_ = sectors.threat(kind)
+    if title == "" { return }
+    mark_seen(sn, kind)
+    sound(r, "checkpoint", 0.0)
+    banner(r, "NEW THREAT", title)
+    pop(r, words_, 0xff8ad2)
+    r.teach_t = 2.6
+}
+
+// Something hit the car. False when it did no harm (invulnerable, or the
+// phase core shattered it); true when it cost the shield or the run.
+hit(r: *Run, cause: string) -> bool {
+    if r.state != PLAY { return false }
+    if r.inv > 0.0 { return false }
+    if r.phase > 0.0 {
+        r.phase = maxf(0.0, r.phase - 1.6)
+        r.inv = maxf(r.inv, 0.45)
+        gain = round_i(120.0 * heat_mul(r))
+        r.score = r.score + (gain as float)
+        shake(r, 0.5)
+        r.hit_stop = 0.05
+        sound(r, "phase", 0.0)
+        sound(r, "mine", 0.0)
+        flash(r, 0.20)
+        emit(r, 0xc34bff, car_x(r), car_y(r) + 0.4, -0.6, 26)
+        ring(r, car_x(r), ground_y(r) + 0.1, 0.4, 0xc34bff, 5.4)
+        pop(r, "PHASED  +${gain}", 0xd68cff)
+        return false
+    }
+    if r.shield > 0.0 {
+        r.shield = 0.0
+        r.inv = 1.15
+        r.shield_pop = 0.45
+        r.combo = 1
+        r.combo_t = 0.0
+        r.chain = 0
+        r.chain_t = 0.0
+        r.flawless = false
+        r.hits = r.hits + 1
+        sound(r, "shieldbreak", 0.0)
+        duck(r, 0.4, 0.7)
+        emit(r, 0xffd25e, car_x(r), car_y(r) + 0.4, 0.0, 34)
+        ring(r, car_x(r), ground_y(r) + 0.1, 0.0, 0xffd25e, 7.0)
+        pop(r, "SHIELD LOST", 0xffd75e)
+        flash(r, 0.26)
+        shake(r, 0.75)
+        r.hit_stop = 0.09
+        return true
+    }
+    die(r, cause)
+    return true
+}
+
+// The run lost: a slow-motion wreck, then the panel.
+die(r: *Run, cause: string) {
+    if r.state != PLAY { return }
+    r.state = DYING
+    r.dead_t = 0.0
+    r.cause = string.copy(cause)
+    if cause == "" { r.cause = "Wiped out" }
+    r.hit_stop = 0.13
+    if r.heat > 20.0 { pop(r, "HEAT LOST  ${round_i(r.peak_heat)}% PEAK", 0xff5e7a) }
+    r.heat = 0.0
+    sound(r, "crash", 0.0)
+    duck(r, 0.14, 1.6)
+    emit(r, 0xff2038, car_x(r), car_y(r) + 0.3, -0.6, 40)
+    emit(r, 0xffb04a, car_x(r), car_y(r) + 0.3, -0.6, 24)
+    r.wreck = 0.0
+    r.shake = 1.4
+    flash(r, 0.34)
+}
+
+// The finish line crossed (or Time Attack's clock run out).
+win(r: *Run, time_up: bool) {
+    if r.state != PLAY { return }
+    r.state = WON
+    r.won = true
+    r.dead_t = 0.0
+    r.time_up = time_up
+    sound(r, "win", 0.0)
+    r.shake = 0.5
+    flash(r, 0.3)
+    emit(r, 0x5ef2ff, car_x(r), car_y(r) + 0.4, 0.0, 70)
+    emit(r, 0xffd75e, car_x(r), car_y(r) + 0.4, 0.0, 50)
+    ring(r, car_x(r), ground_y(r) + 0.1, 0.0, 0x5ef2ff, 8.0)
+}
+
+// ── The player's verbs ─────────────────────────────────────────────────
+
+// One lane left (-1) or right (+1).
+move(r: *Run, dir: int) {
+    cur = round_i(r.lane_to)
+    n = cur + dir
+    if n < 0 { n = 0 }
+    if n > track.LANES - 1 { n = track.LANES - 1 }
+    if n == cur { return }
+    r.lane_to = n as float
+    sound(r, "swish", 0.0)
+    sx = sign(dir as float)
+    hex = 0xff5ec8
+    if sx > 0.0 { hex = 0x5ef2ff }
+    emit(r, hex, car_x(r) + sx * 0.7, ground_y(r) + 0.12, 1.5, 9)
+    r.cam_kick = sx * 0.95
+    r.squash = 1.0
+    shake(r, 0.2)
+}
+
+// The jump asked for: buffered 0.17 s so a press just before landing counts.
+press_jump(r: *Run) { r.jump_buf = 0.17 }
+
+do_jump(r: *Run) {
+    r.vy = JUMP_V
+    r.air = true
+    r.jump_buf = 0.0
+    sound(r, "jump", 0.0)
+    emit(r, 0x66e6ff, car_x(r), ground_y(r) + 0.1, 0.6, 10)
+    ring(r, car_x(r), ground_y(r) + 0.08, 0.6, 0x66e6ff, 2.0)
+}
+
+// A run of sector `si` started (the original's launch): a short nitro push,
+// a flash, a ring, GO!
+launch(r: *Run, si: int) {
+    reset(r, si)
+    r.state = PLAY
+    s = sec(r)
+    banner(r, sectors.label(s), s.name)
+    sound(r, "ui", 0.0)
+    sound(r, "music", si as float)
+    r.nitro = 0.45
+    r.go_t = 1.0
+    r.hit_stop = 0.05
+    flash(r, 0.45)
+    shake(r, 0.5)
+    sound(r, "nitro", 0.0)
+    ring(r, car_x(r), ground_y(r) + 0.1, 1.2, 0x5ef2ff, 6.0)
+    emit(r, 0x8ff4ff, car_x(r), car_y(r) - 0.2, 2.4, 26)
+    pop(r, "GO!", 0x8ff4ff)
+}
+
+// Paused or back.
+toggle_pause(r: *Run) {
+    if r.state == PLAY {
+        r.state = PAUSE
+        sound(r, "ui", 0.0)
+    } else if r.state == PAUSE {
+        r.state = PLAY
+        sound(r, "ui", 0.0)
+    }
+}
+
+// Back to the sector select, the road rolling under the hero car.
+to_menu(r: *Run, si: int) {
+    reset(r, si)
+    r.state = MENU
+    r.travel = 60.0
+}
+
+// ── Writing the road ───────────────────────────────────────────────────
+
+ent_new(r: *Run, kind: int, s: float, lane: float) -> *Ent {
+    e = heap.new(Ent)
+    e.kind = kind
+    e.s = s
+    e.lane_f = lane
+    e.want = NONE
+    e.lock = NONE
+    e.lane_now = lane
+    list.add_raw(r.ents, e as ptr)
+    return e
+}
+
+orb_line(r: *Run, s: float, lane: float, n: int, step: float) {
+    i = 0
+    while i < n {
+        e = ent_new(r, ORB, s + (i as float) * step, lane)
+        e.y = 1.15
+        e.spin = rnd(r) * 6.0
+        i = i + 1
+    }
+}
+
+orb_path(r: *Run, s: float, lane: int, n: int) {
+    l = lane
+    dir = 1
+    if rnd(r) < 0.5 { dir = -1 }
+    i = 0
+    while i < n {
+        orb_line(r, s + (i as float) * 5.2, l as float, 1, 5.2)
+        if i % 3 == 2 {
+            l = l + dir
+            if l < 0 { l = 0 }
+            if l > track.LANES - 1 { l = track.LANES - 1 }
+            dir = 0 - dir
+        }
+        i = i + 1
+    }
+}
+
+// An orb in the air, on an arc.
+air_orb(r: *Run, s: float, lane: float, y: float) {
+    e = ent_new(r, ORB, s, lane)
+    e.y = y
+    e.air = true
+    e.spin = rnd(r) * 6.0
+}
+
+// A gate `lanes` wide from lane `lane`: the lanes it closes, as bits.
+add_gate(r: *Run, s: float, lanes: int, lane: int) -> int {
+    e = ent_new(r, GATE, s, (lane as float) + ((lanes - 1) as float) / 2.0)
+    e.lanes = lanes
+    e.w = (lanes as float) * track.LANE_W - 0.3
+    return lane_bits(lane, lanes)
+}
+
+lane_bits(lane: int, n: int) -> int {
+    b = 0
+    i = 0
+    while i < n {
+        if lane + i >= 0 && lane + i < track.LANES { b = b | (1 << (lane + i)) }
+        i = i + 1
+    }
+    return b
+}
+
+add_pod(r: *Run, s: float, lane: int, moving: bool) -> int {
+    e = ent_new(r, POD, s, lane as float)
+    if moving { e.amp = 0.25 + rnd(r) * 0.3 }
+    e.spd = 0.6 + rnd(r) * 0.5
+    e.ph = rnd(r) * 6.28
+    return 1 << lane
+}
+
+// A hole in the road `len` metres long (0: one of the difficulty's length).
+add_void(r: *Run, s: float, len: float) -> float {
+    l = len
+    if l <= 0.0 { l = 9.0 + rnd(r) * (3.0 + diff_now(r) * 7.0) }
+    g = heap.new(Gap)
+    g.s0 = s
+    g.s1 = s + l
+    list.add_raw(r.gaps, g as ptr)
+    _m = ent_new(r, GAPMARK, s - 0.5, 2.0)
+    return l
+}
+
+add_traffic(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, TRAFFIC, s, lane as float)
+    e.v_abs = 20.0 + rnd(r) * 9.0
+    e.blink = rnd(r) * 6.28
+    return 1 << lane
+}
+
+add_drone(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, DRONE, s, lane as float)
+    e.ph = rnd(r) * 6.28
+    e.lock_lane = lane as float
+    return 1 << lane
+}
+
+add_phase(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, PHASE, s, (lane + 1) as float)
+    e.w = 3.0 * track.LANE_W - 0.3
+    e.lanes = 3
+    e.per = 2.9
+    e.ph = rnd(r) * 6.28
+    e.solid = true
+    return lane_bits(lane, 3)
+}
+
+add_pickup(r: *Run, s: float, lane: int, kind: int) {
+    if kind == MAGNET { teach(r, "magnet") }
+    e = ent_new(r, kind, s, lane as float)
+    e.y = 1.15
+    e.spin = rnd(r) * 6.0
+}
+
+add_ramp(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, RAMP, s, (lane + 1) as float)
+    e.lanes = RAMP_LANES
+    e.w = (RAMP_LANES as float) * track.LANE_W - 0.2
+    return lane_bits(lane, RAMP_LANES)
+}
+
+add_oncom(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, ONCOM, s, lane as float)
+    e.v_abs = 0.0 - (30.0 + rnd(r) * 16.0)
+    e.ph = rnd(r) * 6.28
+    return 1 << lane
+}
+
+add_sweeper(r: *Run, s: float) -> int {
+    dir = 1.0
+    if rnd(r) >= 0.5 { dir = -1.0 }
+    pos = 1.0
+    if dir < 0.0 { pos = (track.LANES - 2) as float }
+    e = ent_new(r, SWEEPER, s, pos)
+    e.w = SWEEP_W
+    e.dir = dir
+    e.spd = 0.34 + diff_now(r) * 0.30
+    e.pos = pos
+    return 31
+}
+
+add_mine(r: *Run, s: float, lane: int) -> int {
+    e = ent_new(r, MINE, s, lane as float)
+    e.hunt = 0.7
+    e.ph = rnd(r) * 6.28
+    return 1 << lane
+}
+
+add_turret(r: *Run, s: float, lane: int) {
+    e = ent_new(r, TURRET, s, lane as float)
+    e.y = 3.35
+    e.c = 0.0 - rnd(r) * 0.9
+    e.aim = lane as float
+}
+
+add_spike(r: *Run, s: float, lanes: int, lane: int) -> int {
+    e = ent_new(r, SPIKE, s, (lane as float) + ((lanes - 1) as float) / 2.0)
+    e.lanes = lanes
+    e.w = (lanes as float) * track.LANE_W - 0.2
+    return lane_bits(lane, lanes)
+}
+
+// A random lane not in `blocked` (bits), or -1.
+free_lane_except(r: *Run, blocked: int) -> int {
+    n = 0
+    l = 0
+    while l < track.LANES {
+        if (blocked & (1 << l)) == 0 { n = n + 1 }
+        l = l + 1
+    }
+    if n == 0 { return -1 }
+    pick = rnd_below(r, n)
+    l = 0
+    while l < track.LANES {
+        if (blocked & (1 << l)) == 0 {
+            if pick == 0 { return l }
+            pick = pick - 1
+        }
+        l = l + 1
+    }
+    return -1
+}
+
+cur_lane(r: *Run) -> int { return round_i(r.lane_to) }
+
+// A lane of orbs in a free lane the player can reach: the nearest one 60 %
+// of the time, else any free one.
+reward_lane(r: *Run, blocked: int, s: float, n: int) {
+    c = cur_lane(r)
+    best = -1
+    bd = 99
+    free = 0
+    l = 0
+    while l < track.LANES {
+        if (blocked & (1 << l)) == 0 {
+            free = free + 1
+            d = l - c
+            if d < 0 { d = 0 - d }
+            if d < bd {
+                bd = d
+                best = l
+            }
+        }
+        l = l + 1
+    }
+    if free == 0 { return }
+    lane = best
+    if rnd(r) >= 0.6 { lane = free_lane_except(r, blocked) }
+    orb_line(r, s, lane as float, n, 5.2)
+}
+
+// The road's reach for a pattern spread over reaction time.
+reach(r: *Run) -> float { return clampf(r.speed * 1.25, 50.0, 120.0) }
+
+// Is the run over a hole in the road now?
+over_void(r: *Run) -> bool {
+    k = 0
+    while k < list.size(r.gaps) {
+        g = list.get_raw(r.gaps, k) as *Gap
+        if r.travel > g.s0 + 1.5 && r.travel < g.s1 - 0.9 { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// Whether a kind of thing on the road is a threat (paints a lane on the strip).
+is_threat(kind: int) -> bool {
+    match kind {
+        2 -> { return true }
+        3 -> { return true }
+        4 -> { return true }
+        5 -> { return true }
+        6 -> { return true }
+        13 -> { return true }
+        16 -> { return true }
+        19 -> { return true }
+        14 -> { return true }
+        17 -> { return true }
+        18 -> { return true }
+        7 -> { return true }
+        20 -> { return true }
+        _ -> { return false }
+    }
+}
+
+// What a thing on the road is called (a debug print, the strip).
+kind_name(kind: int) -> string {
+    match kind {
+        1 -> { return "orb" }
+        2 -> { return "gate" }
+        3 -> { return "pod" }
+        4 -> { return "void" }
+        5 -> { return "traffic" }
+        6 -> { return "drone" }
+        7 -> { return "phase" }
+        8 -> { return "shield" }
+        9 -> { return "overdrive" }
+        10 -> { return "pcore" }
+        11 -> { return "magnet" }
+        12 -> { return "ramp" }
+        13 -> { return "oncom" }
+        14 -> { return "sweeper" }
+        15 -> { return "nitro" }
+        16 -> { return "mine" }
+        17 -> { return "turret" }
+        18 -> { return "bolt" }
+        19 -> { return "spike" }
+        20 -> { return "scrape" }
+        21 -> { return "warp" }
+        22 -> { return "checkpoint" }
+        _ -> { return "?" }
+    }
+}
+
+// How many of a kind are on the road.
+count_kind(r: *Run, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(r.ents) {
+        if (list.get_raw(r.ents, k) as *Ent).kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The first of a kind on the road, or null.
+first_kind(r: *Run, kind: int) -> *Ent {
+    k = 0
+    while k < list.size(r.ents) {
+        e = list.get_raw(r.ents, k) as *Ent
+        if e.kind == kind { return e }
+        k = k + 1
+    }
+    return null
+}
+
+// The lanes threats near [s0, s1] close, as bits.
+hazard_blocked_near(r: *Run, s0: float, s1: float) -> int {
+    bl = 0
+    k = 0
+    while k < list.size(r.ents) {
+        e = list.get_raw(r.ents, k) as *Ent
+        if is_threat(e.kind) {
+            ds = e.s - s0
+            if ds >= -8.0 && ds <= s1 - s0 {
+                w = 1
+                if e.kind == GATE || e.kind == PHASE {
+                    w = e.lanes
+                    if w == 0 { w = 3 }
+                }
+                b = round_i(e.lane_f - ((w - 1) as float) / 2.0)
+                bl = bl | lane_bits(b, w)
+            }
+        }
+        k = k + 1
+    }
+    return bl
+}

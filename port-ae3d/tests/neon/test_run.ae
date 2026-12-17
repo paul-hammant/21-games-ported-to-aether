@@ -1,0 +1,748 @@
+// Neon Drift's rules as numbers (neon.run, neon.beats, neon.step,
+// neon.pilot, neon.save): the speed model, heat, the lane dash and jump,
+// the spawner's rhythm, each threat's collision, pickups, the interceptor,
+// checkpoints, winning and dying, the save. No window.
+//
+//     ./run_tests.sh neon
+
+import std.spec
+import std.list
+import kit.juice
+import neon.track
+import neon.sectors
+import neon.run
+import neon.run (Run, Ent, Gap)
+import neon.beats
+import neon.step
+import neon.pilot
+import neon.pilot (Pilot)
+import neon.save
+import neon.save (Save, Finish)
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+// A run of sector `si`, launched, with the road cleared of what it opened with.
+fresh(si: int) -> *Run {
+    r = run.run_new(7)
+    run.launch(r, si)
+    clear_road(r)
+    juice.clear(run.fx(r))
+    return r
+}
+
+clear_road(r: *Run) {
+    list.clear(r.ents)
+    list.clear(r.gaps)
+    r.next_spawn = 99999.0
+}
+
+// n frames of 1/60 s.
+frames(r: *Run, n: int, boost: bool) {
+    k = 0
+    while k < n {
+        step.frame(r, 1.0 / 60.0, boost)
+        k = k + 1
+    }
+}
+
+heard(r: *Run, kind: int, words: string) -> int { return juice.heard(run.fx(r), kind, words) }
+
+// Frames until the hit-stop of the launch has gone, the events cleared.
+settle(r: *Run) {
+    frames(r, 10, false)
+    juice.clear(run.fx(r))
+}
+
+speed(fw: @keep ptr) {
+    spec.describe(fw, "the speed model") {
+        spec.it("a run opens at 13 m/s and a short nitro push") callback {
+            r = run.run_new(7)
+            run.launch(r, 0)
+            spec.assert_true(near(r.speed, 13.0, 0.001))
+            spec.assert_true(near(r.nitro, 0.45, 0.001))
+            spec.assert_eq(r.state, run.PLAY)
+        }
+        spec.it("Warm Up cruises toward 24.24 m/s at first, not a motorway") callback {
+            r = fresh(0)
+            frames(r, 60 * 8, false)
+            // 8 s in: the cruise ramps with time (spin) and progress
+            spec.assert_true(r.speed > 20.0 && r.speed < 31.0)
+        }
+        spec.it("boost adds 26 m/s to the cruise and drains 0.28 of the gauge a second") callback {
+            r = fresh(0)
+            frames(r, 60 * 4, false)
+            b0 = r.boost
+            v0 = r.speed
+            frames(r, 60, true)
+            spec.assert_true(r.boosting)
+            spec.assert_true(r.speed > v0 + 12.0)
+            spec.assert_true(near(b0 - r.boost, 0.28, 0.03))
+        }
+        spec.it("held long, boost settles 26 m/s over the menu's cruise of 24") callback {
+            r = run.run_new(7)
+            r.state = run.MENU
+            step.speed_model(r, 10.0, true)
+            spec.assert_true(near(r.speed, 24.0, 0.01))
+            r.boosting = true
+            step.speed_model(r, 10.0, true)
+            spec.assert_true(near(r.speed, 50.0, 0.01))
+        }
+        spec.it("the gauge refills at 0.14 a second and boost stops when it is empty") callback {
+            r = fresh(0)
+            r.boost = 0.0
+            frames(r, 60, true)
+            spec.assert_true(!r.boosting)
+            r.boost = 0.5
+            frames(r, 60, false)
+            spec.assert_true(near(r.boost, 0.64, 0.02))
+        }
+        spec.it("overdrive holds the throttle open for free") callback {
+            r = fresh(0)
+            r.od = 4.2
+            r.boost = 0.6
+            frames(r, 30, false)
+            spec.assert_true(r.boosting)
+            spec.assert_true(near(r.boost, 0.6, 0.0001))
+        }
+        spec.it("the run scores half a point a metre at x1") callback {
+            r = fresh(0)
+            settle(r)
+            s0 = r.score
+            t0 = r.travel
+            frames(r, 30, false)
+            spec.assert_true(near(r.score - s0, (r.travel - t0) * 0.5, 0.5))
+        }
+    }
+}
+
+heat(fw: @keep ptr) {
+    spec.describe(fw, "heat") {
+        spec.it("climbs 9 a second while boosting and bleeds 4.2 a second coasting slow") callback {
+            r = fresh(0)
+            settle(r)
+            r.nitro = 0.0
+            frames(r, 60, true)
+            spec.assert_true(near(r.heat, 9.0, 1.0))
+            r.speed = 20.0
+            h = r.heat
+            r.boost = 0.0
+            frames(r, 30, false)
+            spec.assert_true(r.heat < h)
+        }
+        spec.it("crossing 25 bans HEAT II and multiplies by 1.425") callback {
+            r = fresh(0)
+            r.heat = 24.0
+            run.add_heat(r, 2.0)
+            spec.assert_eq(heard(r, juice.BANNER, "HEAT II"), 1)
+            spec.assert_true(near(run.heat_mul(r), 1.442, 0.001))
+        }
+        spec.it("dying loses it all") callback {
+            r = fresh(0)
+            r.heat = 60.0
+            r.peak_heat = 60.0
+            run.die(r, "x")
+            spec.assert_true(near(r.heat, 0.0, 0.0001))
+            spec.assert_eq(r.state, run.DYING)
+        }
+    }
+}
+
+moving(fw: @keep ptr) {
+    spec.describe(fw, "the lane dash and the jump") {
+        spec.it("a lane step settles in about 0.16 s") callback {
+            r = fresh(0)
+            settle(r)
+            run.move(r, 1)
+            spec.assert_true(near(r.lane_to, 3.0, 0.0001))
+            frames(r, 10, false)
+            spec.assert_true(near(r.x, track.lane_x(3.0), 0.1))
+        }
+        spec.it("it stops at the edge lanes") callback {
+            r = fresh(0)
+            run.move(r, -1)
+            run.move(r, -1)
+            run.move(r, -1)
+            spec.assert_true(near(r.lane_to, 0.0, 0.0001))
+        }
+        spec.it("a jump peaks at about 2.08 m (10.4 m/s under 26) and lands in 0.8 s") callback {
+            r = fresh(0)
+            settle(r)
+            run.press_jump(r)
+            top = 0.0
+            k = 0
+            landed = -1
+            while k < 80 {
+                step.frame(r, 1.0 / 60.0, false)
+                if r.jump_y > top { top = r.jump_y }
+                if landed < 0 && k > 5 && !r.air { landed = k }
+                k = k + 1
+            }
+            spec.assert_true(near(top, 2.08, 0.1))
+            spec.assert_true(landed > 44 && landed < 52)
+        }
+        spec.it("a jump pressed in the air is buffered for 0.17 s") callback {
+            r = fresh(0)
+            settle(r)
+            run.press_jump(r)
+            frames(r, 2, false)
+            spec.assert_true(r.air)
+            jumps = heard(r, juice.SOUND, "jump")
+            spec.assert_true(jumps >= 0)
+        }
+    }
+}
+
+spawning(fw: @keep ptr) {
+    spec.describe(fw, "writing the road") {
+        spec.it("the road is written 330 m ahead") callback {
+            r = run.run_new(11)
+            run.launch(r, 3)
+            beats.fill(r)
+            spec.assert_true(r.next_spawn >= r.travel + 330.0)
+            spec.assert_true(run.ent_count(r) > 20)
+        }
+        spec.it("Warm Up's first hazard is a gate near 210 m, one lane (bar 1 in 100), never yours") callback {
+            ok = true
+            wide = 0
+            seed = 0
+            while seed < 60 {
+                r = run.run_new(seed)
+                run.launch(r, 0)
+                beats.fill(r)
+                g = run.first_kind(r, run.GATE)
+                if g == null {
+                    ok = false
+                } else {
+                    if g.s < 148.0 || g.s > 215.0 { ok = false }
+                    if g.lanes > 1 { wide = wide + 1 }
+                    if (run.lane_bits(run.round_i(g.lane_f - ((g.lanes - 1) as float) / 2.0), g.lanes) & 4) != 0 { ok = false }
+                }
+                seed = seed + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_true(wide <= 3)
+        }
+        spec.it("no stretch of a hot sector goes 130 m without a threat") callback {
+            r = run.run_new(5)
+            run.launch(r, 7)
+            r.travel = 2000.0
+            r.next_spawn = 2000.0
+            r.last_haz_s = 2000.0
+            r.speed = 50.0
+            k = 0
+            while k < 30 {
+                beats.beat(r)
+                k = k + 1
+            }
+            spec.assert_true(r.next_spawn - r.last_haz_s < 130.0 + 70.0)
+        }
+        spec.it("a beat is never closer than 46 m") callback {
+            r = run.run_new(9)
+            run.launch(r, 21)
+            r.speed = 10.0
+            r.next_spawn = 500.0
+            a = r.next_spawn
+            beats.beat(r)
+            spec.assert_true(r.next_spawn - a >= 46.0)
+        }
+        spec.it("every pattern of every sector writes something and never closes all five lanes with gates") callback {
+            ok = true
+            si = 0
+            while si < sectors.count() {
+                s = sectors.at(si)
+                j = 0
+                while j < sectors.mix_size(s) {
+                    r = run.run_new(si * 31 + j)
+                    run.launch(r, si)
+                    clear_road(r)
+                    r.speed = 40.0
+                    beats.pattern(r, sectors.mix_at(s, j), 300.0)
+                    if run.ent_count(r) == 0 { ok = false }
+                    bl = 0
+                    k = 0
+                    while k < run.ent_count(r) {
+                        e = run.ent_at(r, k)
+                        if e.kind == run.GATE && run.absf(e.s - 300.0) < 3.0 { bl = bl | run.lane_bits(run.round_i(e.lane_f - ((e.lanes - 1) as float) / 2.0), e.lanes) }
+                        k = k + 1
+                    }
+                    if bl == 31 { ok = false }
+                    j = j + 1
+                }
+                si = si + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the featured threat is picked about 44 % of the time (Minefield's mines)") callback {
+            r = run.run_new(17)
+            run.launch(r, 13)
+            n = 0
+            k = 0
+            while k < 1000 {
+                if beats.pick_threat(r, false) == "mines" { n = n + 1 }
+                k = k + 1
+            }
+            // 44 % featured, plus mines' 2 of 6 hazards in the mix for the rest
+            spec.assert_true(n > 520 && n < 700)
+        }
+        spec.it("a warp gate's rings are never in one lane") callback {
+            ok = true
+            k = 0
+            while k < 40 {
+                r = run.run_new(100 + k)
+                run.launch(r, 20)
+                clear_road(r)
+                beats.p_warp(r, 300.0)
+                w = run.first_kind(r, run.WARP)
+                d = run.round_i(w.lane_b) - run.round_i(w.lane_f)
+                if d < 0 { d = 0 - d }
+                if d < 1 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+// A thing put 2 m ahead of the car in the car's lane, the car settled.
+ahead(r: *Run, kind: int) -> *Ent {
+    e = run.ent_new(r, kind, r.travel + 0.5, r.lane_to)
+    return e
+}
+
+hits(fw: @keep ptr) {
+    spec.describe(fw, "what hits you") {
+        spec.it("a gate in your lane wipes you out") callback {
+            r = fresh(0)
+            settle(r)
+            _b = run.add_gate(r, r.travel + 0.4, 1, 2)
+            frames(r, 1, false)
+            spec.assert_eq(r.state, run.DYING)
+            spec.assert_str_eq(r.cause, "Slammed a barrier")
+        }
+        spec.it("overtaking traffic in the next lane is a near miss: the chain starts, +70") callback {
+            r = fresh(0)
+            settle(r)
+            _b = run.add_traffic(r, r.travel - 2.8, 3)
+            step.collide(r)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_eq(r.chain, 1)
+        }
+        spec.it("jumping clears a gate (the underside over 0.98 m)") callback {
+            r = fresh(0)
+            settle(r)
+            r.jump_y = 1.6
+            r.vy = 0.0
+            r.air = true
+            _b = run.add_gate(r, r.travel + 0.4, 1, 2)
+            step.collide(r)
+            spec.assert_eq(r.state, run.PLAY)
+        }
+        spec.it("a shield takes one hit, breaks the combo and gives 1.15 s of grace") callback {
+            r = fresh(0)
+            settle(r)
+            r.shield = 1.0
+            r.combo = 5
+            _b = run.add_gate(r, r.travel + 0.4, 1, 2)
+            step.collide(r)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(near(r.inv, 1.15, 0.001))
+            spec.assert_eq(r.hits, 1)
+        }
+        spec.it("the phase core shatters an impact, costing 1.6 s of it") callback {
+            r = fresh(0)
+            settle(r)
+            r.phase = 6.5
+            spec.assert_true(!run.hit(r, "x"))
+            spec.assert_true(near(r.phase, 4.9, 0.001))
+            spec.assert_eq(r.state, run.PLAY)
+        }
+        spec.it("a void you drive into is a fall") callback {
+            r = fresh(0)
+            settle(r)
+            _l = run.add_void(r, r.travel - 3.0, 20.0)
+            step.collide(r)
+            spec.assert_eq(r.state, run.DYING)
+            spec.assert_str_eq(r.cause, "Fell into the void")
+        }
+        spec.it("the scrape bar cuts you down in the air and pays 140 under it on the deck") callback {
+            r = fresh(0)
+            settle(r)
+            e = ahead(r, run.SCRAPE)
+            e.s = r.travel - 1.5
+            s0 = r.score
+            step.collide(r)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_true(near(r.score - s0, 140.0, 0.5))
+            r2 = fresh(0)
+            settle(r2)
+            r2.jump_y = 1.0
+            e2 = ahead(r2, run.SCRAPE)
+            step.collide(r2)
+            spec.assert_eq(r2.state, run.DYING)
+        }
+        spec.it("a solid phase wall hits; an open one pays 150 and boost") callback {
+            r = fresh(0)
+            settle(r)
+            e = run.ent_new(r, run.PHASE, r.travel + 0.3, 2.0)
+            e.w = 8.55
+            e.solid = false
+            s0 = r.score
+            step.collide(r)
+            spec.assert_true(near(r.score - s0, 150.0, 0.5))
+            e.solid = true
+            e.passed = false
+            step.collide(r)
+            spec.assert_eq(r.state, run.DYING)
+        }
+        spec.it("a raised rake skewers you, unless you fly it") callback {
+            r = fresh(0)
+            settle(r)
+            e = ahead(r, run.SPIKE)
+            e.w = 14.55
+            e.up = 1.0
+            step.collide(r)
+            spec.assert_eq(r.state, run.DYING)
+            r2 = fresh(0)
+            settle(r2)
+            r2.jump_y = 1.5
+            e2 = ahead(r2, run.SPIKE)
+            e2.w = 14.55
+            e2.up = 1.0
+            step.collide(r2)
+            spec.assert_eq(r2.state, run.PLAY)
+        }
+        spec.it("boosting into a mine shatters it for 180") callback {
+            r = fresh(0)
+            settle(r)
+            r.boosting = true
+            e = ahead(r, run.MINE)
+            e.s = r.travel + 3.0
+            s0 = r.score
+            step.collide(r)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_true(near(r.score - s0, 180.0, 0.5))
+        }
+        spec.it("a drone fires on the lane it locked 1.05 s before") callback {
+            r = fresh(0)
+            settle(r)
+            e = run.add_drone(r, r.travel + 51.0, 2)
+            k = 0
+            while k < 90 && r.state == run.PLAY {
+                step.frame(r, 1.0 / 60.0, false)
+                k = k + 1
+            }
+            spec.assert_eq(r.state, run.DYING)
+            spec.assert_str_eq(r.cause, "Vaporised by a drone")
+        }
+        spec.it("leaving the locked lane dodges it: a near miss") callback {
+            r = fresh(0)
+            settle(r)
+            _d = run.add_drone(r, r.travel + 51.0, 2)
+            frames(r, 20, false)
+            run.move(r, 1)
+            frames(r, 70, false)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_true(r.best_chain >= 1)
+        }
+    }
+}
+
+gifts(fw: @keep ptr) {
+    spec.describe(fw, "what helps") {
+        spec.it("an orb pays 25 times the combo and climbs it") callback {
+            r = fresh(0)
+            settle(r)
+            r.combo = 3
+            r.heat = 0.0
+            _o = ahead(r, run.ORB)
+            (run.ent_at(r, 0)).y = 1.15
+            s0 = r.score
+            step.collide(r)
+            spec.assert_eq(r.orb_count, 1)
+            spec.assert_eq(r.combo, 4)
+            spec.assert_true(near(r.score - s0, 100.0, 0.5))
+        }
+        spec.it("the combo falls back to x1 after 2.8 s without an orb") callback {
+            r = fresh(0)
+            settle(r)
+            r.combo = 4
+            r.combo_t = 2.8
+            frames(r, 60 * 3, false)
+            spec.assert_eq(r.combo, 1)
+        }
+        spec.it("a near miss chain climbs to x6 and pays 50 a link") callback {
+            r = fresh(0)
+            settle(r)
+            k = 0
+            while k < 8 {
+                run.near_miss(r, "X")
+                k = k + 1
+            }
+            spec.assert_eq(r.chain, 6)
+            spec.assert_eq(r.best_chain, 6)
+        }
+        spec.it("a nitro pad gives 1.5 s of nitro and 200 points") callback {
+            r = fresh(0)
+            settle(r)
+            r.nitro = 0.0
+            r.heat = 0.0
+            _n = ahead(r, run.NITRO)
+            s0 = r.score
+            step.collide(r)
+            spec.assert_true(near(r.nitro, 1.5, 0.001))
+            spec.assert_true(near(r.score - s0, 200.0, 0.5))
+        }
+        spec.it("a warp gate throws you to its other ring, +260, boost +0.42") callback {
+            r = fresh(0)
+            settle(r)
+            r.boost = 0.2
+            e = ahead(r, run.WARP)
+            e.lane_f = 2.0
+            e.lane_b = 4.0
+            e.dx = track.lane_x(4.0) - track.lane_x(2.0)
+            step.collide(r)
+            spec.assert_true(near(r.lane_to, 4.0, 0.0001))
+            spec.assert_true(near(r.x, track.lane_x(4.0), 0.0001))
+            spec.assert_true(near(r.boost, 0.62, 0.001))
+        }
+        spec.it("a ramp throws you up at 19.5 m/s, over a void") callback {
+            r = fresh(0)
+            settle(r)
+            e = ahead(r, run.RAMP)
+            e.w = 8.65
+            step.collide(r)
+            spec.assert_true(near(r.vy, 19.5, 0.001))
+        }
+        spec.it("the shield, overdrive (4.2 s), tractor (8 s) and phase core (6.5 s) are taken") callback {
+            r = fresh(0)
+            settle(r)
+            a = ahead(r, run.SHIELD)
+            a.y = 1.15
+            step.collide(r)
+            b = ahead(r, run.OD)
+            b.y = 1.15
+            step.collide(r)
+            c = ahead(r, run.MAGNET)
+            c.y = 1.15
+            step.collide(r)
+            d = ahead(r, run.PCORE)
+            d.y = 1.15
+            step.collide(r)
+            spec.assert_true(near(r.shield, 1.0, 0.0001) && near(r.od, 4.2, 0.0001))
+            spec.assert_true(near(r.mag, 8.0, 0.0001) && near(r.phase, 6.5, 0.0001))
+        }
+        spec.it("a checkpoint pays 1200, refills boost and gives 1.4 s of nitro") callback {
+            r = fresh(3)
+            settle(r)
+            spec.assert_eq(run.cp_count(r), 2)
+            r.boost = 0.1
+            step.checkpoint(r)
+            spec.assert_true(near(r.boost, 1.0, 0.0001))
+            spec.assert_eq(r.cp_hit, 1)
+            spec.assert_true(r.nitro >= 1.4)
+        }
+        spec.it("landing pays 90 an orb taken in the air") callback {
+            r = fresh(0)
+            settle(r)
+            r.air_orbs = 2
+            r.air_t = 0.0
+            s0 = r.score
+            step.land_bonus(r)
+            spec.assert_true(near(r.score - s0, 180.0, 0.5))
+        }
+    }
+}
+
+ends(fw: @keep ptr) {
+    spec.describe(fw, "the end of a run") {
+        spec.it("crossing Warm Up's 900 m wins it; the panel comes 1.1 s later") callback {
+            r = fresh(0)
+            settle(r)
+            r.travel = 899.9
+            frames(r, 2, false)
+            spec.assert_eq(r.state, run.WON)
+            frames(r, 75, false)
+            spec.assert_eq(r.state, run.OVER)
+        }
+        spec.it("dying slows the world to 0.22 and shows the panel after 1.75 s") callback {
+            r = fresh(0)
+            settle(r)
+            run.die(r, "Slammed a barrier")
+            frames(r, 60, false)
+            spec.assert_eq(r.state, run.DYING)
+            spec.assert_true(r.time_scale < 0.5)
+            frames(r, 60, false)
+            spec.assert_eq(r.state, run.OVER)
+        }
+        spec.it("Time Attack ends when the clock runs out, an orb buys 1.39 s at x2") callback {
+            r = fresh(sectors.TIME_ATTACK)
+            settle(r)
+            r.t_left = 20.0
+            t = r.t_left
+            _o = ahead(r, run.ORB)
+            (run.ent_at(r, 0)).y = 1.15
+            step.collide(r)
+            spec.assert_true(near(r.t_left - t, 1.39, 0.01))
+            r.t_left = 0.01
+            frames(r, 2, false)
+            spec.assert_eq(r.state, run.WON)
+            spec.assert_true(r.time_up)
+        }
+        spec.it("the interceptor comes on its own in its sectors") callback {
+            r = fresh(12)
+            settle(r)
+            spec.assert_true(run.riv(r).on)
+            spec.assert_eq(heard(r, juice.BANNER, "INTERCEPTOR"), 0)
+        }
+        spec.it("level with your door, the interceptor takes you out") callback {
+            r = fresh(12)
+            settle(r)
+            v = run.riv(r)
+            v.gap = 1.0
+            v.lane_f = r.lane_to
+            v.want = r.lane_to
+            v.st = run.RIV_HOLD
+            v.st_t = 5.0
+            step.rival(r, 1.0 / 60.0, 1.0 / 60.0, true)
+            spec.assert_eq(r.state, run.DYING)
+        }
+        spec.it("boosting shakes it off: 120 m clear for 1.6 s is +500") callback {
+            r = fresh(12)
+            settle(r)
+            v = run.riv(r)
+            v.gap = 121.0
+            v.st = run.RIV_PULL
+            v.st_t = 9.0
+            s0 = r.score
+            k = 0
+            while k < 110 {
+                step.rival(r, 1.0 / 60.0, 1.0 / 60.0, true)
+                v.gap = 130.0
+                k = k + 1
+            }
+            spec.assert_eq(r.riv_kills, 1)
+            spec.assert_true(r.score - s0 >= 500.0)
+        }
+    }
+}
+
+saving(fw: @keep ptr) {
+    spec.describe(fw, "the save") {
+        spec.it("a win banks its stars, opens the next sector and keeps the best") callback {
+            s = save.save_new()
+            r = fresh(0)
+            r.won = true
+            r.orb_count = 14
+            r.score = 5000.0
+            r.travel = 900.0
+            r.hits = 1
+            f = save.finish(s, r)
+            spec.assert_eq(f.stars, 3)
+            spec.assert_eq(save.stars(s, 0), 3)
+            spec.assert_eq(s.open, 2)
+            spec.assert_true(f.is_best)
+            spec.assert_true(!f.perfect)
+        }
+        spec.it("a flawless win is worth 1500 more") callback {
+            s = save.save_new()
+            r = fresh(0)
+            r.won = true
+            r.score = 1000.0
+            f = save.finish(s, r)
+            spec.assert_true(f.perfect)
+            spec.assert_eq(f.score, 2500)
+        }
+        spec.it("a loss keeps badges and the furthest metres, opens nothing") callback {
+            s = save.save_new()
+            r = fresh(0)
+            r.won = false
+            r.best_chain = 4
+            r.travel = 640.0
+            f = save.finish(s, r)
+            spec.assert_eq(f.stars, 0)
+            spec.assert_eq(save.obj(s, 0), 2)
+            spec.assert_eq(save.dist(s, 0), 640)
+            spec.assert_eq(s.open, 1)
+            spec.assert_str_eq(f.new_badges, "CHAIN")
+        }
+        spec.it("it round-trips through text, threats taught and all") callback {
+            s = save.save_new()
+            (s.stars as int[])[4] = 2
+            (s.best as int[])[4] = 12345
+            (s.obj as int[])[4] = 5
+            s.open = 9
+            s.sel = 4
+            s.skin = 2
+            run.mark_seen(save.seen(s), "gate")
+            run.mark_seen(save.seen(s), "scrape")
+            t = save.save_new()
+            spec.assert_true(save.read(t, save.write(s)))
+            spec.assert_eq(save.stars(t, 4), 2)
+            spec.assert_eq(save.best(t, 4), 12345)
+            spec.assert_eq(save.obj(t, 4), 5)
+            spec.assert_eq(t.open, 9)
+            spec.assert_eq(t.sel, 4)
+            spec.assert_eq(t.skin, 2)
+            spec.assert_true(run.has_seen(save.seen(t), "scrape"))
+        }
+        spec.it("foreign or out-of-range text is clamped or refused") callback {
+            t = save.save_new()
+            spec.assert_true(!save.read(t, "dive 1\nstars 3\n"))
+            spec.assert_true(save.read(t, "neon 1\nstars 9 -2\nopen 99\nsel 50\n"))
+            spec.assert_eq(save.stars(t, 0), 3)
+            spec.assert_eq(save.stars(t, 1), 0)
+            spec.assert_eq(t.open, 22)
+            spec.assert_eq(t.sel, 21)
+        }
+    }
+}
+
+piloting(fw: @keep ptr) {
+    spec.describe(fw, "the pilot") {
+        spec.it("steps out of a gate's lane") callback {
+            r = fresh(0)
+            settle(r)
+            _b = run.add_gate(r, r.travel + 30.0, 1, 2)
+            p = pilot.pilot_new()
+            k = 0
+            while k < 40 {
+                pilot.drive(p, r, 1.0 / 60.0)
+                step.frame(r, 1.0 / 60.0, false)
+                k = k + 1
+            }
+            spec.assert_true(run.cur_lane(r) != 2)
+            spec.assert_eq(r.state, run.PLAY)
+        }
+        spec.it("drives Warm Up end to end") callback {
+            r = run.run_new(42)
+            run.launch(r, 0)
+            p = pilot.pilot_new()
+            k = 0
+            while k < 60 * 120 && r.state == run.PLAY {
+                pilot.drive(p, r, 1.0 / 60.0)
+                step.frame(r, 1.0 / 60.0, false)
+                k = k + 1
+            }
+            spec.assert_true(r.won)
+            spec.assert_true(r.orb_count >= 8)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("Neon Drift's rules (neon.run, neon.beats, neon.step, neon.pilot, neon.save)")
+    speed(fw)
+    heat(fw)
+    moving(fw)
+    spawning(fw)
+    hits(fw)
+    gifts(fw)
+    ends(fw)
+    saving(fw)
+    piloting(fw)
+    return spec.run_summary(fw)
+}

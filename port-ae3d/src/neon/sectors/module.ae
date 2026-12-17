@@ -1,0 +1,523 @@
+// neon.sectors: the twenty-two sectors of the highway as one table (a
+// builder), each with its length, its difficulty, the mix of patterns the
+// road is written from, the threat it is about, its orb goal and its own
+// colour world (sky, sun, haze, fog, grid, key light, bloom). The liveries,
+// what each threat is called when it is first met, the three badges a
+// sector offers and the heat tiers are here too. The original's SECTORS,
+// FEAT, PALS, SKINS, THREATS, badgeDefs and HEAT_TIERS (index.html), held to
+// by tests/neon/test_sectors.ae.
+//
+//     s = sectors.table() {
+//         sector("Warm Up", 900) {
+//             base(0.02) goal(8) warm() tag("LEARN THE LANE + JUMP")
+//             mix("gate gate pods orbs weave") feat("gate")
+//             sky(0x04011a, 0x100330, 0x420948, 0x050112) band(0xb3245c, 0x3d80f2)
+//             sun(0xffd85e, 0xff2d6f, 0xff4d8f) fog(0x160530) grid(0x21ccff, 0xff2599)
+//             haze(0xff3389, 0x4d6bff) key(0xa45cff) bloom(0.52)
+//         }
+//     }
+
+import std.list
+import std.string
+
+extern floor(x: float) -> float
+
+const COUNT = 22
+const ENDLESS = 10                 // the sector with no finish
+const TIME_ATTACK = 16             // the sector with a clock
+const TA_ONE = 1600                // Time Attack's stars are metres survived
+const TA_TWO = 3200
+const TA_THREE = 5200
+
+struct Sector {
+    index: int
+    name: string
+    len: float                     // metres to the finish; 0 for Endless and Time Attack
+    base: float                    // its difficulty at the start, 0..1
+    mix: ptr                       // list of pattern names (string), repeats weigh a pattern
+    feat: ptr                      // the threats it is about (string)
+    orb_goal: int
+    stars2: int                    // orbs for the second star (the goal) and the third
+    stars3: int
+    warm: bool                     // the teaching sector
+    endless: bool
+    ta: bool                       // Time Attack: a draining clock, orbs buy time
+    time: float                    // Time Attack's clock
+    rival: bool                    // the interceptor rides the whole sector
+    tag: string
+    // its colour world, sRGB hex
+    top: int
+    mid: int
+    hz: int
+    low: int
+    b1: int                        // the horizon's two glow bands
+    b2: int
+    sun_top: int
+    sun_bot: int
+    halo: int
+    fog: int
+    gc: int                        // the lattice's cyan and magenta
+    gm: int
+    ha: int                        // the haze over the far city
+    hb: int
+    key: int                       // the key light
+    bloom: float
+}
+
+struct Sectors {
+    items: ptr                     // list of *Sector
+}
+
+sectors_new() -> ptr {
+    d = heap.new(Sectors)
+    d.items = list.new()
+    return d as ptr
+}
+
+round_half(x: float) -> int { return floor(x + 0.5) as int }
+
+words(text: string) -> ptr {
+    out = list.new()
+    parts = string.split(text, " ")
+    k = 0
+    while k < string.array_size(parts) {
+        w = string.array_get(parts, k)
+        if string.length(w) > 0 { list.add(out, string.copy(w)) }
+        k = k + 1
+    }
+    string.array_free(parts)
+    return out
+}
+
+// One sector: its name and length (0: no finish line), the rest in its block.
+sector(_ctx: ptr, name: string, len: float) -> ptr {
+    d = _ctx as *Sectors
+    s = heap.new(Sector)
+    s.index = list.size(d.items)
+    s.name = string.copy(name)
+    s.len = len
+    s.mix = list.new()
+    s.feat = list.new()
+    s.tag = ""
+    s.bloom = 0.5
+    list.add_raw(d.items, s as ptr)
+    return s as ptr
+}
+
+base(_ctx: ptr, v: float) { (_ctx as *Sector).base = v }
+goal(_ctx: ptr, orbs: int) { (_ctx as *Sector).orb_goal = orbs }
+warm(_ctx: ptr) { (_ctx as *Sector).warm = true }
+endless(_ctx: ptr) { (_ctx as *Sector).endless = true }
+clock(_ctx: ptr, seconds: float) {
+    s = _ctx as *Sector
+    s.ta = true
+    s.time = seconds
+}
+rival(_ctx: ptr) { (_ctx as *Sector).rival = true }
+tag(_ctx: ptr, words_: string) { (_ctx as *Sector).tag = string.copy(words_) }
+mix(_ctx: ptr, names: string) {
+    s = _ctx as *Sector
+    list.free(s.mix)
+    s.mix = words(names)
+}
+feat(_ctx: ptr, names: string) {
+    s = _ctx as *Sector
+    list.free(s.feat)
+    s.feat = words(names)
+}
+sky(_ctx: ptr, top: int, mid: int, hz: int, low: int) {
+    s = _ctx as *Sector
+    s.top = top
+    s.mid = mid
+    s.hz = hz
+    s.low = low
+}
+band(_ctx: ptr, b1: int, b2: int) {
+    s = _ctx as *Sector
+    s.b1 = b1
+    s.b2 = b2
+}
+sun(_ctx: ptr, top: int, bottom: int, halo: int) {
+    s = _ctx as *Sector
+    s.sun_top = top
+    s.sun_bot = bottom
+    s.halo = halo
+}
+fog(_ctx: ptr, hex: int) { (_ctx as *Sector).fog = hex }
+grid(_ctx: ptr, cyan: int, magenta: int) {
+    s = _ctx as *Sector
+    s.gc = cyan
+    s.gm = magenta
+}
+haze(_ctx: ptr, a: int, b: int) {
+    s = _ctx as *Sector
+    s.ha = a
+    s.hb = b
+}
+key(_ctx: ptr, hex: int) { (_ctx as *Sector).key = hex }
+bloom(_ctx: ptr, v: float) { (_ctx as *Sector).bloom = v }
+
+// The table once its block has run: the second star is the orb goal, the
+// third 1.7 times it.
+builder table() with sectors_new -> *Sectors {
+    d = _builder as *Sectors
+    k = 0
+    while k < list.size(d.items) {
+        s = list.get_raw(d.items, k) as *Sector
+        s.stars2 = s.orb_goal
+        s.stars3 = round_half((s.orb_goal as float) * 1.7)
+        k = k + 1
+    }
+    return d
+}
+
+var g_all: ptr = null
+
+// The game's sectors: each adds exactly one new idea to the mix.
+all() -> *Sectors {
+    if g_all != null { return g_all as *Sectors }
+    t = table() {
+        sector("Warm Up", 900.0) {
+            base(0.02) goal(8) warm() tag("LEARN THE LANE + JUMP")
+            mix("gate gate pods orbs weave") feat("gate")
+            sky(0x04011a, 0x100330, 0x420948, 0x050112) band(0xb3245c, 0x3d80f2) sun(0xffd85e, 0xff2d6f, 0xff4d8f)
+            fog(0x160530) grid(0x21ccff, 0xff2599) haze(0xff3389, 0x4d6bff) key(0xa45cff) bloom(0.52)
+        }
+        sector("Traffic", 1600.0) {
+            base(0.18) goal(16) tag("SLIDING PODS JOIN IN")
+            mix("gate orbs pods weave") feat("pods")
+            sky(0x010a1c, 0x062043, 0x0b4d7a, 0x01060f) band(0x1e7fd6, 0x59f4ff) sun(0xa8f4ff, 0x1f7bff, 0x2fd8ff)
+            fog(0x061a35) grid(0x35f0ff, 0x2e7bff) haze(0x2fb6ff, 0x7be8ff) key(0x4fb8ff) bloom(0.48)
+        }
+        sector("The Gap", 2400.0) {
+            base(0.34) goal(24) tag("THE ROAD OPENS UP")
+            mix("gate orbs pods void weave") feat("void")
+            sky(0x0d0210, 0x2a0620, 0x6b0f3a, 0x0a0109) band(0xd62a5e, 0xff7a2e) sun(0xfff0a0, 0xff3a1e, 0xff5a2e)
+            fog(0x2a0620) grid(0xff8a3c, 0xff2e6a) haze(0xff5a3c, 0xff9a3c) key(0xff6a4f) bloom(0.56)
+        }
+        sector("Overdrive", 3300.0) {
+            base(0.50) goal(32) tag("GATE CHAINS")
+            mix("gate orbs pods void chain weave") feat("chain")
+            sky(0x05010f, 0x180538, 0x3a0f6e, 0x05010d) band(0x8a2ad6, 0xff2e9a) sun(0xffc8f0, 0x9a2aff, 0xb03aff)
+            fog(0x1c0640) grid(0x9a5cff, 0xff2ea6) haze(0xa63aff, 0x5ec8ff) key(0x9a5cff) bloom(0.58)
+        }
+        sector("Redline", 4300.0) {
+            base(0.64) goal(40) tag("POD SLALOMS")
+            mix("gate orbs pods void chain slalom weave") feat("slalom")
+            sky(0x00100c, 0x03281c, 0x0a5c3c, 0x000c08) band(0x18ffa8, 0x9dff5e) sun(0xe8ffb0, 0x18ffa8, 0x2bff9e)
+            fog(0x032417) grid(0x39ff9e, 0x9dff5e) haze(0x2bff9e, 0xc8ff5e) key(0x39ff9e) bloom(0.50)
+        }
+        sector("Singularity", 5500.0) {
+            base(0.80) goal(50) tag("TWO LANES CLOSED")
+            mix("gate orbs pods void chain slalom gauntlet weave") feat("gauntlet")
+            sky(0x0a0010, 0x240034, 0x5c0a7a, 0x07000c) band(0xff2ea6, 0x8a2aff) sun(0xffd0ff, 0xff2e9a, 0xff2ea6)
+            fog(0x24002e) grid(0xff5ec8, 0x8a5cff) haze(0xff2ea6, 0x8a5cff) key(0xc34bff) bloom(0.62)
+        }
+        sector("Crossfire", 6600.0) {
+            base(0.86) goal(56) tag("DRONES PAINT YOUR LANE")
+            mix("gate orbs pods void chain traffic drone gauntlet weave") feat("drone traffic")
+            sky(0x100004, 0x360210, 0x7a0a22, 0x0a0002) band(0xff2038, 0xff8a00) sun(0xffe08a, 0xff2038, 0xff3a2e)
+            fog(0x2e0410) grid(0xff8a3c, 0xff2038) haze(0xff3a2e, 0xffb020) key(0xff4f4f) bloom(0.64)
+        }
+        sector("Blackout", 8000.0) {
+            base(0.92) goal(64) tag("PHASE WALLS")
+            mix("gate orbs pods void pulse traffic drone chain slalom weave") feat("pulse")
+            sky(0x000003, 0x02030c, 0x0a0620, 0x000002) band(0x3a1a6e, 0x1e3a8a) sun(0xcfe8ff, 0x3a2a8a, 0x5a4aff)
+            fog(0x05040f) grid(0x2a5aff, 0x6a2aff) haze(0x3a2aff, 0x1e3a8a) key(0x5a6aff) bloom(0.30)
+        }
+        sector("Head-On", 6200.0) {
+            base(0.74) goal(52) tag("TRAFFIC COMING AT YOU")
+            mix("gate orbs pods void oncom oncom traffic drone chain weave") feat("oncom")
+            sky(0x000814, 0x04203a, 0x0a4a6e, 0x00050d) band(0x2ad4ff, 0xffd75e) sun(0xffe08a, 0x1f9ad6, 0x2fa8e8)
+            fog(0x04203a) grid(0x35b0d6, 0xd6a03c) haze(0x2f9ad6, 0xd6a03c) key(0x5ef2ff) bloom(0.48)
+        }
+        sector("Skybridge", 7400.0) {
+            base(0.82) goal(58) tag("LAUNCH RAMPS OVER THE VOID")
+            mix("gate orbs void void ramp ramp oncom chain slalom pulse weave") feat("ramp")
+            sky(0x06001a, 0x1a0640, 0x3a1a8a, 0x04000f) band(0xc34bff, 0x5ef2ff) sun(0xd6f4ff, 0x6a2aff, 0x9a5cff)
+            fog(0x14043a) grid(0x9a5cff, 0x5ef2ff) haze(0x9a5cff, 0x5ef2ff) key(0x8a5cff) bloom(0.58)
+        }
+        sector("Endless", 0.0) {
+            base(0.30) goal(0) endless() tag("HOW FAR CAN YOU GO")
+            mix("gate orbs pods void chain slalom gauntlet traffic drone pulse ramp oncom sweep tractor mines turret spike weave")
+            sky(0x03000a, 0x140226, 0x2a0652, 0x020006) band(0xff2e9a, 0x5ef2ff) sun(0xffd85e, 0xff2d6f, 0xff4d8f)
+            fog(0x12032a) grid(0x21ccff, 0xff2599) haze(0xff3389, 0x4d6bff) key(0xa45cff) bloom(0.60)
+        }
+        sector("Redline Club", 3800.0) {
+            base(0.58) goal(44) tag("WALLS THAT SLIDE")
+            mix("gate orbs sweep sweep pods slalom void tractor weave") feat("sweep")
+            sky(0x120204, 0x3c0608, 0x8a1408, 0x0c0102) band(0xff5e2e, 0xffd75e) sun(0xfff0c0, 0xff3a10, 0xff6a1e)
+            fog(0x2a0608) grid(0xff8a3c, 0xff2e6a) haze(0xff5a2e, 0xffb020) key(0xff6a3c) bloom(0.52)
+        }
+        sector("Interceptor", 4600.0) {
+            base(0.70) goal(50) rival() tag("A RIVAL THAT NEVER STOPS")
+            mix("gate orbs pods void traffic chain tractor weave") feat("tractor traffic")
+            sky(0x05000a, 0x1a0210, 0x4a0414, 0x030006) band(0xd42038, 0x9ff6ff) sun(0xffd0d8, 0xe81030, 0xd02038)
+            fog(0x14020c) grid(0xff3a52, 0x5ef2ff) haze(0xd02038, 0x9ff6ff) key(0xff4a5e) bloom(0.50)
+        }
+        sector("Minefield", 4000.0) {
+            base(0.60) goal(44) tag("MINES THAT HUNT YOU")
+            mix("gate orbs mines mines pods void chain pulse weave") feat("mines mines")
+            sky(0x00060c, 0x041826, 0x0b3a4e, 0x000408) band(0x2a6a8a, 0xff3a4a) sun(0xd6f4ff, 0x1e5a8a, 0x2a8ad6)
+            fog(0x031420) grid(0x35b0d6, 0xff3a52) haze(0x2a8ad6, 0xff5e6e) key(0x4fb8ff) bloom(0.50)
+        }
+        sector("Sentry Line", 4600.0) {
+            base(0.68) goal(50) tag("PLASMA LANCES")
+            mix("gate orbs turret turret pods oncom void chain slalom weave") feat("turret turret")
+            sky(0x08001a, 0x1c0446, 0x52108a, 0x050010) band(0xa45cff, 0xe8d6ff) sun(0xf4e8ff, 0x8a2aff, 0xc34bff)
+            fog(0x16042e) grid(0xc34bff, 0x9ff6ff) haze(0xa45cff, 0xe8c0ff) key(0xb06aff) bloom(0.58)
+        }
+        sector("Zero Hour", 7200.0) {
+            base(0.88) goal(66) rival() tag("EVERYTHING AT ONCE")
+            mix("gate orbs mines turret sweep pulse drone void chain slalom ramp oncom traffic weave") feat("mines turret sweep")
+            sky(0x0a0004, 0x300208, 0x8a1020, 0x060002) band(0xff2e6a, 0xffd75e) sun(0xfff0c0, 0xff2038, 0xff3a2e)
+            fog(0x26040c) grid(0xff8a3c, 0xff2e9a) haze(0xff4a3c, 0xffb020) key(0xff5e4f) bloom(0.62)
+        }
+        sector("Time Attack", 0.0) {
+            base(0.44) goal(0) clock(42.0) tag("ORBS = TIME")
+            mix("gate orbs pods void chain slalom traffic drone pulse gauntlet ramp oncom sweep tractor mines turret spike weave")
+            feat("mines turret spike drone")
+            sky(0x08001c, 0x1c0446, 0x46108a, 0x050010) band(0xff2ea6, 0x21ccff) sun(0xfff0b0, 0xc34bff, 0xff5ec8)
+            fog(0x180436) grid(0x9dff5e, 0xff2ea6) haze(0xff2ea6, 0x21ccff) key(0xc34bff) bloom(0.62)
+        }
+        sector("The Grinder", 4200.0) {
+            base(0.62) goal(46) tag("RAKES - JUMP OR GAP")
+            mix("gate orbs spike spike pods void chain slalom ramp weave") feat("spike spike")
+            sky(0x140200, 0x401002, 0x9a3200, 0x0e0300) band(0xff6a1e, 0xffd75e) sun(0xfff0c0, 0xff4a00, 0xff7a1e)
+            fog(0x2c0a02) grid(0xffb03c, 0xff4a1e) haze(0xff6a2e, 0xffc23c) key(0xff7a3c) bloom(0.54)
+        }
+        sector("Phase Run", 5200.0) {
+            base(0.72) goal(52) tag("SHATTER THROUGH IT")
+            mix("gate orbs phaserun phaserun pods pulse traffic spike void chain oncom weave") feat("spike phaserun")
+            sky(0x0a0018, 0x22064e, 0x5e14a0, 0x07000f) band(0xc34bff, 0x9ffcff) sun(0xf0e0ff, 0x8a2aff, 0xb03aff)
+            fog(0x1a0438) grid(0x9ffcff, 0xc34bff) haze(0xa45cff, 0x9ffcff) key(0xc34bff) bloom(0.60)
+        }
+        sector("Scrapeline", 5000.0) {
+            base(0.66) goal(50) tag("LOW BARS - DO NOT JUMP")
+            mix("gate orbs scrape scrape ramp pods void chain slalom weave") feat("scrape scrape")
+            sky(0x0c0402, 0x34160a, 0x8a4a12, 0x080301) band(0xffb020, 0x9ffcff) sun(0xfff0c8, 0xff8a1e, 0xffa43c)
+            fog(0x241006) grid(0x9ffcff, 0xffa03c) haze(0xffb83c, 0x9ffcff) key(0xffa04f) bloom(0.52)
+        }
+        sector("Warp Line", 5400.0) {
+            base(0.70) goal(54) tag("RINGS MOVE YOU ACROSS")
+            mix("gate orbs warp warp void pods traffic chain drone oncom weave") feat("warp warp")
+            sky(0x010614, 0x04283a, 0x0a6a7a, 0x01050c) band(0x2affd8, 0xff2e9a) sun(0xd8fff4, 0x18c8b4, 0x2affd8)
+            fog(0x04202c) grid(0xff2e9a, 0x9ffcff) haze(0x2affd8, 0xff5ec8) key(0x3ce8d8) bloom(0.54)
+        }
+        sector("Terminus", 8600.0) {
+            base(0.92) goal(74) rival() tag("THE LAST ROAD")
+            mix("gate orbs scrape warp mines turret sweep pulse drone void chain slalom ramp spike phaserun traffic weave")
+            feat("scrape warp mines turret")
+            sky(0x000004, 0x08060e, 0x1a1428, 0x000002) band(0xe8f0ff, 0xff2038) sun(0xffffff, 0x8a94b8, 0xc8d4ff)
+            fog(0x07060e) grid(0xd6e4ff, 0xff3a52) haze(0xd6e4ff, 0xff5e6e) key(0xbcc8ff) bloom(0.40)
+        }
+    }
+    g_all = t as ptr
+    return t
+}
+
+count() -> int { return list.size(all().items) }
+
+at(i: int) -> *Sector {
+    n = count()
+    k = i
+    if k < 0 { k = 0 }
+    if k > n - 1 { k = n - 1 }
+    return list.get_raw(all().items, k) as *Sector
+}
+
+// Whether a sector is one of the two modes (no stars by orbs).
+is_mode(s: *Sector) -> bool { return s.ta || s.endless }
+
+// Whether it has a finish line.
+has_finish(s: *Sector) -> bool { return !s.ta && !s.endless && s.len > 0.0 }
+
+mix_size(s: *Sector) -> int { return list.size(s.mix) }
+mix_at(s: *Sector, k: int) -> string {
+    v, _e = list.get_string(s.mix, k)
+    return v
+}
+feat_size(s: *Sector) -> int { return list.size(s.feat) }
+feat_at(s: *Sector, k: int) -> string {
+    v, _e = list.get_string(s.feat, k)
+    return v
+}
+
+// The menu's card for a sector, its third line.
+card_line(s: *Sector) -> string {
+    if s.ta { return "${s.time as int}S CLOCK  -  1.6 KM+" }
+    if s.endless { return "NO FINISH" }
+    return "${s.len as int} M  -  ${s.orb_goal} ORBS"
+}
+
+// "SECTOR 03", or "MODE".
+label(s: *Sector) -> string {
+    if is_mode(s) { return "MODE" }
+    n = s.index + 1
+    if n < 10 { return "SECTOR 0${n}" }
+    return "SECTOR ${n}"
+}
+
+// Stars for a finished run (a win): the orbs against the goal, or the
+// metres survived in Time Attack. Endless has none.
+stars_for(s: *Sector, orbs: int, travel: float) -> int {
+    if s.ta {
+        n = 1
+        if travel >= (TA_TWO as float) { n = n + 1 }
+        if travel >= (TA_THREE as float) { n = n + 1 }
+        return n
+    }
+    if !has_finish(s) { return 0 }
+    n = 1
+    if orbs >= s.stars2 { n = n + 1 }
+    if orbs >= s.stars3 { n = n + 1 }
+    return n
+}
+
+// ── Badges: three things to chase on a sector already cleared ──────────
+
+const BADGE_ORBS = 0
+const BADGE_CHAIN = 1
+const BADGE_THIRD = 2              // HEAT, or DEPTH in Endless
+
+// What badge k asks for: (name, the goal in words, the number wanted).
+badge(s: *Sector, k: int) -> (string, string, int) {
+    if k == BADGE_ORBS {
+        n = round_half((s.orb_goal as float) * 1.3)
+        if s.ta { n = 40 }
+        if s.endless { n = 60 }
+        return ("ORBS", "${n} orbs", n)
+    }
+    if k == BADGE_CHAIN {
+        n = 4
+        if s.endless { n = 5 }
+        return ("CHAIN", "chain of ${n}", n)
+    }
+    if s.endless { return ("DEPTH", "4000 m", 4000) }
+    return ("HEAT", "max heat", 99)
+}
+
+// Whether a run's numbers meet badge k.
+badge_met(s: *Sector, k: int, orbs: int, best_chain: int, peak_heat: float, travel: float) -> bool {
+    _n, _d, want = badge(s, k)
+    if k == BADGE_ORBS { return orbs >= want }
+    if k == BADGE_CHAIN { return best_chain >= want }
+    if s.endless { return travel >= (want as float) }
+    return peak_heat >= (want as float)
+}
+
+// Badge k's progress as the HUD ticks it.
+badge_progress(s: *Sector, k: int, orbs: int, best_chain: int, peak_heat: float, travel: float) -> string {
+    _n, _d, want = badge(s, k)
+    if k == BADGE_ORBS { return "${orbs} / ${want}" }
+    if k == BADGE_CHAIN { return "${best_chain} / ${want}" }
+    if s.endless { return "${travel as int} m" }
+    return "${round_half(peak_heat)}%"
+}
+
+// ── Liveries: what stars buy ───────────────────────────────────────────
+
+struct Skin {
+    name: string
+    req: int                       // total stars it needs
+    hull: int
+    emis: int
+    trim: int
+    under: int
+    light: int
+    tl: int                        // the left and right engine trails
+    tr: int
+}
+
+skin_count() -> int { return 4 }
+
+skin(k: int) -> Skin {
+    match k {
+        1 -> { return Skin { name: "TOXIC", req: 5, hull: 0x186248, emis: 0x072c1e, trim: 0x9dff5e, under: 0x18ffa8, light: 0x39ff9e, tl: 0x8bff5e, tr: 0x2bffc8 } }
+        2 -> { return Skin { name: "EMBER", req: 12, hull: 0x7d2239, emis: 0x2c0814, trim: 0xffb14f, under: 0xff5e2e, light: 0xff8a3c, tl: 0xff7a2e, tr: 0xffd75e } }
+        3 -> { return Skin { name: "GHOST", req: 22, hull: 0x4c587a, emis: 0x131e38, trim: 0xe8f6ff, under: 0x9fd8ff, light: 0xd6ecff, tl: 0xcfe8ff, tr: 0xffffff } }
+        _ -> { return Skin { name: "VIOLET", req: 0, hull: 0x30359a, emis: 0x150f42, trim: 0x6ff0ff, under: 0xff2ea6, light: 0x8a5cff, tl: 0xff2e9a, tr: 0x59f4ff } }
+    }
+}
+
+// The next livery from `k` in direction `d` that `stars` unlock (k itself
+// when none other is open).
+cycle_skin(k: int, d: int, stars: int) -> int {
+    n = 1
+    while n <= skin_count() {
+        i = (k + d * n + skin_count() * 4) % skin_count()
+        if stars >= skin(i).req { return i }
+        n = n + 1
+    }
+    return k
+}
+
+// ── Threats: named the first time they are ever met ────────────────────
+
+// (title, what to do) for a pattern or pickup, ("", "") for none.
+threat(kind: string) -> (string, string) {
+    match kind {
+        "spike" -> { return ("Spike Rake", "JUMP IT - OR FIND THE GAP") }
+        "pcore" -> { return ("Phase Core", "IMPACTS SHATTER FOR 6 S") }
+        "mines" -> { return ("Seeker Mine", "IT HUNTS YOU - BOOST SHATTERS IT") }
+        "turret" -> { return ("Plasma Sentry", "KEEP MOVING AFTER THE LOCK") }
+        "sweep" -> { return ("Sweeper Wall", "IT SLIDES - READ IT") }
+        "magnet" -> { return ("Tractor Beam", "ORBS COME TO YOU") }
+        "gate" -> { return ("Barrier Gate", "SWERVE - OR JUMP IT") }
+        "pods" -> { return ("Slide Pod", "DODGE SIDEWAYS") }
+        "void" -> { return ("Road Void", "JUMP WITH SPACE") }
+        "chain" -> { return ("Gate Chain", "FOLLOW THE ORB LINE") }
+        "slalom" -> { return ("Pod Slalom", "WEAVE THROUGH") }
+        "gauntlet" -> { return ("Gauntlet", "TWO LANES CLOSED") }
+        "traffic" -> { return ("Rival Traffic", "OVERTAKE FOR BONUS") }
+        "drone" -> { return ("Hunter Drone", "LEAVE THE RED LANE") }
+        "pulse" -> { return ("Phase Wall", "CYAN IS A SHORTCUT") }
+        "ramp" -> { return ("Launch Ramp", "FLY THE ORB ARC") }
+        "oncom" -> { return ("Head-On Traffic", "WRONG WAY - MOVE") }
+        "scrape" -> { return ("Scrape Bar", "STAY LOW - DO NOT JUMP") }
+        "warp" -> { return ("Warp Gate", "DRIVE THROUGH - IT TELEPORTS YOU") }
+        _ -> { return ("", "") }
+    }
+}
+
+// Whether a pattern is a threat (something to steer around): a beat the
+// spawner can pick. The warp gate is a gift, but listed so it can spawn.
+is_hazard(pattern: string) -> bool {
+    match pattern {
+        "gate" -> { return true }
+        "pods" -> { return true }
+        "void" -> { return true }
+        "chain" -> { return true }
+        "slalom" -> { return true }
+        "gauntlet" -> { return true }
+        "traffic" -> { return true }
+        "drone" -> { return true }
+        "pulse" -> { return true }
+        "ramp" -> { return true }
+        "oncom" -> { return true }
+        "sweep" -> { return true }
+        "mines" -> { return true }
+        "turret" -> { return true }
+        "spike" -> { return true }
+        "scrape" -> { return true }
+        "warp" -> { return true }
+        _ -> { return false }
+    }
+}
+
+// ── Heat ───────────────────────────────────────────────────────────────
+
+heat_tier_count() -> int { return 4 }
+
+// Tier k's threshold and its banner.
+heat_tier(k: int) -> (int, string, string) {
+    match k {
+        0 -> { return (25, "HEAT II", "SCORE X1.4") }
+        1 -> { return (50, "HEAT III", "SCORE X1.8") }
+        2 -> { return (75, "HEAT IV", "SCORE X2.2") }
+        _ -> { return (100, "REDLINE", "SCORE X2.7  -  MAX TRAFFIC") }
+    }
+}
+
+// What heat multiplies every point by (x2.7 at 100).
+heat_mul(heat: float) -> float { return 1.0 + heat * 0.017 }

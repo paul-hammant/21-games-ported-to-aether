@@ -1,0 +1,187 @@
+// Neon Drift's sector table, liveries, badges, threats and heat tiers
+// (neon.sectors), and the road's shape (neon.track), held to the original's
+// numbers. No window.
+//
+//     ./run_tests.sh neon
+
+import std.spec
+import std.list
+import neon.sectors
+import neon.sectors (Sector, Skin)
+import neon.track
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+table(fw: @keep ptr) {
+    spec.describe(fw, "the sectors") {
+        spec.it("there are twenty-two, sixty-six stars to win") callback {
+            spec.assert_eq(sectors.count(), 22)
+            spec.assert_eq(sectors.count() * 3, 66)
+        }
+        w = sectors.at(0)
+        spec.it("Warm Up: 900 m, base 0.02, 8 orbs, the teaching sector about gates") callback {
+            spec.assert_str_eq(w.name, "Warm Up")
+            spec.assert_true(near(w.len, 900.0, 0.001) && near(w.base, 0.02, 0.0001))
+            spec.assert_eq(w.orb_goal, 8)
+            spec.assert_true(w.warm)
+            spec.assert_eq(sectors.mix_size(w), 5)
+            spec.assert_str_eq(sectors.feat_at(w, 0), "gate")
+        }
+        spec.it("the third star is 1.7 times the goal, rounded (Terminus 74 -> 126)") callback {
+            t = sectors.at(21)
+            spec.assert_str_eq(t.name, "Terminus")
+            spec.assert_eq(t.stars2, 74)
+            spec.assert_eq(t.stars3, 126)
+            spec.assert_eq(sectors.at(0).stars3, 14)
+        }
+        spec.it("Endless (11th) has no finish and Time Attack (17th) a 42 s clock") callback {
+            e = sectors.at(sectors.ENDLESS)
+            a = sectors.at(sectors.TIME_ATTACK)
+            spec.assert_true(e.endless && !sectors.has_finish(e))
+            spec.assert_true(a.ta && near(a.time, 42.0, 0.001))
+            spec.assert_str_eq(sectors.label(a), "MODE")
+            spec.assert_str_eq(sectors.label(sectors.at(2)), "SECTOR 03")
+        }
+        spec.it("the interceptor rides Interceptor, Zero Hour and Terminus only") callback {
+            n = 0
+            k = 0
+            while k < sectors.count() {
+                if sectors.at(k).rival { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(n, 3)
+            spec.assert_true(sectors.at(12).rival && sectors.at(15).rival && sectors.at(21).rival)
+        }
+        spec.it("every sector names a palette, and Blackout is the dark one (bloom 0.30)") callback {
+            ok = true
+            k = 0
+            while k < sectors.count() {
+                s = sectors.at(k)
+                if s.top == 0 && s.mid == 0 { ok = false }
+                if s.bloom < 0.2 || s.bloom > 0.7 { ok = false }
+                if sectors.mix_size(s) < 4 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_true(near(sectors.at(7).bloom, 0.30, 0.0001))
+        }
+        spec.it("every pattern a mix names is one the spawner knows or a filler") callback {
+            ok = true
+            k = 0
+            while k < sectors.count() {
+                s = sectors.at(k)
+                j = 0
+                while j < sectors.mix_size(s) {
+                    m = sectors.mix_at(s, j)
+                    known = sectors.is_hazard(m) || m == "orbs" || m == "weave" || m == "tractor" || m == "phaserun"
+                    if !known { ok = false }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+    spec.describe(fw, "stars and badges") {
+        s = sectors.at(3)
+        spec.it("one star for finishing, two at the goal, three at 1.7 times it") callback {
+            spec.assert_eq(sectors.stars_for(s, 0, 3300.0), 1)
+            spec.assert_eq(sectors.stars_for(s, 32, 3300.0), 2)
+            spec.assert_eq(sectors.stars_for(s, 54, 3300.0), 3)
+            spec.assert_eq(sectors.stars_for(s, 53, 3300.0), 2)
+        }
+        spec.it("Time Attack's stars are 3,200 and 5,200 m; Endless gives none") callback {
+            a = sectors.at(sectors.TIME_ATTACK)
+            spec.assert_eq(sectors.stars_for(a, 0, 1000.0), 1)
+            spec.assert_eq(sectors.stars_for(a, 0, 3100.0), 1)
+            spec.assert_eq(sectors.stars_for(a, 0, 3200.0), 2)
+            spec.assert_eq(sectors.stars_for(a, 0, 5200.0), 3)
+            spec.assert_eq(sectors.stars_for(sectors.at(sectors.ENDLESS), 99, 9000.0), 0)
+        }
+        spec.it("the orb badge is 1.3 times the goal; Endless asks 60 orbs, a chain of 5 and 4000 m") callback {
+            n, _d, want = sectors.badge(s, sectors.BADGE_ORBS)
+            spec.assert_str_eq(n, "ORBS")
+            spec.assert_eq(want, 42)
+            e = sectors.at(sectors.ENDLESS)
+            _a, _b, w1 = sectors.badge(e, 0)
+            _c, _e2, w2 = sectors.badge(e, 1)
+            t, _f, w3 = sectors.badge(e, 2)
+            spec.assert_eq(w1, 60)
+            spec.assert_eq(w2, 5)
+            spec.assert_str_eq(t, "DEPTH")
+            spec.assert_eq(w3, 4000)
+        }
+        spec.it("HEAT is met at 99 %") callback {
+            spec.assert_true(sectors.badge_met(s, 2, 0, 0, 99.0, 0.0))
+            spec.assert_true(!sectors.badge_met(s, 2, 0, 0, 98.9, 0.0))
+            spec.assert_str_eq(sectors.badge_progress(s, 1, 0, 3, 0.0, 0.0), "3 / 4")
+        }
+    }
+    spec.describe(fw, "liveries, threats, heat") {
+        spec.it("four liveries at 0, 5, 12 and 22 stars") callback {
+            spec.assert_eq(sectors.skin(1).req, 5)
+            spec.assert_eq(sectors.skin(3).req, 22)
+            spec.assert_str_eq(sectors.skin(2).name, "EMBER")
+        }
+        spec.it("cycling skips what the stars have not bought") callback {
+            spec.assert_eq(sectors.cycle_skin(0, 1, 6), 1)
+            spec.assert_eq(sectors.cycle_skin(1, 1, 6), 0)
+            spec.assert_eq(sectors.cycle_skin(0, 1 - 2, 30), 3)
+            spec.assert_eq(sectors.cycle_skin(0, 1, 0), 0)
+        }
+        spec.it("the scrape bar says stay low; a warp gate is a beat the spawner may pick") callback {
+            t, d = sectors.threat("scrape")
+            spec.assert_str_eq(t, "Scrape Bar")
+            spec.assert_str_eq(d, "STAY LOW - DO NOT JUMP")
+            spec.assert_true(sectors.is_hazard("warp"))
+            spec.assert_true(!sectors.is_hazard("orbs"))
+        }
+        spec.it("heat multiplies by up to 2.7, in four tiers") callback {
+            spec.assert_true(near(sectors.heat_mul(100.0), 2.7, 0.0001))
+            v, n, _s = sectors.heat_tier(3)
+            spec.assert_eq(v, 100)
+            spec.assert_str_eq(n, "REDLINE")
+        }
+    }
+    spec.describe(fw, "the road") {
+        spec.it("five lanes of 2.95 m about the middle") callback {
+            spec.assert_true(near(track.lane_x(0.0), -5.9, 0.0001) && near(track.lane_x(4.0), 5.9, 0.0001))
+            spec.assert_eq(track.lane_of(-5.9), 0)
+            spec.assert_eq(track.lane_of(0.4), 2)
+            spec.assert_eq(track.lane_of(9.0), 4)
+            spec.assert_eq(track.lane_of(-9.0), 0)
+        }
+        spec.it("roadX at 100 m is the original's 24 sin(s/160) + 12 sin(s/430 + 1.3) + 4 sin(s/71)") callback {
+            spec.assert_true(near(track.road_x(100.0), 29.9810, 0.001))
+            spec.assert_true(near(track.road_y(100.0), 4.5644, 0.001))
+        }
+        spec.it("the slope is the derivative of the sway (a 1 cm step)") callback {
+            s = 777.0
+            num = (track.road_x(s + 0.005) - track.road_x(s - 0.005)) / 0.01
+            spec.assert_true(near(track.road_dx(s), num, 0.0005))
+            num2 = (track.road_dx(s + 0.005) - track.road_dx(s - 0.005)) / 0.01
+            spec.assert_true(near(track.road_dxx(s), num2, 0.00001))
+        }
+        spec.it("the bank is 620 times the bend, inside the cap") callback {
+            spec.assert_true(near(track.bank(5.0), -0.09167, 0.0001))
+        }
+        spec.it("the bank never passes 0.22 rad") callback {
+            ok = true
+            s = 0.0
+            while s < 9000.0 {
+                b = track.bank(s)
+                if b > 0.2201 || b < -0.2201 { ok = false }
+                s = s + 13.0
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    table(fw)
+    return spec.run_summary(fw)
+}

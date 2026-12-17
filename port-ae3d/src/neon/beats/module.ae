@@ -1,0 +1,545 @@
+// neon.beats: the road written ahead of the car, a beat at a time (the
+// original's spawnPattern and its patterns). The hazard is the beat: every
+// beat rolls for a threat on a chance that climbs with difficulty, and one
+// is forced once the road has been clear too long; a hot sector asks for two
+// decisions in a row. Every threat leaves a line of orbs in a lane you can
+// reach. The beat is authored in reaction time: lerp(1.85, 1.30, d) seconds
+// of road at the speed you are doing, less up to 22 % for heat, never under
+// 46 m. Every sector's featured threat is picked 44 % of the time.
+
+import std.list
+import kit.rng
+import neon.track
+import neon.sectors
+import neon.sectors (Sector)
+import neon.run
+import neon.run (Run, Ent, Gap)
+
+// A gate: one lane in the teaching window, else two lanes 20-30 % of the
+// time plus difficulty; never the lane you are in when it is the first.
+p_gate(r: *Run, at: float) {
+    d = run.diff_now(r)
+    s = run.sec(r)
+    warm_g = s.warm && at < 400.0
+    chance = 0.20
+    if s.warm { chance = 0.30 }
+    if warm_g { chance = 0.0 }
+    two = run.rnd(r) < chance + d * 0.45
+    lanes = 1
+    if two { lanes = 2 }
+    lane = run.rnd_below(r, track.LANES - lanes + 1)
+    if warm_g {
+        me = run.cur_lane(r)
+        l = 0
+        while l < track.LANES {
+            if l != me {
+                lane = l
+                break
+            }
+            l = l + 1
+        }
+    }
+    blocked = run.add_gate(r, at, lanes, lane)
+    run.reward_lane(r, blocked, at + 7.0, 3)
+}
+
+// One or two pods, half of them sliding.
+p_pods(r: *Run, at: float) {
+    d = run.diff_now(r)
+    blocked = 0
+    n = 1
+    if d > 0.22 && run.rnd(r) < 0.45 + d * 0.4 { n = 2 }
+    i = 0
+    while i < n {
+        lane = pick_free(r, blocked)
+        blocked = blocked | (1 << lane)
+        _b = run.add_pod(r, at + (i as float) * 4.0, lane, run.rnd(r) < 0.5)
+        i = i + 1
+    }
+    run.reward_lane(r, blocked, at + 5.0, 3)
+}
+
+// A random lane, tried twenty times to miss `blocked`.
+pick_free(r: *Run, blocked: int) -> int {
+    lane = run.rnd_below(r, track.LANES)
+    guard = 0
+    while (blocked & (1 << lane)) != 0 && guard < 20 {
+        lane = run.rnd_below(r, track.LANES)
+        guard = guard + 1
+    }
+    return lane
+}
+
+bits_count(b: int) -> int {
+    n = 0
+    l = 0
+    while l < track.LANES {
+        if (b & (1 << l)) != 0 { n = n + 1 }
+        l = l + 1
+    }
+    return n
+}
+
+p_void(r: *Run, at: float) {
+    l = run.add_void(r, at, 0.0)
+    run.orb_line(r, at + l + 16.0, run.cur_lane(r) as float, 3, 5.2)
+}
+
+// Two single gates a reach apart, a lane over.
+p_chain(r: *Run, at: float) {
+    reach = run.reach(r)
+    l1 = run.rnd_below(r, track.LANES)
+    _a = run.add_gate(r, at, 1, l1)
+    step = track.LANES - 1
+    if run.rnd(r) < 0.5 { step = 1 }
+    l2 = (l1 + step) % track.LANES
+    _b = run.add_gate(r, at + reach * 0.55, 1, l2)
+    run.reward_lane(r, (1 << l1) | (1 << l2), at + reach * 0.55 + 9.0, 3)
+}
+
+// Three pods down a wandering line.
+p_slalom(r: *Run, at: float) {
+    reach = run.reach(r)
+    used = 0
+    l = run.rnd_below(r, track.LANES)
+    i = 0
+    while i < 3 {
+        used = used | (1 << l)
+        _b = run.add_pod(r, at + (i as float) * reach * 0.6, l, false)
+        if run.rnd(r) < 0.5 { l = l + 1 } else { l = l - 1 }
+        if l < 0 { l = 0 }
+        if l > track.LANES - 1 { l = track.LANES - 1 }
+        i = i + 1
+    }
+    run.reward_lane(r, used, at + reach * 1.4, 3)
+}
+
+// Two lanes closed, then a pod in one of the open ones.
+p_gauntlet(r: *Run, at: float) {
+    lane = run.rnd_below(r, track.LANES - 1)
+    blocked = run.add_gate(r, at, 2, lane)
+    pod = run.free_lane_except(r, blocked)
+    if pod < 0 { return }
+    _b = run.add_pod(r, at + 24.0, pod, false)
+    safe = run.free_lane_except(r, blocked | (1 << pod))
+    if safe >= 0 { run.orb_line(r, at + 21.0, safe as float, 3, 5.2) }
+}
+
+p_orbs(r: *Run, at: float) {
+    lane = run.rnd_below(r, track.LANES)
+    if run.rnd(r) < 0.5 { run.orb_path(r, at, lane, 8) } else { run.orb_line(r, at, lane as float, 6, 5.2) }
+}
+
+// Combo bait: a zig-zag of nine orbs across the lanes, a pickup after half
+// the time.
+p_weave(r: *Run, at: float) {
+    n = 9
+    l = run.rnd_below(r, track.LANES)
+    d = -1
+    if l < 2 { d = 1 }
+    i = 0
+    while i < n {
+        run.orb_line(r, at + (i as float) * 7.5, l as float, 1, 7.5)
+        if run.rnd(r) < 0.55 {
+            l = l + d
+            if l < 0 { l = 0 }
+            if l > track.LANES - 1 { l = track.LANES - 1 }
+            if l == 0 || l == track.LANES - 1 { d = 0 - d }
+        }
+        i = i + 1
+    }
+    if run.rnd(r) < 0.5 {
+        kind = run.OD
+        if run.rnd(r) < 0.5 { kind = run.SHIELD }
+        run.add_pickup(r, at + (n as float) * 7.5 + 12.0, l, kind)
+    }
+}
+
+p_traffic(r: *Run, at: float) {
+    d = run.diff_now(r)
+    blocked = 0
+    n = 1
+    if run.rnd(r) < 0.30 + d * 0.45 { n = 2 }
+    i = 0
+    while i < n {
+        if bits_count(blocked) >= track.LANES - 2 { break }
+        lane = pick_free(r, blocked)
+        blocked = blocked | (1 << lane)
+        _b = run.add_traffic(r, at + (i as float) * 26.0, lane)
+        i = i + 1
+    }
+    run.reward_lane(r, blocked, at + 16.0, 4)
+}
+
+p_drones(r: *Run, at: float) {
+    n = 1
+    if run.rnd(r) < 0.28 + run.diff_now(r) * 0.34 { n = 2 }
+    blocked = 0
+    i = 0
+    while i < n {
+        lane = pick_free(r, blocked)
+        blocked = blocked | (1 << lane)
+        _b = run.add_drone(r, at + (i as float) * 30.0, lane)
+        i = i + 1
+    }
+    run.reward_lane(r, blocked, at + 20.0, 3)
+}
+
+p_pulse(r: *Run, at: float) {
+    lane = run.rnd_below(r, track.LANES - 2)
+    blocked = run.add_phase(r, at, lane)
+    run.reward_lane(r, blocked, at + 8.0, 3)
+}
+
+p_pickups(r: *Run, at: float) {
+    lane = run.free_lane_except(r, 0)
+    if lane < 0 { return }
+    kind = run.OD
+    if run.rnd(r) < 0.55 { kind = run.SHIELD }
+    run.add_pickup(r, at + 6.0, lane, kind)
+}
+
+// A launch ramp over a chasm: three lanes of deck, the other two about to
+// stop existing; an arc of orbs rides the trajectory.
+p_ramp(r: *Run, at: float) {
+    lane = run.rnd_below(r, track.LANES - run.RAMP_LANES + 1)
+    deck = run.add_ramp(r, at, lane)
+    d = run.diff_now(r)
+    l = 26.0 + d * 24.0
+    g0 = at + 11.5
+    g1 = g0 + l
+    g = heap.new(Gap)
+    g.s0 = g0
+    g.s1 = g1
+    list.add_raw(r.gaps, g as ptr)
+    _m = run.ent_new(r, run.GAPMARK, at - 26.0, 2.0)
+    i = 0
+    while i < 6 {
+        ds = 12.0 + (i as float) * 8.0
+        y = 1.2 + 5.4 * sin(3.14159265 * run.clampf((ds - 6.0) / 70.0, 0.0, 1.0))
+        run.air_orb(r, at + ds, (lane + 1) as float, y)
+        i = i + 1
+    }
+    run.reward_lane(r, deck, g1 + 14.0, 4)
+}
+
+extern sin(x: float) -> float
+
+p_oncom(r: *Run, at: float) {
+    d = run.diff_now(r)
+    blocked = 0
+    n = 1
+    if run.rnd(r) < 0.26 + d * 0.42 { n = 2 }
+    i = 0
+    while i < n {
+        if bits_count(blocked) >= track.LANES - 2 { break }
+        lane = pick_free(r, blocked)
+        blocked = blocked | (1 << lane)
+        _b = run.add_oncom(r, at + (i as float) * 52.0, lane)
+        i = i + 1
+    }
+    run.reward_lane(r, blocked, at + 26.0, 4)
+}
+
+p_sweepers(r: *Run, at: float) {
+    n = 1
+    if run.rnd(r) < 0.30 + run.diff_now(r) * 0.35 { n = 2 }
+    i = 0
+    while i < n {
+        _b = run.add_sweeper(r, at + (i as float) * 74.0)
+        i = i + 1
+    }
+    run.reward_lane(r, 0, at + 22.0, 4)
+}
+
+p_tractor(r: *Run, at: float) {
+    lane = run.free_lane_except(r, 0)
+    if lane < 0 { return }
+    run.add_pickup(r, at + 6.0, lane, run.MAGNET)
+    l2 = lane + 1
+    if run.rnd(r) < 0.5 { l2 = lane - 1 }
+    if l2 < 0 { l2 = 0 }
+    if l2 > track.LANES - 1 { l2 = track.LANES - 1 }
+    run.orb_path(r, at + 20.0, l2, 7)
+}
+
+// A nitro pad, usually in an edge lane, with orbs over it.
+p_nitro(r: *Run, at: float) {
+    d = run.diff_now(r)
+    edge = run.rnd(r) < 0.55
+    lane = run.rnd_below(r, track.LANES)
+    if edge {
+        lane = 0
+        if run.rnd(r) >= 0.5 { lane = track.LANES - 1 }
+    }
+    s = at + 6.0
+    _e = run.ent_new(r, run.NITRO, s, lane as float)
+    run.orb_line(r, s - 5.0, lane as float, 3, 4.6)
+    if d > 0.35 {
+        l2 = lane + 1
+        if run.rnd(r) < 0.5 { l2 = lane - 1 }
+        if l2 < 0 { l2 = 0 }
+        if l2 > track.LANES - 1 { l2 = track.LANES - 1 }
+        run.orb_line(r, s + 26.0, l2 as float, 3, 4.6)
+    }
+}
+
+p_mines(r: *Run, at: float) {
+    d = run.diff_now(r)
+    n = 1
+    if d > 0.30 && run.rnd(r) < 0.4 + d * 0.4 { n = 2 }
+    blocked = 0
+    i = 0
+    while i < n {
+        lane = pick_free(r, blocked)
+        blocked = blocked | (1 << lane)
+        _b = run.add_mine(r, at + (i as float) * 26.0, lane)
+        i = i + 1
+    }
+    run.reward_lane(r, blocked, at + 30.0, 4)
+    if d > 0.45 {
+        fl = run.free_lane_except(r, blocked)
+        if fl >= 0 { run.orb_line(r, at + 8.0, fl as float, 3, 4.6) }
+    }
+}
+
+// One or two sentries over the road, and a gate 20 m past the first in a
+// lane it is not in.
+p_turrets(r: *Run, at: float) {
+    d = run.diff_now(r)
+    n = 1
+    if d > 0.34 && run.rnd(r) < 0.45 { n = 2 }
+    used = 0
+    first = 0
+    i = 0
+    while i < n {
+        lane = pick_free(r, used)
+        if i == 0 { first = lane }
+        used = used | (1 << lane)
+        run.add_turret(r, at + (i as float) * 44.0, lane)
+        i = i + 1
+    }
+    gl = (first + 2) % track.LANES
+    _g = run.add_gate(r, at + 20.0, 1, gl)
+    run.reward_lane(r, used | (1 << gl), at + 34.0, 4)
+}
+
+// A spike rake: two or three lanes, or the whole road once the sector is hot
+// (the first hazard only the jump answers), an arc of orbs over it.
+p_spikes(r: *Run, at: float) {
+    d = run.diff_now(r)
+    full = d > 0.55 && run.rnd(r) < 0.34 + d * 0.2
+    if full {
+        _b = run.add_spike(r, at, track.LANES, 0)
+        i = 0
+        while i < 4 {
+            ds = 11.0 + (i as float) * 7.5
+            y = 1.2 + 3.4 * sin(3.14159265 * run.clampf(ds / 40.0, 0.0, 1.0))
+            run.air_orb(r, at + ds, 2.0, y)
+            i = i + 1
+        }
+        run.orb_line(r, at + 46.0, run.cur_lane(r) as float, 3, 4.6)
+        return
+    }
+    lanes = 2
+    if run.rnd(r) < 0.45 + d * 0.3 { lanes = 3 }
+    lane = run.rnd_below(r, track.LANES - lanes + 1)
+    blocked = run.add_spike(r, at, lanes, lane)
+    run.reward_lane(r, blocked, at + 12.0, 3)
+    if run.rnd(r) < 0.5 {
+        fl = run.free_lane_except(r, blocked)
+        if fl >= 0 { run.add_pickup(r, at + 30.0, fl, run.PCORE) }
+    }
+}
+
+// The phase core, and a wall of pods right behind it to spend it on.
+p_phaserun(r: *Run, at: float) {
+    lane = run.free_lane_except(r, 0)
+    if lane < 0 { return }
+    run.add_pickup(r, at, lane, run.PCORE)
+    d = run.diff_now(r)
+    n = 2
+    if run.rnd(r) < 0.5 { n = 3 }
+    blocked = 0
+    i = 0
+    while i < n {
+        l = pick_free(r, blocked)
+        blocked = blocked | (1 << l)
+        _b = run.add_pod(r, at + 26.0 + (i as float) * 12.0, l, run.rnd(r) < 0.5)
+        i = i + 1
+    }
+    if d > 0.5 { _g = run.add_gate(r, at + 44.0, 2, run.rnd_below(r, track.LANES - 1)) }
+    run.orb_line(r, at + 20.0, lane as float, 3, 4.6)
+}
+
+// The scrape bar: full width, the answer is staying on the deck; orbs under
+// it, often a gate a beat later.
+p_scrape(r: *Run, at: float) {
+    s = at + 4.0
+    _e = run.ent_new(r, run.SCRAPE, s, 2.0)
+    run.orb_line(r, s - 16.0, run.rnd_below(r, track.LANES) as float, 3, 4.6)
+    if run.rnd(r) < 0.55 { _g = run.add_gate(r, s + 34.0 + run.rnd(r) * 10.0, 2, run.rnd_below(r, track.LANES - 1)) }
+}
+
+// The warp gate: two rings two or three lanes apart; drive through either
+// and you come out of the other. The far side carries five orbs.
+p_warp(r: *Run, at: float) {
+    s = at + 8.0
+    a = run.rnd_below(r, track.LANES)
+    off = 2 + run.rnd_below(r, 2)
+    b = a + off
+    if run.rnd(r) < 0.5 { b = a - off }
+    if b < 0 { b = 0 }
+    if b > track.LANES - 1 { b = track.LANES - 1 }
+    if b == a {
+        // pushed against an edge: the far ring goes the other way
+        b = a + 3
+        if b > track.LANES - 1 { b = a - 3 }
+    }
+    e = run.ent_new(r, run.WARP, s, a as float)
+    e.lane_b = b as float
+    e.dx = track.lane_x(b as float) - track.lane_x(a as float)
+    run.orb_line(r, s + 16.0, b as float, 5, 4.6)
+    run.orb_line(r, s + 6.0, a as float, 2, 4.6)
+}
+
+// A pattern by name, written at `at`.
+pattern(r: *Run, name: string, at: float) {
+    match name {
+        "gate" -> { p_gate(r, at) }
+        "orbs" -> { p_orbs(r, at) }
+        "pods" -> { p_pods(r, at) }
+        "void" -> { p_void(r, at) }
+        "chain" -> { p_chain(r, at) }
+        "spike" -> { p_spikes(r, at) }
+        "phaserun" -> { p_phaserun(r, at) }
+        "scrape" -> { p_scrape(r, at) }
+        "warp" -> { p_warp(r, at) }
+        "slalom" -> { p_slalom(r, at) }
+        "gauntlet" -> { p_gauntlet(r, at) }
+        "traffic" -> { p_traffic(r, at) }
+        "drone" -> { p_drones(r, at) }
+        "pulse" -> { p_pulse(r, at) }
+        "ramp" -> { p_ramp(r, at) }
+        "oncom" -> { p_oncom(r, at) }
+        "weave" -> { p_weave(r, at) }
+        "sweep" -> { p_sweepers(r, at) }
+        "tractor" -> { p_tractor(r, at) }
+        "nitro" -> { p_nitro(r, at) }
+        "mines" -> { p_mines(r, at) }
+        "turret" -> { p_turrets(r, at) }
+        "pickups" -> { p_pickups(r, at) }
+        _ -> { p_gate(r, at) }
+    }
+}
+
+// A threat placed at `at`: taught the first time, then a grabbable line of
+// orbs in a lane it leaves free. Answers what it placed.
+place_hazard(r: *Run, kind: string, at: float) -> string {
+    pick = kind
+    if !sectors.is_hazard(pick) { pick = "gate" }
+    run.teach(r, pick)
+    r.last_haz_s = at
+    pattern(r, pick, at)
+    fl = run.free_lane_except(r, run.hazard_blocked_near(r, at - 8.0, at + 14.0))
+    if fl >= 0 { run.orb_line(r, at + 17.0, fl as float, 4, 4.6) }
+    return pick
+}
+
+// A threat from the sector's mix: its featured one 44 % of the time (always
+// when `force_feat`).
+pick_threat(r: *Run, force_feat: bool) -> string {
+    if r.debug_gate { return "gate" }
+    s = run.sec(r)
+    nf = 0
+    k = 0
+    while k < sectors.feat_size(s) {
+        if sectors.is_hazard(sectors.feat_at(s, k)) { nf = nf + 1 }
+        k = k + 1
+    }
+    if nf > 0 && (force_feat || run.rnd(r) < 0.44) {
+        pick = run.rnd_below(r, nf)
+        k = 0
+        while k < sectors.feat_size(s) {
+            f = sectors.feat_at(s, k)
+            if sectors.is_hazard(f) {
+                if pick == 0 { return f }
+                pick = pick - 1
+            }
+            k = k + 1
+        }
+    }
+    nh = 0
+    k = 0
+    while k < sectors.mix_size(s) {
+        if sectors.is_hazard(sectors.mix_at(s, k)) { nh = nh + 1 }
+        k = k + 1
+    }
+    if nh == 0 { return "gate" }
+    pick = run.rnd_below(r, nh)
+    k = 0
+    while k < sectors.mix_size(s) {
+        m = sectors.mix_at(s, k)
+        if sectors.is_hazard(m) {
+            if pick == 0 { return m }
+            pick = pick - 1
+        }
+        k = k + 1
+    }
+    return "gate"
+}
+
+// One beat of road written at r.next_spawn, which then moves on.
+beat(r: *Run) {
+    r.pat_n = r.pat_n + 1
+    s = run.sec(r)
+    d = run.diff_now(r)
+    at = r.next_spawn
+    tutorial = s.warm && at < 400.0
+    max_gap = run.lerp(126.0, 74.0, d)
+    haz_roll = run.lerp(0.46, 0.84, d)
+    if tutorial {
+        max_gap = 205.0
+        haz_roll = 0.22
+    }
+    since = at - r.last_haz_s
+    forced = since > max_gap
+    if s.warm && at < 340.0 {
+        // the tutorial: one unmissable gate at about 210 m, orbs either side
+        if at > 148.0 && at < 205.0 {
+            _p = place_hazard(r, "gate", at)
+        } else if r.pat_n % 2 == 1 {
+            p_orbs(r, at)
+        } else {
+            p_weave(r, at)
+        }
+    } else if forced || run.rnd(r) < haz_roll {
+        _p = place_hazard(r, pick_threat(r, since > max_gap * 0.8), at)
+        // two decisions in a row once the sector is hot, a slice of reaction time apart
+        if d > 0.45 && run.rnd(r) < 0.28 + d * 0.26 {
+            _q = place_hazard(r, pick_threat(r, false), at + r.speed * (0.80 + run.rnd(r) * 0.22))
+        }
+    } else {
+        // a filler beat: something to steer towards
+        f = run.rnd(r)
+        if f < 0.34 {
+            p_nitro(r, at)
+        } else if f < 0.60 {
+            p_pickups(r, at)
+        } else if f < 0.84 {
+            p_orbs(r, at)
+        } else {
+            p_weave(r, at)
+        }
+        if since > max_gap * 0.55 { _q = place_hazard(r, pick_threat(r, false), at + r.speed * (0.70 + run.rnd(r) * 0.25)) }
+    }
+    scale = 1.0 - r.heat * 0.0022
+    if s.ta { scale = scale * 0.90 }
+    react = run.lerp(1.85, 1.30, d) * scale
+    r.next_spawn = r.next_spawn + run.maxf(46.0, r.speed * react) + run.rnd(r) * 10.0
+}
+
+// The road written to SPAWN_AHEAD past the car.
+fill(r: *Run) {
+    while r.next_spawn < r.travel + run.SPAWN_AHEAD { beat(r) }
+}

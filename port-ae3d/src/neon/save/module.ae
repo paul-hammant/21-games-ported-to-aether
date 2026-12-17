@@ -1,0 +1,242 @@
+// neon.save: what a player keeps (the original's localStorage
+// 'neonDriftSave4'): each sector's stars, best score, furthest metres and
+// badges (three bits), how many sectors are open, the one selected, the
+// livery, the runs made and the threats already taught. Kept as lines of
+// text ("stars 3 2 0 ...") so a suite holds it to a round trip with no
+// disk. A hidden run touches no file unless NEON_SAVE names one.
+
+import std.string
+import std.list
+import std.fs
+import std.os
+import ae3d.core
+import neon.sectors
+import neon.sectors (Sector)
+import neon.run
+import neon.run (Run, Seen)
+
+extern calloc(count: int, size: int) -> ptr
+
+struct Save {
+    stars: ptr                     // int[COUNT]
+    best: ptr                      // int[COUNT]
+    dist: ptr                      // int[COUNT]: the furthest metres
+    obj: ptr                       // int[COUNT]: badge bits
+    open: int                      // sectors open (1..22)
+    sel: int
+    skin: int
+    runs: int
+    seen: ptr                      // *Seen
+    path: string                   // "" for none
+}
+
+// What a run's end changed.
+struct Finish {
+    stars: int
+    score: int
+    best_before: int
+    is_best: bool
+    new_dist: bool
+    perfect: bool
+    new_badges: string             // the names of badges won for the first time, " - " between
+    opened: bool                   // the next sector was opened by it
+}
+
+save_new() -> *Save {
+    s = heap.new(Save)
+    n = sectors.COUNT
+    s.stars = calloc(n, 4)
+    s.best = calloc(n, 4)
+    s.dist = calloc(n, 4)
+    s.obj = calloc(n, 4)
+    s.open = 1
+    s.sel = 0
+    s.seen = run.seen_new() as ptr
+    s.path = ""
+    return s
+}
+
+stars(s: *Save, i: int) -> int { return (s.stars as int[])[i] }
+best(s: *Save, i: int) -> int { return (s.best as int[])[i] }
+dist(s: *Save, i: int) -> int { return (s.dist as int[])[i] }
+obj(s: *Save, i: int) -> int { return (s.obj as int[])[i] }
+seen(s: *Save) -> *Seen { return s.seen as *Seen }
+
+total_stars(s: *Save) -> int {
+    n = 0
+    i = 0
+    while i < sectors.COUNT {
+        n = n + stars(s, i)
+        i = i + 1
+    }
+    return n
+}
+
+unlocked(s: *Save, i: int) -> bool { return i >= 0 && i < s.open }
+
+open_all(s: *Save) { s.open = sectors.COUNT }
+
+// The selected sector moved within those open.
+select(s: *Save, i: int) -> bool {
+    n = i
+    if n < 0 { n = 0 }
+    if n > s.open - 1 { n = s.open - 1 }
+    if n == s.sel { return false }
+    s.sel = n
+    return true
+}
+
+// A run's end kept: the score banked (+1500 for a flawless win first), its
+// stars and badges, the next sector opened by a win. Badges are earned
+// whether the run finished or not.
+finish(s: *Save, r: *Run) -> Finish {
+    si = r.si
+    sec = sectors.at(si)
+    win = r.won
+    f = Finish { stars: 0, score: 0, best_before: best(s, si), is_best: false, new_dist: false, perfect: false, new_badges: "", opened: false }
+    f.perfect = win && r.flawless && r.hits == 0
+    if f.perfect { r.score = r.score + 1500.0 }
+    score = r.score as int
+    f.score = score
+    if win { f.stars = sectors.stars_for(sec, r.orb_count, r.travel) }
+    f.is_best = score > f.best_before && score > 0
+    if f.is_best { (s.best as int[])[si] = score }
+    d = r.travel as int
+    if d > dist(s, si) {
+        (s.dist as int[])[si] = d
+        f.new_dist = true
+    }
+    s.runs = s.runs + 1
+    if win && f.stars > stars(s, si) { (s.stars as int[])[si] = f.stars }
+    r.badges = 0
+    k = 0
+    while k < 3 {
+        if sectors.badge_met(sec, k, r.orb_count, r.best_chain, r.peak_heat, r.travel) {
+            if (obj(s, si) & (1 << k)) == 0 {
+                name, _d, _w = sectors.badge(sec, k)
+                if f.new_badges == "" { f.new_badges = name } else { f.new_badges = "${f.new_badges} - ${name}" }
+            }
+            (s.obj as int[])[si] = obj(s, si) | (1 << k)
+            r.badges = r.badges | (1 << k)
+        }
+        k = k + 1
+    }
+    if win && si + 1 < sectors.COUNT && s.open < si + 2 {
+        s.open = si + 2
+        f.opened = true
+    }
+    s.sel = si
+    if s.sel > s.open - 1 { s.sel = s.open - 1 }
+    return f
+}
+
+// ── Text ───────────────────────────────────────────────────────────────
+
+row(name: string, a: ptr) -> string {
+    out = name
+    i = 0
+    while i < sectors.COUNT {
+        out = "${out} ${(a as int[])[i]}"
+        i = i + 1
+    }
+    return out
+}
+
+write(s: *Save) -> string {
+    out = "neon 1\n"
+    out = "${out}${row("stars", s.stars)}\n${row("best", s.best)}\n${row("dist", s.dist)}\n${row("obj", s.obj)}\n"
+    out = "${out}open ${s.open}\nsel ${s.sel}\nskin ${s.skin}\nruns ${s.runs}\nseen"
+    sn = seen(s)
+    k = 0
+    while k < list.size(sn.names) {
+        v, _e = list.get_string(sn.names, k)
+        out = "${out} ${v}"
+        k = k + 1
+    }
+    return "${out}\n"
+}
+
+number(parts: ptr, k: int) -> int {
+    if k >= string.array_size(parts) { return 0 }
+    v, err = string.to_int(string.array_get(parts, k))
+    if err != "" { return 0 }
+    return v
+}
+
+clampi(v: int, lo: int, hi: int) -> int {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// Read from text written by write(); anything out of range is clamped,
+// anything foreign ignored.
+read(s: *Save, text: string) -> bool {
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    ok = n > 0 && string.starts_with(string.array_get(lines, 0), "neon ") == 1
+    if ok {
+        li = 1
+        while li < n {
+            parts = string.split(string.array_get(lines, li), " ")
+            if string.array_size(parts) > 0 {
+                key = string.array_get(parts, 0)
+                i = 0
+                while i < sectors.COUNT {
+                    match key {
+                        "stars" -> { (s.stars as int[])[i] = clampi(number(parts, i + 1), 0, 3) }
+                        "best" -> { (s.best as int[])[i] = clampi(number(parts, i + 1), 0, 2000000000) }
+                        "dist" -> { (s.dist as int[])[i] = clampi(number(parts, i + 1), 0, 2000000000) }
+                        "obj" -> { (s.obj as int[])[i] = clampi(number(parts, i + 1), 0, 7) }
+                        _ -> {}
+                    }
+                    i = i + 1
+                }
+                match key {
+                    "open" -> { s.open = clampi(number(parts, 1), 1, sectors.COUNT) }
+                    "sel" -> { s.sel = number(parts, 1) }
+                    "skin" -> { s.skin = clampi(number(parts, 1), 0, sectors.skin_count() - 1) }
+                    "runs" -> { s.runs = clampi(number(parts, 1), 0, 2000000000) }
+                    "seen" -> {
+                        k = 1
+                        while k < string.array_size(parts) {
+                            w = string.array_get(parts, k)
+                            if string.length(w) > 0 { run.mark_seen(seen(s), w) }
+                            k = k + 1
+                        }
+                    }
+                    _ -> {}
+                }
+            }
+            string.array_free(parts)
+            li = li + 1
+        }
+        s.sel = clampi(s.sel, 0, s.open - 1)
+        seen(s).changed = false
+    }
+    string.array_free(lines)
+    return ok
+}
+
+// The save at NEON_SAVE, or neon.save beside the program; none on a hidden
+// run unless NEON_SAVE names one.
+load() -> *Save {
+    s = save_new()
+    path = os.getenv("NEON_SAVE")
+    if path != null && path != "" {
+        s.path = string.copy(path)
+    } else if core.env_int("AE3D_HIDDEN", 0) == 0 {
+        s.path = "neon.save"
+    }
+    if s.path != "" {
+        text, err = fs.read(s.path)
+        if err == "" { _ok = read(s, text) }
+    }
+    return s
+}
+
+store(s: *Save) -> bool {
+    if s.path == "" { return false }
+    err = fs.write(s.path, write(s))
+    return err == ""
+}
