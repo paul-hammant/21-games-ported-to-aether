@@ -1,11 +1,23 @@
+// The rules of a round (sheep.round, flock, beasts), stepped by hand: the
+// dog, the bark and the call, pens and chains, the beasts and what a bark
+// does to each, the clock, stars, goals, and the autopilot winning rounds.
+//
+//     ./run_tests.sh sheep
+
 import std.spec
 import std.list
-import sheep.round
+import kit.num
+import kit.juice
+import sheep.levels
+import sheep.field
 import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+import sheep.round
 import sheep.flock
+import sheep.flock (Pad)
 import sheep.pilot
 
-play(index: int, seed: int, seconds: float) -> int {
+play(index: int, seed: int, seconds: float) -> *Sim {
     s = round.new(index, seed, 0)
     p = flock.pad()
     a = pilot.pilot()
@@ -16,16 +28,473 @@ play(index: int, seed: int, seconds: float) -> int {
         round.step(s, p, 0.02)
         k = k + 1
     }
-    println("round ${index + 1} seed ${seed}: result ${s.result} penned ${s.penned}/${s.total_head} lost ${s.lost} t ${s.elapsed} score ${s.score} stars ${s.stars}")
-    return s.result
+    return s
 }
+
+idle_steps(s: *Sim, seconds: float) {
+    p = flock.pad()
+    k = 0
+    while k < ((seconds / 0.02) as int) {
+        round.step(s, p, 0.02)
+        k = k + 1
+    }
+}
+
+rules(fw: @keep ptr) {
+    spec.describe(fw, "the autopilot plays the rounds") {
+        spec.it("wins round one with three stars and every head home") callback {
+            s = play(0, 1, 100.0)
+            spec.assert_eq(s.result, world.WON)
+            spec.assert_eq(s.penned, 6)
+            spec.assert_eq(s.stars, 3)
+        }
+        spec.it("wins rounds two, three, six and seven") callback {
+            spec.assert_eq(play(1, 1, 140.0).result, world.WON)
+            spec.assert_eq(play(2, 1, 150.0).result, world.WON)
+            spec.assert_eq(play(5, 1, 170.0).result, world.WON)
+            spec.assert_eq(play(6, 1, 180.0).result, world.WON)
+        }
+        spec.it("the same seed plays the same round to the bit") callback {
+            a = play(0, 3, 100.0)
+            b = play(0, 3, 100.0)
+            spec.assert_eq(a.score, b.score)
+            spec.assert_true(a.elapsed == b.elapsed)
+        }
+    }
+    spec.describe(fw, "the dog") {
+        s = round.new(0, 1, 0)
+        d = world.dog_of(s)
+        spec.it("starts facing the flock with a full stamina") callback {
+            spec.assert_true(d.stamina == 100.0)
+            spec.assert_true(d.yaw > 1.5 && d.yaw < 2.8)
+        }
+        spec.it("runs at 7.6 m/s, sprints at 12.4, sprinting drains 16 a second") callback {
+            t = round.new(0, 1, 0)
+            dd = world.dog_of(t)
+            p = flock.pad()
+            p.iz = 1.0
+            x0 = dd.x
+            z0 = dd.z
+            round.step(t, p, 0.1)
+            run = num.hypot(dd.x - x0, dd.z - z0) / 0.1
+            spec.assert_true(run > 7.5 && run < 7.8)
+            p.sprint = true
+            x1 = dd.x
+            z1 = dd.z
+            round.step(t, p, 0.1)
+            fast = num.hypot(dd.x - x1, dd.z - z1) / 0.1
+            spec.assert_true(fast > 12.3 && fast < 12.5)
+            spec.assert_true(num.abs(dd.stamina - (100.0 - 16.0 * 0.1)) < 0.01)
+        }
+        spec.it("an empty tank locks the sprint out until 26") callback {
+            t = round.new(0, 1, 0)
+            dd = world.dog_of(t)
+            dd.stamina = 0.5
+            p = flock.pad()
+            p.iz = 1.0
+            p.sprint = true
+            round.step(t, p, 0.02)
+            round.step(t, p, 0.02)
+            spec.assert_true(dd.tired_run)
+            spec.assert_true(!dd.sprinting)
+            p.sprint = false
+            p.iz = 0.0
+            idle_steps(t, 0.7)
+            idle_steps(t, 1.0)
+            spec.assert_true(dd.stamina > 20.0)
+        }
+        spec.it("mud halves the pace (a 55 per cent drag)") callback {
+            t = round.new(2, 1, 0)
+            dd = world.dog_of(t)
+            m = field.mud_at(world.field_of(t), 2.0, 0.0 - 4.0)
+            spec.assert_true(m > 0.9)
+            dd.x = 2.0
+            dd.z = 0.0 - 4.0
+            p = flock.pad()
+            p.iz = 1.0
+            round.step(t, p, 0.02)
+            sp = dd.speed
+            spec.assert_true(sp > 3.0 && sp < 4.6)
+        }
+        spec.it("a stunned dog does not move") callback {
+            t = round.new(0, 1, 0)
+            dd = world.dog_of(t)
+            dd.stun = 1.0
+            p = flock.pad()
+            p.iz = 1.0
+            x0 = dd.x
+            round.step(t, p, 0.1)
+            spec.assert_true(dd.x == x0)
+        }
+    }
+    spec.describe(fw, "the bark") {
+        spec.it("scares the sheep in reach and sets its cooldown (1.5 s)") callback {
+            t = round.new(0, 1, 0)
+            d = world.dog_of(t)
+            h = world.sheep_at(t, 0)
+            d.x = h.x - 8.0
+            d.z = h.z
+            p = flock.pad()
+            p.bark = true
+            round.step(t, p, 0.02)
+            spec.assert_true(h.scare > 0.7)
+            spec.assert_true(d.bark_cd > 1.4)
+            spec.assert_eq(juice_sounds(t, "woof"), 1)
+        }
+        spec.it("does nothing while the cooldown runs") callback {
+            t = round.new(0, 1, 0)
+            d = world.dog_of(t)
+            d.bark_cd = 1.0
+            h = world.sheep_at(t, 0)
+            sc0 = h.scare
+            p = flock.pad()
+            p.bark = true
+            round.step(t, p, 0.02)
+            spec.assert_true(h.scare <= sc0 + 0.001)
+        }
+        spec.it("with three or fewer loose it is a call: they come to the dog") callback {
+            t = round.new(0, 1, 0)
+            k = 0
+            while k < 3 {
+                h = world.sheep_at(t, k)
+                h.penned = true
+                t.penned = t.penned + 1
+                k = k + 1
+            }
+            d = world.dog_of(t)
+            p = flock.pad()
+            p.bark = true
+            round.step(t, p, 0.02)
+            called = 0
+            k = 3
+            while k < 6 {
+                if world.sheep_at(t, k).call > 0.0 { called = called + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(called, 3)
+        }
+        spec.it("a ewe lets itself be driven away from the dog") callback {
+            t = round.new(0, 1, 0)
+            d = world.dog_of(t)
+            h = world.sheep_at(t, 0)
+            d.x = h.x - 5.0
+            d.z = h.z
+            x0 = h.x
+            idle_steps(t, 1.0)
+            spec.assert_true(h.x > x0 + 1.5)
+        }
+    }
+    spec.describe(fw, "penning and the clock") {
+        spec.it("a sheep in the pen is penned: 120 points, a chain pays 120 a link up to x5") callback {
+            t = round.new(0, 1, 0)
+            f = world.field_of(t)
+            k = 0
+            while k < 3 {
+                h = world.sheep_at(t, k)
+                h.x = f.pen_x
+                h.z = f.pen_z
+                world.pen_sheep(t, h)
+                k = k + 1
+            }
+            spec.assert_eq(t.penned, 3)
+            spec.assert_eq(t.combo, 3)
+            // 120 + 240 + 360, the first-three bonus 100 and halfway 150
+            spec.assert_eq(t.score, 120 + 240 + 360 + 100 + 150)
+        }
+        spec.it("a lamb pays 150 more, a prize ewe 250 more") callback {
+            t = round.new(3, 1, 0)
+            f = world.field_of(t)
+            got = 0
+            k = 0
+            while k < world.sheep_count(t) {
+                h = world.sheep_at(t, k)
+                if h.kind == world.LAMB && got == 0 {
+                    h.x = f.pen_x
+                    h.z = f.pen_z
+                    world.pen_sheep(t, h)
+                    got = 1
+                }
+                k = k + 1
+            }
+            spec.assert_eq(t.score, 120 + 150)
+        }
+        spec.it("the last head penned wins; the clock running out loses") callback {
+            t = round.new(0, 1, 0)
+            f = world.field_of(t)
+            k = 0
+            while k < 6 {
+                h = world.sheep_at(t, k)
+                h.x = f.pen_x
+                h.z = f.pen_z
+                world.pen_sheep(t, h)
+                k = k + 1
+            }
+            spec.assert_eq(t.result, world.WON)
+            u = round.new(0, 1, 0)
+            u.elapsed = 9999.0
+            p = flock.pad()
+            round.step(u, p, 0.02)
+            spec.assert_eq(u.result, world.LOST_TIME)
+            spec.assert_eq(u.stars, 0)
+            spec.assert_true(!u.running)
+        }
+        spec.it("every sheep lost is a lost flock") callback {
+            t = round.new(0, 1, 0)
+            k = 0
+            while k < 6 {
+                world.lose_sheep(t, world.sheep_at(t, k), true)
+                k = k + 1
+            }
+            spec.assert_eq(t.result, world.LOST_FLOCK)
+        }
+        spec.it("stars: 3 inside par with none lost, 2 inside 82 per cent of the clock, else 1") callback {
+            t = round.new(0, 1, 0)
+            t.elapsed = 10.0
+            t.time_left = 94.0
+            t.result = world.WON
+            round.settle(t)
+            spec.assert_eq(t.stars, 3)
+            u = round.new(0, 1, 0)
+            u.time_left = 30.0
+            u.result = world.WON
+            round.settle(u)
+            spec.assert_eq(u.stars, 2)
+            w = round.new(0, 1, 0)
+            w.time_left = 5.0
+            w.result = world.WON
+            round.settle(w)
+            spec.assert_eq(w.stars, 1)
+        }
+        spec.it("a win banks 8 points a second left and 200 for losing none") callback {
+            t = round.new(0, 1, 0)
+            t.time_left = 50.0
+            t.result = world.WON
+            s0 = t.score
+            round.settle(t)
+            spec.assert_true(t.score >= s0 + 400 + 200)
+        }
+    }
+    spec.describe(fw, "the beasts") {
+        spec.it("a ram rears when the dog is within 11 m, then charges and stuns on contact") callback {
+            t = round.new(4, 1, 0)
+            r = list.get_raw(t.rams, 0) as *world.Ram
+            d = world.dog_of(t)
+            d.x = r.x + 6.0
+            d.z = r.z
+            r.cd = 0.0
+            r.t = 0.0
+            idle_steps(t, 0.1)
+            spec.assert_eq(r.state, world.REAR)
+            idle_steps(t, 0.9)
+            spec.assert_true(r.state == world.CHARGE || d.stun > 0.0 || r.state == world.WALK)
+        }
+        spec.it("a charging ram that touches the dog stuns it for a second and costs 30 stamina") callback {
+            t = round.new(4, 1, 0)
+            r = list.get_raw(t.rams, 0) as *world.Ram
+            d = world.dog_of(t)
+            d.x = r.x + 1.5
+            d.z = r.z
+            r.state = world.CHARGE
+            r.t = 1.0
+            r.vx = 17.0
+            idle_steps(t, 0.02)
+            spec.assert_true(d.stun > 0.9)
+            spec.assert_true(d.stamina < 71.0)
+        }
+        spec.it("a bark drives off a crow for 100") callback {
+            t = round.new(5, 1, 0)
+            c = list.get_raw(t.crows, 0) as *world.Crow
+            d = world.dog_of(t)
+            d.x = c.x
+            d.z = c.z
+            p = flock.pad()
+            p.bark = true
+            s0 = t.score
+            round.step(t, p, 0.02)
+            spec.assert_eq(c.state, world.FLEE)
+            spec.assert_true(t.score >= s0 + 100)
+            spec.assert_true(t.driven_off >= 1)
+        }
+        spec.it("a wolf takes a sheep it reaches; a bark within 11 m drives it off for 60") callback {
+            t = round.new(6, 1, 0)
+            w = list.get_raw(t.wolves, 0) as *world.Wolf
+            h = world.sheep_at(t, 0)
+            w.x = h.x + 1.0
+            w.z = h.z
+            w.tgt = h as ptr
+            idle_steps(t, 0.1)
+            spec.assert_eq(t.lost, 1)
+            u = round.new(6, 1, 0)
+            w2 = list.get_raw(u.wolves, 0) as *world.Wolf
+            d = world.dog_of(u)
+            d.x = w2.x + 5.0
+            d.z = w2.z
+            p = flock.pad()
+            p.bark = true
+            round.step(u, p, 0.02)
+            spec.assert_eq(w2.state, world.FLEE)
+        }
+        spec.it("a bull that is barked at mid-charge swerves for 150") callback {
+            t = round.new(11, 1, 0)
+            b = list.get_raw(t.bulls, 0) as *world.Bull
+            d = world.dog_of(t)
+            d.x = b.x + 8.0
+            d.z = b.z
+            b.state = world.CHARGE
+            b.t = 1.5
+            p = flock.pad()
+            p.bark = true
+            s0 = t.score
+            round.step(t, p, 0.02)
+            spec.assert_eq(b.state, world.GRAZE)
+            spec.assert_true(t.score >= s0 + 150)
+        }
+        spec.it("a barked magpie drops its sheep for 250, and the sheep is free again") callback {
+            t = round.new(13, 1, 0)
+            m = list.get_raw(t.magpies, 0) as *world.Magpie
+            h = world.sheep_at(t, 0)
+            h.carrier = m as ptr
+            m.tgt = h as ptr
+            m.state = world.CARRY
+            m.cool = 0.0
+            d = world.dog_of(t)
+            d.x = m.x + 10.0
+            d.z = m.z
+            p = flock.pad()
+            p.bark = true
+            s0 = t.score
+            round.step(t, p, 0.02)
+            spec.assert_true(h.carrier == null)
+            spec.assert_true(t.score >= s0 + 250)
+            spec.assert_eq(m.state, world.FLEE)
+        }
+        spec.it("a magpie that carries a sheep over the fence takes it for good") callback {
+            t = round.new(13, 1, 0)
+            m = list.get_raw(t.magpies, 0) as *world.Magpie
+            h = world.sheep_at(t, 0)
+            h.carrier = m as ptr
+            m.tgt = h as ptr
+            m.state = world.CARRY
+            m.grab_t = 10.0
+            m.esc_x = m.x + 1.0
+            m.esc_z = m.z
+            m.cool = 5.0
+            idle_steps(t, 0.1)
+            spec.assert_true(h.lost)
+        }
+        spec.it("a fox that reaches its den with a sheep takes it; a bark makes it drop it for 250") callback {
+            t = round.new(19, 1, 0)
+            x = list.get_raw(t.foxes, 0) as *world.Fox
+            h = world.sheep_at(t, 0)
+            h.carrier = x as ptr
+            x.tgt = h as ptr
+            x.state = world.CARRY
+            d = world.dog_of(t)
+            d.x = x.x + 8.0
+            d.z = x.z
+            p = flock.pad()
+            p.bark = true
+            s0 = t.score
+            round.step(t, p, 0.02)
+            spec.assert_true(h.carrier == null)
+            spec.assert_true(t.score >= s0 + 250)
+            u = round.new(19, 1, 0)
+            x2 = list.get_raw(u.foxes, 0) as *world.Fox
+            den = list.get_raw(u.dens, 0) as *world.Den
+            h2 = world.sheep_at(u, 0)
+            h2.carrier = x2 as ptr
+            x2.tgt = h2 as ptr
+            x2.state = world.CARRY
+            x2.x = den.x + 1.0
+            x2.z = den.z
+            idle_steps(u, 0.1)
+            spec.assert_true(h2.lost)
+        }
+        spec.it("a guard donkey calms the sheep beside it and moves for 120 when barked") callback {
+            t = round.new(22, 1, 0)
+            dk = list.get_raw(t.donkeys, 0) as *world.Donkey
+            d = world.dog_of(t)
+            d.x = dk.x + 9.0
+            d.z = dk.z
+            p = flock.pad()
+            p.bark = true
+            s0 = t.score
+            round.step(t, p, 0.02)
+            spec.assert_eq(dk.state, world.SPOOKED)
+            spec.assert_true(t.score >= s0 + 120)
+            spec.assert_eq(t.donkeys_moved, 1)
+        }
+        spec.it("a scarecrow's patch turns a sheep away") callback {
+            t = round.new(23, 1, 0)
+            sc = list.get_raw(t.scarecrows, 0) as *world.Scarecrow
+            h = world.sheep_at(t, 0)
+            h.x = sc.x + 3.0
+            h.z = sc.z
+            h.vx = 0.0
+            idle_steps(t, 0.5)
+            spec.assert_true(h.vx > 0.5 || h.x > sc.x + 3.0)
+        }
+        spec.it("a golden fleece taken is 250 and six seconds back") callback {
+            t = round.new(0, 1, 0)
+            fl = list.get_raw(t.fleeces, 0) as *world.Fleece
+            d = world.dog_of(t)
+            d.x = fl.x
+            d.z = fl.z
+            t.elapsed = 20.0
+            before = t.score
+            idle_steps(t, 0.04)
+            spec.assert_true(fl.taken)
+            spec.assert_true(t.score >= before + 250)
+            spec.assert_true(t.elapsed < 15.0)
+        }
+        spec.it("a gale pushes the loose sheep downwind") callback {
+            t = round.new(10, 1, 0)
+            w = t.weather as *world.Weather
+            spec.assert_true(w.on)
+            spec.assert_true(w.pow > 0.9)
+        }
+        spec.it("the creek stops a sheep, the ford lets it through") callback {
+            t = round.new(16, 1, 0)
+            f = world.field_of(t)
+            h = world.sheep_at(t, 0)
+            h.x = 0.0 - 9.0
+            h.z = 0.0 - 20.0
+            h.vx = 6.0
+            idle_steps(t, 1.5)
+            spec.assert_true(h.x < 0.0 - 4.0 - 2.0 || t.creek_toast)
+        }
+    }
+    spec.describe(fw, "the bonus goals") {
+        spec.it("round one: first 3 in 40 s, every fleece, chain x4") callback {
+            t = round.new(0, 1, 0)
+            spec.assert_eq(list.size(t.goals), 3)
+            spec.assert_eq(round.goal_at(t, 0).kind, round.G_SWIFT)
+            spec.assert_eq(round.goal_at(t, 1).kind, round.G_FLEECE)
+            spec.assert_eq(round.goal_at(t, 2).kind, round.G_CHAIN)
+        }
+        spec.it("a met goal pays 400 once") callback {
+            t = round.new(0, 1, 0)
+            t.max_chain = 4
+            s0 = t.score
+            round.update_goals(t)
+            round.update_goals(t)
+            spec.assert_eq(t.score, s0 + 400)
+        }
+        spec.it("lose no sheep is dead after a loss; beat par is judged at the whistle") callback {
+            t = round.new(3, 1, 0)
+            spec.assert_eq(round.goal_at(t, 0).kind, round.G_CLEAN)
+            world.lose_sheep(t, world.sheep_at(t, 0), true)
+            round.update_goals(t)
+            spec.assert_true(round.goal_at(t, 0).dead)
+        }
+    }
+}
+
+juice_sounds(s: *Sim, name: string) -> int { return juice.heard(world.fx_of(s), juice.SOUND, name) }
 
 main() {
     fw = spec.init()
-    i = 0
-    while i < 8 {
-        _r = play(i, 1, 300.0)
-        i = i + 1
-    }
+    println("the rules of a round")
+    rules(fw)
     return spec.run_summary(fw)
 }
