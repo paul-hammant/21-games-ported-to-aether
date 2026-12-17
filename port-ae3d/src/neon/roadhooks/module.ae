@@ -1,0 +1,244 @@
+// neon.roadhooks: the highway in the scene's lit shaders (ae3d.lithooks,
+// docs/lit-hooks.md): the original's curved road, its levee barriers and the
+// neon lattice under the city, which three.js rebuilt on the CPU every frame
+// and painted with three ShaderMaterials. Here one straight strip is laid
+// once (neon.highway) and the vertex hook bends it down the road as it is at
+// this frame's `travel` (the same sums as neon.track); the surface hook
+// paints it, all of it light of its own on a black surface: wet violet
+// tarmac with a sheen, the ruling and the near ruling whooshing past, lane
+// dashes, the tracker on the lane you are in, the hot pink edges, the
+// warning hatch and chevrons before a void, the pit and its lips; the
+// barriers' dark panels with bands of the sector's colours running along
+// them and a hot coping line; the lattice's cyan and magenta lines.
+//
+// A vertex says what it is by its uv's u (both renderers carry uvs):
+//   0..1   the road, across (shoulder, five lanes, shoulder)
+//   2..3   the left barrier, its height 0 (foot) to 1 (top)
+//   4..5   the right barrier
+//   6      the lattice (laid flat under the camera by neon.highway)
+// Its local z is metres back from the car (z = travel - s); its local x is
+// metres across the road.
+//
+// After a change here run the generator (the engine refuses SPIR-V made for
+// other hooks, and says so):
+//
+//     ae build src/neon/roadspirv_gen.ae --lib src -o build/neon.tmp/roadspirv_gen && ./build/neon.tmp/roadspirv_gen
+
+import ae3d.gpu
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaders.lit (HookVertex, HookSurface)
+import ae3d.shaderlib (vec2, vec3, vec4, splat3, splat4, clamp, smoothstep, sin, cos, fract, floor, mix, mix_v3, max, min, step,
+                       abs, exp, pow, sqrt, length_v3, dfdx, dfdy)
+
+exports (road, road_x, road_dx, road_dxx, road_y, lin, gap_terms)
+
+// neon.track's road, in a shader.
+@quotable
+road_x(s: float) -> float { return 24.0 * sin(s / 160.0) + 12.0 * sin(s / 430.0 + 1.3) + 4.0 * sin(s / 71.0) }
+
+@quotable
+road_dx(s: float) -> float {
+    return 0.15 * cos(s / 160.0) + 0.0279070 * cos(s / 430.0 + 1.3) + 0.0563380 * cos(s / 71.0)
+}
+
+@quotable
+road_dxx(s: float) -> float {
+    return 0.0 - 0.0009375 * sin(s / 160.0) - 0.0000649 * sin(s / 430.0 + 1.3) - 0.0007935 * sin(s / 71.0)
+}
+
+@quotable
+road_y(s: float) -> float { return 8.0 * sin(s / 124.0) + 2.2 * sin(s / 58.0 + 2.0) }
+
+// An sRGB colour as linear light (the original's s2l).
+@quotable
+lin(r: float, g: float, b: float) -> vec3 { return vec3(pow(r, 2.2), pow(g, 2.2), pow(b, 2.2)) }
+
+// What a hole from s0 to s1 makes of the road at `s`: (in the pit, the near
+// lip, the far lip, the warning before it).
+@quotable
+gap_terms(s: float, s0: float, s1: float) -> vec4 {
+    if s1 <= s0 {
+        return splat4(0.0)
+    }
+    inside = 0.0
+    if s > s0 && s < s1 {
+        inside = 1.0
+    }
+    lip_n = smoothstep(1.5, 0.0, abs(s - s0))
+    lip_f = smoothstep(1.2, 0.0, abs(s - s1))
+    pre = smoothstep(58.0, 12.0, s0 - s) * step(s, s0 - 1.0)
+    return vec4(vec3(inside, lip_n, lip_f), pre)
+}
+
+// The hooks. `travel` is where the car is; `clock` the seconds the road's
+// pulses run by; `lane` the lane you are steering for and `glow` how bright
+// its tracker is; `gaps_a`..`gaps_d` up to eight holes (s0, s1, s0, s1);
+// `wall_a`, `wall_b` the barriers' colours and `grid_c`, `grid_m` the
+// lattice's (linear light).
+road(travel: float, clock: float, lane: float, glow: float, gaps_a: vec4, gaps_b: vec4, gaps_c: vec4, gaps_d: vec4,
+     wall_a: vec3, wall_b: vec3, grid_c: vec3, grid_m: vec3) -> *LitHooks {
+    return lithooks.hooks("neonroad") {
+        vertex() quote | v: HookVertex | {
+            u = v.uv.x
+            kind = 0.0
+            if u > 5.5 {
+                kind = 3.0
+            } else if u > 3.5 {
+                kind = 2.0
+            } else if u > 1.5 {
+                kind = 1.0
+            }
+            pos = v.position
+            sv = travel - v.local.z
+            across = u * 20.35
+            if kind < 2.5 {
+                off = v.local.x
+                dx = road_dx(sv)
+                inv = 1.0 / sqrt(1.0 + dx * dx)
+                o = off * inv
+                bank = clamp(road_dxx(sv) * 620.0, -0.22, 0.22)
+                pos = vec3(road_x(sv) + o, road_y(sv) - o * bank + v.local.y, v.local.z + dx * o)
+                if kind > 0.5 {
+                    across = u - 2.0
+                    if kind > 1.5 {
+                        across = u - 4.0
+                    }
+                }
+            } else {
+                sv = travel - v.position.z
+                across = v.position.x
+            }
+            return HookVertex { position: pos, normal: v.normal, uv: v.uv, colour: v.colour, paint: v.paint,
+                                local: v.local, origin: v.origin, extras: v.extras, eye: v.eye, time: v.time,
+                                wind: v.wind, data: vec4(vec3(sv, across, kind), 0.0) }
+        }
+        surface() quote | s: HookSurface | {
+            sv = s.data.x
+            across = s.data.y
+            kind = s.data.z
+            dist = length_v3(s.position - s.eye)
+            col = splat3(0.0)
+            if kind > 2.5 {
+                // the lattice: lines every 12 m both ways, cyan along, magenta across
+                fx = fract(across / 12.0)
+                fz = fract(sv / 12.0)
+                lx = 1.0 - smoothstep(0.0, 0.035, min(fx, 1.0 - fx))
+                lz = 1.0 - smoothstep(0.0, 0.035, min(fz, 1.0 - fz))
+                far = 1.0 - smoothstep(60.0, 520.0, dist)
+                col = (grid_c * lx * 0.9 + grid_m * lz * 0.7) * far + lin(0.02, 0.005, 0.05)
+            } else if kind > 0.5 {
+                // a barrier: a dark panel, bands running along it, a hot coping line
+                h = clamp(across, 0.0, 1.0)
+                hot = wall_a
+                side = 0.0
+                if kind > 1.5 {
+                    hot = wall_b
+                    side = 1.0
+                }
+                col = lin(0.030, 0.011, 0.070) * (0.55 + h * 0.9)
+                seam = 1.0 - smoothstep(0.0, 0.06, abs(fract(sv / 9.0) - 0.5) - 0.44)
+                col = col + lin(0.30, 0.42, 0.80) * seam * 0.05
+                band = fract(sv / 26.0 - clock * 0.10 + side * 0.5)
+                col = col + hot * exp(0.0 - pow((band - 0.5) * 7.0, 2.0)) * (0.09 + 0.16 * h)
+                run_ = fract(sv / 7.0 - clock * 0.55)
+                col = col + hot * exp(0.0 - pow((run_ - 0.5) * 16.0, 2.0)) * 0.05 * (0.3 + h)
+                col = col + hot * exp(0.0 - h * 8.0) * 0.11
+                col = col + mix_v3(hot, splat3(1.0), 0.34) * (1.0 - smoothstep(0.0, 0.12, abs(h - 0.94))) * 0.85
+                col = col + hot * exp(0.0 - (1.0 - h) * 22.0) * 0.08
+            } else {
+                // the road: 2.8 m shoulder, 14.75 m of five lanes, 2.8 m shoulder
+                ga = gap_terms(sv, gaps_a.x, gaps_a.y)
+                gb = gap_terms(sv, gaps_a.z, gaps_a.w)
+                gc = gap_terms(sv, gaps_b.x, gaps_b.y)
+                gd = gap_terms(sv, gaps_b.z, gaps_b.w)
+                ge = gap_terms(sv, gaps_c.x, gaps_c.y)
+                gf = gap_terms(sv, gaps_c.z, gaps_c.w)
+                gg = gap_terms(sv, gaps_d.x, gaps_d.y)
+                gh = gap_terms(sv, gaps_d.z, gaps_d.w)
+                in_gap = max(max(max(ga.x, gb.x), max(gc.x, gd.x)), max(max(ge.x, gf.x), max(gg.x, gh.x)))
+                lip_n = max(max(max(ga.y, gb.y), max(gc.y, gd.y)), max(max(ge.y, gf.y), max(gg.y, gh.y)))
+                lip_f = max(max(max(ga.z, gb.z), max(gc.z, gd.z)), max(max(ge.z, gf.z), max(gg.z, gh.z)))
+                pre = max(max(max(ga.w, gb.w), max(gc.w, gd.w)), max(max(ge.w, gf.w), max(gg.w, gh.w)))
+                a2 = across - 2.8
+                if a2 < 0.0 || a2 > 14.75 {
+                    d = a2 - 14.75
+                    if a2 < 0.0 {
+                        d = 0.0 - a2
+                    }
+                    col = lin(0.012, 0.004, 0.030)
+                    col = col + lin(1.0, 0.16, 0.63) * exp(0.0 - d * 3.2) * 0.40
+                    refl = smoothstep(0.28, 0.0, abs(fract(sv * 0.2) - 0.5)) * exp(0.0 - d * 1.1)
+                    col = col + lin(1.0, 0.55, 0.95) * refl * 0.22
+                } else {
+                    e = min(a2, 14.75 - a2)
+                    det = 1.0 - smoothstep(55.0, 230.0, dist)
+                    grain = fract(sin(floor(sv * 2.5) * 12.9898 + floor(across * 5.0) * 78.233) * 43758.5453)
+                    col = lin(0.078, 0.052, 0.185) * (0.88 + grain * 0.26 * det)
+                    wet = 0.55 + 0.45 * sin(sv * 0.7 + across * 0.9)
+                    col = col + lin(0.10, 0.06, 0.30) * 0.36 * (0.6 + wet * 0.6)
+                    sheen = smoothstep(30.0, 280.0, dist)
+                    col = col + lin(0.30, 0.09, 0.36) * sheen * 0.10
+                    sun_x = exp(0.0 - pow((a2 - 7.375) / (1.7 + dist * 0.022), 2.0))
+                    col = col + lin(1.0, 0.34, 0.42) * sun_x * (0.030 + 0.030 * (1.0 - smoothstep(20.0, 220.0, dist)))
+                    lp2 = fract(a2 / 2.95)
+                    sm = exp(0.0 - min(lp2, 1.0 - lp2) * 2.95 * 3.4)
+                    col = col + lin(0.22, 0.58, 1.0) * sm * 0.055 * (1.0 - smoothstep(16.0, 130.0, dist))
+                    // the transverse ruling, the main speed cue
+                    f1 = fract(sv / 4.0)
+                    d1 = min(f1, 1.0 - f1)
+                    col = col + lin(0.34, 0.50, 0.86) * (1.0 - smoothstep(0.0, 0.035, d1)) * 0.16 * det
+                    f2 = fract(sv / 16.0)
+                    d2 = min(f2, 1.0 - f2)
+                    col = col + lin(0.46, 0.66, 1.00) * (1.0 - smoothstep(0.0, 0.010, d2)) * 0.34 * det
+                    near_f = 1.0 - smoothstep(6.0, 26.0, dist)
+                    f3 = fract(sv / 2.0)
+                    d3 = min(f3, 1.0 - f3)
+                    col = col + lin(0.40, 0.62, 1.00) * (1.0 - smoothstep(0.0, 0.055, d3)) * 0.13 * near_f
+                    pulse = fract(sv / 70.0 - clock * 0.22)
+                    col = col + lin(0.55, 0.20, 0.85) * exp(0.0 - pow((pulse - 0.5) * 16.0, 2.0)) * 0.10 * det
+                    glare = exp(0.0 - abs(a2 - 7.375) * 0.085) * smoothstep(50.0, 240.0, dist)
+                    col = col + lin(1.0, 0.42, 0.30) * glare * 0.11
+                    // lane dividers: a core and a halo, dashed every 9 m
+                    lane_pos = fract(a2 / 2.95)
+                    d_lane = min(lane_pos, 1.0 - lane_pos) * 2.95
+                    px = abs(dfdx(a2)) + abs(dfdy(a2))
+                    px = px * 0.85 + 0.035
+                    dash = step(0.40, fract(sv / 9.0))
+                    inner = step(0.5, a2) * step(a2, 14.25)
+                    stripe = (1.0 - smoothstep(px * 0.5, px, d_lane)) * dash * inner * (1.0 - smoothstep(80.0, 210.0, dist))
+                    halo = exp(0.0 - d_lane * 4.5) * 0.30 * dash * inner * (1.0 - smoothstep(60.0, 190.0, dist))
+                    col = col + lin(0.72, 0.96, 1.0) * stripe * 0.26
+                    col = col + lin(0.20, 0.70, 1.0) * halo * 0.14
+                    // the lane you are steering for: two edge lines and chevrons running forward
+                    dl = abs(a2 - (lane + 0.5) * 2.95)
+                    lane_fade = 1.0 - smoothstep(70.0, 200.0, dist)
+                    trk_edge = 1.0 - smoothstep(0.0, 0.07, abs(dl - 2.95 * 0.455))
+                    trk_ph = fract((sv * 0.30 - clock * 2.6) / 3.4)
+                    trk_chev = (1.0 - smoothstep(0.05, 0.15, abs(trk_ph - 0.5))) * (1.0 - smoothstep(0.236, 0.885, dl))
+                    col = col + lin(0.36, 0.92, 1.0) * (trk_edge * 0.20 + trk_chev * 0.12) * glow * lane_fade
+                    // the edges: a hot core, a wide glow, a cyan pinstripe inside
+                    edge_c = lin(1.0, 0.16, 0.63)
+                    col = col + edge_c * (1.0 - smoothstep(0.0, 0.11, e)) * 2.1
+                    col = col + edge_c * exp(0.0 - e * 2.6) * 0.26
+                    col = col + lin(0.60, 1.0, 1.0) * (1.0 - smoothstep(0.02, 0.05, abs(e - 0.34))) * 0.34
+                    // a void: hatched edges and chevrons before it, then a black pit with hot lips
+                    wdash = step(0.45, fract(sv / 6.0))
+                    warn_band = (1.0 - smoothstep(0.09, 0.30, abs(e - 1.475))) + (1.0 - smoothstep(0.09, 0.30, abs(e - 14.45)))
+                    col = col + lin(1.0, 0.42, 0.06) * pre * wdash * warn_band * 0.95
+                    cv = fract((across * 0.55 + sv * 0.30 - clock * 7.0) / 3.0)
+                    chev_band = 1.0 - smoothstep(2.065, 4.425, abs(a2 - 7.375))
+                    chev = 1.0 - smoothstep(0.05, 0.16, abs(cv - 0.5))
+                    col = col + lin(1.0, 0.58, 0.14) * pre * chev * chev_band * 0.55
+                    col = mix_v3(col, vec3(0.0, 0.0, 0.0), in_gap)
+                    col = col + lin(0.55, 0.07, 0.01) * in_gap * (0.14 + 0.09 * sin(sv * 1.3 - clock * 2.4))
+                    col = col + lin(1.0, 0.42, 0.05) * lip_n * 2.2
+                    col = col + lin(1.0, 0.74, 0.28) * lip_f * 1.3
+                }
+            }
+            return HookSurface { albedo: splat3(0.0), normal: s.normal, rough: 0.9, metal: 0.0, emissive: col,
+                                 alpha: s.alpha, position: s.position, uv: s.uv, colour: s.colour, eye: s.eye,
+                                 time: s.time, data: s.data }
+        }
+    }
+}

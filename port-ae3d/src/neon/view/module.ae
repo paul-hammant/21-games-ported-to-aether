@@ -1,0 +1,216 @@
+// neon.view: the game on the engine. Each frame: the keys read into the
+// run's verbs (or the demo's pilot), the run stepped (neon.step), what it
+// said shown and played, the camera set as the original's chase lens, the
+// highway bent to where the car is, the car and everything on the road laid
+// into their pools, the HUD and the screens drawn. Modes follow the run's
+// state: the sector select (the road rolling under the hero car), play,
+// pause, the wreck or the win, the end panel.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
+import kit.juice
+import neon.track
+import neon.sectors
+import neon.sectors (Sector)
+import neon.run
+import neon.run (Run, Ent)
+import neon.step
+import neon.pilot
+import neon.pilot (Pilot)
+import neon.highway
+import neon.highway (Highway)
+import neon.heavens
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const CAM_Z = 8.05
+
+struct View {
+    e: ptr
+    run: ptr                       // *Run
+    highway: ptr                   // *Highway
+    pilot: ptr                     // *Pilot, when the run drives itself
+    sky_for: int                   // the sector whose sky is up
+    t: float
+    cam_x: float
+    cam_y: float
+    cam_z: float
+    fov: float
+    gen: int
+    log: bool
+}
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    v.sky_for = -1
+    bind(engine.engine_input(e))
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.4)
+    core.camera_set_far(cam, 3000.0)
+    engine.engine_set_shadows(e, false)
+    r = run.run_new(20261217)
+    v.run = r as ptr
+    v.highway = highway.highway(e) as ptr
+    si = core.env_int("NEON_LEVEL", 0)
+    if si > 0 {
+        run.launch(r, si - 1)
+    } else {
+        run.to_menu(r, 0)
+    }
+    if core.env_int("NEON_AUTO", 0) != 0 { v.pilot = pilot.pilot_new() as ptr }
+    v.log = core.env_int("NEON_LOG", 0) != 0
+    v.fov = 55.0
+    look(v)
+    snap(v)
+    return v
+}
+
+bind(keys: *Input) {
+    input.bind_key(keys, "neon_left", platform.KEY_A)
+    input.bind_key(keys, "neon_left2", platform.KEY_LEFT)
+    input.bind_key(keys, "neon_right", platform.KEY_D)
+    input.bind_key(keys, "neon_right2", platform.KEY_RIGHT)
+    input.bind_key(keys, "neon_jump", platform.KEY_SPACE)
+    input.bind_key(keys, "neon_jump2", platform.KEY_W)
+    input.bind_key(keys, "neon_jump3", platform.KEY_UP)
+    input.bind_key(keys, "neon_down", platform.KEY_S)
+    input.bind_key(keys, "neon_down2", platform.KEY_DOWN)
+    input.bind_key(keys, "neon_boost", platform.KEY_LEFT_SHIFT)
+    input.bind_key(keys, "neon_boost2", platform.KEY_RIGHT_SHIFT)
+    input.bind_key(keys, "neon_pause", platform.KEY_P)
+    input.bind_key(keys, "neon_esc", platform.KEY_ESCAPE)
+    input.bind_key(keys, "neon_enter", platform.KEY_ENTER)
+    input.bind_key(keys, "neon_retry", platform.KEY_R)
+    input.bind_key(keys, "neon_mute", platform.KEY_M)
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+// The sector's look: its sky, fog, bloom, key light, the barriers' colours.
+look(v: *View) {
+    e = v.e as *Engine
+    r = v.run as *Run
+    s = run.sec(r)
+    if v.sky_for == s.index { return }
+    v.sky_for = s.index
+    name = heavens.paint(s)
+    _ok = engine.engine_set_sky(e, name)
+    engine.engine_set_fog(e, core.fog_distance(110.0, 430.0, core.vec3(lin(s.fog, 16), lin(s.fog, 8), lin(s.fog, 0)), 1.0))
+    engine.engine_set_post(e, true, true, 0.85, s.bloom * 1.6)
+    engine.engine_set_exposure(e, 0.0)
+    light = core.light_directional(core.vec3(-0.75, 0.45, 0.3), core.vec3(lin(s.key, 16), lin(s.key, 8), lin(s.key, 0)), 2.3)
+    engine.engine_set_light(e, light)
+    highway.colours(v.highway as *Highway, s.gm, s.gc)
+}
+
+// The lens put where it should be at once (a launch, the menu).
+snap(v: *View) {
+    r = v.run as *Run
+    menu = r.state == run.MENU
+    v.cam_y = track.surface_y(r.travel, r.x) + 2.16
+    if menu { v.cam_y = v.cam_y + 0.72 }
+    v.cam_x = track.road_x(r.travel) + r.x * 0.975
+    v.cam_z = CAM_Z
+    if menu { v.cam_z = CAM_Z + 2.8 }
+    v.fov = 62.0
+    if menu { v.fov = 55.0 }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt0: float) {
+    dt = dt0
+    if dt > 0.05 { dt = 0.05 }
+    v.t = v.t + dt
+    r = v.run as *Run
+    keys(v, e)
+    held = false
+    ki = engine.engine_input(e)
+    held = input.held(ki, "neon_boost") || input.held(ki, "neon_boost2")
+    if v.pilot != null { pilot.drive(v.pilot as *Pilot, r, dt) }
+    step.frame(r, dt, held)
+    look(v)
+    lens(v, e, dt)
+    highway.frame(v.highway as *Highway, r, v.t, v.cam_x, v.cam_z, dt)
+    if v.log && ((v.t * 2.0) as int) != (((v.t - dt) * 2.0) as int) {
+        println("neon t ${v.t} state ${r.state} travel ${r.travel as int} speed ${r.speed} score ${r.score as int} orbs ${r.orb_count} ents ${run.ent_count(r)}")
+    }
+    juice.clear(run.fx(r))
+}
+
+keys(v: *View, e: *Engine) {
+    r = v.run as *Run
+    k = engine.engine_input(e)
+    left = input.pressed(k, "neon_left") || input.pressed(k, "neon_left2")
+    right = input.pressed(k, "neon_right") || input.pressed(k, "neon_right2")
+    jump = input.pressed(k, "neon_jump") || input.pressed(k, "neon_jump2") || input.pressed(k, "neon_jump3")
+    pause = input.pressed(k, "neon_pause") || input.pressed(k, "neon_esc")
+    if r.state == run.PLAY {
+        if left { run.move(r, -1) }
+        if right { run.move(r, 1) }
+        if jump { run.press_jump(r) }
+        if pause { run.toggle_pause(r) }
+    } else if r.state == run.PAUSE {
+        if pause || jump { run.toggle_pause(r) }
+    } else if r.state == run.MENU {
+        if jump || input.pressed(k, "neon_enter") {
+            run.launch(r, r.si)
+            snap(v)
+        }
+    }
+}
+
+// The chase lens: tracks the lane almost 1:1 with a counter-swipe on a
+// dash, dips on landing, pulls back with speed and boost, cranes up over a
+// wreck; looks 58 m up the road with a little look-ahead into the curve.
+lens(v: *View, e: *Engine, dt: float) {
+    r = v.run as *Run
+    cs = r.travel
+    menu = r.state == run.MENU
+    wreck = 0.0
+    if r.state == run.OVER || r.state == run.DYING { wreck = 1.0 }
+    v.cam_x = run.damp(v.cam_x, track.road_x(cs) + r.x * 0.975 - r.cam_kick * 1.15, 23.0, dt)
+    lean = run.clampf(0.0 - r.lane_vel * 0.016, -0.20, 0.20)
+    up = 2.16 + lean * 0.8 + r.jump_y * 0.40 + wreck * 1.6
+    if menu { up = up + 0.72 }
+    v.cam_y = run.damp(v.cam_y, track.surface_y(cs, r.x) + up, 10.0, dt)
+    v.cam_y = run.maxf(v.cam_y, track.surface_y(cs, r.x) + 0.95)
+    want_z = CAM_Z + run.clampf((r.speed - 24.0) / 32.0, 0.0, 1.0) * 1.70
+    if r.boosting { want_z = want_z + 1.15 }
+    if menu { want_z = want_z + 3.4 }
+    if r.state == run.OVER { want_z = 11.6 }
+    v.cam_z = run.damp(v.cam_z, want_z, 4.5, dt)
+    menu_off = 0.0
+    if menu { menu_off = -3.6 }
+    sh = r.shake * r.shake
+    jx = (sin(v.t * 71.0) * 0.5) * sh * 2.2
+    jy = (sin(v.t * 53.0 + 1.3) * 0.5) * sh * 2.2
+    px = v.cam_x + menu_off + jx + wreck * 0.5
+    py = v.cam_y + jy + wreck * 0.6
+    pz = v.cam_z + wreck * 3.2
+    tx = v.cam_x * 0.35 + track.road_x(cs) * 0.65 + track.road_dx(cs) * 26.0 + menu_off
+    ty = track.surface_y(cs + 40.0, 0.0) + 0.30 + r.jump_y * 0.16
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(tx, ty, -58.0))
+    roll = run.clampf(0.0 - r.lane_vel * 0.0075, -0.07, 0.07) - track.bank(cs) * 0.35
+    core.camera_set_roll(cam, roll)
+    target_fov = 62.0
+    if menu { target_fov = 55.0 }
+    if r.boosting { target_fov = target_fov + 9.0 }
+    target_fov = target_fov + run.minf(11.0, run.maxf(0.0, (r.speed - 24.0) * 0.30))
+    rate = 5.0
+    if r.boosting { rate = 9.0 }
+    v.fov = run.damp(v.fov, target_fov, rate, dt)
+    core.camera_set_fov(cam, v.fov)
+}

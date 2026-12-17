@@ -1,0 +1,161 @@
+// neon.heavens: each sector's sky painted in code as the engine's sky
+// picture (an equirectangular picture, engine_set_sky): the original's sky
+// shader (a four-stop gradient with two glow bands at the horizon, round 28's
+// wider seam), its striped retro sun (deep base, hot middle, cream crown,
+// scanline gaps widening as they fall) with its halo, a far range of ridges
+// with a hot rim, and stars. The sun stands where the road runs (-z), so it
+// sits on the horizon at the end of the highway.
+//
+//     name = heavens.paint(sectors.at(5))     // "neon-sky-5", painted once
+
+import std.string
+import ae3d.picture
+import neon.sectors
+import neon.sectors (Sector)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern fabs(x: float) -> float
+extern floor(x: float) -> float
+
+const W = 1024
+const H = 512
+const SUN_U = 0.25                 // -z, as the sky samples it
+const SUN_V = 0.535                // its middle, a little over the horizon
+const SUN_R = 0.052                // its radius, as a share of the height (about 9 degrees)
+
+ch(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+smooth(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+mixf(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+hash(n: float) -> float {
+    x = sin(n * 127.1) * 43758.5453
+    return x - floor(x)
+}
+
+enc(v: float) -> int {
+    c = v
+    if c < 0.0 { c = 0.0 }
+    if c > 1.0 { c = 1.0 }
+    return (pow(c, 1.0 / 2.2) * 255.0 + 0.5) as int
+}
+
+// The ridge's height (a share of the picture's height over the horizon) at u.
+ridge(u: float) -> float {
+    a = u * 6.28318
+    h = 0.018 + 0.012 * sin(a * 3.0 + 1.1) + 0.008 * sin(a * 7.0 + 0.4) + 0.005 * sin(a * 17.0 + 2.2) + 0.0025 * sin(a * 41.0)
+    // lower where the sun sits, so the road runs into it
+    du = fabs(u - SUN_U)
+    return h * (0.35 + 0.65 * smooth(0.02, 0.12, du))
+}
+
+// The sector's sky, painted and registered; its name.
+paint(s: *Sector) -> string {
+    name = "neon-sky-${s.index}"
+    bytes = calloc(W * H, 4)
+    out = bytes as byte[]
+    y = 0
+    while y < H {
+        v = ((y as float) + 0.5) / (H as float)
+        h = v
+        // the gradient, linear light
+        r = 0.0
+        g = 0.0
+        b = 0.0
+        if h > 0.5 {
+            t = smooth(0.5, 0.92, h)
+            r = mixf(ch(s.mid, 16), ch(s.top, 16), t)
+            g = mixf(ch(s.mid, 8), ch(s.top, 8), t)
+            b = mixf(ch(s.mid, 0), ch(s.top, 0), t)
+        } else {
+            t = smooth(0.5, 0.34, h)
+            r = mixf(ch(s.hz, 16), ch(s.low, 16), t)
+            g = mixf(ch(s.hz, 8), ch(s.low, 8), t)
+            b = mixf(ch(s.hz, 0), ch(s.low, 0), t)
+        }
+        w1 = pow(maxf(0.0, 1.0 - fabs(h - 0.5) * 8.5), 2.2) * 0.78
+        w2 = pow(maxf(0.0, 1.0 - fabs(h - 0.5) * 20.0), 1.6) * 0.30
+        r = r + ch(s.b1, 16) * w1 + ch(s.b2, 16) * w2
+        g = g + ch(s.b1, 8) * w1 + ch(s.b2, 8) * w2
+        b = b + ch(s.b1, 0) * w1 + ch(s.b2, 0) * w2
+        x = 0
+        while x < W {
+            u = ((x as float) + 0.5) / (W as float)
+            pr = r
+            pg = g
+            pb = b
+            // stars, high up
+            if h > 0.6 {
+                n = hash((x as float) * 1.37 + (y as float) * 91.7)
+                if n > 0.9975 {
+                    k = (n - 0.9975) * 400.0 * smooth(0.6, 0.8, h)
+                    pr = pr + k * 0.8
+                    pg = pg + k * 0.8
+                    pb = pb + k
+                }
+            }
+            // the sun and its halo (the sky is twice as wide as it is tall)
+            dx = (u - SUN_U) * 2.0
+            dy = v - SUN_V
+            d = sqrt(dx * dx + dy * dy) / SUN_R
+            halo = exp(0.0 - maxf(0.0, d - 1.0) * 2.2) * 0.55
+            pr = pr + ch(s.halo, 16) * halo
+            pg = pg + ch(s.halo, 8) * halo
+            pb = pb + ch(s.halo, 0) * halo
+            if d < 1.0 {
+                t = (dy / SUN_R + 1.0) * 0.5   // 0 bottom .. 1 top
+                // scanline gaps, widening as they fall
+                gap = 1.0
+                if t < 0.55 {
+                    stripes = (0.55 - t) * 9.0
+                    f = stripes - floor(stripes)
+                    width = 0.12 + (0.55 - t) * 0.9
+                    if f < width { gap = 0.0 }
+                }
+                cr = mixf(ch(s.sun_bot, 16), ch(s.sun_top, 16), smooth(0.0, 0.98, t))
+                cg = mixf(ch(s.sun_bot, 8), ch(s.sun_top, 8), smooth(0.0, 0.98, t))
+                cb = mixf(ch(s.sun_bot, 0), ch(s.sun_top, 0), smooth(0.0, 0.98, t))
+                core_ = 1.0 + 0.35 * exp(0.0 - d * d * 3.0)
+                edge = smooth(1.0, 0.94, d)
+                k = gap * edge
+                pr = mixf(pr, cr * core_ * 1.4, k)
+                pg = mixf(pg, cg * core_ * 1.4, k)
+                pb = mixf(pb, cb * core_ * 1.4, k)
+            }
+            // the ridges, dark against the glow, with a hot rim
+            top = 0.5 + ridge(u)
+            if v < top && v > 0.47 {
+                rim = exp(0.0 - (top - v) * 900.0)
+                pr = mixf(ch(s.low, 16), ch(s.b1, 16) * 1.2, rim) + ch(s.hz, 16) * 0.25
+                pg = mixf(ch(s.low, 8), ch(s.b1, 8) * 1.2, rim) + ch(s.hz, 8) * 0.25
+                pb = mixf(ch(s.low, 0), ch(s.b1, 0) * 1.2, rim) + ch(s.hz, 0) * 0.25
+            }
+            o = (y * W + x) * 4
+            out[o] = enc(pr) as byte
+            out[o + 1] = enc(pg) as byte
+            out[o + 2] = enc(pb) as byte
+            out[o + 3] = 255 as byte
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, bytes, W, H)
+    free(bytes)
+    return name
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}

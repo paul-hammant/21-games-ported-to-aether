@@ -1,0 +1,199 @@
+// neon.highway: the road, its barriers and the lattice under the city, laid
+// once as straight strips and bent and painted every frame by
+// neon.roadhooks (a lit hook; its Vulkan SPIR-V is neon.roadspirv). Each
+// frame the hooks are handed where the car is, the clock, the lane steered
+// for, the holes in the road and the sector's colours.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.gpu
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaderlib (vec3, vec4, splat3, splat4)
+import neon.track
+import neon.roadhooks
+import neon.roadspirv
+import neon.run
+import neon.run (Run, Gap)
+
+extern pow(x: float, y: float) -> float
+
+struct Highway {
+    track: ptr                     // *Model: the road and both barriers
+    floor: ptr                     // *Model: the lattice
+    hooks: ptr                     // *LitHooks
+    glow: float
+}
+
+// One vertex of the strip: `across` metres from the middle, `back` metres
+// behind the car (z), `up` over the tarmac, its kind and place in u.
+vert(mesh: ptr, across: float, back: float, up: float, u: float) {
+    core.mesh_push_vertex(mesh, core.vec3(across, up, back), u, 0.0, core.vec3(0.0, 1.0, 0.0))
+}
+
+// The road (4 columns: the shoulders' outer edges and the road's), and a
+// barrier each side (foot and top), ROWS rows from 22 m behind.
+track_model() -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    cols = [0.0 - 10.175, 0.0 - 7.375, 7.375, 10.175]
+    us = [0.0, 0.137592, 0.862408, 1.0]
+    i = 0
+    while i < track.ROWS {
+        z = track.VIEW_BACK - (i as float) * track.SEG
+        c = 0
+        while c < 4 {
+            vert(mesh, cols[c], z, 0.0, us[c])
+            c = c + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < track.ROWS - 1 {
+        c = 0
+        while c < 3 {
+            a = i * 4 + c
+            core.mesh_push_triangle(mesh, a, a + 4, a + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + 4, a + 5)
+            c = c + 1
+        }
+        i = i + 1
+    }
+    // the barriers: foot (-0.12 m) and top (1.45 m), each side
+    base = track.ROWS * 4
+    i = 0
+    while i < track.ROWS {
+        z = track.VIEW_BACK - (i as float) * track.SEG
+        vert(mesh, 0.0 - track.WALL_OFF, z, -0.12, 2.0)
+        vert(mesh, 0.0 - track.WALL_OFF, z, track.WALL_H, 3.0)
+        vert(mesh, track.WALL_OFF, z, -0.12, 4.0)
+        vert(mesh, track.WALL_OFF, z, track.WALL_H, 5.0)
+        i = i + 1
+    }
+    i = 0
+    while i < track.ROWS - 1 {
+        k = 0
+        while k < 2 {
+            b = base + i * 4 + k * 2
+            core.mesh_push_triangle(mesh, b, b + 1, b + 5)
+            core.mesh_push_triangle(mesh, b, b + 5, b + 4)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    // two loose vertices that widen its bounds to where the hook bends it
+    vert(mesh, -70.0, 30.0, -30.0, 0.5)
+    vert(mesh, 70.0, -450.0, 30.0, 0.5)
+    core.model_set_double_sided(m, true)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The lattice: a flat 1.4 km square under the camera, subdivided so the fog
+// and the lines are smooth.
+floor_model() -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    n = 8
+    half = 700.0
+    i = 0
+    while i <= n {
+        j = 0
+        while j <= n {
+            x = (j as float) / (n as float) * 2.0 * half - half
+            z = (i as float) / (n as float) * 2.0 * half - half
+            vert(mesh, x, z, 0.0, 6.0)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        j = 0
+        while j < n {
+            a = i * (n + 1) + j
+            core.mesh_push_triangle(mesh, a, a + n + 1, a + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + n + 1, a + n + 2)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    core.model_set_double_sided(m, true)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+lin_of(hex: int) -> Vec3 {
+    return core.vec3(pow(((hex >> 16) & 255) as float / 255.0, 2.2), pow(((hex >> 8) & 255) as float / 255.0, 2.2), pow((hex & 255) as float / 255.0, 2.2))
+}
+
+highway(e: *Engine) -> *Highway {
+    h = heap.new(Highway)
+    z = splat4(0.0)
+    hooks = roadhooks.road(0.0, 0.0, 2.0, 1.0, z, z, z, z, splat3(0.0), splat3(0.0), splat3(0.0), splat3(0.0))
+    err = lithooks.hooks_error(hooks)
+    if err != "" { println("neon: the road's hooks: ${err}") }
+    h.hooks = hooks as ptr
+    t = track_model()
+    core.model_set_name(t, "neon road")
+    core.model_matte(t, 0.0, 0.0, 0.0)
+    core.model_set_casts_shadow(t, false)
+    _a = lithooks.attach(t, hooks, roadspirv.neonroad())
+    f = floor_model()
+    core.model_set_name(f, "neon lattice")
+    core.model_matte(f, 0.0, 0.0, 0.0)
+    core.model_set_casts_shadow(f, false)
+    _b = lithooks.attach(f, hooks, roadspirv.neonroad())
+    h.track = t as ptr
+    h.floor = f as ptr
+    if e != null {
+        engine.engine_add_model(e, t)
+        engine.engine_add_model(e, f)
+    }
+    h.glow = 0.4
+    return h
+}
+
+// The sector's colours: the barriers' (magenta, cyan) and the lattice's.
+colours(h: *Highway, gm: int, gc: int) {
+    hk = h.hooks as *LitHooks
+    s = lithooks.surface_of(hk)
+    a = lin_of(gm)
+    b = lin_of(gc)
+    _1 = gpu.set_vec3(s, "wall_a", a.x, a.y, a.z)
+    _2 = gpu.set_vec3(s, "wall_b", b.x, b.y, b.z)
+    _3 = gpu.set_vec3(s, "grid_c", b.x * 0.55, b.y * 0.55, b.z * 0.55)
+    _4 = gpu.set_vec3(s, "grid_m", a.x * 0.45, a.y * 0.45, a.z * 0.45)
+}
+
+// A frame: where the car is, the clock, the lane steered for, the holes.
+// `cam_x`, `cam_z` put the lattice under the camera.
+frame(h: *Highway, r: *Run, clock: float, cam_x: float, cam_z: float, dt: float) {
+    hk = h.hooks as *LitHooks
+    v = lithooks.vertex_of(hk)
+    s = lithooks.surface_of(hk)
+    _1 = gpu.set_float(v, "travel", r.travel)
+    _2 = gpu.set_float(s, "clock", clock)
+    _3 = gpu.set_float(s, "lane", r.lane_to)
+    want = 0.4
+    if run.playing(r) { want = 1.0 }
+    h.glow = run.damp(h.glow, want, 6.0, dt)
+    _4 = gpu.set_float(s, "glow", h.glow)
+    g = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    k = 0
+    while k < run.gap_count(r) && k < 8 {
+        gp = run.gap_at(r, k)
+        g[k * 2] = gp.s0
+        g[k * 2 + 1] = gp.s1
+        k = k + 1
+    }
+    _5 = gpu.set_vec4(s, "gaps_a", g[0], g[1], g[2], g[3])
+    _6 = gpu.set_vec4(s, "gaps_b", g[4], g[5], g[6], g[7])
+    _7 = gpu.set_vec4(s, "gaps_c", g[8], g[9], g[10], g[11])
+    _8 = gpu.set_vec4(s, "gaps_d", g[12], g[13], g[14], g[15])
+    f = h.floor as *Model
+    core.model_set_position(f, cam_x, track.GRID_Y, cam_z)
+}
