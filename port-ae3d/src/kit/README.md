@@ -24,7 +24,8 @@ origin. To be swapped for ae3d's own when it has them.
 | `tube(radius, segments) { at3(x, y, z) ... }` | a round tube along a path, ends closed |
 | `extrude(depth) { at(x, y) ... }` | an anticlockwise outline (concave allowed) pushed along z |
 | `rounded_box(w, h, d, radius, steps)` | `RoundedBoxGeometry` |
-| `tetrahedron(r)`, `octahedron(r)`, `icosahedron(r)` | flat-faced |
+| `tetrahedron(r)`, `octahedron(r)`, `icosahedron(r)`, `dodecahedron(r)` | flat-faced |
+| `slab(width, depth, across, along)` | a flat sheet whose picture repeats |
 | `empty()`, `add(whole, part, pos, scale, turn)`, `done(whole)` | `mergeGeometries`: parts joined into one mesh |
 | `volume(m)`, `backward(m)`, `triangles(m)` | measures the suite uses: enclosed volume, triangles facing against their normals, triangle count |
 | `flat_tri(mesh, a, b, c)`, `flat_quad(mesh, a, b, c, d)` | a flat face pushed onto any mesh |
@@ -55,8 +56,10 @@ kind)`, `clear`. The feel: `shake(j, amount)`, `rumble(j, add)`,
 
 A model of coloured solids described in a block, a few instanced draws:
 `model(e, name) { box block box_turned cyl cyl_x cyl_z cyl_turned taper cone
-cone_turned ball blob jitter group(name, x, y, z) { ... } }` (there is no
-`taper` yet: use `kit.shapes.frustum` in a pool). Then `place(m, at,
+cone_turned ball blob shape(mesh, ...) shape_turned jitter group(name, x,
+y, z) { ... } }`. `shape` takes any `kit.shapes` mesh as a part (from
+Marble's and Skyhook's wishes: their `props` and `parts` builders); `glow(m,
+kind, hex, strength)` lights a kind; `kind_count`. Then `place(m, at,
 facing)`, `turn(m, group, q)`, `shift(m, group, x, y, z)`, `conceal(m, group,
 hidden)`, `resize(m, scale)`, `show(m, on)`, `repaint(m, from_hex, to_hex)`,
 `point(m, group, x, y, z)`, `part_position(m, k)`, `part_count`,
@@ -70,7 +73,8 @@ Pools, for many of one thing coming and going: `pool(e, name, mesh, most)`,
 ## kit.paint
 
 Pictures painted in code: `picture(name, w, h) { fill clear gradient speckle
-stripes blotches glow ring checker rect }` registers one and answers its name
+stripes blotches glow ring checker rect noise grain }` (noise and grain from
+Marble's wish: clouded value noise, wood); registers one and answers its name
 for `core.model_set_texture`; `draft(w, h) { ... }` keeps it as numbers
 (`at(c, x, y, channel)`, `discard`).
 
@@ -113,6 +117,10 @@ capacity) { colour size speed life fall cone spread glow drag }`,
 as kit.sfx.
 
 ## Not there yet
+
+Wishes left where they are: Marble's grid Dijkstra (one game so far);
+Skyhook's count of an engine's pending models (the engine's to give).
+
 
 `kit.controls` (a game binds `ae3d.input` actions itself, as
 `src/harvest/main.ae` does), `kit.rig` (Harvest Day's camera is

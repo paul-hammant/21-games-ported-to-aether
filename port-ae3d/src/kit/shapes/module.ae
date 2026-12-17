@@ -16,7 +16,7 @@
 //     pipe = shapes.tube(0.2, 8) { at(0.0, 0.0, 0.0) at(0.0, 2.0, 0.0) at(1.0, 3.0, 0.0) }
 //     roof = shapes.extrude(6.0) { at(-3.0, 0.0) at(3.0, 0.0) at(0.0, 2.0) }
 //     soft = shapes.rounded_box(2.0, 1.0, 3.0, 0.2, 3)  // w, h, d, corner r, steps round a corner
-//     gem  = shapes.octahedron(0.6)
+//     gem  = shapes.octahedron(0.6)                     // and tetrahedron, icosahedron, dodecahedron
 //     shapes.add(whole, part, at, scale, turn)          // a part's mesh joined onto another's
 //
 // A second agent is adding these to ae3d itself; they are kept in this one
@@ -661,6 +661,82 @@ icosahedron(radius: float) -> *Model {
             b = b + 1
         }
         a = a + 1
+    }
+    return finish(m)
+}
+
+// One of a dodecahedron's twenty corners, `radius` from the middle.
+dodeca_corner(k: int, radius: float) -> Vec3 {
+    t = 1.618033988749895
+    s = radius / 1.7320508075688772
+    a = -1.0
+    if k % 2 == 1 { a = 1.0 }
+    b = -1.0
+    if (k / 2) % 2 == 1 { b = 1.0 }
+    if k < 8 {
+        c = -1.0
+        if k >= 4 { c = 1.0 }
+        return core.vec3(a * s, b * s, c * s)
+    }
+    if k < 12 { return core.vec3(0.0, a / t * s, b * t * s) }
+    if k < 16 { return core.vec3(a / t * s, b * t * s, 0.0) }
+    return core.vec3(a * t * s, 0.0, b / t * s)
+}
+
+// Twelve flat five-sided faces: a die, a seed pod.
+dodecahedron(radius: float) -> *Model {
+    m = core.model_new()
+    // a face lies under each corner of an icosahedron turned to match (its x
+    // and y changed over): its five corners are
+    // the five nearest that way, taken in order round it
+    f = 0
+    while f < 12 {
+        ic = ico_corner(f, 1.0)
+        n = core.v3_normalize(core.vec3(ic.y, ic.x, ic.z))
+        most = -2.0
+        k = 0
+        while k < 20 {
+            d = core.v3_dot(n, dodeca_corner(k, radius))
+            if d > most { most = d }
+            k = k + 1
+        }
+        // a frame on the face to measure angles round it
+        side = core.v3_cross(n, core.vec3(0.0, 1.0, 0.0))
+        if core.v3_len(side) < 0.01 { side = core.v3_cross(n, core.vec3(1.0, 0.0, 0.0)) }
+        side = core.v3_normalize(side)
+        other = core.v3_cross(n, side)
+        centre = core.v3_mul(n, most)
+        base = core.mesh_vertex_count(m.mesh)
+        _c = core.mesh_push_vertex(m.mesh, centre, 0.5, 0.5, n)
+        // the five, pushed in order of angle: each next is the least angle past the last
+        last = -10.0
+        step = 0
+        while step < 5 {
+            best = 100.0
+            pick = core.vec3(0.0, 0.0, 0.0)
+            k = 0
+            while k < 20 {
+                p = dodeca_corner(k, radius)
+                if core.v3_dot(n, p) > most - 0.001 * radius {
+                    rel = core.v3_sub(p, centre)
+                    ang = core.atan2_of(core.v3_dot(rel, other), core.v3_dot(rel, side))
+                    if ang > last + 0.01 && ang < best {
+                        best = ang
+                        pick = p
+                    }
+                }
+                k = k + 1
+            }
+            last = best
+            core.mesh_push_vertex(m.mesh, pick, 0.5 + core.cos_of(best) * 0.5, 0.5 + core.sin_of(best) * 0.5, n)
+            step = step + 1
+        }
+        step = 0
+        while step < 5 {
+            core.mesh_push_triangle(m.mesh, base, base + 1 + step, base + 1 + (step + 1) % 5)
+            step = step + 1
+        }
+        f = f + 1
     }
     return finish(m)
 }

@@ -12,7 +12,8 @@
 //         block(14.0, 0.0, -11.0, 2.0, 4.0, 2.0, 0x7d251e)   // standing on y = 0
 //         box_turned(x, y, z, w, h, d, 0x6b4a3a, rx, ry, rz) // turned about x, then y, then z
 //         cyl(x, y, z, r, h, 0x9a958a)                       // upright; cyl_x and cyl_z lie down
-//         taper(x, y, z, top_r, bottom_r, h, 0x8a7a5a)       // a tapered post
+//         shape(mesh, x, y, z, sx, sy, sz, 0x8a7a5a)         // any kit.shapes mesh as a part (a
+//                                                            // tapered post: shapes.frustum(...))
 //         cone(x, y, z, r, h, 0x3f7a35)   ball(x, y, z, r, 0x2e6a2a)
 //         jitter(0.06)                                       // the colour spread of what follows
 //         group("reel", 0.0, 2.1, 5.2) {                     // a part that moves: a pivot,
@@ -38,6 +39,7 @@ const KIND_CYL = 1
 const KIND_CONE = 2
 const KIND_BALL = 3
 const KINDS = 4
+const MOST_KINDS = 20           // the four, and up to sixteen meshes of a model's own
 
 struct KitPart {
     kind: int
@@ -60,6 +62,7 @@ struct KitGroup {
 }
 
 struct KitPartsPlan {
+    extras: ptr             // list of *Model: the model's own meshes, kinds 4 and up
     parts: ptr              // list of *KitPart
     groups: ptr             // list of *KitGroup
     jitter: float
@@ -89,6 +92,7 @@ plan_new() -> ptr {
     p = heap.new(KitPartsPlan)
     p.parts = list.new()
     p.groups = list.new()
+    p.extras = list.new()
     p.jitter = 0.0
     p.seed = 20261216
     scope = heap.new(KitPartsScope)
@@ -194,6 +198,30 @@ blob(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, h
     add(_ctx, KIND_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, upright(), hex)
 }
 
+// Any mesh as a part (a kit.shapes solid, a loader's): centred on (x, y,
+// z), scaled (sx, sy, sz). Parts given the same mesh share one draw; a
+// model takes up to sixteen meshes of its own. The mesh becomes the model's.
+shape(_ctx: ptr, mesh: *Model, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    shape_turned(_ctx, mesh, x, y, z, sx, sy, sz, hex, 0.0, 0.0, 0.0)
+}
+
+// The same turned about x, then y, then z.
+shape_turned(_ctx: ptr, mesh: *Model, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, rx: float, ry: float, rz: float) {
+    plan = plan_of(_ctx)
+    kind = -1
+    k = 0
+    while k < list.size(plan.extras) {
+        if list.get_raw(plan.extras, k) == (mesh as ptr) { kind = KINDS + k }
+        k = k + 1
+    }
+    if kind < 0 {
+        if list.size(plan.extras) >= MOST_KINDS - KINDS { return }
+        list.add_raw(plan.extras, mesh as ptr)
+        kind = KINDS + list.size(plan.extras) - 1
+    }
+    add(_ctx, kind, x, y, z, sx, sy, sz, euler(rx, ry, rz), hex)
+}
+
 // A part of the model that moves on its own: its pivot on the model, and in
 // its block its solids, placed about the pivot.
 group(_ctx: @into ptr, name: string, x: float, y: float, z: float) -> ptr {
@@ -224,8 +252,8 @@ mesh_for(kind: int) -> *Model {
 // The solids its block laid, as instanced models in the engine.
 builder model(e: *Engine, name: string) with plan_new -> *KitModel {
     m = heap.new(KitModel)
-    m.meshes = calloc(KINDS, 8)
-    m.counts = calloc(KINDS, 4)
+    m.meshes = calloc(MOST_KINDS, 8)
+    m.counts = calloc(MOST_KINDS, 4)
     m.at = core.vec3(0.0, 0.0, 0.0)
     m.facing = upright()
     m.scale = 1.0
@@ -247,9 +275,14 @@ builder model(e: *Engine, name: string) with plan_new -> *KitModel {
         k = k + 1
     }
     kind = 0
-    while kind < KINDS {
+    while kind < MOST_KINDS {
         if counts[kind] > 0 {
-            mesh = mesh_for(kind)
+            mesh = null as *Model
+            if kind < KINDS {
+                mesh = mesh_for(kind)
+            } else {
+                mesh = list.get_raw(plan.extras, kind - KINDS) as *Model
+            }
             core.model_set_name(mesh, "${name} ${kind}")
             core.model_matte(mesh, 1.0, 1.0, 1.0)
             _ok = core.model_enable_instancing(mesh, counts[kind])
@@ -268,11 +301,12 @@ builder model(e: *Engine, name: string) with plan_new -> *KitModel {
     place(m, m.at, m.facing)
     // added once instanced: OpenGL does not see instancing turned on after
     kind = 0
-    while kind < KINDS {
+    while kind < MOST_KINDS {
         mesh = (m.meshes as ptr[])[kind] as *Model
         if mesh != null && e != null { engine.engine_add_model(e, mesh) }
         kind = kind + 1
     }
+    list.free(plan.extras)
     heap.free(plan)
     heap.free(_builder as *KitPartsScope)
     return m
@@ -395,6 +429,26 @@ repaint(m: *KitModel, from: int, to: int) {
 }
 
 part_count(m: *KitModel) -> int { return m.count }
+
+// Every part of one kind made to glow: its colour given off at `strength`
+// (a lamp, a gem, a beacon). The kind is KIND_BOX .. KIND_BALL, or KINDS + k
+// for the model's k-th own mesh (in the order first used).
+glow(m: *KitModel, kind: int, hex: int, strength: float) {
+    mesh = mesh_of(m, kind)
+    if mesh == null { return }
+    core.model_set_emissive(mesh, channel(hex, 16), channel(hex, 8), channel(hex, 0), strength)
+}
+
+// The kinds of mesh a model draws (each one draw).
+kind_count(m: *KitModel) -> int {
+    n = 0
+    k = 0
+    while k < MOST_KINDS {
+        if (m.meshes as ptr[])[k] != null { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
 
 // ── Pools: many of one thing, coming and going ─────────────────────────
 
