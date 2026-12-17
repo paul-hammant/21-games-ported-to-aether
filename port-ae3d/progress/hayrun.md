@@ -24,7 +24,7 @@ Enter, A to watch the autopilot.
 | 5 | Everything that moves | done: `hayrun.cast` (every hazard and the gates), `hayrun.tumble` (fallen bales as rigid bodies) |
 | 6 | Chrome and campaign | done: `hayrun.panels` (HUD, contracts' grid, pause, end card), `kit.campaign` saves |
 | 7 | Sound | made, never heard: `hayrun.sound`, 34 voices and the diesel, the rumble, the squeal |
-| 8 | Demos, coverage, polish | 24 demos shot on both renderers; `coverage.sh` not run; polish not done |
+| 8 | Demos, coverage, polish | 24 demos shot on both renderers; `coverage.sh` run; polish not done |
 
 ## The engine's features used, and the one that is not
 
@@ -155,6 +155,16 @@ half width gives what the blend gives there).
 Found by the suites: neighbouring bales sliding together lost 60% of their
 speed to a rounding-sized "overlap"; the kicker's cut-off flight; the
 crowded contracts' missing hazards.
+
+`./coverage.sh hayrun`: of `src/hayrun`'s 4,912 lines the suites or the
+demos run all but about 90. Suites alone: the rules 97.6 to 100% a module
+(`drive` 98.7, `things` 97.9, `sim` 97.6, `load`, `gates`, `route`, `run`,
+`levels` 100), `cast` 93, `view` 90, `sound` 88; `place`, `tumble`,
+`main.ae` and nearly all of `panels` are run only by the demos (a demo run
+counts as run, not as checked). Neither runs: the pause card
+(`panels.paused`, 18 lines), the keys in `main.update` and `menu_keys` (21),
+`debug.kind_named` (14), and in the rules ten lines of `things.crossing`
+(the lowered boom as a wall) and three of `things.bull`.
 
 ## Shots (both renderers, in `shots/hayrun/`)
 
