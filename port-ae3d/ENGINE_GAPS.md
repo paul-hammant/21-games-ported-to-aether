@@ -224,3 +224,23 @@ A translucent banner (a sector gantry, a gate's curtain) cannot be one part;
 the port hides the whole group when the lens closes on it. A rider's arm
 cannot follow its torso's lean because a group is not nested in another, so
 the torso and the arms are moved by the same offset.
+
+## Iron Horse: what was met
+
+- **hudvg text drops a capital I in some places** (seen on both renderers):
+  "DYNAMITE [E]" draws "DYNAM TE" and "SPEND IT [C]" draws "SPEND T" at 11 pt
+  in a `text(...)` of a `hudvg.draw` block, where "ADRENALINE", "FIRST RIDE"
+  and "LANTERN NIGHT" in the same size draw whole. It looks like an `I`
+  after an `M` or a space. No smaller program was written to show it.
+- **Particles near the lens become flat discs** (the original's round-30
+  complaint, met again): a `kit.sparks` "dust" born at the rider's feet and
+  drifting up past the chase camera is a 60 px pale disc on screen. Worked
+  round with smaller sizes and shorter lives; a per-particle fade by distance
+  to the camera (ae3d.particles) would fix it where it is born.
+- **A sunset sky lights everything the sky's colour**: with a painted sky
+  (`engine_set_sky`) of a red horizon the engine's sky light tints every lit
+  face red, and the lit instanced boxes then read as one hue from the cliffs
+  to the deck (Lantern Night, Cattle Drive). A knob for how much of the sky
+  light a model takes (or the sky light's own saturation) would let a game keep
+  the sunset in the sky only. Worked round by lowering the exposure and
+  washing the key light toward white.

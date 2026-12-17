@@ -119,3 +119,23 @@ function name and a parameter name); the diagnostics say so clearly.
   only when the whole call is in a `hudvg.draw(ui) { ... }` block; a helper
   function called from there that makes its own `chrome.card` block must say
   `hudvg.text(_ctx, ...)` (the error is "Undefined function 'text'").
+
+## Iron Horse: small things met
+
+- `import mod (Struct as Alias)` is not a thing: a struct imported by its name
+  only (`import ironhorse.levels (Run as Level)` says "'Level' is not a
+  struct type"). Renamed the struct to `Level`, where its builder function
+  `run` kept the other name.
+- `x := v` is not an assignment form; `x = v` declares and assigns (the
+  error is a bare parse error at the `:=`).
+- A hudvg widget (`panel`, `text`) cannot be called from a helper function
+  that is not itself given the block's context: `card(x, y, boon, key) {
+  panel(...) { ... } }` fails with "Undefined function 'panel'" even called
+  from inside `hudvg.draw(ui) { ... }`. Inlined in a loop in the block.
+- `string.to_float` returns `(value, err)` like `to_int`; the bare use
+  (`cum = string.to_float(...)`) fails with "Invalid operation for given
+  types" at the next comparison, which does not say why.
+- A function that returns a borrowed `ptr` parameter cast (`fig_of(p: ptr) ->
+  *Fig { return p as *Fig }`) needs `@keep` (E0902), and so does every
+  function it passes `p` to; a stamping helper taking `*Fig` instead is the
+  way out.
