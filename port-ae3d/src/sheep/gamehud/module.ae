@@ -1,0 +1,408 @@
+// sheep.gamehud: the glass HUD of a round, in the engine's vector overlay
+// (ae3d.hudvg): the round's name and the head count as pips, the score, the
+// clock with its par tick and HURRY, the chain, the three bonus goals, the
+// stamina and the bark's cooldown, the minimap (the paddock from above: pen,
+// walls, mud, creek, the dog's wedge, every sheep and beast, the fleeces),
+// the opening hint and the red of a hit. The words come from the rules.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.chrome
+import kit.num
+import sheep.levels
+import sheep.levels (Round, Seg, Disc)
+import sheep.field
+import sheep.field (Field, Chan)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+import sheep.round
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+
+const MAP_R = 46.0              // metres the minimap shows each way
+const MAP_W = 150.0
+
+struct GameHud {
+    clock: float
+    hint_until: float
+    hurt: float
+    flash: float
+}
+
+game_hud() -> *GameHud {
+    h = heap.new(GameHud)
+    h.hint_until = 9.0
+    return h
+}
+
+plate() -> Vec4 { return hud.rgba(0.07, 0.07, 0.08, 0.66) }
+rim() -> Vec4 { return hud.rgba(1.0, 0.92, 0.70, 0.28) }
+
+clock_text(left: float) -> string {
+    s = (floor(left) as int)
+    if s < 0 { s = 0 }
+    t = (floor((left - (s as float)) * 10.0) as int)
+    return "${s / 60}:${pad2(s % 60)}"
+}
+
+pad2(n: int) -> string {
+    if n < 10 { return "0${n}" }
+    return "${n}"
+}
+
+// A frame's drawing. `hurt` is the red flash's age left (0.5 at most), `lit`
+// a lightning flash's, `shown` false while a menu is over the round.
+draw(g: *GameHud, e: *Engine, s: *Sim, dt: float, hurt: float, lit: float, shown: bool) {
+    g.clock = g.clock + dt
+    if !shown { return }
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    r = world.round_of(s)
+    d = world.dog_of(s)
+    left = s.time_left
+    share = num.clamp(left / (r.time as float), 0.0, 1.0)
+    par_x = round.par_share(s)
+    hurry = s.running && left < 30.0 && left > 0.0
+    low = left < 15.0
+    clock_col = chrome.cream()
+    if low { clock_col = chrome.bad() }
+    bar_col = chrome.gold()
+    if hurry { bar_col = hud.rgba(1.0, 0.45, 0.30, 1.0) }
+    pulse = 0.5 + 0.5 * sin(g.clock * 6.0)
+    stam = d.stamina / 100.0
+    stam_col = chrome.good()
+    if d.tired_run || stam < 0.25 { stam_col = chrome.bad() }
+    bark_ready = d.bark_cd <= 0.0
+    bark_share = 1.0 - num.clamp(d.bark_cd / world.bark_cooldown(s), 0.0, 1.0)
+    total = s.total_head
+    chain_text = ""
+    if s.combo > 1 { chain_text = "x${s.combo} CHAIN" }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            if hurt > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.85, 0.10, 0.12, hurt * 0.55)) }
+            }
+            if hurry {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.9, 0.2, 0.1, 0.05 + pulse * 0.05)) }
+            }
+            if lit > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.9, 0.95, 1.0, lit * 1.2)) }
+            }
+            // the round, the head count and the score, top left
+            panel(16.0, 14.0, 280.0, 96.0) {
+                radius(14.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(14.0, 8.0, 11.0, "ROUND ${s.index + 1}") { colour(chrome.gold()) }
+                text(14.0, 22.0, 18.0, r.name) { colour(chrome.cream()) }
+                text(14.0, 48.0, 12.0, "PENNED") { colour(chrome.dim()) }
+                text(266.0, 44.0, 20.0, "${s.penned} / ${total}") { right() colour(chrome.cream()) }
+                // a pip a head: penned gold, loose cream, lost red
+                n = 0
+                while n < total {
+                    hh = world.sheep_at(s, n)
+                    px = 18.0 + (n as float) * 15.0
+                    pc = hud.rgba(1.0, 0.97, 0.88, 0.85)
+                    if hh.penned { pc = chrome.gold() }
+                    if hh.lost { pc = hud.rgba(0.9, 0.25, 0.2, 0.9) }
+                    circle(px, 78.0, 5.5) { fill(pc) }
+                    n = n + 1
+                }
+                text(266.0, 92.0 - 14.0, 12.0, "SCORE ${s.score}") { right() colour(chrome.gold()) }
+            }
+            // the clock, top middle
+            panel(sw * 0.5 - 92.0, 12.0, 184.0, 74.0) {
+                radius(16.0)
+                fill(plate())
+                stroke(2.0, rim())
+                text(92.0, 14.0, 38.0, clock_text(left)) { centre() colour(clock_col) }
+                panel(16.0, 60.0, 152.0, 6.0) {
+                    radius(3.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(16.0, 60.0, 152.0 * share, 6.0) {
+                    radius(3.0)
+                    fill(bar_col)
+                }
+                // the par tick: when the fill drops under it the third star is gone
+                panel(16.0 + 152.0 * (1.0 - par_x) - 1.5, 55.0, 3.0, 16.0) {
+                    radius(1.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.95))
+                }
+            }
+            if hurry {
+                panel(sw * 0.5 - 40.0, 90.0, 80.0, 22.0) {
+                    radius(11.0)
+                    fill(hud.rgba(0.85, 0.2, 0.12, 0.85))
+                    text(40.0, 3.0, 14.0, "HURRY") { centre() colour(chrome.cream()) }
+                }
+            }
+            if chain_text != "" {
+                panel(sw * 0.5 - 70.0, 118.0, 140.0, 40.0) {
+                    radius(14.0)
+                    fill(hud.rgba(0.30, 0.20, 0.04, 0.85))
+                    stroke(1.5, chrome.gold())
+                    text(70.0, 4.0, 18.0, chain_text) { centre() colour(chrome.gold()) }
+                    panel(12.0, 30.0, 116.0, 5.0) {
+                        radius(2.5)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.16))
+                    }
+                    panel(12.0, 30.0, 116.0 * num.clamp(s.combo_t / 7.0, 0.0, 1.0), 5.0) {
+                        radius(2.5)
+                        fill(chrome.gold())
+                    }
+                }
+            }
+            // the bonus goals, left
+            panel(16.0, 120.0, 280.0, 24.0 + 24.0 * (list.size(s.goals) as float)) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(14.0, 6.0, 11.0, "BONUS GOALS") { colour(chrome.gold()) }
+            }
+            // the stamina and the bark, bottom middle
+            panel(sw * 0.5 - 130.0, sh - 54.0, 260.0, 40.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(12.0, 4.0, 10.0, "SPRINT") { colour(chrome.dim()) }
+                panel(12.0, 18.0, 150.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(12.0, 18.0, 150.0 * stam, 10.0) {
+                    radius(5.0)
+                    fill(stam_col)
+                }
+                text(176.0, 4.0, 10.0, "BARK") { colour(chrome.dim()) }
+                panel(176.0, 18.0, 72.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(176.0, 18.0, 72.0 * bark_share, 10.0) {
+                    radius(5.0)
+                    fill(chrome.sky())
+                }
+            }
+        }
+    }
+    goals(g, ui, s, k)
+    minimap(g, ui, s, k, sw)
+    if g.clock < g.hint_until && s.running {
+        a = 1.0
+        if g.clock > g.hint_until - 1.0 { a = g.hint_until - g.clock }
+        hudvg.draw(ui) {
+            group() {
+                scale(k, k)
+                chrome.pill(ui, k, sw * 0.5, sh - 98.0, 15.0, "W A S D run   SHIFT sprint   SPACE bark   (barking calls the last three in)", hud.rgba(0.06, 0.06, 0.07, 0.72 * a), chrome.faded(chrome.cream(), a))
+            }
+        }
+    }
+}
+
+// The goal rows over their card.
+goals(g: *GameHud, ui: *Hud, s: *Sim, k: float) {
+    n = list.size(s.goals)
+    i = 0
+    while i < n {
+        gl = round.goal_at(s, i)
+        have = round.goal_have(s, gl.kind)
+        need = round.goal_need(s, gl.kind)
+        name = round.goal_name(gl.kind)
+        mark = chrome.dim()
+        if gl.done { mark = chrome.good() }
+        if gl.dead { mark = hud.rgba(0.75, 0.35, 0.3, 0.8) }
+        count = ""
+        if need > 1 { count = "${have}/${need}" } else if gl.done { count = "done" } else if gl.dead { count = "gone" } else { count = "-" }
+        y = 150.0 + (i as float) * 24.0
+        done = gl.done
+        hudvg.draw(ui) {
+            group() {
+                scale(k, k)
+                circle(30.0, y + 8.0, 6.0) { fill(mark) }
+                if done {
+                    circle(30.0, y + 8.0, 2.5) { fill(hud.rgba(0.07, 0.07, 0.08, 1.0)) }
+                }
+                text(44.0, y, 13.0, name) { colour(mark) }
+                text(282.0, y, 13.0, count) { right() colour(mark) }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Paddock x (or z) to the map's pixel inside its box (the top-right corner).
+mx(x: float, sw: float) -> float { return sw - 16.0 - MAP_W * 0.5 + x / MAP_R * MAP_W * 0.5 }
+mz(z: float) -> float { return 14.0 + MAP_W * 0.5 + z / MAP_R * MAP_W * 0.5 }
+
+dot(ui: *Hud, k: float, x: float, z: float, sw: float, r: float, c: Vec4) {
+    px = mx(x, sw)
+    pz = mz(z)
+    if px < sw - 16.0 - MAP_W + 2.0 || px > sw - 18.0 || pz < 16.0 || pz > 12.0 + MAP_W { return }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            circle(px, pz, r) { fill(c) }
+        }
+    }
+}
+
+// The paddock from above, the dog's wedge and everything that matters.
+minimap(g: *GameHud, ui: *Hud, s: *Sim, k: float, sw: float) {
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    ox = sw - 16.0 - MAP_W
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(ox, 14.0, MAP_W, MAP_W) {
+                radius(14.0)
+                fill(hud.rgba(0.16, 0.30, 0.14, 0.82))
+                stroke(1.5, rim())
+            }
+        }
+    }
+    // the mud
+    i = 0
+    while i < list.size(f.mud) {
+        m = list.get_raw(f.mud, i) as *Disc
+        i = i + 1
+        rr = m.r / MAP_R * MAP_W * 0.5
+        px = mx(m.x, sw)
+        pz = mz(m.z)
+        hudvg.draw(ui) {
+            group() {
+                scale(k, k)
+                circle(px, pz, rr) { fill(hud.rgba(0.33, 0.25, 0.12, 0.8)) }
+            }
+        }
+    }
+    // the creek and its fords
+    i = 0
+    while i < list.size(f.chans) {
+        c = list.get_raw(f.chans, i) as *Chan
+        i = i + 1
+        x1 = mx(c.x1, sw)
+        z1 = mz(c.z1)
+        x2 = mx(c.x2, sw)
+        z2 = mz(c.z2)
+        hudvg.draw(ui) {
+            group() {
+                scale(k, k)
+                line(x1, z1, x2, z2) { thickness(4.0) colour(hud.rgba(0.35, 0.65, 0.8, 0.9)) }
+            }
+        }
+    }
+    i = 0
+    while i < list.size(f.fords) {
+        fd = list.get_raw(f.fords, i) as *Disc
+        i = i + 1
+        dot(ui, k, fd.x, fd.z, sw, 3.0, hud.rgba(0.85, 0.8, 0.6, 1.0))
+    }
+    // the walls
+    i = 0
+    while i < list.size(f.walls) {
+        w = list.get_raw(f.walls, i) as *Seg
+        i = i + 1
+        x1 = mx(w.x1, sw)
+        z1 = mz(w.z1)
+        x2 = mx(w.x2, sw)
+        z2 = mz(w.z2)
+        hudvg.draw(ui) {
+            group() {
+                scale(k, k)
+                line(x1, z1, x2, z2) { thickness(2.0) colour(hud.rgba(0.86, 0.68, 0.40, 0.95)) }
+            }
+        }
+    }
+    // the pen's gold gate, the fleeces
+    dot(ui, k, f.gate_x, f.gate_z, sw, 4.0, hud.rgba(1.0, 0.82, 0.25, 1.0))
+    i = 0
+    while i < list.size(s.fleeces) {
+        fl = list.get_raw(s.fleeces, i) as *world.Fleece
+        i = i + 1
+        if !fl.taken { dot(ui, k, fl.x, fl.z, sw, 2.5, hud.rgba(1.0, 0.85, 0.2, 1.0)) }
+    }
+    // the beasts
+    i = 0
+    while i < list.size(s.wolves) {
+        b = list.get_raw(s.wolves, i) as *world.Wolf
+        i = i + 1
+        dot(ui, k, b.x, b.z, sw, 3.0, hud.rgba(0.6, 0.65, 0.75, 1.0))
+    }
+    i = 0
+    while i < list.size(s.rams) {
+        br = list.get_raw(s.rams, i) as *world.Ram
+        i = i + 1
+        dot(ui, k, br.x, br.z, sw, 3.0, hud.rgba(0.85, 0.35, 0.25, 1.0))
+    }
+    i = 0
+    while i < list.size(s.bulls) {
+        bb = list.get_raw(s.bulls, i) as *world.Bull
+        i = i + 1
+        dot(ui, k, bb.x, bb.z, sw, 4.0, hud.rgba(1.0, 0.5, 0.15, 1.0))
+    }
+    i = 0
+    while i < list.size(s.foxes) {
+        bf = list.get_raw(s.foxes, i) as *world.Fox
+        i = i + 1
+        dot(ui, k, bf.x, bf.z, sw, 3.0, hud.rgba(1.0, 0.55, 0.2, 1.0))
+    }
+    i = 0
+    while i < list.size(s.donkeys) {
+        bd = list.get_raw(s.donkeys, i) as *world.Donkey
+        i = i + 1
+        dot(ui, k, bd.x, bd.z, sw, 3.5, hud.rgba(0.7, 0.7, 0.72, 1.0))
+    }
+    i = 0
+    while i < list.size(s.scarecrows) {
+        bs = list.get_raw(s.scarecrows, i) as *world.Scarecrow
+        i = i + 1
+        dot(ui, k, bs.x, bs.z, sw, 2.5, hud.rgba(0.85, 0.75, 0.4, 1.0))
+    }
+    // the sheep
+    i = 0
+    while i < world.sheep_count(s) {
+        h = world.sheep_at(s, i)
+        i = i + 1
+        if h.lost { continue }
+        sc2 = hud.rgba(1.0, 0.98, 0.9, 1.0)
+        if h.penned { sc2 = hud.rgba(1.0, 0.85, 0.3, 1.0) }
+        if h.kind == world.PRIZE { sc2 = hud.rgba(1.0, 0.8, 0.15, 1.0) }
+        if h.kind == world.LAMB { sc2 = hud.rgba(0.85, 0.8, 1.0, 1.0) }
+        dot(ui, k, h.x, h.z, sw, 2.4, sc2)
+    }
+    // the dog's wedge: a triangle toward where it runs
+    dx = mx(d.x, sw)
+    dz = mz(d.z)
+    ax = sin(d.yaw)
+    az = cos(d.yaw)
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            polygon() {
+                point(dx + ax * 7.0, dz + az * 7.0)
+                point(dx - az * 4.0 - ax * 3.0, dz + ax * 4.0 - az * 3.0)
+                point(dx + az * 4.0 - ax * 3.0, dz - ax * 4.0 - az * 3.0)
+                fill(hud.rgba(0.95, 0.35, 0.25, 1.0))
+                stroke(1.0, hud.rgba(1.0, 1.0, 1.0, 0.9))
+            }
+        }
+    }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            text(ox + MAP_W * 0.5, 14.0 + MAP_W + 4.0, 11.0, world.round_of(s).name) { centre() colour(chrome.dim()) }
+        }
+    }
+}

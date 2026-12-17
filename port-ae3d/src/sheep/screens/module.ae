@@ -1,0 +1,505 @@
+// sheep.screens: the title, the round select (every round's card with its
+// stars, best time, hazards and bonus goals met, or the lock), the round's
+// brief (the tip, what is in the field), the pause menu and its settings,
+// how to play, and the win and fail cards, as the engine's menus (ae3d.menu)
+// over the parchment and moss of the original's CSS.
+
+import std.string
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.num
+import sheep.levels
+import sheep.levels (Round)
+import sheep.world
+import sheep.world (Sim)
+import sheep.round
+import sheep.save
+
+extern floor(x: float) -> float
+
+struct Screens {
+    camp: ptr                 // *KitCampaign
+    all: bool
+    title: ptr
+    title_play: int
+    title_select: int
+    title_how: int
+    title_quit: int
+    how: ptr
+    how_back: int
+    select: ptr
+    select_list: ptr
+    select_back: int
+    brief: ptr
+    brief_name: int
+    brief_sub: int
+    brief_tip: int
+    brief_tip2: int
+    brief_best: int
+    brief_has: int
+    brief_g1: int
+    brief_g2: int
+    brief_g3: int
+    brief_start: int
+    brief_back: int
+    pause: ptr
+    pause_resume: int
+    pause_restart: int
+    pause_select: int
+    pause_settings: int
+    pause_quit: int
+    settings: ptr
+    set_volume: int
+    set_music: int
+    set_fps: int
+    set_back: int
+    win: ptr
+    win_title: int
+    win_name: int
+    win_stars: int
+    win_best: int
+    win_time: int
+    win_score: int
+    win_goals1: int
+    win_goals2: int
+    win_goals3: int
+    win_extra: int
+    win_next: int
+    win_retry: int
+    win_select: int
+    lose: ptr
+    lose_title: int
+    lose_name: int
+    lose_score: int
+    lose_why: int
+    lose_retry: int
+    lose_select: int
+    // what the frame's clicks asked for
+    want_play: bool
+    want_round: int           // a round card clicked (-1: none)
+    want_start: bool          // the brief's Start
+    want_next: bool
+    want_retry: bool
+    want_select: bool
+    want_quit: bool
+    settings_changed: bool
+    briefed: int              // the round the brief shows
+}
+
+theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.03, 0.05, 0.02, 0.45),
+        panel: hud.rgba(0.95, 0.89, 0.72, 0.97),
+        panel_line: hud.rgba(0.55, 0.36, 0.12, 0.85),
+        face: hud.rgba(0.35, 0.55, 0.20, 1.0),
+        face_hover: hud.rgba(0.43, 0.65, 0.26, 1.0),
+        face_down: hud.rgba(0.27, 0.45, 0.15, 1.0),
+        text: hud.rgba(0.20, 0.13, 0.05, 1.0),
+        text_dim: hud.rgba(0.45, 0.33, 0.18, 1.0),
+        accent: hud.rgba(0.70, 0.45, 0.10, 1.0),
+        field: hud.rgba(0.88, 0.80, 0.60, 1.0)
+    }
+}
+
+ink() -> Vec4 { return hud.rgba(0.20, 0.13, 0.05, 1.0) }
+muted() -> Vec4 { return hud.rgba(0.45, 0.33, 0.18, 1.0) }
+gold() -> Vec4 { return hud.rgba(0.82, 0.55, 0.08, 1.0) }
+green() -> Vec4 { return hud.rgba(0.28, 0.50, 0.18, 1.0) }
+off() -> Vec4 { return hud.rgba(0.5, 0.4, 0.25, 0.25) }
+
+camp_of(sc: *Screens) -> *KitCampaign { return sc.camp as *KitCampaign }
+
+// The hazards of a round as a line for its card.
+hazard_words(r: *Round) -> string {
+    out = ""
+    if r.rams > 0 { out = "${out}rams ${r.rams}  " }
+    if r.crows > 0 { out = "${out}crows ${r.crows}  " }
+    if r.wolves > 0 { out = "${out}wolves ${r.wolves}  " }
+    if r.bulls > 0 { out = "${out}bulls ${r.bulls}  " }
+    if r.magpies > 0 { out = "${out}magpies ${r.magpies}  " }
+    if r.foxes > 0 { out = "${out}foxes ${r.foxes}  " }
+    if r.donkeys > 0 { out = "${out}donkeys ${r.donkeys}  " }
+    if r.scarecrows > 0 { out = "${out}scarecrows ${r.scarecrows}  " }
+    if r.storm { out = "${out}gale  " }
+    if r.creek_w > 0.0 { out = "${out}creek  " }
+    if r.lambs > 0 { out = "${out}lambs ${r.lambs}  " }
+    if r.prize > 0 { out = "${out}prize ${r.prize}  " }
+    if out == "" { out = "an open field" }
+    return out
+}
+
+tod_words(tod: int) -> string {
+    if tod == levels.MORNING { return "morning" }
+    if tod == levels.GOLDEN { return "golden hour" }
+    if tod == levels.DUSK { return "dusk" }
+    if tod == levels.NIGHT { return "night" }
+    return "noon"
+}
+
+// A round's card in the select list.
+draw_card(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    c = camp_of(sc)
+    r = levels.get(row)
+    s = hud.px(o, 1.0)
+    open = campaign.unlocked(c, row, sc.all)
+    face = hud.rgba(0.99, 0.95, 0.80, 1.0)
+    if !open { face = hud.rgba(0.70, 0.56, 0.42, 0.9) }
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(1.0, 0.97, 0.86, 1.0) }
+    if (state & menu.ROW_PRESSED) != 0 { face = hud.rgba(0.90, 0.84, 0.66, 1.0) }
+    hud.round_rect(o, x, y, w, h, 8.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 2.0 * s, gold()) }
+    nc = ink()
+    if !open { nc = hud.rgba(0.40, 0.30, 0.20, 1.0) }
+    _a = hud.text(o, x + 14.0 * s, y + 6.0 * s, 17.0 * s, "${row + 1}. ${r.name}", nc)
+    if !open {
+        _b = hud.text(o, x + 14.0 * s, y + 30.0 * s, 12.5 * s, "locked: win round ${row} to open it", hud.rgba(0.35, 0.25, 0.15, 1.0))
+        return
+    }
+    _s = hud.text(o, x + 14.0 * s, y + 28.0 * s, 12.0 * s, hazard_words(r), muted())
+    st = campaign.stars(c, row)
+    k = 0
+    while k < 3 {
+        col = off()
+        if k < st { col = gold() }
+        hud.circle(o, x + w - 150.0 * s + (k as float) * 20.0 * s, y + 14.0 * s, 7.0 * s, hud.style(col))
+        k = k + 1
+    }
+    best = "no time yet"
+    if campaign.best(c, row) > 0 { best = "best ${floor((r.time as float) - campaign.spare(c, row) + 0.5) as int}s  score ${campaign.best(c, row)}" }
+    _c = hud.text_box(o, x, y + 28.0 * s, w - 14.0 * s, 14.0 * s, best, muted(), hud.ALIGN_RIGHT)
+    g = campaign.goals(c, row)
+    if g > 0 { _d = hud.text_box(o, x, y + 6.0 * s, w - 14.0 * s - 76.0 * s, 14.0 * s, "${g} goals", green(), hud.ALIGN_RIGHT) }
+}
+
+screens(e: *Engine, c: *KitCampaign, all: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.camp = c as ptr
+    sc.all = all
+    sc.want_round = 0 - 1
+    menu.set_theme(engine.engine_menus(e), theme())
+
+    title = menu.menu_new("title")
+    menu.set_closable(title, false)
+    menu.set_panel(title, hud.CENTRE, 0.0 - 330.0, 40.0, 420.0, 400.0)
+    _t1 = menu.label(title, "SHEEPDOG", hud.CENTRE, 0.0 - 330.0, 0.0 - 120.0, 380.0, 50.0)
+    _t2 = menu.label(title, "ROUND-UP", hud.CENTRE, 0.0 - 330.0, 0.0 - 76.0, 380.0, 50.0)
+    _t3 = menu.label(title, "herd the flock through the gate", hud.CENTRE, 0.0 - 330.0, 0.0 - 30.0, 380.0, 24.0)
+    sc.title_play = menu.button(title, "Play", hud.CENTRE, 0.0 - 330.0, 20.0, 280.0, 40.0)
+    sc.title_select = menu.button(title, "Round select", hud.CENTRE, 0.0 - 330.0, 68.0, 280.0, 40.0)
+    sc.title_how = menu.button(title, "How to play", hud.CENTRE, 0.0 - 330.0, 116.0, 280.0, 40.0)
+    sc.title_quit = menu.button(title, "Quit", hud.CENTRE, 0.0 - 330.0, 164.0, 280.0, 40.0)
+    sc.title = title as ptr
+
+    how = menu.menu_new("how to play")
+    menu.set_panel(how, hud.CENTRE, 0.0, 0.0, 660.0, 450.0)
+    _h0 = menu.label(how, "HOW TO PLAY", hud.CENTRE, 0.0, 0.0 - 188.0, 620.0, 30.0)
+    y = 0.0 - 142.0
+    k = 0
+    while k < 8 {
+        _h = menu.label(how, how_line(k), hud.CENTRE, 0.0, y, 620.0, 26.0)
+        y = y + 34.0
+        k = k + 1
+    }
+    sc.how_back = menu.button(how, "Back", hud.CENTRE, 0.0, 188.0, 200.0, 36.0)
+    sc.how = how as ptr
+
+    sel = menu.menu_new("round select")
+    menu.set_panel(sel, hud.CENTRE, 0.0, 0.0, 760.0, 640.0)
+    _s0 = menu.label(sel, "ROUND SELECT", hud.CENTRE, 0.0, 0.0 - 292.0, 720.0, 30.0)
+    sc.select_list = menu.scroll_list(sel, hud.CENTRE, 0.0, 0.0 - 12.0, 720.0, 490.0) {
+        rows(levels.count(), 56.0)
+        gap(4.0)
+        draw_rows(draw_card, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+    } as ptr
+    sc.select_back = menu.button(sel, "Back", hud.CENTRE, 0.0, 290.0, 200.0, 36.0)
+    sc.select = sel as ptr
+
+    br = menu.menu_new("brief")
+    menu.set_panel(br, hud.CENTRE, 0.0, 0.0, 600.0, 470.0)
+    sc.brief_name = menu.label(br, "", hud.CENTRE, 0.0, 0.0 - 196.0, 560.0, 34.0)
+    sc.brief_sub = menu.label(br, "", hud.CENTRE, 0.0, 0.0 - 158.0, 560.0, 26.0)
+    sc.brief_has = menu.label(br, "", hud.CENTRE, 0.0, 0.0 - 118.0, 560.0, 24.0)
+    sc.brief_tip = menu.label(br, "", hud.CENTRE, 0.0, 0.0 - 70.0, 560.0, 26.0)
+    sc.brief_tip2 = menu.label(br, "", hud.CENTRE, 0.0, 0.0 - 40.0, 560.0, 26.0)
+    sc.brief_best = menu.label(br, "", hud.CENTRE, 0.0, 0.0, 560.0, 24.0)
+    _bg = menu.label(br, "BONUS GOALS", hud.CENTRE, 0.0, 40.0, 560.0, 22.0)
+    sc.brief_g1 = menu.label(br, "", hud.CENTRE, 0.0, 70.0, 560.0, 24.0)
+    sc.brief_g2 = menu.label(br, "", hud.CENTRE, 0.0, 98.0, 560.0, 24.0)
+    sc.brief_g3 = menu.label(br, "", hud.CENTRE, 0.0, 126.0, 560.0, 24.0)
+    sc.brief_start = menu.button(br, "Start the round", hud.CENTRE, 0.0 - 110.0, 190.0, 210.0, 40.0)
+    sc.brief_back = menu.button(br, "Back", hud.CENTRE, 110.0, 190.0, 200.0, 40.0)
+    sc.brief = br as ptr
+
+    pause = menu.menu_new("pause")
+    menu.set_panel(pause, hud.CENTRE, 0.0, 0.0, 360.0, 380.0)
+    _p = menu.label(pause, "PAUSED", hud.CENTRE, 0.0, 0.0 - 156.0, 320.0, 30.0)
+    sc.pause_resume = menu.button(pause, "Resume", hud.CENTRE, 0.0, 0.0 - 100.0, 250.0, 36.0)
+    sc.pause_restart = menu.button(pause, "Restart the round  (R)", hud.CENTRE, 0.0, 0.0 - 56.0, 250.0, 36.0)
+    sc.pause_select = menu.button(pause, "Round select", hud.CENTRE, 0.0, 0.0 - 12.0, 250.0, 36.0)
+    sc.pause_settings = menu.button(pause, "Settings", hud.CENTRE, 0.0, 32.0, 250.0, 36.0)
+    sc.pause_quit = menu.button(pause, "Quit", hud.CENTRE, 0.0, 76.0, 250.0, 36.0)
+    sc.pause = pause as ptr
+
+    st = menu.menu_new("settings")
+    menu.set_panel(st, hud.CENTRE, 0.0, 0.0, 440.0, 300.0)
+    _s = menu.label(st, "SETTINGS", hud.CENTRE, 0.0, 0.0 - 118.0, 400.0, 30.0)
+    sc.set_volume = menu.slider(st, "Volume", hud.CENTRE, 0.0, 0.0 - 70.0, 380.0, 34.0, 0.0, 1.0, 1.0, 0.1)
+    sc.set_music = menu.toggle(st, "Music (M)", hud.CENTRE, 0.0, 0.0 - 28.0, 380.0, 34.0, true)
+    sc.set_fps = menu.toggle(st, "Frame rate", hud.CENTRE, 0.0, 14.0, 380.0, 34.0, false)
+    sc.set_back = menu.button(st, "Back", hud.CENTRE, 0.0, 100.0, 200.0, 36.0)
+    sc.settings = st as ptr
+
+    win = menu.menu_new("win")
+    menu.set_closable(win, false)
+    menu.set_panel(win, hud.CENTRE, 240.0, 20.0, 520.0, 520.0)
+    sc.win_title = menu.label(win, "All penned!", hud.CENTRE, 240.0, 0.0 - 220.0, 480.0, 40.0)
+    sc.win_name = menu.label(win, "", hud.CENTRE, 240.0, 0.0 - 182.0, 480.0, 26.0)
+    sc.win_stars = menu.label(win, "", hud.CENTRE, 240.0, 0.0 - 144.0, 480.0, 30.0)
+    sc.win_best = menu.label(win, "", hud.CENTRE, 240.0, 0.0 - 108.0, 480.0, 26.0)
+    sc.win_time = menu.label(win, "", hud.CENTRE, 240.0, 0.0 - 70.0, 480.0, 36.0)
+    sc.win_score = menu.label(win, "", hud.CENTRE, 240.0, 0.0 - 30.0, 480.0, 26.0)
+    sc.win_goals1 = menu.label(win, "", hud.CENTRE, 240.0, 12.0, 480.0, 24.0)
+    sc.win_goals2 = menu.label(win, "", hud.CENTRE, 240.0, 40.0, 480.0, 24.0)
+    sc.win_goals3 = menu.label(win, "", hud.CENTRE, 240.0, 68.0, 480.0, 24.0)
+    sc.win_extra = menu.label(win, "", hud.CENTRE, 240.0, 106.0, 480.0, 24.0)
+    sc.win_next = menu.button(win, "Next round", hud.CENTRE, 240.0 - 160.0, 190.0, 150.0, 38.0)
+    sc.win_retry = menu.button(win, "Retry", hud.CENTRE, 240.0, 190.0, 150.0, 38.0)
+    sc.win_select = menu.button(win, "Rounds", hud.CENTRE, 240.0 + 160.0, 190.0, 150.0, 38.0)
+    sc.win = win as ptr
+
+    lose = menu.menu_new("lose")
+    menu.set_closable(lose, false)
+    menu.set_panel(lose, hud.CENTRE, 240.0, 20.0, 520.0, 380.0)
+    sc.lose_title = menu.label(lose, "Time is up", hud.CENTRE, 240.0, 0.0 - 150.0, 480.0, 40.0)
+    sc.lose_name = menu.label(lose, "", hud.CENTRE, 240.0, 0.0 - 108.0, 480.0, 26.0)
+    sc.lose_score = menu.label(lose, "", hud.CENTRE, 240.0, 0.0 - 62.0, 480.0, 44.0)
+    sc.lose_why = menu.label(lose, "", hud.CENTRE, 240.0, 0.0 - 10.0, 480.0, 26.0)
+    _l3 = menu.label(lose, "", hud.CENTRE, 240.0, 26.0, 480.0, 26.0)
+    sc.lose_retry = menu.button(lose, "Try again", hud.CENTRE, 240.0 - 90.0, 130.0, 160.0, 38.0)
+    sc.lose_select = menu.button(lose, "Rounds", hud.CENTRE, 240.0 + 90.0, 130.0, 160.0, 38.0)
+    sc.lose = lose as ptr
+    return sc
+}
+
+how_line(k: int) -> string {
+    if k == 0 { return "Run behind the flock and push it toward the golden gate" }
+    if k == 1 { return "W A S D or the arrows run, SHIFT sprints (it tires)" }
+    if k == 2 { return "SPACE barks: it scares the flock on, and answers a crow, a fox," }
+    if k == 3 { return "a wolf, a thief, a bull or a donkey in reach" }
+    if k == 4 { return "with three or fewer loose, a bark CALLS them to you" }
+    if k == 5 { return "Pen heads quickly for a chain; run through golden fleeces for time" }
+    if k == 6 { return "Three bonus goals a round; stars buy a better coat for the dog" }
+    return "P or Esc pauses, R restarts the round, M turns the music off"
+}
+
+// ── Opening them ───────────────────────────────────────────────────────
+
+open(m: ptr, e: *Engine, focus: int) {
+    menus = engine.engine_menus(e)
+    if menu.top(menus) == (m as *Menu) { return }
+    menu.push(menus, m as *Menu)
+    menu.set_focus(m as *Menu, focus)
+}
+
+open_title(sc: *Screens, e: *Engine) { open(sc.title, e, sc.title_play) }
+
+open_pause(sc: *Screens, e: *Engine) {
+    if menu.is_open(engine.engine_menus(e)) { return }
+    open(sc.pause, e, sc.pause_resume)
+}
+
+open_select(sc: *Screens, e: *Engine) { open(sc.select, e, sc.select_back) }
+
+// The round's brief: the tip, what is in the field, its record.
+open_brief(sc: *Screens, e: *Engine, i: int) {
+    r = levels.get(i)
+    c = camp_of(sc)
+    m = sc.brief as *Menu
+    sc.briefed = i
+    menu.set_label(m, sc.brief_name, "Round ${i + 1}: ${r.name}")
+    menu.set_label(m, sc.brief_sub, "${r.sub}   (${tod_words(r.tod)})")
+    menu.set_label(m, sc.brief_has, "${levels.head(r)} head   clock ${r.time}s   par ${r.par}s   ${hazard_words(r)}")
+    tip = r.tip
+    cut = 60
+    if string.length(tip) > cut {
+        k = cut
+        while k > 20 && string.char_at(tip, k) != 32 { k = k - 1 }
+        menu.set_label(m, sc.brief_tip, string.substring(tip, 0, k))
+        menu.set_label(m, sc.brief_tip2, string.substring(tip, k + 1, string.length(tip)))
+    } else {
+        menu.set_label(m, sc.brief_tip, tip)
+        menu.set_label(m, sc.brief_tip2, "")
+    }
+    best = "no record yet"
+    if campaign.best(c, i) > 0 { best = "best ${floor((r.time as float) - campaign.spare(c, i) + 0.5) as int}s   score ${campaign.best(c, i)}   ${campaign.stars(c, i)} of 3 stars" }
+    menu.set_label(m, sc.brief_best, best)
+    // the three goals this round would set
+    probe = round.new(i, 1, 0)
+    menu.set_label(m, sc.brief_g1, goal_row(probe, 0))
+    menu.set_label(m, sc.brief_g2, goal_row(probe, 1))
+    menu.set_label(m, sc.brief_g3, goal_row(probe, 2))
+    open(sc.brief, e, sc.brief_start)
+}
+
+goal_row(p: *Sim, k: int) -> string {
+    if k >= list.size(p.goals) { return "" }
+    return "- ${round.goal_name(round.goal_at(p, k).kind)}"
+}
+
+// The win card: the time, the stars, the record, the goals, a new coat.
+open_win(sc: *Screens, e: *Engine, s: *Sim, rec: KitRecord, new_coat: string, has_next: bool) {
+    r = world.round_of(s)
+    m = sc.win as *Menu
+    star_row = "*"
+    if s.stars == 2 { star_row = "* *" }
+    if s.stars == 3 { star_row = "* * *" }
+    menu.set_label(m, sc.win_title, "All penned!")
+    menu.set_label(m, sc.win_name, r.name)
+    menu.set_label(m, sc.win_stars, "${star_row}   ${s.stars} of 3 stars")
+    ribbon = ""
+    if rec.new_spare && rec.beat_by > 0.0 { ribbon = "NEW BEST TIME: beaten by ${floor(rec.beat_by * 10.0 + 0.5) / 10.0}s" }
+    menu.set_label(m, sc.win_best, ribbon)
+    menu.set_label(m, sc.win_time, "${floor(s.used * 10.0 + 0.5) / 10.0}s   par ${r.par}s")
+    lost = "not one lost"
+    if s.lost > 0 { lost = "${s.lost} lost" }
+    menu.set_label(m, sc.win_score, "SCORE ${s.score}   ${s.penned} penned, ${lost}")
+    menu.set_label(m, sc.win_goals1, goal_line(s, 0))
+    menu.set_label(m, sc.win_goals2, goal_line(s, 1))
+    menu.set_label(m, sc.win_goals3, goal_line(s, 2))
+    extra = ""
+    if new_coat != "" { extra = "NEW COAT: ${new_coat}" }
+    menu.set_label(m, sc.win_extra, extra)
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.win_retry)
+    if has_next { menu.set_focus(m, sc.win_next) }
+}
+
+goal_line(s: *Sim, k: int) -> string {
+    if k >= list.size(s.goals) { return "" }
+    g = round.goal_at(s, k)
+    mark = "[ ]"
+    if g.done { mark = "[x]" }
+    return "${mark} ${round.goal_name(g.kind)}"
+}
+
+open_lose(sc: *Screens, e: *Engine, s: *Sim) {
+    r = world.round_of(s)
+    m = sc.lose as *Menu
+    menu.set_label(m, sc.lose_title, round.result_words(s))
+    menu.set_label(m, sc.lose_name, r.name)
+    menu.set_label(m, sc.lose_score, "${s.penned} / ${s.total_head}")
+    why = "The gate is shut for the night. ${world.loose(s)} are still out on the meadow."
+    if s.result == world.LOST_FLOCK { why = "The wolf ran off with the last of them. Bark near one to drive it away." }
+    menu.set_label(m, sc.lose_why, "score ${s.score}")
+    menu.set_label(m, sc.lose_retry, "Try again")
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.lose_retry)
+}
+
+// ── Reading them ───────────────────────────────────────────────────────
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+top_is(e: *Engine, m: ptr) -> bool { return menu.top(engine.engine_menus(e)) == (m as *Menu) }
+
+volume(sc: *Screens) -> float { return menu.value(sc.settings as *Menu, sc.set_volume) }
+music_on(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_music) }
+set_music_on(sc: *Screens, on: bool) { menu.set_on(sc.settings as *Menu, sc.set_music, on) }
+show_fps(sc: *Screens) -> bool { return menu.on(sc.settings as *Menu, sc.set_fps) }
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+altered(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.changed(m, id) }
+
+// The frame's clicks, left in the want_ fields.
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    sc.want_play = false
+    sc.want_round = 0 - 1
+    sc.want_start = false
+    sc.want_next = false
+    sc.want_retry = false
+    sc.want_select = false
+    sc.want_quit = false
+    sc.settings_changed = false
+    t = sc.title as *Menu
+    if clicked(menus, t, sc.title_play) {
+        _a = menu.pop(menus)
+        sc.want_play = true
+    }
+    if clicked(menus, t, sc.title_select) {
+        _b = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, t, sc.title_how) {
+        menu.push(menus, sc.how as *Menu)
+        menu.set_focus(sc.how as *Menu, sc.how_back)
+    }
+    if clicked(menus, t, sc.title_quit) { sc.want_quit = true }
+    if clicked(menus, sc.how as *Menu, sc.how_back) { _d = menu.pop(menus) }
+    sm = sc.select as *Menu
+    if top_is(e, sc.select) {
+        picked = menu.picked(sc.select_list as *Scroll)
+        if picked >= 0 && campaign.unlocked(camp_of(sc), picked, sc.all) {
+            _f = menu.pop(menus)
+            sc.want_round = picked
+        }
+    }
+    if clicked(menus, sm, sc.select_back) { _g = menu.pop(menus) }
+    bm = sc.brief as *Menu
+    if clicked(menus, bm, sc.brief_start) {
+        _h = menu.pop(menus)
+        sc.want_start = true
+    }
+    if clicked(menus, bm, sc.brief_back) {
+        _i = menu.pop(menus)
+        sc.want_select = true
+    }
+    pm = sc.pause as *Menu
+    if clicked(menus, pm, sc.pause_resume) { _j = menu.pop(menus) }
+    if clicked(menus, pm, sc.pause_restart) {
+        _k = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, pm, sc.pause_select) {
+        _l = menu.pop(menus)
+        sc.want_select = true
+    }
+    if clicked(menus, pm, sc.pause_settings) {
+        menu.push(menus, sc.settings as *Menu)
+        menu.set_focus(sc.settings as *Menu, sc.set_volume)
+    }
+    if clicked(menus, pm, sc.pause_quit) { sc.want_quit = true }
+    stm = sc.settings as *Menu
+    if altered(menus, stm, sc.set_volume) || altered(menus, stm, sc.set_music) || altered(menus, stm, sc.set_fps) { sc.settings_changed = true }
+    if clicked(menus, stm, sc.set_back) { _m = menu.pop(menus) }
+    wm = sc.win as *Menu
+    if clicked(menus, wm, sc.win_next) {
+        _n = menu.pop(menus)
+        sc.want_next = true
+    }
+    if clicked(menus, wm, sc.win_retry) {
+        _o = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, wm, sc.win_select) {
+        _p = menu.pop(menus)
+        sc.want_select = true
+    }
+    lm = sc.lose as *Menu
+    if clicked(menus, lm, sc.lose_retry) {
+        _q = menu.pop(menus)
+        sc.want_retry = true
+    }
+    if clicked(menus, lm, sc.lose_select) {
+        _r = menu.pop(menus)
+        sc.want_select = true
+    }
+}

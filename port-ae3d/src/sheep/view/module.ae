@@ -1,0 +1,532 @@
+// sheep.view: Sheepdog Round-Up on the screen: a round begun (the rules, the
+// meadow, the cast, the weather, the sky), each frame's keys read, the round
+// stepped, everything it said acted on (the chrome, the sound, the bursts),
+// the models put where the rules have them, and the camera set.
+
+import std.list
+import std.os
+import std.fs
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import sheep.levels
+import sheep.world
+import sheep.world (Sim, Dog)
+import sheep.round
+import sheep.flock
+import sheep.flock (Pad)
+import sheep.pilot
+import sheep.pilot (Pilot)
+import sheep.sky
+import sheep.land
+import sheep.land (Land)
+import sheep.cast
+import sheep.cast (Cast)
+import sheep.rig
+import sheep.rig (Rig)
+import sheep.sparks
+import sheep.sparks (Sparks)
+import sheep.debug
+import sheep.gamehud
+import sheep.gamehud (GameHud)
+import sheep.screens
+import sheep.screens (Screens)
+import sheep.sound
+import sheep.sound (Sounds)
+import sheep.save
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import ae3d.menu
+
+const M_TITLE = 0
+const M_SELECT = 1
+const M_PLAY = 2
+const M_WIN = 3
+const M_LOSE = 4
+
+struct View {
+    e: ptr
+    sim: ptr                // *Sim
+    land: ptr               // *Land
+    cast: ptr               // *Cast
+    rig: ptr                // *Rig
+    sparks: ptr             // *Sparks
+    chrome: ptr             // *KitChrome
+    pad: ptr                // *Pad
+    pilot: ptr              // *Pilot
+    hud: ptr                // *GameHud
+    scr: ptr                // *Screens
+    snd: ptr                // *Sounds
+    camp: ptr               // *KitCampaign
+    lantern: ptr            // *Light
+    beacon: ptr             // *Light
+    index: int
+    mode: int
+    t: float
+    auto: bool
+    ready: bool
+    scripted: bool
+    quit: bool
+    ended_at: float
+    shown: bool
+    record: KitRecord
+    new_coat: string
+    fps: float
+    log_t: float
+    save_path: string
+}
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    controls_bind(e)
+    v.pad = flock.pad() as ptr
+    v.pilot = pilot.pilot() as ptr
+    v.rig = rig.rig() as ptr
+    v.sparks = sparks.sparks(e) as ptr
+    v.chrome = chrome.new() as ptr
+    v.hud = gamehud.game_hud() as ptr
+    v.snd = sounds_new(e) as ptr
+    v.auto = debug.auto()
+    v.scripted = debug.level() > 0 || debug.demo() > 0 || debug.auto()
+    v.save_path = "sheep.save"
+    c = save.open()
+    sp = os.getenv("SHEEP_SAVE")
+    if sp != null {
+        v.scripted = false
+        c.path = string_copy(sp)
+        c = reopen(c)
+    } else if v.scripted {
+        c = save.fresh()
+    }
+    v.camp = c as ptr
+    v.scr = screens.screens(e, c, debug.all_unlocked()) as ptr
+    first = campaign.first_playable(c, debug.all_unlocked())
+    n = debug.level() - 1
+    if n < 0 { n = first }
+    begin(v, e, n)
+    v.mode = M_PLAY
+    shown = debug.screen()
+    if debug.level() == 0 && shown == "" && debug.demo() == 0 { shown = "title" }
+    stage(v, e, shown)
+    return v
+}
+
+string_copy(a: string) -> string { return "${a}" }
+
+reopen(c: *KitCampaign) -> *KitCampaign {
+    f = campaign.open("sheep", levels.count())
+    f.path = c.path
+    text, err = fs.read(c.path)
+    if err == "" { _ok = campaign.read(f, text) }
+    return f
+}
+
+sounds_new(e: *Engine) -> *Sounds { return sound.sounds(e) }
+
+controls_bind(e: *Engine) {
+    keys = engine.engine_input(e)
+    input.bind_axis(keys, "dog_run", platform.KEY_S, platform.KEY_W)
+    input.bind_axis(keys, "dog_steer", platform.KEY_A, platform.KEY_D)
+    input.bind_axis(keys, "dog_run_arrow", platform.KEY_DOWN, platform.KEY_UP)
+    input.bind_axis(keys, "dog_steer_arrow", platform.KEY_LEFT, platform.KEY_RIGHT)
+    input.bind_key(keys, "dog_sprint", platform.KEY_LEFT_SHIFT)
+    input.bind_key(keys, "dog_sprint_r", platform.KEY_RIGHT_SHIFT)
+    input.bind_key(keys, "dog_bark", platform.KEY_SPACE)
+    input.bind_key(keys, "dog_pause", platform.KEY_P)
+    input.bind_key(keys, "dog_escape", platform.KEY_ESCAPE)
+    input.bind_key(keys, "dog_music", platform.KEY_M)
+    input.bind_key(keys, "dog_restart", platform.KEY_R)
+}
+
+sim_of(v: *View) -> *Sim { return v.sim as *Sim }
+camp_of(v: *View) -> *KitCampaign { return v.camp as *KitCampaign }
+
+// A debug start on a screen (SHEEP_SCREEN).
+stage(v: *View, e: *Engine, which: string) {
+    sc = v.scr as *Screens
+    s = sim_of(v)
+    if which == "title" {
+        v.mode = M_TITLE
+        screens.open_title(sc, e)
+    } else if which == "select" {
+        v.mode = M_SELECT
+        screens.open_select(sc, e)
+    } else if which == "brief" {
+        v.mode = M_SELECT
+        screens.open_brief(sc, e, v.index)
+    } else if which == "pause" {
+        screens.open_pause(sc, e)
+    } else if which == "win" {
+        fast_win(v, s)
+        v.ended_at = 5.0
+    } else if which == "lose" {
+        s.time_left = 0.0
+        s.elapsed = (world.round_of(s).time as float)
+        s.result = world.LOST_TIME
+        round.settle(s)
+        v.ended_at = 5.0
+    }
+}
+
+// The autopilot plays the round through at once, for a win card to show.
+fast_win(v: *View, s: *Sim) {
+    p = flock.pad()
+    a = pilot.pilot()
+    k = 0
+    while k < 60000 && s.result == world.PLAYING {
+        pilot.fly(a, s, p, 0.02)
+        round.step(s, p, 0.02)
+        k = k + 1
+    }
+}
+
+// A round begun: the old one taken out, the new one built.
+begin(v: *View, e: *Engine, index: int) {
+    if v.ready {
+        cast.release(v.cast as *Cast)
+        land.release(v.land as *Land)
+    }
+    c = camp_of(v)
+    coat = save.best_coat(c)
+    if debug.coat() >= 0 { coat = debug.coat() }
+    s = round.new(index, debug.seed(), coat)
+    if debug.time_left() > 0.0 {
+        s.elapsed = (world.round_of(s).time as float) - debug.time_left()
+        s.time_left = debug.time_left()
+    }
+    v.sim = s as ptr
+    v.index = index
+    v.ended_at = 0.0
+    v.shown = false
+    r = world.round_of(s)
+    sky.apply(e, r.tod, r.storm)
+    sparks.set_storm(v.sparks as *Sparks, r.storm, r.wind, r.wind_a)
+    v.land = land.build(e, s) as ptr
+    cs = cast.build(e, s)
+    cast.place_still(cs, s)
+    v.cast = cs as ptr
+    lights(v, e, r.tod)
+    rg = v.rig as *Rig
+    rig.reset(rg, s)
+    h = v.hud as *GameHud
+    h.clock = 0.0
+    v.ready = true
+}
+
+// The dog's lantern at dusk and night, the gate's gold light.
+lights(v: *View, e: *Engine, tod: int) {
+    if v.lantern == null {
+        l = core.light_point(core.vec3(0.0, 2.0, 0.0), core.vec3(1.0, 0.70, 0.35), 0.0, 24.0)
+        core.light_set_shadows(l, false)
+        core.light_set_reach(l, 24.0)
+        engine.engine_add_light(e, l)
+        v.lantern = l as ptr
+        g = core.light_point(core.vec3(0.0, 4.0, 0.0), core.vec3(1.0, 0.78, 0.30), 0.0, 22.0)
+        core.light_set_shadows(g, false)
+        core.light_set_reach(g, 22.0)
+        engine.engine_add_light(e, g)
+        v.beacon = g as ptr
+    }
+    k = 0.0
+    if tod == levels.NIGHT { k = 1.0 }
+    if tod == levels.DUSK { k = 0.35 }
+    (v.lantern as *Light).intensity = 5.0 * k
+    (v.beacon as *Light).intensity = 6.0 * k
+}
+
+// A frame: `delta` is real time.
+frame(v: *View, e: *Engine, delta: float) {
+    s = sim_of(v)
+    sc = v.scr as *Screens
+    snd = v.snd as *Sounds
+    v.t = v.t + delta
+    v.fps = v.fps + (1.0 / num.most(delta, 0.0001) - v.fps) * 0.05
+    if v.quit {
+        engine.engine_stop(e)
+        return
+    }
+    // the menus: what their clicks asked for
+    screens.update(sc, e)
+    if sc.settings_changed {
+        sound.set_volume(snd, screens.volume(sc))
+        snd.music_on = screens.music_on(sc)
+    }
+    if sc.want_quit { v.quit = true }
+    c = camp_of(v)
+    if sc.want_play {
+        n = campaign.first_playable(c, debug.all_unlocked())
+        begin(v, e, n)
+        v.mode = M_PLAY
+        s = sim_of(v)
+        sound.go(snd, "click", 1.0)
+    }
+    if sc.want_round >= 0 {
+        sound.go(snd, "click", 1.0)
+        begin(v, e, sc.want_round)
+        v.mode = M_SELECT
+        screens.open_brief(sc, e, sc.want_round)
+        s = sim_of(v)
+    }
+    if sc.want_start {
+        begin(v, e, sc.briefed)
+        v.mode = M_PLAY
+        s = sim_of(v)
+    }
+    if sc.want_retry {
+        begin(v, e, v.index)
+        v.mode = M_PLAY
+        s = sim_of(v)
+    }
+    if sc.want_next {
+        n = v.index + 1
+        if n >= levels.count() { n = v.index }
+        if campaign.unlocked(c, n, debug.all_unlocked()) {
+            begin(v, e, n)
+            v.mode = M_SELECT
+            screens.open_brief(sc, e, n)
+        } else {
+            v.mode = M_SELECT
+            screens.open_select(sc, e)
+        }
+        s = sim_of(v)
+    }
+    if sc.want_select {
+        v.mode = M_SELECT
+        screens.open_select(sc, e)
+    }
+    fx = world.fx_of(s)
+    keys = engine.engine_input(e)
+    open_menu = screens.is_open(e)
+    if v.mode == M_PLAY && !open_menu {
+        if input.pressed(keys, "dog_pause") || input.pressed(keys, "dog_escape") {
+            screens.open_pause(sc, e)
+            sound.go(snd, "click", 1.0)
+        }
+        if input.pressed(keys, "dog_restart") {
+            begin(v, e, v.index)
+            s = sim_of(v)
+            fx = world.fx_of(s)
+        }
+        if input.pressed(keys, "dog_music") {
+            snd.music_on = !snd.music_on
+            screens.set_music_on(sc, snd.music_on)
+        }
+    }
+    open_menu = screens.is_open(e)
+    p = v.pad as *Pad
+    p.ix = 0.0
+    p.iz = 0.0
+    p.sprint = false
+    p.bark = false
+    playing = v.mode == M_PLAY && !open_menu
+    if playing {
+        if v.auto {
+            pilot.fly(v.pilot as *Pilot, s, p, delta)
+        } else {
+            p.iz = input.axis(keys, "dog_run") + input.axis(keys, "dog_run_arrow")
+            p.ix = input.axis(keys, "dog_steer") + input.axis(keys, "dog_steer_arrow")
+            p.iz = num.clamp(p.iz, 0.0 - 1.0, 1.0)
+            p.ix = num.clamp(p.ix, 0.0 - 1.0, 1.0)
+            p.sprint = input.held(keys, "dog_sprint") || input.held(keys, "dog_sprint_r")
+            p.bark = input.pressed(keys, "dog_bark")
+        }
+    }
+    sdt = juice.scaled(fx, delta)
+    if playing {
+        round.step(s, p, sdt)
+        if s.result != world.PLAYING && !v.shown {
+            v.ended_at = v.ended_at + delta
+        }
+    } else if v.mode == M_PLAY && open_menu {
+        // paused: the clock and the flock stand still
+        sdt = 0.0
+    } else {
+        // the title and the cards: the flock grazes on
+        round.idle(s, sdt)
+    }
+    if v.mode == M_PLAY && s.result != world.PLAYING && !v.shown && !open_menu {
+        wait = 0.6
+        if s.result == world.WON { wait = 0.9 }
+        if v.ended_at >= wait { finish(v, e) }
+    }
+    sparks.react(v.sparks as *Sparks, fx)
+    sound.hear(snd, fx)
+    chrome.hear(v.chrome as *KitChrome, fx)
+    juice.clear(fx)
+    juice.settle(fx, delta)
+    chrome.step(v.chrome as *KitChrome, delta)
+    sound.tick(snd, s, delta)
+    sound.music(snd, s, delta)
+    sparks.tick(v.sparks as *Sparks, delta)
+    mode = rig.CHASE
+    if v.mode == M_TITLE || v.mode == M_SELECT { mode = rig.MENU }
+    if v.mode == M_WIN || v.mode == M_LOSE { mode = rig.VICTORY }
+    rig.update(v.rig as *Rig, s, mode, delta)
+    close_up(v, s)
+    cast.sync(v.cast as *Cast, s, v.t)
+    land.tick(v.land as *Land, v.t)
+    rig.apply(v.rig as *Rig, e, fx)
+    d = world.dog_of(s)
+    (v.lantern as *Light).position = core.vec3(d.x, d.y + 2.2, d.z)
+    f = world.field_of(s)
+    (v.beacon as *Light).position = core.vec3(f.gate_x, 5.0, f.gate_z)
+    sp = v.sparks as *Sparks
+    gamehud.draw(v.hud as *GameHud, e, s, delta, sp.hurt, sp.thunder, v.mode == M_PLAY)
+    chrome.overlays(v.chrome as *KitChrome, e)
+    if debug.log() {
+        v.log_t = v.log_t + delta
+        if v.log_t >= 1.0 {
+            v.log_t = 0.0
+            println("sheep: t ${s.t} penned ${s.penned}/${s.total_head} lost ${s.lost} score ${s.score} left ${s.time_left} fps ${v.fps}")
+        }
+    }
+}
+
+// The round over: the record kept and the card that says so.
+finish(v: *View, e: *Engine) {
+    s = sim_of(v)
+    sc = v.scr as *Screens
+    c = camp_of(v)
+    v.shown = true
+    if s.result == world.WON {
+        before = campaign.total_stars(c)
+        v.record = campaign.record(c, v.index, s.stars, s.score, s.time_left, s.new_goals)
+        v.new_coat = ""
+        i = 1
+        while i < save.COATS {
+            if before < save.coat_needs(i) && campaign.total_stars(c) >= save.coat_needs(i) { v.new_coat = save.coat_name(i) }
+            i = i + 1
+        }
+        c.skin = save.best_coat(c)
+        if !v.scripted { _s = campaign.save(c) }
+        has_next = v.index < levels.count() - 1
+        v.mode = M_WIN
+        screens.open_win(sc, e, s, v.record, v.new_coat, has_next)
+    } else {
+        v.mode = M_LOSE
+        screens.open_lose(sc, e, s)
+    }
+}
+
+// A debug camera close to one of the cast (SHEEP_CLOSE).
+close_up(v: *View, s: *Sim) {
+    what = debug.close()
+    if what == "" { return }
+    rg = v.rig as *Rig
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    x = d.x
+    y = d.y
+    z = d.z
+    yaw = d.yaw
+    if what == "sheep" || what == "lamb" || what == "prize" {
+        want = world.EWE
+        if what == "lamb" { want = world.LAMB }
+        if what == "prize" { want = world.PRIZE }
+        k = 0
+        while k < world.sheep_count(s) {
+            h = world.sheep_at(s, k)
+            k = k + 1
+            if h.kind == want {
+                x = h.x
+                y = h.y
+                z = h.z
+                yaw = h.yaw
+                break
+            }
+        }
+    }
+    if what == "ram" && list.size(s.rams) > 0 {
+        b = list.get_raw(s.rams, 0) as *world.Ram
+        x = b.x
+        y = b.y
+        z = b.z
+        yaw = b.yaw
+    }
+    if what == "bull" && list.size(s.bulls) > 0 {
+        b2 = list.get_raw(s.bulls, 0) as *world.Bull
+        x = b2.x
+        y = b2.y
+        z = b2.z
+        yaw = b2.yaw
+    }
+    if what == "wolf" && list.size(s.wolves) > 0 {
+        w = list.get_raw(s.wolves, 0) as *world.Wolf
+        x = w.x
+        y = w.y
+        z = w.z
+        yaw = w.yaw
+    }
+    if what == "fox" && list.size(s.foxes) > 0 {
+        fx = list.get_raw(s.foxes, 0) as *world.Fox
+        x = fx.x
+        y = fx.y
+        z = fx.z
+        yaw = fx.yaw
+    }
+    if what == "donkey" && list.size(s.donkeys) > 0 {
+        dk = list.get_raw(s.donkeys, 0) as *world.Donkey
+        x = dk.x
+        y = dk.y
+        z = dk.z
+        yaw = dk.yaw
+    }
+    if what == "crow" && list.size(s.crows) > 0 {
+        c = list.get_raw(s.crows, 0) as *world.Crow
+        x = c.x
+        y = c.y
+        z = c.z
+        yaw = c.a
+    }
+    if what == "magpie" && list.size(s.magpies) > 0 {
+        m = list.get_raw(s.magpies, 0) as *world.Magpie
+        x = m.x
+        y = m.y
+        z = m.z
+        yaw = m.a
+    }
+    if what == "scarecrow" && list.size(s.scarecrows) > 0 {
+        sc = list.get_raw(s.scarecrows, 0) as *world.Scarecrow
+        x = sc.x
+        y = sc.z * 0.0 + 1.0
+        z = sc.z
+    }
+    if what == "fleece" && list.size(s.fleeces) > 0 {
+        fl = list.get_raw(s.fleeces, 0) as *world.Fleece
+        x = fl.x
+        y = fl.y + 1.5
+        z = fl.z
+    }
+    if what == "den" && list.size(s.dens) > 0 {
+        dn = list.get_raw(s.dens, 0) as *world.Den
+        x = dn.x
+        y = 1.0
+        z = dn.z
+    }
+    if what == "pen" {
+        x = f.gate_x
+        z = f.gate_z
+        y = 1.0
+    }
+    dist = debug.close_distance()
+    a = yaw + core.env_float("SHEEP_CLOSE_A", 0.7)
+    rg.px = x + sin_of(a) * dist
+    rg.pz = z + cos_of(a) * dist
+    rg.py = y + dist * core.env_float("SHEEP_CLOSE_H", 0.45) + 0.6
+    rg.lx = x
+    rg.ly = y + 0.9
+    rg.lz = z
+}
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+sin_of(a: float) -> float { return sin(a) }
+cos_of(a: float) -> float { return cos(a) }

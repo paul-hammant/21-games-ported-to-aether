@@ -1,0 +1,232 @@
+// sheep.rig: where the camera is: the three-quarter chase behind the dog
+// (R16 to R30: 33 degrees off its back, higher and further out as the flock
+// crowds it, as the subject is far, as the yard nears), the title's slow
+// orbit of the flock, and the win card's circling pull-back. Pure but for
+// apply(), which hands the engine's camera the answer.
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import sheep.field
+import sheep.field (Field)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+const CAM_OFF = 0.58            // radians the rig sits off the dog's back
+
+const CHASE = 0
+const MENU = 1
+const VICTORY = 2
+
+struct Rig {
+    mode: int
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    yaw: float                  // the movement basis: W is up the screen
+    fov: float
+    snap: bool
+    menu_t: float
+    kick: float
+    dice: ptr
+}
+
+rig() -> *Rig {
+    r = heap.new(Rig)
+    r.fov = 50.0
+    r.snap = true
+    r.ly = 2.0
+    r.dice = rng.seeded(8) as ptr
+    return r
+}
+
+// The camera starts where it will be, so the first frame is not a swoop.
+reset(r: *Rig, s: *Sim) {
+    d = world.dog_of(s)
+    r.yaw = d.yaw
+    r.snap = true
+    r.kick = 0.0
+}
+
+// A step of the camera: where it wants to be, eased there. `dt` is real time.
+update(r: *Rig, s: *Sim, mode: int, dt: float) {
+    r.mode = mode
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    rr = world.round_of(s)
+    if mode == MENU {
+        // a slow orbit of the live flock, the subject pushed to the right of the card
+        r.menu_t = r.menu_t + dt * 0.085
+        cx = 0.0
+        cz = 0.0
+        n = 0
+        k = 0
+        while k < world.sheep_count(s) {
+            h = world.sheep_at(s, k)
+            k = k + 1
+            if !h.penned && !h.lost {
+                cx = cx + h.x
+                cz = cz + h.z
+                n = n + 1
+            }
+        }
+        mx = rr.flock_x
+        mz = rr.flock_z
+        if n > 0 {
+            mx = cx / (n as float)
+            mz = cz / (n as float)
+        }
+        gdx = f.gate_x - mx
+        gdz = f.gate_z - mz
+        gl = num.most(num.hypot(gdx, gdz), 0.001)
+        base = atan2(gdz / gl, gdx / gl)
+        a = base + 0.62 + sin(r.menu_t * 0.55) * 0.20
+        rad = 26.0 + sin(r.menu_t * 0.8) * 1.6
+        ex = mx + cos(a) * rad
+        ez = mz + sin(a) * rad
+        ey = num.most(field.terrain_h(f, ex, ez) + 10.0, field.terrain_h(f, mx, mz) + 13.0)
+        vx = mx - ex
+        vz = mz - ez
+        vl = num.most(num.hypot(vx, vz), 0.001)
+        rx = (0.0 - vz) / vl
+        rz = vx / vl
+        tx = mx - rx * 15.5
+        tz = mz - rz * 15.5
+        ty = field.terrain_h(f, mx, mz) + 1.3
+        if r.snap {
+            r.px = ex
+            r.py = ey
+            r.pz = ez
+            r.lx = tx
+            r.ly = ty
+            r.lz = tz
+            r.snap = false
+        }
+        r.px = num.damp(r.px, ex, 4.0, dt)
+        r.py = num.damp(r.py, ey, 4.0, dt)
+        r.pz = num.damp(r.pz, ez, 4.0, dt)
+        r.lx = num.damp(r.lx, tx, 3.0, dt)
+        r.ly = num.damp(r.ly, ty, 3.0, dt)
+        r.lz = num.damp(r.lz, tz, 3.0, dt)
+        r.yaw = atan2(mx - r.px, mz - r.pz)
+        s.cam_yaw = r.yaw
+        r.fov = num.damp(r.fov, 50.0, 4.0, dt)
+        return
+    }
+    victory = mode == VICTORY
+    if r.snap {
+        r.yaw = d.yaw
+    }
+    if victory { r.yaw = r.yaw + dt * 0.16 } else { r.yaw = num.lerp_angle(r.yaw, d.yaw, 1.0 - exp(-10.5 * dt)) }
+    s.cam_yaw = r.yaw
+    boom = r.yaw + CAM_OFF
+    // the frame's subject: the nearest loose head, else the gate
+    tx2 = f.gate_x
+    tz2 = f.gate_z
+    fd = 1000000000.0
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        k = k + 1
+        if world.free(h) {
+            dd = num.hypot(h.x - d.x, h.z - d.z)
+            if dd < fd {
+                fd = dd
+                tx2 = h.x
+                tz2 = h.z
+            }
+        }
+    }
+    if fd > 1000000.0 { fd = num.hypot(tx2 - d.x, tz2 - d.z) }
+    focus_w = 0.26 * field.smooth(num.clamp((26.0 - fd) / 26.0, 0.0, 1.0))
+    focus_far = field.smooth(num.clamp((fd - 13.0) / 13.0, 0.0, 1.0))
+    rel = num.abs(num.lerp_angle(r.yaw, atan2(tx2 - d.x, tz2 - d.z), 1.0) - r.yaw)
+    focus_off = field.smooth(num.clamp((rel - 0.5) / 1.1, 0.0, 1.0))
+    crowd = 0.0
+    if !victory {
+        k = 0
+        while k < world.sheep_count(s) {
+            h = world.sheep_at(s, k)
+            k = k + 1
+            if world.free(h) {
+                dd = num.hypot(h.x - d.x, h.z - d.z)
+                if dd < 7.5 {
+                    if dd < 4.0 { crowd = crowd + 1.0 } else { crowd = crowd + 0.45 }
+                }
+            }
+        }
+    }
+    crowd = num.least(crowd, 5.0)
+    r.kick = num.most(0.0, r.kick - dt * 5.0)
+    yard = field.smooth(num.clamp((20.0 - field.pen_dist(f, d.x, d.z)) / 20.0, 0.0, 1.0))
+    dist = 9.5 + d.spd * 1.2 + crowd * 1.0 + focus_far * 1.9 + focus_off * 3.0 + yard * 4.2 - r.kick * 0.9
+    hgt = 7.5 + d.spd * 0.5 + crowd * 0.7 + focus_far * 1.1 + focus_off * 1.8 + yard * 2.6
+    tx = d.x
+    tz = d.z
+    if victory {
+        dist = 17.0
+        hgt = 11.0
+        tx = f.pen_x * 0.45 + d.x * 0.55
+        tz = f.pen_z * 0.45 + d.z * 0.55
+    }
+    wx = num.clamp(tx - sin(boom) * dist, 0.0 - field.TERR + 8.0, field.TERR - 8.0)
+    wz = num.clamp(tz - cos(boom) * dist, 0.0 - field.TERR + 8.0, field.TERR - 8.0)
+    base_y = d.y
+    if victory { base_y = 0.0 }
+    wy = num.most(base_y + hgt, field.terrain_h(f, wx, wz) + 4.5)
+    if r.snap {
+        r.px = wx
+        r.py = wy
+        r.pz = wz
+        r.lx = d.x
+        r.ly = d.y + 1.7
+        r.lz = d.z
+        r.snap = false
+    }
+    r.px = num.lerp(r.px, wx, 1.0 - exp(-5.5 * dt))
+    r.py = num.lerp(r.py, wy, 1.0 - exp(-4.5 * dt))
+    r.pz = num.lerp(r.pz, wz, 1.0 - exp(-5.5 * dt))
+    ax = tx + sin(r.yaw) * 4.6
+    az = tz + cos(r.yaw) * 4.6
+    ay = d.y + 1.55 + focus_far * 0.9
+    if victory {
+        // the pen pushed off to the side of the results card
+        ax = tx + cos(r.yaw) * (0.0 - 13.0)
+        az = tz - sin(r.yaw) * (0.0 - 13.0)
+        ay = 2.4
+    } else if focus_w > 0.0 {
+        ox = tx2 - ax
+        oz = tz2 - az
+        ol = num.most(num.hypot(ox, oz), 0.001)
+        lean = num.least(ol, 3.0) * focus_w
+        ax = ax + (ox / ol) * lean
+        az = az + (oz / ol) * lean
+    }
+    r.lx = num.lerp(r.lx, ax, 1.0 - exp(-7.0 * dt))
+    r.ly = num.lerp(r.ly, ay, 1.0 - exp(-7.0 * dt))
+    r.lz = num.lerp(r.lz, az, 1.0 - exp(-7.0 * dt))
+    want_fov = 50.0 + d.spd * 8.0
+    r.fov = num.lerp(r.fov, want_fov, 1.0 - exp(-6.0 * dt))
+}
+
+// The engine's camera set to the rig, shaken by the round's knocks.
+apply(r: *Rig, e: *Engine, fx: *KitJuice) {
+    sway = juice.sway(fx)
+    dice = r.dice as *KitRng
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, r.fov)
+    core.camera_set_position(cam, core.vec3(r.px + rng.between(dice, 0.0 - sway, sway), r.py + rng.between(dice, 0.0 - sway, sway), r.pz + rng.between(dice, 0.0 - sway, sway)))
+    core.camera_look_at(cam, core.vec3(r.lx, r.ly, r.lz))
+}

@@ -1,0 +1,689 @@
+// sheep.land: the meadow of a round on the screen: the rolling ground (a
+// mesh over the field's heights, painted by the original's colour rules:
+// grass in drifts, the trodden lane, mud, straw in the pen, the creek's
+// banks), the sward of blades the engine grows over it (ae3d.grass), the
+// fence round the paddock and along the race, the pen with its gate, bunting,
+// board and beacon, the trees, the creek, the hills and the farm beyond.
+// Built when a round begins and taken out when it ends.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.grass
+import ae3d.grass (GrassField)
+import kit.num
+import kit.paint
+import kit.parts
+import kit.parts (KitModel)
+import kit.rng
+import kit.shapes
+import sheep.levels
+import sheep.levels (Round, Seg, Disc)
+import sheep.field
+import sheep.field (Field, Tree, Chan)
+import sheep.world
+import sheep.world (Sim)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern floor(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// The ground's mesh and picture cover this half-width round the middle.
+const REACH = 62.0
+const CELLS = 124
+const PICTURE = 1024
+
+const WOOD_DARK = 0x8d5f31
+const WOOD = 0xb07a44
+const WOOD_LIGHT = 0xcb9553
+
+struct Land {
+    e: ptr                  // *Engine
+    field: ptr              // *Field
+    models: ptr             // list of *Model: what to take out
+    kits: ptr               // list of *KitModel
+    grass: ptr              // *GrassField, or null
+    ground: ptr             // *Model
+    picture: string
+    beacon: ptr             // *Model: the gate's light shaft
+    gem: ptr                // *KitModel: the gem over the gate
+    mill: ptr               // *KitModel: the windmill, its blades
+    pennants: ptr           // *KitModel: the bunting
+}
+
+// What the ground rides at: the field's own height inside the paddock,
+// eased to flat out to the edge of the picture.
+ground_y(f: *Field, x: float, z: float) -> float {
+    e = num.most(num.abs(x), num.abs(z))
+    k = field.smooth(num.clamp((e - field.FENCE) / 18.0, 0.0, 1.0))
+    return field.terrain_h(f, x, z) * (1.0 - k)
+}
+
+// The grass field's height function (a context: the *Field).
+grass_height(context: ptr, x: float, z: float) -> float { return ground_y(context as *Field, x, z) }
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+chan_of(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+mixc(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// The original's groundColor at (x, z): drifts of dark, mid and light
+// grass, dry patches, bleached high ground and low-frequency drift, the
+// trodden lane to the gate and the wet bog; mown bands over the lot.
+ground_rgb(f: *Field, x: float, z: float, out: float[]) {
+    n = field.fbm(x * 0.035, z * 0.035)
+    n2 = field.fbm(x * 0.09 + 40.0, z * 0.09 - 17.0)
+    macro = field.fbm(x * 0.0085 - 7.0, z * 0.0085 + 3.0)
+    r = chan_of(0x3f8a3c, 16)
+    g = chan_of(0x3f8a3c, 8)
+    b = chan_of(0x3f8a3c, 0)
+    t = field.smooth(num.clamp(n * 1.35 - 0.12, 0.0, 1.0))
+    r = mixc(r, chan_of(0x5da844, 16), t)
+    g = mixc(g, chan_of(0x5da844, 8), t)
+    b = mixc(b, chan_of(0x5da844, 0), t)
+    t = field.smooth(num.clamp((n - 0.56) * 3.0, 0.0, 1.0)) * 0.8
+    r = mixc(r, chan_of(0x93ce55, 16), t)
+    g = mixc(g, chan_of(0x93ce55, 8), t)
+    b = mixc(b, chan_of(0x93ce55, 0), t)
+    t = field.smooth(num.clamp((n2 - 0.58) * 2.6, 0.0, 1.0)) * 0.78
+    r = mixc(r, chan_of(0xb0ae5c, 16), t)
+    g = mixc(g, chan_of(0xb0ae5c, 8), t)
+    b = mixc(b, chan_of(0xb0ae5c, 0), t)
+    t = field.smooth(num.clamp(field.terrain_h(f, x, z) * 0.2 + 0.06, 0.0, 1.0)) * 0.42
+    r = mixc(r, chan_of(0xd3bd76, 16), t)
+    g = mixc(g, chan_of(0xd3bd76, 8), t)
+    b = mixc(b, chan_of(0xd3bd76, 0), t)
+    lum = 1.0 + (macro - 0.5) * 0.11
+    r = r * lum * (1.0 + (macro - 0.5) * 0.06)
+    g = g * lum
+    b = b * lum * (1.0 - (macro - 0.5) * 0.06)
+    // the trodden lane
+    td = field.trail_dist(f, x, z) + (field.fbm(x * 0.34 - 3.0, z * 0.34 + 9.0) - 0.5) * 3.4
+    t = field.smooth(num.clamp(1.0 - td / 6.2, 0.0, 1.0)) * 0.52
+    r = mixc(r, chan_of(0xa8834f, 16), t)
+    g = mixc(g, chan_of(0xa8834f, 8), t)
+    b = mixc(b, chan_of(0xa8834f, 0), t)
+    // the wet bog
+    k = 0
+    while k < list.size(f.mud) {
+        m = list.get_raw(f.mud, k) as *Disc
+        k = k + 1
+        d = num.hypot(x - m.x, z - m.z)
+        if d < m.r + 1.2 {
+            t = field.smooth(num.clamp(1.0 - d / (m.r + 0.4), 0.0, 1.0)) * 0.92
+            r = mixc(r, chan_of(0x53401f, 16), t)
+            g = mixc(g, chan_of(0x53401f, 8), t)
+            b = mixc(b, chan_of(0x53401f, 0), t)
+        }
+    }
+    // the creek's gravel and wet bank, and the ford
+    if list.size(f.chans) > 0 {
+        w = field.water_at(f, x, z)
+        bank = 0.0
+        q = field.creek_near(f, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        hw = field.creek_half(f, x, z)
+        bank = field.smooth(num.clamp(1.0 - (d - hw) / 2.2, 0.0, 1.0)) * 0.55
+        r = mixc(r, 0.20, bank)
+        g = mixc(g, 0.16, bank)
+        b = mixc(b, 0.09, bank)
+        if w > 0.0 {
+            r = mixc(r, 0.45, w * 0.8)
+            g = mixc(g, 0.43, w * 0.8)
+            b = mixc(b, 0.36, w * 0.8)
+        }
+        fd = field.ford_at(f, x, z)
+        if fd > 0.0 {
+            fq = field.smooth(num.clamp(fd * 2.0, 0.0, 1.0)) * 0.8
+            r = mixc(r, 0.62, fq)
+            g = mixc(g, 0.56, fq)
+            b = mixc(b, 0.42, fq)
+        }
+    }
+    // the pen's straw floor
+    l = field.pen_local(f, x, z)
+    ex = num.most(num.abs(l.x) - field.HW, num.abs(l.z) - field.HD)
+    if ex < 0.0 {
+        sn = field.fbm(x * 1.7, z * 1.7)
+        r = mixc(0.78, 0.86, sn)
+        g = mixc(0.66, 0.74, sn)
+        b = mixc(0.36, 0.44, sn)
+    } else if ex < 1.6 {
+        t = (1.0 - ex / 1.6) * 0.55
+        r = mixc(r, 0.62, t)
+        g = mixc(g, 0.50, t)
+        b = mixc(b, 0.28, t)
+    }
+    // the mown bands
+    sb = x * 0.62 + z * 0.18 + (field.fbm(x * 0.026, z * 0.026) - 0.5) * 9.0
+    band = field.smooth(num.clamp(sin(sb) * 0.5 + 0.5, 0.0, 1.0))
+    sb2 = x * 0.0 - x * 0.21 + z * 0.74 + (field.fbm(x * 0.031 + 17.0, z * 0.031) - 0.5) * 7.0
+    band2 = field.smooth(num.clamp(sin(sb2) * 0.5 + 0.5, 0.0, 1.0))
+    gstr = band * 0.62 + band2 * 0.38
+    lumb = 0.93 + gstr * 0.145
+    r = r * lumb
+    g = g * lumb
+    b = b * lumb
+    warm = (1.0 - gstr) * 0.2
+    r = r * (1.0 + 0.10 * warm * 3.0)
+    b = b * (1.0 - 0.10 * warm * 3.0)
+    fine = field.fbm(x * 2.3, z * 2.3)
+    micro = field.vnoise(x * 9.0, z * 9.0)
+    kk = (0.90 + fine * 0.20) * (0.96 + micro * 0.08)
+    out[0] = num.clamp(r * kk, 0.0, 1.0)
+    out[1] = num.clamp(g * kk, 0.0, 1.0)
+    out[2] = num.clamp(b * kk, 0.0, 1.0)
+}
+
+// The ground's picture painted from the field.
+paint_ground(f: *Field, name: string) {
+    c = paint.draft(PICTURE, PICTURE)
+    px = c.px as float[]
+    rgb = calloc(3, 8) as float[]
+    y = 0
+    while y < PICTURE {
+        z = ((y as float) + 0.5) / (PICTURE as float) * (REACH * 2.0) - REACH
+        x = 0
+        while x < PICTURE {
+            wx = ((x as float) + 0.5) / (PICTURE as float) * (REACH * 2.0) - REACH
+            ground_rgb(f, wx, z, rgb)
+            o = (y * PICTURE + x) * 4
+            px[o] = rgb[0]
+            px[o + 1] = rgb[1]
+            px[o + 2] = rgb[2]
+            px[o + 3] = 1.0
+            x = x + 1
+        }
+        y = y + 1
+    }
+    free(rgb as ptr)
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+add(l: *Land, m: *Model) {
+    engine.engine_add_model(l.e as *Engine, m)
+    list.add_raw(l.models, m as ptr)
+}
+
+keep(l: *Land, m: *KitModel) { list.add_raw(l.kits, m as ptr) }
+
+build(e: *Engine, s: *Sim) -> *Land {
+    f = world.field_of(s)
+    l = heap.new(Land)
+    l.e = e as ptr
+    l.field = f as ptr
+    l.models = list.new()
+    l.kits = list.new()
+    l.picture = "sheep://ground ${s.index}"
+    paint_ground(f, l.picture)
+    // the ground: a mesh over the field's heights
+    gm = core.model_new()
+    n = CELLS + 1
+    step = REACH * 2.0 / (CELLS as float)
+    core.mesh_reserve(gm.mesh, n * n, CELLS * CELLS * 6)
+    j = 0
+    while j < n {
+        i = 0
+        while i < n {
+            x = (i as float) * step - REACH
+            z = (j as float) * step - REACH
+            hx = ground_y(f, x + 0.5, z) - ground_y(f, x - 0.5, z)
+            hz = ground_y(f, x, z + 0.5) - ground_y(f, x, z - 0.5)
+            nrm = core.v3_normalize(core.vec3(0.0 - hx, 1.0, 0.0 - hz))
+            core.mesh_push_vertex(gm.mesh, core.vec3(x, ground_y(f, x, z), z), (i as float) / (CELLS as float), (j as float) / (CELLS as float), nrm)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < CELLS {
+        i = 0
+        while i < CELLS {
+            a = j * n + i
+            core.mesh_push_triangle(gm.mesh, a, a + n + 1, a + 1)
+            core.mesh_push_triangle(gm.mesh, a, a + n, a + n + 1)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.model_update_matrix(gm)
+    core.model_recalculate_bounds(gm)
+    core.model_set_name(gm, "Ground")
+    core.model_matte(gm, 1.0, 1.0, 1.0)
+    core.model_set_texture(gm, l.picture)
+    core.model_set_casts_shadow(gm, false)
+    add(l, gm)
+    l.ground = gm as ptr
+    outer_ground(l)
+    sward(l, e, f, s)
+    fences(l, e, f)
+    pen_house(l, e, s)
+    trees(l, e, f)
+    creek(l, f)
+    horizon(l, e, f, s)
+    return l
+}
+
+// The far ground: a wide sheet of grass under the fog.
+outer_ground(l: *Land) {
+    name = paint.picture("sheep://far grass", 256, 256) {
+        fill(0x5aa044)
+        blotches(60, 0.10, 0x6cb04c, 0.5, 3)
+        blotches(40, 0.07, 0x4a8a38, 0.5, 11)
+        blotches(30, 0.08, 0x9aae52, 0.35, 21)
+        speckle(0.10, 5)
+    }
+    // four slabs round the painted square (one big sheet would cover the dips)
+    big = 1400.0
+    side = big - REACH
+    k = 0
+    while k < 4 {
+        w = 2.0 * big
+        d = side
+        x = 0.0
+        z = 0.0
+        if k == 0 {
+            z = 0.0 - (REACH + side * 0.5)
+        } else if k == 1 {
+            z = REACH + side * 0.5
+        } else if k == 2 {
+            w = side
+            d = 2.0 * REACH
+            x = 0.0 - (REACH + side * 0.5)
+        } else {
+            w = side
+            d = 2.0 * REACH
+            x = REACH + side * 0.5
+        }
+        m = shapes.slab(w, d, w / 40.0, d / 40.0)
+        core.model_set_name(m, "Far ground")
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_texture(m, name)
+        core.model_set_casts_shadow(m, false)
+        core.model_set_position(m, x, 0.0 - 0.02, z)
+        add(l, m)
+        k = k + 1
+    }
+}
+
+// The blades the engine grows over the near ground (ae3d.grass), kept off
+// the pen, the mud, the creek and the tracks.
+sward(l: *Land, e: *Engine, f: *Field, s: *Sim) {
+    size = 2.0 * (field.FENCE + 12.0)
+    gf = grass.grass_field_new(e, 0.0 - field.FENCE - 12.0, 0.0 - field.FENCE - 12.0, size, size, 2.0)
+    grass.grass_field_set_height_fn(gf, grass_height, f as ptr)
+    grass.grass_field_set_ground(gf, 1.0, 1.0, 1.0, "")
+    grass.grass_field_set_colours(gf, core.vec3(0.10, 0.22, 0.06), core.vec3(0.30, 0.50, 0.13), 0.25)
+    grass.grass_field_set_blades(gf, 0.24, 0.035, 1.3)
+    grass.grass_field_set_fade(gf, 26.0, 40.0)
+    grass.grass_field_set_pushable(gf, 1.0)
+    // off the pen, the mud, the creek
+    pw = field.pen_world(f, 0.0, 0.0)
+    k = 0
+    while k < list.size(f.mud) {
+        m = list.get_raw(f.mud, k) as *Disc
+        grass.grass_field_clear_circle(gf, grass.CLEAR_WATER, m.x, m.z, m.r)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        grass.grass_field_clear_line(gf, grass.CLEAR_PATHS, c.x1, c.z1, c.x2, c.z2, c.w + 1.0)
+        k = k + 1
+    }
+    // the pen's floor: a rectangle in its own axes, cleared as a polygon
+    corners = calloc(8, 8) as float[]
+    a = field.pen_world(f, 0.0 - field.HW - 0.5, 0.0 - field.HD - 0.5)
+    b = field.pen_world(f, field.HW + 0.5, 0.0 - field.HD - 0.5)
+    c2 = field.pen_world(f, field.HW + 0.5, field.HD + 0.5)
+    d = field.pen_world(f, 0.0 - field.HW - 0.5, field.HD + 0.5)
+    corners[0] = a.x
+    corners[1] = a.z
+    corners[2] = b.x
+    corners[3] = b.z
+    corners[4] = c2.x
+    corners[5] = c2.z
+    corners[6] = d.x
+    corners[7] = d.z
+    grass.grass_field_clear_polygon(gf, grass.CLEAR_BUILDINGS, corners as ptr, 4)
+    free(corners as ptr)
+    l.grass = gf as ptr
+}
+
+// Posts every 2.6 m and two rails along a wall, and the paddock's boundary.
+fence_run(_ctx: ptr, x1: float, z1: float, x2: float, z2: float, f: *Field) {
+    dx = x2 - x1
+    dz = z2 - z1
+    len = num.hypot(dx, dz)
+    n = (len / 2.6) as int + 1
+    yaw = atan2(dx, dz)
+    k = 0
+    while k <= n {
+        t = (k as float) / (n as float)
+        x = x1 + dx * t
+        z = z1 + dz * t
+        parts.block(_ctx, x, ground_y(f, x, z), z, 0.30, 1.55, 0.30, WOOD_DARK)
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        t = ((k as float) + 0.5) / (n as float)
+        x = x1 + dx * t
+        z = z1 + dz * t
+        y = ground_y(f, x, z)
+        seg = len / (n as float)
+        parts.box_turned(_ctx, x, y + 0.55, z, 0.12, 0.16, seg, WOOD, 0.0, yaw, 0.0)
+        parts.box_turned(_ctx, x, y + 1.1, z, 0.12, 0.16, seg, WOOD_LIGHT, 0.0, yaw, 0.0)
+        k = k + 1
+    }
+}
+
+fences(l: *Land, e: *Engine, f: *Field) {
+    m = parts.model(e, "Fences") {
+        jitter(0.05)
+        k = 0
+        while k < list.size(f.walls) {
+            w = list.get_raw(f.walls, k) as *Seg
+            fence_run(w.x1, w.z1, w.x2, w.z2, f)
+            k = k + 1
+        }
+    }
+    keep(l, m)
+    // the paddock's boundary: a lower, plainer fence
+    p = parts.model(e, "Paddock fence") {
+        jitter(0.05)
+        h = field.FENCE
+        k = 0
+        n = 26
+        while k <= n {
+            t = (k as float) / (n as float)
+            x = 0.0 - h + t * 2.0 * h
+            block(x, ground_y(f, x, h), h, 0.3, 1.3, 0.3, WOOD_DARK)
+            block(x, ground_y(f, x, 0.0 - h), 0.0 - h, 0.3, 1.3, 0.3, WOOD_DARK)
+            block(h, ground_y(f, h, x), x, 0.3, 1.3, 0.3, WOOD_DARK)
+            block(0.0 - h, ground_y(f, 0.0 - h, x), x, 0.3, 1.3, 0.3, WOOD_DARK)
+            k = k + 1
+        }
+        box(0.0, 0.7, h, 2.0 * h, 0.14, 0.12, WOOD)
+        box(0.0, 1.15, h, 2.0 * h, 0.14, 0.12, WOOD_LIGHT)
+        box(0.0, 0.7, 0.0 - h, 2.0 * h, 0.14, 0.12, WOOD)
+        box(0.0, 1.15, 0.0 - h, 2.0 * h, 0.14, 0.12, WOOD_LIGHT)
+        box(h, 0.7, 0.0, 0.12, 0.14, 2.0 * h, WOOD)
+        box(h, 1.15, 0.0, 0.12, 0.14, 2.0 * h, WOOD_LIGHT)
+        box(0.0 - h, 0.7, 0.0, 0.12, 0.14, 2.0 * h, WOOD)
+        box(0.0 - h, 1.15, 0.0, 0.12, 0.14, 2.0 * h, WOOD_LIGHT)
+    }
+    keep(l, p)
+}
+
+// The pen's gate: two tall posts, a cord of bunting, a PEN board, a lantern
+// post, and the golden shaft and gem that say where to go.
+pen_house(l: *Land, e: *Engine, s: *Sim) {
+    f = world.field_of(s)
+    gp = field.pen_world(f, 0.0 - field.HW, 0.0)
+    a = field.pen_world(f, 0.0 - field.HW, 0.0 - field.GATEW * 0.5)
+    b = field.pen_world(f, 0.0 - field.HW, field.GATEW * 0.5)
+    gy = ground_y(f, gp.x, gp.z)
+    yaw = f.pen_a
+    m = parts.model(e, "Gate") {
+        block(a.x, gy, a.z, 0.5, 4.0, 0.5, WOOD_DARK)
+        block(b.x, gy, b.z, 0.5, 4.0, 0.5, WOOD_DARK)
+        box(a.x, gy + 4.1, a.z, 0.8, 0.3, 0.8, WOOD)
+        box(b.x, gy + 4.1, b.z, 0.8, 0.3, 0.8, WOOD)
+        box_turned(gp.x, gy + 3.84, gp.z, 0.06, 0.06, field.GATEW + 1.1, 0x8d5f31, 0.0, yaw, 0.0)
+        // a lantern on its post beside the gate
+        block(b.x + sin(yaw) * 0.0 - cos(yaw) * 0.0, gy, b.z, 0.2, 0.1, 0.2, WOOD_DARK)
+    }
+    keep(l, m)
+    // the bunting: a row of little flags on the cord
+    colours = calloc(5, 4) as int[]
+    colours[0] = 0xffcf4d
+    colours[1] = 0xe05a3c
+    colours[2] = 0xf7f3e7
+    colours[3] = 0x4fa3d8
+    colours[4] = 0x7ed957
+    bunt = parts.model(e, "Bunting") {
+        k = 0
+        while k < 7 {
+            t = ((k as float) + 0.5) / 7.0 - 0.5
+            // along the cord (the pen's z axis), hanging a little in the middle
+            lp = field.pen_world(f, 0.0 - field.HW - 0.05, t * (field.GATEW + 1.0))
+            sag = 0.0 - 0.18 * (1.0 - 4.0 * t * t)
+            cone_turned(lp.x, gy + 3.7 + sag, lp.z, 0.22, 0.46, colours[k % 5], 3.14159, 0.0, 0.0)
+            k = k + 1
+        }
+    }
+    free(colours as ptr)
+    keep(l, bunt)
+    l.pennants = bunt as ptr
+    // the gate's beacon: a golden shaft in the air over the gap, a gem on top
+    shaft = shapes.frustum_open(0.55, 1.15, 16.0, 16)
+    core.model_set_name(shaft, "Gate shaft")
+    core.model_matte(shaft, 1.0, 0.78, 0.2)
+    core.model_set_blend(shaft, core.BLEND_ADD)
+    core.model_set_double_sided(shaft, true)
+    core.model_set_casts_shadow(shaft, false)
+    core.model_set_exposure(shaft, 2.0)
+    core.model_set_alpha(shaft, 0.16)
+    core.model_set_position(shaft, gp.x, gy + 8.0, gp.z)
+    add(l, shaft)
+    l.beacon = shaft as ptr
+    gem = parts.model(e, "Gate gem") {
+        ball(0.0, 0.0, 0.0, 0.55, 0xffd25a)
+        ball(0.0, 0.0, 0.0, 0.9, 0xfff0b0)
+    }
+    keep(l, gem)
+    l.gem = gem as ptr
+    // the pen's rails get posts at its corners (the fences cover the walls)
+}
+
+// Trees: one model of every trunk and crown.
+trees(l: *Land, e: *Engine, f: *Field) {
+    if list.size(f.trees) == 0 { return }
+    m = parts.model(e, "Trees") {
+        jitter(0.10)
+        k = 0
+        while k < list.size(f.trees) {
+            t = list.get_raw(f.trees, k) as *Tree
+            k = k + 1
+            gy = ground_y(f, t.x, t.z)
+            dice = rng.seeded(t.seed)
+            bark = 0x7a5130
+            if rng.chance(dice, 0.5) { bark = 0x6b452a }
+            cyl(t.x, gy + t.h * 0.45, t.z, 0.38, t.h * 0.9, bark)
+            block(t.x, gy, t.z, 1.0, 0.34, 1.0, bark)
+            dark = 0x254c22
+            body = 0x3d7330
+            top = 0x8dbb4a
+            if t.kind == 3 {
+                dark = 0x163a2c
+                body = 0x255538
+                top = 0x4c8145
+            }
+            if t.kind == 4 {
+                dark = 0x3a5433
+                body = 0x587a41
+                top = 0x93ad5c
+            }
+            if t.kind == 1 {
+                // a tall poplar column
+                j = 0
+                while j < 7 {
+                    u = (j as float) / 6.0
+                    r = (1.35 * (1.0 - u * 0.62) + 0.6)
+                    cc = body
+                    if j > 4 { cc = top }
+                    ball(t.x + cos((j as float) * 2.1) * 0.5, gy + t.h + 0.2 + u * 3.6, t.z + sin((j as float) * 2.1) * 0.5, r, cc)
+                    j = j + 1
+                }
+            } else if t.kind == 3 {
+                // a layered fir
+                j = 0
+                while j < 5 {
+                    u = (j as float) / 4.0
+                    r = 2.1 * (1.0 - u * 0.8) + 0.4
+                    cone(t.x, gy + t.h * 0.7 + u * 3.6 + 1.0, t.z, r, 2.0, body)
+                    j = j + 1
+                }
+            } else if t.kind == 4 {
+                // a low bramble
+                j = 0
+                while j < 5 {
+                    a = (j as float) * 1.3
+                    ball(t.x + cos(a) * 0.7, gy + t.h + 0.4, t.z + sin(a) * 0.7, 0.7, body)
+                    j = j + 1
+                }
+                ball(t.x, gy + t.h + 0.5, t.z, 0.8, top)
+            } else {
+                // a round shade tree or a spreading oak
+                j = 0
+                while j < 8 {
+                    a = (j as float) / 8.0 * 6.2832 + 0.3
+                    rr = 1.55
+                    if t.kind == 2 { rr = 2.1 }
+                    ball(t.x + cos(a) * rr, gy + t.h + 0.5 + ((j % 3) as float) * 0.3, t.z + sin(a) * rr, 1.35, dark)
+                    j = j + 1
+                }
+                ball(t.x, gy + t.h + 1.6, t.z, 1.8, body)
+                ball(t.x + 0.4, gy + t.h + 2.5, t.z - 0.3, 1.3, top)
+                ball(t.x - 0.6, gy + t.h + 2.0, t.z + 0.5, 1.2, body)
+            }
+        }
+    }
+    keep(l, m)
+}
+
+// The creek: a ribbon of water down each channel, a little above its bed.
+creek(l: *Land, f: *Field) {
+    if list.size(f.chans) == 0 { return }
+    name = paint.picture("sheep://water", 128, 128) {
+        fill(0x4f98b8)
+        stripes(9, 0.16, 0x86c4d8, 0.45)
+        blotches(30, 0.08, 0xbfe6ee, 0.35, 5)
+        speckle(0.05, 2)
+    }
+    m = core.model_new()
+    k = 0
+    vi = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        k = k + 1
+        dx = c.x2 - c.x1
+        dz = c.z2 - c.z1
+        len = num.hypot(dx, dz)
+        nx = (0.0 - dz) / len
+        nz = dx / len
+        segs = (len / 2.0) as int + 1
+        j = 0
+        while j <= segs {
+            t = (j as float) / (segs as float)
+            x = c.x1 + dx * t
+            z = c.z1 + dz * t
+            y = ground_y(f, x, z) + 0.14
+            hw = c.w * 0.5 + 0.8
+            up = core.vec3(0.0, 1.0, 0.0)
+            core.mesh_push_vertex(m.mesh, core.vec3(x - nx * hw, y, z - nz * hw), 0.0, t * len / 6.0, up)
+            core.mesh_push_vertex(m.mesh, core.vec3(x + nx * hw, y, z + nz * hw), 1.0, t * len / 6.0, up)
+            if j > 0 {
+                a = vi - 2
+                core.mesh_push_triangle(m.mesh, a, a + 3, a + 1)
+                core.mesh_push_triangle(m.mesh, a, a + 2, a + 3)
+            }
+            vi = vi + 2
+            j = j + 1
+        }
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_set_name(m, "Creek")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_texture(m, name)
+    core.model_set_alpha(m, 0.72)
+    core.model_set_blend(m, core.BLEND_ALPHA)
+    core.model_set_double_sided(m, true)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_reflectivity(m, 0.5)
+    add(l, m)
+}
+
+// Hills round the horizon, the barn and the mill in the distance.
+horizon(l: *Land, e: *Engine, f: *Field, s: *Sim) {
+    m = parts.model(e, "Hills") {
+        jitter(0.08)
+        k = 0
+        while k < 34 {
+            a = (k as float) / 34.0 * 6.2832
+            r = 230.0 + (((k * 7) % 5) as float) * 22.0
+            sz = 70.0 + (((k * 13) % 7) as float) * 12.0
+            tone = 0x4b8a4a
+            if k % 3 == 1 { tone = 0x5a9a50 }
+            if k % 3 == 2 { tone = 0x42784a }
+            ball(cos(a) * r, 0.0 - sz * 0.5, sin(a) * r, sz, tone)
+            k = k + 1
+        }
+    }
+    keep(l, m)
+    // the barn and the mill, outside the fence
+    bx = 0.0 - 62.0
+    bz = 0.0 - 54.0
+    barn = parts.model(e, "Barn") {
+        box(bx, 3.2, bz, 13.0, 6.4, 9.0, 0xa8342a)
+        box_turned(bx, 7.6, bz - 2.3, 14.0, 0.5, 5.4, 0x7a2a22, 0.5, 0.0, 0.0)
+        box_turned(bx, 7.6, bz + 2.3, 14.0, 0.5, 5.4, 0x7a2a22, 0.0 - 0.5, 0.0, 0.0)
+        box(bx, 2.0, bz + 4.55, 4.0, 4.0, 0.2, 0xf2ead8)
+    }
+    keep(l, barn)
+    mx = 70.0
+    mz = 0.0 - 66.0
+    mill = parts.model(e, "Mill") {
+        cyl(mx, 1.1, mz, 3.4, 2.2, 0x8b7c63)
+        cyl(mx, 8.0, mz, 2.4, 11.6, 0xd9c49a)
+        cyl(mx, 13.95, mz, 2.5, 0.3, 0x7d5a38)
+        cone(mx, 15.6, mz, 2.5, 3.0, 0x9c4436)
+        group("blades", mx, 13.2, mz + 2.0) {
+            box(0.0, 0.0, 0.0, 0.5, 11.0, 0.18, 0xe9e0c8)
+            box(0.0, 0.0, 0.0, 11.0, 0.5, 0.18, 0xe9e0c8)
+        }
+    }
+    keep(l, mill)
+    l.mill = mill as ptr
+}
+
+// ── Each frame ─────────────────────────────────────────────────────────
+
+// The slow things: the mill's blades, the gate's shaft and gem.
+tick(l: *Land, t: float) {
+    mill = l.mill as *KitModel
+    parts.turn(mill, "blades", core.quat_rotate(t * 0.7, core.vec3(0.0, 0.0, 1.0)))
+    parts.place(mill, core.vec3(0.0, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+}
+
+// Everything taken out of the engine.
+release(l: *Land) {
+    e = l.e as *Engine
+    k = 0
+    while k < list.size(l.models) {
+        engine.engine_remove_model(e, list.get_raw(l.models, k) as *Model)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(l.kits) {
+        m = list.get_raw(l.kits, k) as *KitModel
+        j = 0
+        while j < parts.KINDS {
+            mesh = parts.mesh_of(m, j)
+            if mesh != null { engine.engine_remove_model(e, mesh) }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    if l.grass != null { grass.grass_field_free(e, l.grass as *GrassField) }
+}

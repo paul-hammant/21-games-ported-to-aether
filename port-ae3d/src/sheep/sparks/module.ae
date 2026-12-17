@@ -1,0 +1,251 @@
+// sheep.sparks: what the rules said happened, drawn: the bursts of dust,
+// grass, mud, spray, wool, feathers, confetti and glitter (GPU particles,
+// ae3d.particles), the rings that run out over the grass, and the engine's
+// own storm. kit.juice carries the words (juice.burst "dust" x y z n,
+// "ring_gold" with a size); this turns each into what the original's
+// `bits`, `dust` and `ring` made.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.particles
+import ae3d.particles (Emitter)
+import ae3d.weather
+import ae3d.weather (Weather)
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kit.num
+import kit.shapes
+import sheep.world
+
+extern pow(x: float, y: float) -> float
+
+const RINGS = 48
+
+struct Keyed {
+    key: int
+    em: ptr                    // *Emitter
+}
+
+struct Ring {
+    x: float
+    y: float
+    z: float
+    size: float
+    age: float
+    life: float
+    hex: int
+}
+
+struct Sparks {
+    e: ptr
+    emitters: ptr              // list of *Keyed
+    rings: ptr                 // list of *Ring, alive
+    pool: ptr                  // *Model: the rings' instances
+    weather: ptr               // *Weather
+    hurt: float                // the red flash's age left
+    thunder: float
+}
+
+channel(hex: int, shift: int) -> float {
+    return pow(((hex >> shift) & 255) as float / 255.0, 2.2)
+}
+
+sparks(e: *Engine) -> *Sparks {
+    s = heap.new(Sparks)
+    s.e = e as ptr
+    s.emitters = list.new()
+    s.rings = list.new()
+    m = shapes.ring(0.88, 1.0, 40)
+    core.model_set_name(m, "sheep rings")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_blend(m, core.BLEND_ADD)
+    core.model_set_double_sided(m, true)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_exposure(m, 6.0)
+    core.model_set_alpha(m, 1.0)
+    _ok = core.model_enable_instancing(m, RINGS)
+    _c = core.model_enable_instance_colors(m)
+    k = 0
+    while k < RINGS {
+        core.model_set_instance_transform(m, k, core.vec3(0.0, 0.0 - 9000.0, 0.0), core.vec3(0.0, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+        k = k + 1
+    }
+    engine.engine_add_model(e, m)
+    s.pool = m as ptr
+    w = weather.weather_new(e)
+    s.weather = w as ptr
+    return s
+}
+
+// A round's weather: a storm as hard as its wind, or clear.
+set_storm(s: *Sparks, on: bool, wind: float, a: float) {
+    w = s.weather as *Weather
+    if on {
+        weather.weather_set(w, weather.STORM, num.clamp(wind * 0.6, 0.3, 0.9))
+        weather.weather_set_wind(w, core.vec3(sin_of(a), 0.0, cos_of(a)), 6.0 + wind * 6.0)
+    } else {
+        weather.weather_set(w, weather.CLEAR, 0.0)
+    }
+}
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+sin_of(a: float) -> float { return sin(a) }
+cos_of(a: float) -> float { return cos(a) }
+
+// The emitter for a colour and a blend, made the first time it is asked for.
+emitter_for(s: *Sparks, hex: int, add: bool) -> *Emitter {
+    key = hex * 2
+    if add { key = key + 1 }
+    k = 0
+    while k < list.size(s.emitters) {
+        kd = list.get_raw(s.emitters, k) as *Keyed
+        if kd.key == key { return kd.em as *Emitter }
+        k = k + 1
+    }
+    r = channel(hex, 16)
+    g = channel(hex, 8)
+    b = channel(hex, 0)
+    em = particles.emitter(s.e as *Engine, 600) {
+        gpu(true)
+        position(0.0, 0.0 - 5000.0, 0.0)
+        direction(0.0, 1.0, 0.0, 180.0)
+        rate(0.0)
+        speed(2.0, 6.0)
+        life(0.5, 0.9)
+        gravity(0.0, 0.0, 0.0)
+        drag(0.6)
+        size(0.3, 0.1)
+        colour(r, g, b)
+        colour_over_life(0.0, r, g, b, 1.0)
+        colour_over_life(0.7, r, g, b, 0.8)
+        colour_over_life(1.0, r, g, b, 0.0)
+    }
+    if add {
+        particles.set_blend(em, core.BLEND_ADD)
+        particles.set_glow(em, 1.4)
+    } else {
+        particles.set_blend(em, core.BLEND_ALPHA)
+    }
+    made = heap.new(Keyed)
+    made.key = key
+    made.em = em as ptr
+    list.add_raw(s.emitters, made as ptr)
+    return em
+}
+
+// A burst of `n` from (x, y, z): `hex`, thrown about at `speed`, `size`
+// across, living `life` seconds, pulled `fall` m/s per second (down is negative).
+burst(s: *Sparks, x: float, y: float, z: float, n: int, hex: int, add: bool, speed: float, size: float, life: float, fall: float) {
+    em = emitter_for(s, hex, add)
+    particles.set_position(em, core.vec3(x, y, z))
+    particles.set_direction(em, core.vec3(0.0, 1.0, 0.0), 180.0)
+    particles.set_speed(em, speed * 0.4, speed)
+    particles.set_lifetime(em, life * 0.6, life)
+    particles.set_gravity(em, core.vec3(0.0, fall, 0.0))
+    particles.set_size(em, size, size * 0.4)
+    particles.burst(em, n)
+}
+
+ring_hex(name: string) -> int {
+    if name == "ring_gold" { return 0xffc94a }
+    if name == "ring_white" { return 0xcfeef5 }
+    if name == "ring_red" { return 0xff4a3a }
+    if name == "ring_green" { return 0x9be86a }
+    if name == "ring_orange" { return 0xff7a3a }
+    if name == "ring_cream" { return 0xfff0b0 }
+    return 0xffe08a
+}
+
+// Every event of the frame the rules said, acted on.
+react(s: *Sparks, fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        k = k + 1
+        if ev.kind != juice.BURST { continue }
+        n = ev.amount as int
+        name = ev.text
+        if string.starts_with(name, "ring_") == 1 {
+            ring(s, ev.x, ev.y, ev.z, ev.amount, ring_hex(name))
+        } else if name == "dust" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0xd8cfa4, false, 2.4, 0.5, 0.9, 0.0)
+        } else if name == "dust_big" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0xcbbd90, false, 4.0, 0.9, 1.0, 0.0 - 1.0)
+        } else if name == "grass" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0x8cc94c, false, 4.5, 0.18, 0.6, 0.0 - 12.0)
+        } else if name == "mud" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0x6b5334, false, 4.0, 0.22, 0.6, 0.0 - 11.0)
+        } else if name == "splash" {
+            burst(s, ev.x, ev.y, ev.z, n * 3, 0xe6f6f8, false, 3.2, 0.2, 0.45, 0.0 - 13.0)
+        } else if name == "wool" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0xfffdf3, false, 2.8, 0.2, 0.65, 0.0 - 7.0)
+        } else if name == "wool_big" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0xf2ead6, false, 4.5, 0.28, 1.1, 0.0 - 6.0)
+        } else if name == "heart" {
+            burst(s, ev.x, ev.y, ev.z, 5, 0xff7a96, true, 1.2, 0.45, 1.4, 1.5)
+        } else if name == "confetti" {
+            burst(s, ev.x, ev.y, ev.z, n / 4 + 1, 0xffd15c, true, 6.0, 0.3, 1.6, 0.0 - 5.0)
+            burst(s, ev.x, ev.y, ev.z, n / 4 + 1, 0xff6b6b, true, 6.0, 0.3, 1.6, 0.0 - 5.0)
+            burst(s, ev.x, ev.y, ev.z, n / 4 + 1, 0x7ed957, true, 6.0, 0.3, 1.6, 0.0 - 5.0)
+            burst(s, ev.x, ev.y, ev.z, n / 4 + 1, 0x6bb6ff, true, 6.0, 0.3, 1.6, 0.0 - 5.0)
+        } else if name == "confetti_small" {
+            burst(s, ev.x, ev.y, ev.z, n, 0xffe58a, true, 3.5, 0.22, 1.1, 0.0 - 6.0)
+        } else if name == "sparkle" {
+            burst(s, ev.x, ev.y, ev.z, n, 0xffe0a0, true, 2.5, 0.2, 0.9, 1.0)
+        } else if name == "feathers" {
+            burst(s, ev.x, ev.y, ev.z, n * 2, 0x2c2c38, false, 3.0, 0.24, 1.2, 0.0 - 2.0)
+        } else if name == "hurt" {
+            s.hurt = 0.5
+        } else if name == "lightning" {
+            s.thunder = 0.25
+        }
+    }
+}
+
+ring(s: *Sparks, x: float, y: float, z: float, size: float, hex: int) {
+    if size <= 0.0 { return }
+    if list.size(s.rings) >= RINGS { return }
+    r = heap.new(Ring)
+    r.x = x
+    r.y = y + 0.08
+    r.z = z
+    r.size = size
+    r.life = 0.35 + size * 0.05
+    r.hex = hex
+    list.add_raw(s.rings, r as ptr)
+}
+
+// The rings grown and laid into the pool; the flashes aged.
+tick(s: *Sparks, dt: float) {
+    m = s.pool as *Model
+    up = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+    k = list.size(s.rings) - 1
+    while k >= 0 {
+        r = list.get_raw(s.rings, k) as *Ring
+        r.age = r.age + dt
+        if r.age >= r.life {
+            list.remove(s.rings, k)
+            heap.free(r)
+        }
+        k = k - 1
+    }
+    k = 0
+    while k < RINGS {
+        if k < list.size(s.rings) {
+            r = list.get_raw(s.rings, k) as *Ring
+            t = r.age / r.life
+            rad = r.size * (1.0 - (1.0 - t) * (1.0 - t)) * 0.5 + 0.2
+            a = (1.0 - t) * (1.0 - t)
+            core.model_set_instance_transform(m, k, core.vec3(r.x, r.y, r.z), core.vec3(rad, 1.0, rad), up)
+            core.model_set_instance_color(m, k, channel(r.hex, 16) * a * 0.6, channel(r.hex, 8) * a * 0.6, channel(r.hex, 0) * a * 0.6)
+        } else {
+            core.model_set_instance_transform(m, k, core.vec3(0.0, 0.0 - 9000.0, 0.0), core.vec3(0.0, 0.0, 0.0), up)
+        }
+        k = k + 1
+    }
+    s.hurt = num.most(0.0, s.hurt - dt)
+    s.thunder = num.most(0.0, s.thunder - dt)
+}

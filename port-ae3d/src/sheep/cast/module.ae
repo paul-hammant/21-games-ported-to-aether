@@ -1,0 +1,456 @@
+// sheep.cast: the animals and props of a round on the screen: a model of
+// parts (sheep.figures) for the dog, each sheep, ram, crow, magpie, wolf,
+// bull, fox, donkey, scarecrow, fleece, bale and trough, put where the rules
+// have them each frame, their legs, heads, wings and tails turned by what
+// they are doing. Needs an engine; the rules know nothing of it.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.parts
+import kit.parts (KitModel)
+import kit.rng
+import sheep.field
+import sheep.field (Field, Prop)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+import sheep.figures
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+
+const DOG_S = 1.28
+const ANIMAL_S = 0.88
+
+// The coats: the collar and tail-tip colours by coat number.
+const COAT_COUNT = 4
+
+struct Cast {
+    e: ptr                  // *Engine
+    dog: ptr                // *KitModel
+    sheep: ptr              // list of *KitModel, a sheep each
+    rams: ptr
+    crows: ptr
+    magpies: ptr
+    wolves: ptr
+    bulls: ptr
+    foxes: ptr
+    donkeys: ptr
+    scarecrows: ptr
+    fleeces: ptr
+    dens: ptr
+    props: ptr              // bales and troughs
+    coat: int
+    phase: float
+}
+
+coat_colour(coat: int) -> int {
+    if coat == 1 { return 0x2f9e63 }
+    if coat == 2 { return 0xe0a21f }
+    if coat == 3 { return 0x8d4fd0 }
+    return 0xa8352c
+}
+
+coat_light(coat: int) -> int {
+    if coat == 1 { return 0x63d18e }
+    if coat == 2 { return 0xffcf5c }
+    if coat == 3 { return 0xc08cff }
+    return 0xd1553f
+}
+
+up() -> Vec3 { return core.vec3(0.0, 1.0, 0.0) }
+yawq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+pitch(a: float) -> Quat { return core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0)) }
+roll(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 0.0, 1.0)) }
+
+// ── Making them ────────────────────────────────────────────────────────
+
+// One wool colour from the original's palette, by a draw 0 to 1.
+wool_of(u: float) -> int {
+    if u < 0.38 { return 0xfffdf2 }
+    if u < 0.60 { return 0xfff6de }
+    if u < 0.74 { return 0xfdecc8 }
+    if u < 0.86 { return 0xf6e2c2 }
+    if u < 0.95 { return 0xecd6ae }
+    return 0xd8bc92
+}
+
+mark_of(k: int) -> int {
+    if k == 1 { return 0xd8613f }
+    if k == 2 { return 0xc98a3a }
+    if k == 3 { return 0xa86a72 }
+    if k == 4 { return 0x9c6b4a }
+    return 0xb8564f
+}
+
+// The models of a round's cast, one for each thing the rules placed.
+build(e: *Engine, s: *Sim) -> *Cast {
+    c = heap.new(Cast)
+    c.e = e as ptr
+    c.coat = s.coat
+    dice = rng.seeded(s.index * 13 + 5)
+    c.dog = figures.dog(e, coat_colour(s.coat), coat_light(s.coat)) as ptr
+    parts.resize(c.dog as *KitModel, DOG_S)
+    c.sheep = list.new()
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        m = null_model()
+        if h.kind == world.PRIZE {
+            m = figures.prize(e)
+        } else if h.kind == world.LAMB {
+            w = wool_of(rng.unit(dice))
+            m = figures.lamb(e, w, 0xe9e3d0, 0xfffdf6)
+        } else {
+            w = wool_of(rng.unit(dice))
+            f1 = 0x3b3027
+            f2 = 0x59493a
+            q = rng.below(dice, 4)
+            if q == 1 {
+                f1 = 0x241f24
+                f2 = 0x3d3740
+            } else if q == 2 {
+                f1 = 0x5c4029
+                f2 = 0x7a563a
+            } else if q == 3 {
+                f1 = 0x474a52
+                f2 = 0x63676f
+            }
+            mk = 0
+            if h.mark > 0 { mk = mark_of(h.mark) }
+            m = figures.ewe(e, w, shade_of(w), 0xffffff, f1, f2, mk)
+        }
+        parts.resize(m, h.scale)
+        list.add_raw(c.sheep, m as ptr)
+        k = k + 1
+    }
+    c.rams = many(e, s.rams, 0)
+    c.crows = many(e, s.crows, 1)
+    c.magpies = many(e, s.magpies, 2)
+    c.wolves = many(e, s.wolves, 3)
+    c.bulls = many(e, s.bulls, 4)
+    c.foxes = many(e, s.foxes, 5)
+    c.donkeys = many(e, s.donkeys, 6)
+    c.scarecrows = many(e, s.scarecrows, 7)
+    c.fleeces = many(e, s.fleeces, 8)
+    c.dens = many(e, s.dens, 9)
+    c.props = list.new()
+    f = world.field_of(s)
+    k = 0
+    while k < list.size(f.props) {
+        p = list.get_raw(f.props, k) as *Prop
+        m = null_model()
+        if p.kind == field.BALE {
+            m = figures.bale(e, p.seed)
+        } else {
+            m = figures.trough(e)
+        }
+        list.add_raw(c.props, m as ptr)
+        k = k + 1
+    }
+    return c
+}
+
+null_model() -> *KitModel { return null }
+
+// A slightly darker wool for the shaded blocks.
+shade_of(w: int) -> int {
+    r = ((w >> 16) & 255) * 92 / 100
+    g = ((w >> 8) & 255) * 92 / 100
+    b = (w & 255) * 88 / 100
+    return (r << 16) | (g << 8) | b
+}
+
+many(e: *Engine, src: ptr, kind: int) -> ptr {
+    out = list.new()
+    k = 0
+    while k < list.size(src) {
+        m = null_model()
+        if kind == 0 { m = figures.ram(e) }
+        if kind == 1 { m = figures.crow(e) }
+        if kind == 2 { m = figures.magpie(e) }
+        if kind == 3 { m = figures.wolf(e) }
+        if kind == 4 { m = figures.bull(e) }
+        if kind == 5 { m = figures.fox(e) }
+        if kind == 6 { m = figures.donkey(e) }
+        if kind == 7 { m = figures.scarecrow(e) }
+        if kind == 8 { m = figures.fleece(e) }
+        if kind == 9 { m = figures.den(e) }
+        list.add_raw(out, m as ptr)
+        k = k + 1
+    }
+    return out
+}
+
+// Every model of the cast out of the engine.
+release(c: *Cast) {
+    e = c.e as *Engine
+    drop(e, c.dog as *KitModel)
+    drop_all(e, c.sheep)
+    drop_all(e, c.rams)
+    drop_all(e, c.crows)
+    drop_all(e, c.magpies)
+    drop_all(e, c.wolves)
+    drop_all(e, c.bulls)
+    drop_all(e, c.foxes)
+    drop_all(e, c.donkeys)
+    drop_all(e, c.scarecrows)
+    drop_all(e, c.fleeces)
+    drop_all(e, c.dens)
+    drop_all(e, c.props)
+}
+
+drop(e: *Engine, m: *KitModel) {
+    k = 0
+    while k < parts.KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null { engine.engine_remove_model(e, mesh) }
+        k = k + 1
+    }
+}
+
+drop_all(e: *Engine, l: ptr) {
+    k = 0
+    while k < list.size(l) {
+        drop(e, list.get_raw(l, k) as *KitModel)
+        k = k + 1
+    }
+}
+
+// ── Moving them ────────────────────────────────────────────────────────
+
+at(x: float, y: float, z: float) -> Vec3 { return core.vec3(x, y, z) }
+
+// The four legs swung (a stride of `amp` radians), in the diagonal gait.
+legs(m: *KitModel, phase: float, amp: float) {
+    parts.turn(m, "lf", pitch(sin(phase * 2.0) * amp))
+    parts.turn(m, "rb", pitch(sin(phase * 2.0 + 0.5) * amp))
+    parts.turn(m, "rf", pitch(sin(phase * 2.0 + num.PI) * amp))
+    parts.turn(m, "lb", pitch(sin(phase * 2.0 + num.PI + 0.5) * amp))
+}
+
+// Each frame: everything placed and turned as the round has it.
+sync(c: *Cast, s: *Sim, t: float) {
+    c.phase = t
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    // the dog
+    dm = c.dog as *KitModel
+    run = 0.0
+    if d.moving {
+        run = 0.62
+        if d.sprinting { run = 1.0 }
+    }
+    gait = run * 0.72
+    if d.sprinting { gait = run }
+    legs(dm, d.phase * 0.5, (0.62 + 0.30 * gait) * num.least(1.0, run * 4.0))
+    parts.turn(dm, "tail", yawq(sin(d.phase * 1.2) * (0.14 + run * 0.2)))
+    nod = 0.0 - 0.06 * run
+    if d.bark_fx > 0.0 { nod = 0.0 - 0.3 }
+    if d.stun > 0.0 { nod = 0.5 }
+    parts.turn(dm, "head", core.quat_mul(yawq(d.watch), pitch(nod)))
+    sq = 1.0 + sin(d.squash * num.PI) * 0.16
+    parts.resize(dm, DOG_S * sq)
+    bob = 0.0
+    if d.moving { bob = num.abs(sin(d.phase)) * 0.06 }
+    dy = d.y + bob
+    if d.stun > 0.0 { dy = dy - 0.25 }
+    parts.place(dm, at(d.x, dy, d.z), yawq(d.yaw))
+    // the sheep
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        m = list.get_raw(c.sheep, k) as *KitModel
+        k = k + 1
+        if h.lost {
+            parts.show(m, false)
+            continue
+        }
+        amp = num.least(1.0, h.speed / 2.5) * 0.55
+        if h.carrier != null {
+            // hanging from a thief, legs kicking
+            legs(m, h.phase * 1.6, 0.55)
+            parts.place(m, at(h.x, h.y, h.z), core.quat_mul(yawq(h.yaw), roll(sin(t * 7.0) * 0.22)))
+            continue
+        }
+        legs(m, h.phase, amp)
+        head = h.head_down * (0.72 + sin(t * 6.0 + h.phase) * 0.12)
+        if h.scare > 0.45 { head = head - 0.3 }
+        parts.turn(m, "head", pitch(head))
+        if h.kind == world.PRIZE { parts.turn(m, "star", yawq(t * 2.4)) }
+        sqz = 0.0
+        if h.squash > 0.0 { sqz = sin(h.squash * num.PI * 2.2) * h.squash * 0.20 }
+        parts.resize(m, h.scale * (1.0 - sqz * 0.3))
+        hop = 0.0
+        if h.speed > 0.4 { hop = num.abs(sin(h.phase * 2.0)) * 0.07 }
+        parts.place(m, at(h.x, h.y + hop, h.z), yawq(h.yaw))
+    }
+    // rams
+    k = 0
+    while k < list.size(s.rams) {
+        r = list.get_raw(s.rams, k) as *world.Ram
+        m = list.get_raw(c.rams, k) as *KitModel
+        k = k + 1
+        sp = num.hypot(r.vx, r.vz)
+        legs(m, r.phase, num.least(1.0, sp / 3.0) * 0.6)
+        parts.conceal(m, "warn", r.state != world.REAR)
+        parts.turn(m, "warn", yawq(t * 3.0))
+        parts.shift(m, "warn", 0.0, sin(t * 14.0) * 0.14, 0.0)
+        rear = 0.0
+        if r.state == world.REAR { rear = 0.0 - 0.25 }
+        parts.resize(m, 0.9 * ANIMAL_S)
+        parts.place(m, at(r.x, r.y, r.z), core.quat_mul(yawq(r.yaw), pitch(rear)))
+    }
+    // bulls
+    k = 0
+    while k < list.size(s.bulls) {
+        b = list.get_raw(s.bulls, k) as *world.Bull
+        m = list.get_raw(c.bulls, k) as *KitModel
+        k = k + 1
+        sp = num.hypot(b.vx, b.vz)
+        legs(m, b.phase, num.least(1.0, sp / 3.0) * 0.62)
+        parts.turn(m, "head", pitch(b.head * 0.5))
+        parts.turn(m, "tail", pitch(sin(b.phase * 2.2) * 0.35))
+        parts.conceal(m, "warn", b.state != world.REAR)
+        parts.turn(m, "warn", yawq(t * 3.0))
+        parts.shift(m, "warn", 0.0, sin(t * 14.0) * 0.16, 0.0)
+        parts.resize(m, 0.78)
+        parts.place(m, at(b.x, b.y, b.z), yawq(b.yaw))
+    }
+    // wolves, foxes, donkeys
+    k = 0
+    while k < list.size(s.wolves) {
+        w = list.get_raw(s.wolves, k) as *world.Wolf
+        m = list.get_raw(c.wolves, k) as *KitModel
+        k = k + 1
+        sp = num.hypot(w.vx, w.vz)
+        legs(m, w.phase, num.least(1.0, sp / 3.0) * 0.7)
+        parts.turn(m, "tail", yawq(sin(w.phase * 1.4) * 0.3))
+        parts.turn(m, "head", pitch(0.0 - 0.1 * num.least(1.0, sp / 4.0)))
+        parts.resize(m, 0.86)
+        parts.place(m, at(w.x, w.y, w.z), yawq(w.yaw))
+    }
+    k = 0
+    while k < list.size(s.foxes) {
+        x = list.get_raw(s.foxes, k) as *world.Fox
+        m = list.get_raw(c.foxes, k) as *KitModel
+        k = k + 1
+        sp = num.hypot(x.vx, x.vz)
+        legs(m, x.phase * 0.75, 0.25 + sp * 0.07)
+        parts.turn(m, "tail", yawq(sin(x.phase * 0.8) * 0.22))
+        parts.resize(m, 1.16)
+        parts.place(m, at(x.x, x.y, x.z), yawq(x.yaw))
+    }
+    k = 0
+    while k < list.size(s.donkeys) {
+        dk = list.get_raw(s.donkeys, k) as *world.Donkey
+        m = list.get_raw(c.donkeys, k) as *KitModel
+        k = k + 1
+        sp = num.hypot(dk.vx, dk.vz)
+        legs(m, dk.phase * 0.75, 0.12 + sp * 0.16)
+        parts.turn(m, "tail", yawq(sin(t * 3.4 + dk.phase) * 0.3))
+        nodd = sin(t * 0.9 + dk.phase) * 0.08
+        if dk.state == world.SPOOKED { nodd = nodd - 0.2 }
+        parts.turn(m, "head", pitch(nodd))
+        parts.resize(m, 1.12)
+        want = 0.0
+        if num.hypot(dk.vx, dk.vz) > 0.05 { want = atan2f(dk.vx, dk.vz) } else { want = dk.yaw }
+        parts.place(m, at(dk.x, dk.y, dk.z), yawq(want))
+    }
+    // the birds
+    k = 0
+    while k < list.size(s.crows) {
+        cr = list.get_raw(s.crows, k) as *world.Crow
+        m = list.get_raw(c.crows, k) as *KitModel
+        k = k + 1
+        flap = sin(cr.phase) * 0.7
+        parts.turn(m, "wl", roll(flap))
+        parts.turn(m, "wr", roll(0.0 - flap))
+        facing = cr.a + num.PI * 0.5
+        bank = 0.0
+        if cr.state == world.DIVE {
+            bank = 0.4
+            if cr.tgt != null {
+                h = cr.tgt as *Sheep
+                facing = atan2f(h.x - cr.x, h.z - cr.z)
+            }
+        }
+        parts.resize(m, 1.4)
+        parts.place(m, at(cr.x, cr.y, cr.z), core.quat_mul(yawq(facing), roll(bank)))
+    }
+    k = 0
+    while k < list.size(s.magpies) {
+        mp = list.get_raw(s.magpies, k) as *world.Magpie
+        m = list.get_raw(c.magpies, k) as *KitModel
+        k = k + 1
+        flap = sin(mp.phase) * 0.8
+        parts.turn(m, "wl", roll(flap))
+        parts.turn(m, "wr", roll(0.0 - flap))
+        parts.conceal(m, "grip", mp.state != world.CARRY)
+        facing = mp.a + num.PI * 0.5
+        bank = 0.0
+        if mp.state == world.DIVE && mp.tgt != null {
+            h = mp.tgt as *Sheep
+            facing = atan2f(h.x - mp.x, h.z - mp.z)
+            bank = 0.45
+        }
+        if mp.state == world.CARRY {
+            facing = atan2f(mp.esc_x - mp.x, mp.esc_z - mp.z)
+            bank = 0.12
+        }
+        parts.resize(m, 1.7)
+        parts.place(m, at(mp.x, mp.y, mp.z), core.quat_mul(yawq(facing), roll(bank)))
+    }
+    // the fixtures that move: scarecrows sway, fleeces spin, dens stand
+    k = 0
+    while k < list.size(s.scarecrows) {
+        sc = list.get_raw(s.scarecrows, k) as *world.Scarecrow
+        m = list.get_raw(c.scarecrows, k) as *KitModel
+        k = k + 1
+        parts.turn(m, "head", core.quat_mul(yawq(sin(t * 0.8 + sc.ph) * 0.2), roll(sin(t * 1.9 + sc.ph) * 0.05)))
+        parts.place(m, at(sc.x, field.terrain_h(f, sc.x, sc.z), sc.z), roll(sin(t * 1.5 + sc.ph) * 0.045))
+    }
+    k = 0
+    while k < list.size(s.fleeces) {
+        fl = list.get_raw(s.fleeces, k) as *world.Fleece
+        m = list.get_raw(c.fleeces, k) as *KitModel
+        k = k + 1
+        if fl.taken {
+            parts.show(m, false)
+            continue
+        }
+        parts.place(m, at(fl.x, fl.y + 1.5 + sin(t * 2.0 + fl.ph) * 0.22, fl.z), yawq(t * 1.3 + fl.ph))
+    }
+}
+
+// What never moves: the dens, bales and troughs, placed once.
+place_still(c: *Cast, s: *Sim) {
+    f = world.field_of(s)
+    k = 0
+    while k < list.size(s.dens) {
+        dn = list.get_raw(s.dens, k) as *world.Den
+        m = list.get_raw(c.dens, k) as *KitModel
+        k = k + 1
+        r = world.round_of(s)
+        parts.place(m, at(dn.x, field.terrain_h(f, dn.x, dn.z), dn.z), yawq(atan2f(f.gate_x - dn.x, f.gate_z - dn.z) + num.PI))
+    }
+    k = 0
+    while k < list.size(f.props) {
+        p = list.get_raw(f.props, k) as *Prop
+        m = list.get_raw(c.props, k) as *KitModel
+        k = k + 1
+        turn = (p.seed as float) * 1.7
+        if p.kind == field.BALE {
+            parts.resize(m, 1.0)
+        } else {
+            parts.resize(m, 1.0)
+            turn = (k as float) * 2.4
+        }
+        parts.place(m, at(p.x, field.terrain_h(f, p.x, p.z), p.z), yawq(turn))
+    }
+}
+
+extern atan2(y: float, x: float) -> float
+atan2f(y: float, x: float) -> float { return atan2(y, x) }
