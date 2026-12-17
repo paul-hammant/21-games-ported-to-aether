@@ -1,0 +1,750 @@
+// neon.cast: the car and everything on the road as neon.figs figures, and
+// the frame's stamping of them where the run has them. The look is the
+// original's round-27 art direction: dark hulls traced by hot neon, a tall
+// light column on every hazard so it reads from a third of the way down the
+// highway, a pool of light on the tarmac under it, the danger colours
+// (orange, red, magenta) kept for danger and cyan for what is good.
+
+import std.list
+import ae3d.core
+import neon.track
+import neon.sectors
+import neon.sectors (Skin)
+import neon.run
+import neon.run (Run, Ent, Rival)
+import neon.step
+import neon.figs
+import neon.figs (Figs, Fig, Pose)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+
+const DARK = 0x16102c              // hazard metal
+const DARK2 = 0x0c0a1a
+const ORANGE = 0xff6a10
+const PI = 3.14159265
+
+struct Cast {
+    figs: ptr                      // *Figs
+    cars: ptr                      // *Fig[4]: the car in each livery
+    orb: ptr
+    gate1: ptr
+    gate2: ptr
+    pod: ptr
+    gapmark: ptr
+    traffic: ptr
+    drone: ptr
+    phase: ptr
+    shield: ptr
+    od: ptr
+    pcore: ptr
+    magnet: ptr
+    ramp: ptr
+    oncom: ptr
+    sweeper: ptr
+    nitro: ptr
+    mine: ptr
+    turret: ptr
+    bolt: ptr
+    spike2: ptr
+    spike3: ptr
+    spike5: ptr
+    scrape: ptr
+    warp: ptr
+    cp: ptr
+    rival: ptr
+    bubble: ptr
+    shell: ptr
+    warp_b: ptr
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// A tall light column on a hazard (the original's makeBeam).
+// ── The car ────────────────────────────────────────────────────────────
+
+car_fig(fs: *Figs, k: Skin) -> *Fig {
+    return figs.figure(fs, "car ${k.name}") {
+        // the hull: a low dark wedge, its deck and tail traced by the trim
+        box(0.0, -0.06, 0.1, 1.92, 0.36, 4.3, k.hull)
+        box(0.0, 0.16, 0.55, 1.6, 0.16, 3.0, k.hull)
+        solid(figs.WEDGE, 0.0, -0.24, -2.25, 1.78, 0.34, 1.0, k.hull)
+        turned(0.0, PI, 0.0)
+        solid(figs.BALL, 0.0, 0.34, 0.05, 1.08, 0.62, 2.0, 0x0a0c22)
+        glow(figs.BOX, 0.0, 0.47, 0.06, 0.08, 0.06, 1.7, k.trim)
+        // wheel pods
+        solid(figs.CYL, -0.98, -0.12, -1.35, 0.66, 0.42, 0.66, DARK2)
+        turned(0.0, 0.0, PI * 0.5)
+        solid(figs.CYL, 0.98, -0.12, -1.35, 0.66, 0.42, 0.66, DARK2)
+        turned(0.0, 0.0, PI * 0.5)
+        solid(figs.CYL, -0.98, -0.12, 1.45, 0.72, 0.46, 0.72, DARK2)
+        turned(0.0, 0.0, PI * 0.5)
+        solid(figs.CYL, 0.98, -0.12, 1.45, 0.72, 0.46, 0.72, DARK2)
+        turned(0.0, 0.0, PI * 0.5)
+        glow(figs.TORUS, -1.2, -0.12, 1.45, 0.66, 0.66, 0.66, k.trim)
+        turned(0.0, 0.0, PI * 0.5)
+        glow(figs.TORUS, 1.2, -0.12, 1.45, 0.66, 0.66, 0.66, k.trim)
+        turned(0.0, 0.0, PI * 0.5)
+        // the trim down both flanks and across the nose
+        glow(figs.BOX, -0.97, 0.1, 0.0, 0.05, 0.05, 4.2, k.trim)
+        glow(figs.BOX, 0.97, 0.1, 0.0, 0.05, 0.05, 4.2, k.trim)
+        glow(figs.BOX, 0.0, -0.1, -2.72, 1.6, 0.05, 0.05, k.trim)
+        // the wing and its endplates
+        box(0.0, 0.62, 1.95, 2.1, 0.07, 0.42, k.hull)
+        box(-1.02, 0.42, 1.95, 0.06, 0.42, 0.46, k.hull)
+        box(1.02, 0.42, 1.95, 0.06, 0.42, 0.46, k.hull)
+        glow(figs.BOX, 0.0, 0.67, 2.15, 2.1, 0.035, 0.035, k.trim)
+        // the tail: one light bar, the engines
+        box(0.0, 0.04, 2.28, 1.86, 0.32, 0.06, DARK2)
+        glow(figs.BOX, 0.0, 0.1, 2.32, 1.7, 0.1, 0.04, k.tl)
+        glow(figs.DISC, -0.5, -0.06, 2.33, 0.34, 1.0, 0.34, k.tr)
+        turned(PI * 0.5, 0.0, 0.0)
+        glow(figs.DISC, 0.5, -0.06, 2.33, 0.34, 1.0, 0.34, k.tr)
+        turned(PI * 0.5, 0.0, 0.0)
+        // the underglow and the light under the car
+        haze(figs.DISC, 0.0, -0.5, 0.3, 2.3, 1.0, 4.2, figs.dim(k.under, 0.05))
+        halo(0.0, -0.2, 2.4, 1.5, figs.dim(k.light, 0.25))
+    }
+}
+
+// ── Things on the road ─────────────────────────────────────────────────
+
+// A beam of light standing at x, `h` metres tall.
+beam(_ctx: ptr, x: float, h: float, hex: int) {
+    figs.haze(_ctx, figs.CYL, x, h * 0.5, 0.0, 0.09, h, 0.09, hex)
+}
+
+gate_fig(fs: *Figs, lanes: int) -> *Fig {
+    w = (lanes as float) * track.LANE_W * 0.92
+    return figs.figure(fs, "gate ${lanes}") {
+        haze(figs.QUAD, 0.0, 0.60, 0.0, w, 1.15, 1.0, 0x7a2a10)
+        haze(figs.QUAD, 0.0, 0.60, -0.30, w, 1.15, 1.0, 0x5a1e0a)
+        glow(figs.BOX, 0.0, 0.10, 0.0, w, 0.10, 0.14, 0xff8a2a)
+        glow(figs.BOX, 0.0, 1.16, 0.0, w, 0.10, 0.14, 0xff8a2a)
+        box(0.0 - w * 0.5, 1.07, 0.0, 0.16, 2.15, 0.16, DARK)
+        box(w * 0.5, 1.07, 0.0, 0.16, 2.15, 0.16, DARK)
+        glow(figs.OCTA, 0.0 - w * 0.5, 2.28, 0.0, 0.38, 0.38, 0.38, 0xffd06a)
+        glow(figs.OCTA, w * 0.5, 2.28, 0.0, 0.38, 0.38, 0.38, 0xffd06a)
+        beam(0.0 - w * 0.5, 8.6, ORANGE)
+        beam(w * 0.5, 8.6, ORANGE)
+        glow(figs.BOX, 0.0, 2.02, 0.1, w, 0.11, 0.04, 0xffa040)
+        // the JUMP sign over it: a chevron of light
+        glow(figs.BOX, -0.35, 2.85, 0.0, 0.8, 0.12, 0.05, 0xffb050)
+        turned(0.0, 0.0, 0.6)
+        glow(figs.BOX, 0.35, 2.85, 0.0, 0.8, 0.12, 0.05, 0xffb050)
+        turned(0.0, 0.0, -0.6)
+        haze(figs.DISC, 0.0, 0.05, 0.0, w + 1.8, 1.0, 3.2, 0x5a2006)
+        haze(figs.QUAD, 0.0, 0.04, 7.2, w * 0.66, 13.0, 1.0, 0x2a1004)
+        turned(PI * 0.5, 0.0, 0.0)
+    }
+}
+
+pod_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "pod") {
+        solid(figs.OCTA, 0.0, 1.7, 0.0, 1.44, 3.46, 1.44, 0x40041c)
+        spin(1)
+        glow(figs.OCTA, 0.0, 1.7, 0.0, 1.0, 2.5, 1.0, 0xff0f4d)
+        spin(1)
+        glow(figs.TORUS, 0.0, 0.24, 0.0, 1.9, 1.9, 1.9, 0xffd24a)
+        spin(2)
+        halo(0.0, 1.7, 0.0, 1.5, 0xff2550)
+        beam(0.0, 3.2, 0xff1e46)
+        haze(figs.DISC, 0.0, 0.06, 0.0, 3.2, 1.0, 3.2, 0x601030)
+    }
+}
+
+orb_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "orb") {
+        solid(figs.ICO, 0.0, 0.0, 0.0, 0.88, 0.88, 0.88, 0x08d8e8)
+        spin(1)
+        glow(figs.ICO, 0.0, 0.0, 0.0, 0.62, 0.62, 0.62, 0x1ec8e0)
+        spin(1)
+        glow(figs.ICO, 0.0, 0.0, 0.0, 0.34, 0.34, 0.34, 0xffffff)
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 1.24, 1.24, 1.24, 0x6fe4f0)
+        tag(figs.T_ROLL2)
+        halo(0.0, 0.0, 0.0, 0.6, 0x206070)
+        haze(figs.DISC, 0.0, -1.05, 0.0, 2.0, 1.0, 2.0, 0x0a3038)
+    }
+}
+
+gapmark_fig(fs: *Figs) -> *Fig {
+    w = track.ROAD_HALF * 2.0 + 1.0
+    return figs.figure(fs, "void mark") {
+        box(0.0 - w * 0.5, 2.4, 0.0, 0.22, 4.8, 0.22, DARK)
+        box(w * 0.5, 2.4, 0.0, 0.22, 4.8, 0.22, DARK)
+        box(0.0, 4.8, 0.0, w, 0.24, 0.24, DARK)
+        glow(figs.BOX, 0.0, 4.66, 0.14, w, 0.08, 0.04, 0xff8a1e)
+        glow(figs.OCTA, 0.0 - w * 0.5, 5.1, 0.0, 0.5, 0.5, 0.5, 0xffb020)
+        glow(figs.OCTA, w * 0.5, 5.1, 0.0, 0.5, 0.5, 0.5, 0xffb020)
+        beam(0.0 - w * 0.5, 9.0, ORANGE)
+        beam(w * 0.5, 9.0, ORANGE)
+        // the GAP sign: two hot bars over a dark gap
+        glow(figs.BOX, -1.6, 4.3, 0.0, 2.2, 0.36, 0.06, 0xff6a10)
+        glow(figs.BOX, 1.6, 4.3, 0.0, 2.2, 0.36, 0.06, 0xff6a10)
+        halo(0.0, 4.3, 0.0, 2.6, 0x502008)
+    }
+}
+
+traffic_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "traffic") {
+        box(0.0, 0.0, 0.0, 1.9, 0.6, 4.2, 0x3a0a18)
+        box(0.0, 0.42, 0.3, 1.5, 0.36, 2.2, 0x14060c)
+        glow(figs.BOX, 0.0, 0.1, 2.12, 1.7, 0.12, 0.04, 0xff2038)
+        glow(figs.BOX, -0.7, -0.1, 2.12, 0.3, 0.1, 0.04, 0xffa040)
+        glow(figs.BOX, 0.7, -0.1, 2.12, 0.3, 0.1, 0.04, 0xffa040)
+        glow(figs.BOX, -0.96, 0.0, 0.0, 0.04, 0.05, 4.0, 0xff5ec8)
+        glow(figs.BOX, 0.96, 0.0, 0.0, 0.04, 0.05, 4.0, 0xff5ec8)
+        glow(figs.OCTA, 0.0, 0.78, 0.2, 0.3, 0.3, 0.3, 0xffb020)
+        halo(0.0, 0.2, 2.4, 1.6, 0x601018)
+        haze(figs.DISC, 0.0, -0.5, 0.0, 2.6, 1.0, 5.0, 0x401020)
+        // a chevron over the roof: OVERTAKE
+        glow(figs.BOX, -0.3, 1.6, 0.0, 0.7, 0.1, 0.05, 0xff8a3c)
+        turned(0.0, 0.0, -0.6)
+        glow(figs.BOX, 0.3, 1.6, 0.0, 0.7, 0.1, 0.05, 0xff8a3c)
+        turned(0.0, 0.0, 0.6)
+    }
+}
+
+oncom_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "oncoming") {
+        box(0.0, 0.0, 0.0, 2.0, 0.7, 4.4, 0x1a1420)
+        box(0.0, 0.5, -0.2, 1.6, 0.4, 2.2, 0x0a0810)
+        glow(figs.BOX, -0.62, 0.05, -2.22, 0.5, 0.16, 0.04, 0xffffff)
+        glow(figs.BOX, 0.62, 0.05, -2.22, 0.5, 0.16, 0.04, 0xffffff)
+        halo(-0.62, 0.05, -2.6, 1.6, 0x9090a0)
+        halo(0.62, 0.05, -2.6, 1.6, 0x9090a0)
+        halo(0.0, 0.4, -3.0, 4.2, 0x403848)
+        glow(figs.OCTA, 0.0, 0.95, 0.0, 0.36, 0.36, 0.36, 0xff2038)
+        // the WRONG WAY sign: a red bar over it
+        glow(figs.BOX, 0.0, 3.3, 0.0, 2.6, 0.4, 0.06, 0xff2038)
+        haze(figs.DISC, 0.0, -0.5, -4.0, 2.4, 1.0, 9.0, 0x302838)
+        beam(0.0, 6.0, 0xff2038)
+    }
+}
+
+drone_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "drone") {
+        solid(figs.BALL, 0.0, 2.6, 0.0, 1.1, 0.8, 1.1, 0x1a0812)
+        spin(1)
+        glow(figs.BALL, 0.0, 2.55, -0.45, 0.36, 0.36, 0.36, 0xff2038)
+        glow(figs.TORUS, 0.0, 2.6, 0.0, 2.0, 2.0, 2.0, 0xff3a52)
+        tag(figs.T_ROLL1)
+        glow(figs.TORUS, 0.0, 2.6, 0.0, 1.6, 1.6, 1.6, 0xffa040)
+        turned(PI * 0.5, 0.0, 0.0)
+        spin(2)
+        halo(0.0, 2.6, 0.0, 1.4, 0x601018)
+        // the lock: a red column down onto the lane, and a reticle on it
+        haze(figs.CYL, 0.0, 1.3, 0.0, 1.4, 2.6, 1.4, 0x601010)
+        tag(figs.T_SHOW)
+        glow(figs.RING, 0.0, 0.05, 0.0, 2.2, 1.0, 2.2, 0xff2038)
+        tag(figs.T_SHOW)
+        haze(figs.DISC, 0.0, 0.05, 0.0, 2.6, 1.0, 2.6, 0x401018)
+    }
+}
+
+phase_fig(fs: *Figs) -> *Fig {
+    w = 3.0 * track.LANE_W - 0.3
+    return figs.figure(fs, "phase wall") {
+        haze(figs.QUAD, 0.0, 1.3, 0.0, w, 2.6, 1.0, 0)
+        glow(figs.BOX, 0.0, 2.62, 0.0, w, 0.08, 0.08, 0)
+        glow(figs.BOX, 0.0, 0.04, 0.0, w, 0.08, 0.08, 0)
+        box(0.0 - w * 0.5, 1.4, 0.0, 0.2, 2.8, 0.2, DARK)
+        box(w * 0.5, 1.4, 0.0, 0.2, 2.8, 0.2, DARK)
+        glow(figs.OCTA, 0.0 - w * 0.5, 3.0, 0.0, 0.4, 0.4, 0.4, 0)
+        glow(figs.OCTA, w * 0.5, 3.0, 0.0, 0.4, 0.4, 0.4, 0)
+        beam(0.0 - w * 0.5, 8.0, 0)
+        beam(w * 0.5, 8.0, 0)
+        haze(figs.DISC, 0.0, 0.05, 0.0, w + 1.0, 1.0, 3.0, 0)
+    }
+}
+
+pickup(fs: *Figs, name: string, core_hex: int, ring_hex: int, glow_hex: int) -> *Fig {
+    return figs.figure(fs, name) {
+        solid(figs.OCTA, 0.0, 0.0, 0.0, 0.9, 1.1, 0.9, core_hex)
+        spin(1)
+        glow(figs.OCTA, 0.0, 0.0, 0.0, 0.62, 0.8, 0.62, glow_hex)
+        spin(1)
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 1.5, 1.5, 1.5, ring_hex)
+        tag(figs.T_ROLL2)
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 1.3, 1.3, 1.3, ring_hex)
+        turned(PI * 0.5, 0.0, 0.0)
+        spin(2)
+        halo(0.0, 0.0, 0.0, 1.1, glow_hex)
+        haze(figs.DISC, 0.0, -1.05, 0.0, 2.2, 1.0, 2.2, glow_hex)
+    }
+}
+
+ramp_fig(fs: *Figs) -> *Fig {
+    w = (run.RAMP_LANES as float) * track.LANE_W - 0.2
+    return figs.figure(fs, "ramp") {
+        solid(figs.WEDGE, 0.0, 0.0, 0.0, w, 1.5, 8.0, 0x101838)
+        glow(figs.BOX, 0.0 - w * 0.5, 0.75, 0.0, 0.08, 0.08, 8.1, 0x5ef2ff)
+        turned(0.18, 0.0, 0.0)
+        glow(figs.BOX, w * 0.5, 0.75, 0.0, 0.08, 0.08, 8.1, 0x5ef2ff)
+        turned(0.18, 0.0, 0.0)
+        glow(figs.BOX, 0.0, 1.5, -4.0, w, 0.1, 0.1, 0x9ffcff)
+        glow(figs.BOX, 0.0, 0.42, 1.3, w * 0.8, 0.05, 0.1, 0x5ef2ff)
+        turned(0.18, 0.0, 0.0)
+        glow(figs.BOX, 0.0, 0.85, -1.4, w * 0.8, 0.05, 0.1, 0x5ef2ff)
+        turned(0.18, 0.0, 0.0)
+        glow(figs.OCTA, 0.0 - w * 0.5, 2.4, -4.0, 0.45, 0.45, 0.45, 0x9ffcff)
+        glow(figs.OCTA, w * 0.5, 2.4, -4.0, 0.45, 0.45, 0.45, 0x9ffcff)
+        beam(0.0 - w * 0.5, 9.0, 0x2aa8c8)
+        beam(w * 0.5, 9.0, 0x2aa8c8)
+        halo(0.0, 5.5, -4.0, 1.8, 0x206878)
+        haze(figs.DISC, 0.0, 0.05, 2.0, w + 1.6, 1.0, 9.0, 0x0e3a48)
+    }
+}
+
+sweeper_fig(fs: *Figs) -> *Fig {
+    w = run.SWEEP_W
+    return figs.figure(fs, "sweeper") {
+        box(0.0, 1.5, 0.0, w, 3.0, 0.4, 0x200818)
+        haze(figs.QUAD, 0.0, 1.5, 0.22, w, 2.8, 1.0, 0x601028)
+        glow(figs.BOX, 0.0, 3.04, 0.0, w, 0.1, 0.44, 0xff2e9a)
+        glow(figs.BOX, 0.0, 0.08, 0.0, w, 0.1, 0.44, 0xff2e9a)
+        glow(figs.BOX, 0.0 - w * 0.5, 1.5, 0.0, 0.1, 3.0, 0.44, 0xffb020)
+        glow(figs.BOX, w * 0.5, 1.5, 0.0, 0.1, 3.0, 0.44, 0xffb020)
+        glow(figs.OCTA, 0.0 - w * 0.5, 3.4, 0.0, 0.4, 0.4, 0.4, 0xffd06a)
+        glow(figs.OCTA, w * 0.5, 3.4, 0.0, 0.4, 0.4, 0.4, 0xffd06a)
+        beam(0.0, 9.0, 0xff2e9a)
+        haze(figs.DISC, 0.0, 0.05, 0.0, w + 1.6, 1.0, 3.2, 0x501030)
+    }
+}
+
+nitro_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "nitro") {
+        glow(figs.BOX, 0.0, 0.03, 0.0, 2.3, 0.04, 6.0, 0x0e4a5a)
+        glow(figs.BOX, -1.15, 0.05, 0.0, 0.08, 0.05, 6.0, 0x5ef2ff)
+        glow(figs.BOX, 1.15, 0.05, 0.0, 0.08, 0.05, 6.0, 0x5ef2ff)
+        glow(figs.BOX, -0.45, 0.06, -1.6, 1.1, 0.04, 0.22, 0x9ffcff)
+        turned(0.0, -0.7, 0.0)
+        glow(figs.BOX, 0.45, 0.06, -1.6, 1.1, 0.04, 0.22, 0x9ffcff)
+        turned(0.0, 0.7, 0.0)
+        glow(figs.BOX, -0.45, 0.06, 0.6, 1.1, 0.04, 0.22, 0x9ffcff)
+        turned(0.0, -0.7, 0.0)
+        glow(figs.BOX, 0.45, 0.06, 0.6, 1.1, 0.04, 0.22, 0x9ffcff)
+        turned(0.0, 0.7, 0.0)
+        halo(0.0, 0.4, 0.0, 1.8, 0x104050)
+    }
+}
+
+mine_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "mine") {
+        solid(figs.ICO, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0x2a0610)
+        spin(1)
+        solid(figs.CONE, 0.0, 1.55, 0.0, 0.26, 0.46, 0.26, 0x3a0a14)
+        spin(1)
+        solid(figs.CONE, 0.0, 0.45, 0.0, 0.26, 0.46, 0.26, 0x3a0a14)
+        turned(PI, 0.0, 0.0)
+        solid(figs.CONE, 0.55, 1.0, 0.0, 0.26, 0.46, 0.26, 0x3a0a14)
+        turned(0.0, 0.0, 0.0 - PI * 0.5)
+        solid(figs.CONE, -0.55, 1.0, 0.0, 0.26, 0.46, 0.26, 0x3a0a14)
+        turned(0.0, 0.0, PI * 0.5)
+        glow(figs.BALL, 0.0, 1.0, 0.0, 0.5, 0.5, 0.5, 0xff2038)
+        glow(figs.TORUS, 0.0, 1.0, 0.0, 1.7, 1.7, 1.7, 0xffa04a)
+        tag(figs.T_ROLL1)
+        halo(0.0, 1.0, 0.0, 2.0, 0x501010)
+        haze(figs.CYL, 0.0, 2.6, 0.0, 1.2, 5.2, 1.2, 0x300810)
+        glow(figs.RING, 0.0, 0.05, 0.0, 2.4, 1.0, 2.4, 0xff2038)
+        tag(figs.T_SHOW)
+        haze(figs.DISC, 0.0, 0.05, 0.0, 2.6, 1.0, 2.6, 0x401010)
+    }
+}
+
+turret_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "sentry") {
+        solid(figs.OCTA, 0.0, 0.0, 0.0, 1.3, 1.3, 1.3, 0x1a0830)
+        spin(1)
+        glow(figs.OCTA, 0.0, 0.0, 0.0, 1.6, 1.6, 1.6, 0x6a2aff)
+        spin(2)
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 2.2, 2.2, 2.2, 0xd06aff)
+        turned(PI * 0.5, 0.0, 0.0)
+        glow(figs.BALL, 0.0, -0.3, -0.5, 0.4, 0.4, 0.4, 0xffffff)
+        halo(0.0, 0.0, 0.0, 1.8, 0x401060)
+        haze(figs.CYL, 0.0, -1.7, 0.0, 0.6, 3.4, 0.6, 0x301050)
+        // charging: a ball of light and a reticle on the lane it aims at
+        halo(0.0, -0.4, -0.6, 1.4, 0xd06aff)
+        tag(figs.T_SHOW)
+    }
+}
+
+bolt_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "lance") {
+        glow(figs.BALL, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0xffffff)
+        glow(figs.BALL, 0.0, 0.0, 0.0, 0.8, 0.8, 0.8, 0xd06aff)
+        haze(figs.CYL, 0.0, 0.0, -2.4, 0.4, 4.8, 0.4, 0x8030c0)
+        turned(PI * 0.5, 0.0, 0.0)
+        halo(0.0, 0.0, 0.0, 1.6, 0x6020a0)
+    }
+}
+
+spike_fig(fs: *Figs, lanes: int) -> *Fig {
+    w = (lanes as float) * track.LANE_W - 0.2
+    teeth = lanes * 3 + 2
+    return figs.figure(fs, "rake ${lanes}") {
+        box(0.0, 0.12, 0.0, w, 0.24, 1.0, 0x1a1008)
+        glow(figs.BOX, 0.0, 0.26, -0.5, w, 0.06, 0.06, 0xffd020)
+        glow(figs.BOX, 0.0, 0.26, 0.5, w, 0.06, 0.06, 0xffd020)
+        k = 0
+        while k < teeth {
+            x = 0.0 - w * 0.5 + ((k as float) + 0.5) * (w / (teeth as float))
+            z = 0.34
+            if k % 2 == 1 { z = -0.34 }
+            solid(figs.CONE, x, 0.5, z, 0.36, 1.0, 0.36, 0x806040)
+            tag(figs.T_GROW)
+            glow(figs.CONE, x, 0.62, z, 0.16, 0.8, 0.16, 0xffb020)
+            tag(figs.T_GROW)
+            k = k + 1
+        }
+        box(0.0 - w * 0.5, 0.8, 0.0, 0.16, 1.6, 0.16, DARK)
+        box(w * 0.5, 0.8, 0.0, 0.16, 1.6, 0.16, DARK)
+        beam(0.0 - w * 0.5, 7.0, 0xffb020)
+        beam(w * 0.5, 7.0, 0xffb020)
+        haze(figs.DISC, 0.0, 0.05, 0.0, w + 1.2, 1.0, 3.0, 0x503008)
+    }
+}
+
+scrape_fig(fs: *Figs) -> *Fig {
+    w = track.ROAD_HALF * 2.0 + 2.0
+    c = run.SCRAPE_CLEAR
+    return figs.figure(fs, "scrape bar") {
+        box(0.0 - w * 0.5, (c + 1.2) * 0.5, 0.0, 0.3, c + 1.2, 0.3, DARK)
+        box(w * 0.5, (c + 1.2) * 0.5, 0.0, 0.3, c + 1.2, 0.3, DARK)
+        box(0.0, c + 0.55, 0.0, w, 1.1, 0.5, 0x0c0c14)
+        glow(figs.BOX, 0.0, c + 0.02, 0.0, w, 0.05, 0.52, 0x9ffcff)
+        haze(figs.QUAD, 0.0, c - 0.43, 0.0, w - 0.4, 0.86, 1.0, 0x103844)
+        // the clearance slot on the tarmac and the DOWN chevrons
+        glow(figs.BOX, 0.0, 0.03, 0.0, w - 1.6, 0.03, 0.5, 0x2a8090)
+        glow(figs.BOX, -0.4, c + 2.9, 0.0, 0.9, 0.14, 0.06, 0x9ffcff)
+        turned(0.0, 0.0, 0.0 - 0.7)
+        glow(figs.BOX, 0.4, c + 2.9, 0.0, 0.9, 0.14, 0.06, 0x9ffcff)
+        turned(0.0, 0.0, 0.7)
+        glow(figs.BOX, 0.0, c + 1.6, 0.27, 3.0, 0.3, 0.03, 0x5ef2ff)
+        beam(0.0 - w * 0.5, 8.0, 0x2a8090)
+        beam(w * 0.5, 8.0, 0x2a8090)
+    }
+}
+
+warp_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "warp") {
+        glow(figs.TORUS, 0.0, 1.6, 0.0, 3.0, 3.0, 3.0, 0xff2e9a)
+        turned(PI * 0.5, 0.0, 0.0)
+        tag(figs.T_ROLL1)
+        glow(figs.TORUS, 0.0, 1.6, 0.0, 2.4, 2.4, 2.4, 0xffa0d0)
+        turned(PI * 0.5, 0.0, 0.0)
+        tag(figs.T_ROLL2)
+        haze(figs.DISC, 0.0, 1.6, 0.0, 2.6, 1.0, 2.6, 0x501030)
+        turned(PI * 0.5, 0.0, 0.0)
+        haze(figs.DISC, 0.0, 0.05, 0.0, 3.0, 1.0, 3.0, 0x501030)
+    }
+}
+
+// The far ring of a warp gate, its own figure (the gap between them varies).
+warp_b_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "warp b") {
+        glow(figs.TORUS, 0.0, 1.6, 0.0, 3.0, 3.0, 3.0, 0x9ffcff)
+        turned(PI * 0.5, 0.0, 0.0)
+        tag(figs.T_ROLL1)
+        glow(figs.TORUS, 0.0, 1.6, 0.0, 2.4, 2.4, 2.4, 0xd6fbff)
+        turned(PI * 0.5, 0.0, 0.0)
+        tag(figs.T_ROLL2)
+        haze(figs.DISC, 0.0, 1.6, 0.0, 2.6, 1.0, 2.6, 0x204850)
+        turned(PI * 0.5, 0.0, 0.0)
+        haze(figs.DISC, 0.0, 0.05, 0.0, 3.0, 1.0, 3.0, 0x204850)
+    }
+}
+
+cp_fig(fs: *Figs) -> *Fig {
+    w = track.ROAD_HALF * 2.0 + 2.0
+    return figs.figure(fs, "checkpoint") {
+        box(0.0 - w * 0.5, 3.0, 0.0, 0.3, 6.0, 0.3, DARK)
+        box(w * 0.5, 3.0, 0.0, 0.3, 6.0, 0.3, DARK)
+        glow(figs.BOX, 0.0, 6.0, 0.0, w, 0.3, 0.3, 0xffd75e)
+        glow(figs.BOX, 0.0 - w * 0.5, 3.0, 0.2, 0.06, 6.0, 0.06, 0xffd75e)
+        glow(figs.BOX, w * 0.5, 3.0, 0.2, 0.06, 6.0, 0.06, 0xffd75e)
+        haze(figs.QUAD, 0.0, 3.0, 0.0, w, 6.0, 1.0, 0x201808)
+        glow(figs.BOX, 0.0, 0.03, 0.0, w - 2.0, 0.03, 0.6, 0xffd75e)
+        halo(0.0, 6.0, 0.0, 3.0, 0x504010)
+    }
+}
+
+rival_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "interceptor") {
+        box(0.0, -0.06, 0.1, 2.0, 0.4, 4.6, 0x24262e)
+        box(0.0, 0.2, 0.4, 1.6, 0.2, 3.0, 0x14161c)
+        solid(figs.BALL, 0.0, 0.36, 0.1, 1.1, 0.6, 2.0, 0x060608)
+        glow(figs.BOX, 0.0, 0.1, 2.45, 1.8, 0.12, 0.04, 0xff2038)
+        glow(figs.BOX, -0.99, 0.08, 0.0, 0.05, 0.05, 4.4, 0xff2038)
+        glow(figs.BOX, 0.99, 0.08, 0.0, 0.05, 0.05, 4.4, 0xff2038)
+        glow(figs.BOX, -0.3, 0.62, 0.3, 0.5, 0.1, 0.2, 0xff2038)
+        glow(figs.BOX, 0.3, 0.62, 0.3, 0.5, 0.1, 0.2, 0x5ef2ff)
+        box(0.0, 0.66, 2.05, 2.2, 0.07, 0.42, 0x24262e)
+        halo(0.0, 0.0, 2.6, 2.0, 0x601018)
+        haze(figs.DISC, 0.0, -0.5, 0.2, 2.8, 1.0, 5.6, 0x501018)
+        glow(figs.RING, 0.0, -0.5, 0.0, 3.4, 1.0, 3.4, 0xff2038)
+        tag(figs.T_SHOW)
+    }
+}
+
+bubble_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "shield") {
+        haze(figs.ICO, 0.0, 0.0, 0.0, 3.4, 2.4, 5.6, 0)
+        spin(1)
+    }
+}
+
+shell_fig(fs: *Figs) -> *Fig {
+    return figs.figure(fs, "phase shell") {
+        haze(figs.OCTA, 0.0, 0.0, 0.0, 3.0, 2.0, 5.2, 0x401070)
+        spin(1)
+    }
+}
+
+cast_new(fs: *Figs) -> *Cast {
+    c = heap.new(Cast)
+    c.figs = fs as ptr
+    c.cars = calloc(4, 8)
+    k = 0
+    while k < sectors.skin_count() {
+        (c.cars as ptr[])[k] = car_fig(fs, sectors.skin(k)) as ptr
+        k = k + 1
+    }
+    c.orb = orb_fig(fs) as ptr
+    c.gate1 = gate_fig(fs, 1) as ptr
+    c.gate2 = gate_fig(fs, 2) as ptr
+    c.pod = pod_fig(fs) as ptr
+    c.gapmark = gapmark_fig(fs) as ptr
+    c.traffic = traffic_fig(fs) as ptr
+    c.drone = drone_fig(fs) as ptr
+    c.phase = phase_fig(fs) as ptr
+    c.shield = pickup(fs, "shield", 0x3a2a08, 0xffd25e, 0xffd75e) as ptr
+    c.od = pickup(fs, "overdrive", 0x3a0820, 0xff8ad2, 0xff2ea6) as ptr
+    c.pcore = pickup(fs, "phase core", 0x1a0830, 0xd68cff, 0xc34bff) as ptr
+    c.magnet = pickup(fs, "tractor", 0x180830, 0xa45cff, 0x8a5cff) as ptr
+    c.ramp = ramp_fig(fs) as ptr
+    c.oncom = oncom_fig(fs) as ptr
+    c.sweeper = sweeper_fig(fs) as ptr
+    c.nitro = nitro_fig(fs) as ptr
+    c.mine = mine_fig(fs) as ptr
+    c.turret = turret_fig(fs) as ptr
+    c.bolt = bolt_fig(fs) as ptr
+    c.spike2 = spike_fig(fs, 2) as ptr
+    c.spike3 = spike_fig(fs, 3) as ptr
+    c.spike5 = spike_fig(fs, 5) as ptr
+    c.scrape = scrape_fig(fs) as ptr
+    c.warp = warp_fig(fs) as ptr
+    c.cp = cp_fig(fs) as ptr
+    c.rival = rival_fig(fs) as ptr
+    c.bubble = bubble_fig(fs) as ptr
+    c.shell = shell_fig(fs) as ptr
+    c.warp_b = warp_b_fig(fs) as ptr
+    return c
+}
+
+// ── Stamping the frame ─────────────────────────────────────────────────
+
+f_of(c: *Cast) -> *Figs { return c.figs as *Figs }
+
+// A pose on the road at s, `off` metres across, `up` over the tarmac.
+on_road(r: *Run, s: float, off: float, up: float) -> Pose {
+    p = figs.pose(track.road_x(s) + off, track.surface_y(s, off) + up, r.travel - s, track.yaw(s))
+    p.roll = 0.0 - track.bank(s)
+    return p
+}
+
+// Shrunk out over the last metres before the lens (the original hid what was
+// about to pass through the camera this way).
+near_k(z: float) -> float {
+    if z > 1.2 { return run.clampf((6.6 - z) / 5.4, 0.0, 1.0) }
+    return 1.0
+}
+
+// The car and its shield or phase shell, as the run has them.
+car(c: *Cast, r: *Run, skin: int, t: float, flash_off: bool) {
+    if flash_off { return }
+    fs = f_of(c)
+    ps = figs.pose(run.car_x(r), run.car_y(r), 0.0, track.yaw(r.travel))
+    cs = r.travel
+    if r.wreck >= 0.0 {
+        w = r.wreck
+        ps.pitch = w * 1.1
+        ps.yaw = ps.yaw + w * 0.7
+        ps.roll = w * 1.6
+        ps.at = core.vec3(ps.at.x, track.surface_y(cs, r.x) + 0.3 + run.maxf(0.0, 0.6 - w * 0.5), 0.0)
+        ps.bright = run.maxf(0.15, 1.0 - w * 0.5)
+    } else {
+        ps.roll = run.clampf(0.0 - r.lane_vel * 0.055, -0.30, 0.30) - track.bank(cs) * 0.9
+        ps.yaw = ps.yaw + run.clampf(0.0 - r.lane_vel * 0.014, -0.20, 0.20)
+        ps.pitch = run.clampf(r.vy * 0.024, -0.26, 0.26)
+        ps.at = core.vec3(ps.at.x, ps.at.y + sin(t * 7.5) * 0.03 + sin(t * 3.1) * 0.02, 0.0)
+        if r.od > 0.0 { ps.bright = 1.3 + 0.4 * sin(t * 14.0) }
+    }
+    k = skin
+    if k < 0 || k > 3 { k = 0 }
+    figs.stamp(fs, (c.cars as ptr[])[k] as *Fig, ps)
+    if r.shield > 0.0 || r.shield_pop > 0.0 {
+        b = figs.pose(ps.at.x, ps.at.y + 0.2, 0.2, ps.yaw)
+        fl = 0.0
+        if r.shield_pop > 0.0 { fl = r.shield_pop / 0.45 }
+        b.a1 = t * 0.7
+        b.scale = 1.0 + fl * 0.5
+        b.tint = 0x4a3a10
+        if fl > 0.0 { b.tint = 0x806a30 }
+        b.bright = 1.0 + 0.3 * sin(t * 5.0) + fl
+        figs.stamp(fs, c.bubble as *Fig, b)
+    }
+    if r.phase > 0.0 {
+        b = figs.pose(ps.at.x, ps.at.y + 0.3, 0.0, ps.yaw)
+        b.a1 = t * 1.4
+        b.scale = 1.0 + 0.04 * sin(t * 6.0)
+        b.bright = 0.8 + 0.4 * sin(t * 9.0)
+        if r.phase < 1.5 { b.bright = b.bright + fabs(sin(t * 16.0)) }
+        figs.stamp(fs, c.shell as *Fig, b)
+    }
+}
+
+// Every thing on the road where it is this frame.
+road(c: *Cast, r: *Run, t: float) {
+    fs = f_of(c)
+    k = 0
+    while k < run.ent_count(r) {
+        e = run.ent_at(r, k)
+        k = k + 1
+        z = r.travel - e.s
+        off = track.lane_x(e.lane_f)
+        if e.has_now { off = track.lane_x(e.lane_now) }
+        if e.has_off { off = e.off_x }
+        pu = 0.5 + 0.5 * sin(t * 6.0 + e.s)
+        kind = e.kind
+        if kind == run.ORB {
+            ps = on_road(r, e.s, off, e.y + sin(t * 3.0 + e.s) * 0.13)
+            ps.a1 = e.spin
+            ps.a2 = e.spin * 0.7
+            ps.scale = run.clampf((0.0 - z - 1.5) / 6.5 + 1.0, 0.0, 1.0)
+            if z > -1.5 { ps.scale = run.clampf(1.0 - (z + 1.5) / 3.0, 0.0, 1.0) }
+            if ps.scale > 0.02 { figs.stamp(fs, c.orb as *Fig, ps) }
+        } else if kind == run.SHIELD || kind == run.OD || kind == run.PCORE || kind == run.MAGNET {
+            ps = on_road(r, e.s, off, e.y + sin(t * 2.6 + e.s) * 0.16)
+            ps.a1 = e.spin
+            ps.a2 = e.spin * 1.3
+            ps.bright = 0.9 + 0.3 * sin(t * 7.0)
+            g = c.shield
+            if kind == run.OD { g = c.od }
+            if kind == run.PCORE { g = c.pcore }
+            if kind == run.MAGNET { g = c.magnet }
+            figs.stamp(fs, g as *Fig, ps)
+        } else {
+            ps = on_road(r, e.s, off, 0.0)
+            ps.scale = near_k(z)
+            if ps.scale < 0.05 { continue }
+            ps.bright = 0.8 + 0.35 * pu
+            g = null as ptr
+            if kind == run.GATE {
+                g = c.gate1
+                if e.lanes > 1 { g = c.gate2 }
+            } else if kind == run.POD {
+                g = c.pod
+                ps.a1 = t * 0.8
+                ps.a2 = t * 2.2
+            } else if kind == run.GAPMARK {
+                g = c.gapmark
+                ps.at = core.vec3(track.road_x(e.s), track.surface_y(e.s, 0.0), z)
+            } else if kind == run.TRAFFIC {
+                g = c.traffic
+                ps.at = core.vec3(ps.at.x, ps.at.y + 0.55, ps.at.z)
+            } else if kind == run.ONCOM {
+                g = c.oncom
+                ps.at = core.vec3(ps.at.x, ps.at.y + 0.6, ps.at.z)
+                ps.bright = 0.9 + 0.3 * sin(t * 15.0 + e.ph)
+            } else if kind == run.DRONE {
+                g = c.drone
+                ps.at = core.vec3(ps.at.x, ps.at.y + sin(t * 2.6 + e.ph) * 0.16, ps.at.z)
+                charge = 0.0
+                if e.lock >= 0.0 && !e.fired { charge = run.clampf(e.lock / 1.05, 0.0, 1.0) }
+                ps.flag = e.lock >= 0.0 && !e.fired
+                ps.a1 = t * 3.4
+                ps.a2 = t * 2.2
+                ps.bright = 0.8 + charge * 1.5 + 0.3 * sin(t * (9.0 + charge * 22.0))
+            } else if kind == run.PHASE {
+                g = c.phase
+                ps.tint = 0x35f0ff
+                ps.bright = 0.5
+                if e.solid {
+                    ps.tint = 0xff2e9a
+                    ps.bright = 0.9 + 0.3 * sin(t * 12.0)
+                }
+            } else if kind == run.RAMP {
+                g = c.ramp
+            } else if kind == run.SWEEPER {
+                g = c.sweeper
+            } else if kind == run.NITRO {
+                g = c.nitro
+                if e.used { ps.bright = 0.3 }
+            } else if kind == run.MINE {
+                g = c.mine
+                ps.at = core.vec3(ps.at.x, ps.at.y + sin(t * 3.2 + e.ph) * 0.12, ps.at.z)
+                ps.flag = e.armed
+                ps.a1 = t * 2.4
+                rate = 6.0
+                if e.armed { rate = 17.0 }
+                p2 = 0.5 + 0.5 * sin(t * rate + e.ph)
+                ps.bright = 0.7 + p2 * 0.6
+                if e.armed { ps.bright = ps.bright + 0.5 }
+            } else if kind == run.TURRET {
+                g = c.turret
+                ps.at = core.vec3(ps.at.x, ps.at.y + e.y + sin(t * 1.6 + e.s) * 0.16, ps.at.z)
+                ps.roll = 0.0
+                ps.a1 = t * 0.9
+                ps.a2 = 0.0 - t * 0.6
+                ps.flag = e.charging || e.flash > 0.0
+                if e.charging { ps.bright = 1.2 + 0.5 * sin(t * 18.0) }
+            } else if kind == run.BOLT {
+                g = c.bolt
+                ds1 = e.s - r.travel
+                ps.at = core.vec3(ps.at.x, ps.at.y + 1.15 + run.clampf(ds1 / 26.0, 0.0, 1.0) * 2.6, ps.at.z)
+                ps.scale = 1.0
+            } else if kind == run.SPIKE {
+                g = c.spike2
+                if e.lanes == 3 { g = c.spike3 }
+                if e.lanes >= 5 { g = c.spike5 }
+                ps.k = 0.12 + e.up * 0.94
+            } else if kind == run.SCRAPE {
+                g = c.scrape
+                ps.at = core.vec3(track.road_x(e.s), track.surface_y(e.s, 0.0), z)
+            } else if kind == run.WARP {
+                if !e.used {
+                    ps.a1 = t * 1.9
+                    ps.a2 = 0.0 - t * 2.7
+                    figs.stamp(fs, c.warp as *Fig, ps)
+                    b = on_road(r, e.s, off + e.dx, 0.0)
+                    b.a1 = 0.0 - t * 1.9
+                    b.a2 = t * 2.7
+                    b.scale = ps.scale
+                    figs.stamp(fs, c.warp_b as *Fig, b)
+                    // the lit link between them on the tarmac
+                    lx, ly, lz = track.point(e.s, off + e.dx * 0.5, r.travel)
+                    figs.put(fs, figs.BOX, figs.GLOW, core.vec3(lx, ly + 0.04, lz), core.vec3(run.absf(e.dx), 0.03, 0.4),
+                             core.quat_rotate(track.yaw(e.s), core.vec3(0.0, 1.0, 0.0)), 0.5 * pu, 0.12, 0.4 * (1.0 - pu) + 0.2)
+                }
+            } else if kind == run.CP {
+                g = c.cp
+                ps.at = core.vec3(track.road_x(e.s), track.surface_y(e.s, 0.0), z)
+                if e.used { ps.bright = 0.25 }
+            }
+            if g != null { figs.stamp(fs, g as *Fig, ps) }
+        }
+    }
+    // the interceptor
+    v = run.riv(r)
+    if v.on {
+        ex, ey, ez, rs = step.rival_place(r)
+        ps = figs.pose(ex, ey + track.HOVER + 0.03 + sin(t * 6.2) * 0.04, ez, track.yaw(rs))
+        ps.roll = 0.0 - track.bank(rs)
+        ps.flag = v.st == run.RIV_BLOCK && v.gap > -6.0 && v.gap < 60.0
+        ps.bright = 0.8 + 0.4 * sin(t * 13.0)
+        ps.scale = run.clampf((v.gap + 9.0) / 11.0, 0.02, 1.0)
+        figs.stamp(fs, c.rival as *Fig, ps)
+    }
+}
