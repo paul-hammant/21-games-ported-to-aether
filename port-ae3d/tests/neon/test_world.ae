@@ -1,0 +1,243 @@
+// Neon Drift's modules over the engine, headless (engine.engine_new(), never
+// run): the road's hooks build and their SPIR-V is the one for them, the
+// strip is laid as the hook expects, every sector's sky paints, the figures
+// fill their pools as the run has things on the road, the sounds know every
+// effect the rules ask for, the demos' table holds, the HUD's numbers.
+//
+//     ./run_tests.sh neon
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.picture
+import kit.juice
+import neon.track
+import neon.sectors
+import neon.run
+import neon.run (Run)
+import neon.beats
+import neon.step
+import neon.roadhooks
+import neon.roadspirv
+import neon.highway
+import neon.highway (Highway)
+import neon.heavens
+import neon.figs
+import neon.figs (Figs, Fig, Pose)
+import neon.cast
+import neon.cast (Cast)
+import neon.city
+import neon.sound
+import neon.sound (Sounds)
+import neon.demos
+import neon.demos (DemoPlan)
+import neon.panels
+import neon.pilot
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+road(fw: @keep ptr) {
+    spec.describe(fw, "the road's hooks") {
+        spec.it("the hooks build with nothing refused") callback {
+            h = highway.highway(null)
+            spec.assert_str_eq(lithooks.hooks_error(h.hooks as *LitHooks), "")
+        }
+        spec.it("the SPIR-V in neon.roadspirv was made for these hooks (run the generator after a change)") callback {
+            h = highway.highway(null)
+            q = roadspirv.neonroad()
+            spec.assert_true(q.hash == lithooks.hash(h.hooks as *LitHooks))
+        }
+        spec.it("the hooked model is the road: 200 rows of 4 and both barriers") callback {
+            t = highway.track_model()
+            spec.assert_eq(core.mesh_vertex_count(t.mesh), 200 * 4 + 200 * 4 + 2)
+        }
+        spec.it("the shader's road is neon.track's road") callback {
+            ok = true
+            s = 0.0
+            while s < 9000.0 {
+                if !near(roadhooks.road_x(s), track.road_x(s), 0.001) { ok = false }
+                if !near(roadhooks.road_dx(s), track.road_dx(s), 0.0001) { ok = false }
+                if !near(roadhooks.road_dxx(s), track.road_dxx(s), 0.000001) { ok = false }
+                if !near(roadhooks.road_y(s), track.road_y(s), 0.001) { ok = false }
+                s = s + 37.0
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a hole paints its pit, its lips and the warning before it") callback {
+            g = roadhooks.gap_terms(105.0, 100.0, 112.0)
+            spec.assert_true(near(g.x, 1.0, 0.0001))
+            w = roadhooks.gap_terms(80.0, 100.0, 112.0)
+            spec.assert_true(w.w > 0.4 && w.x < 0.5)
+            n = roadhooks.gap_terms(30.0, 100.0, 112.0)
+            spec.assert_true(n.w < 0.001)
+        }
+    }
+}
+
+skies(fw: @keep ptr) {
+    spec.describe(fw, "the skies") {
+        spec.it("every sector's sky paints and is registered under its name") callback {
+            ok = true
+            k = 0
+            while k < sectors.count() {
+                name = heavens.paint(sectors.at(k))
+                if name != "neon-sky-${k}" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the ridges dip where the sun sits, so the road runs into it") callback {
+            spec.assert_true(heavens.ridge(heavens.SUN_U) < 0.003)
+            spec.assert_true(heavens.ridge(heavens.SUN_U + 0.2) > 0.003)
+        }
+    }
+}
+
+stamping(fw: @keep ptr) {
+    spec.describe(fw, "the figures") {
+        spec.it("every figure has parts; the car has a part a livery") callback {
+            fs = figs.figs_new(null)
+            c = cast.cast_new(fs)
+            spec.assert_true(figs.part_count(c.orb as *Fig) > 3)
+            spec.assert_true(figs.part_count(c.gate2 as *Fig) > 10)
+            spec.assert_true(figs.part_count((c.cars as ptr[])[3] as *Fig) > 20)
+        }
+        spec.it("a parts hidden by T_SHOW stays out until the pose's flag is up") callback {
+            fs = figs.figs_new(null)
+            c = cast.cast_new(fs)
+            figs.begin(fs)
+            p = figs.pose(0.0, 0.0, 0.0, 0.0)
+            figs.stamp(fs, c.drone as *Fig, p)
+            off = fs.stamped
+            figs.begin(fs)
+            p.flag = true
+            figs.stamp(fs, c.drone as *Fig, p)
+            spec.assert_eq(fs.stamped, off + 2)
+        }
+        spec.it("a frame of a hot sector stamps every thing on the road, the car and the city") callback {
+            fs = figs.figs_new(null)
+            c = cast.cast_new(fs)
+            r = run.run_new(5)
+            run.launch(r, 21)
+            beats.fill(r)
+            figs.begin(fs)
+            cast.car(c, r, 0, 1.0, false)
+            car_n = fs.stamped
+            cast.road(c, r, 1.0)
+            road_n = fs.stamped - car_n
+            city.frame(fs, r, 1.0)
+            spec.assert_eq(car_n, figs.part_count((c.cars as ptr[])[0] as *Fig))
+            spec.assert_true(road_n > run.ent_count(r))
+            spec.assert_true(fs.stamped - car_n - road_n > 48)
+        }
+        spec.it("dim() scales linear light: a quarter is about half the sRGB") callback {
+            d = figs.dim(0xffffff, 0.25)
+            spec.assert_true(((d >> 16) & 255) > 120 && ((d >> 16) & 255) < 140)
+        }
+    }
+}
+
+sounding(fw: @keep ptr) {
+    spec.describe(fw, "the sounds") {
+        spec.it("every sound a whole pilot-driven sector asks for is one neon.sound makes") callback {
+            so = sound.sounds(null)
+            r = run.run_new(77)
+            run.launch(r, 15)
+            p = pilot.pilot_new()
+            k = 0
+            while k < 60 * 40 && r.state != run.OVER {
+                pilot.drive(p, r, 1.0 / 60.0)
+                step.frame(r, 1.0 / 60.0, k % 300 < 90)
+                j = run.fx(r)
+                e = 0
+                while e < juice.count(j) {
+                    ev = juice.event(j, e)
+                    if ev.kind == juice.SOUND { sound.fx(so, ev.text, ev.amount) }
+                    e = e + 1
+                }
+                juice.clear(j)
+                k = k + 1
+            }
+            spec.assert_eq(so.unknown, 0)
+            spec.assert_true(so.played > 20)
+        }
+        spec.it("every sound name the rules use is one neon.sound makes") callback {
+            so = sound.sounds(null)
+            names = ["alarm", "boost", "checkpoint", "crash", "jump", "land", "launch", "lock", "mine", "near", "nitro", "orb", "phase",
+                     "power", "shieldbreak", "siren", "slip", "swish", "tier", "ui", "warn", "win", "zap", "over", "music"]
+            k = 0
+            while k < 25 {
+                sound.fx(so, names[k], 1.0)
+                k = k + 1
+            }
+            spec.assert_eq(so.unknown, 0)
+        }
+        spec.it("the music follows the sector's mood, the eleventh and on the last") callback {
+            so = sound.sounds(null)
+            sound.fx(so, "music", 4.0)
+            spec.assert_eq(so.mood, 4)
+            sound.fx(so, "music", 17.0)
+            spec.assert_eq(so.mood, 9)
+        }
+        spec.it("a duck brings the music back over its time") callback {
+            so = sound.sounds(null)
+            sound.duck(so, 0.14, 1.6)
+            sound.frame(so, 0.8, 30.0, false, 0.0, 0.0, true)
+            spec.assert_true(so.duck > 0.5 && so.duck < 0.65)
+        }
+    }
+}
+
+tables(fw: @keep ptr) {
+    spec.describe(fw, "the demos") {
+        spec.it("thirty demos, each with words and frames") callback {
+            p = demos.plan(1)
+            spec.assert_eq(p.count, 30)
+            ok = true
+            k = 1
+            while k <= 30 {
+                q = demos.plan(k)
+                if q.words == "" || q.frames < 30 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("every pattern a demo meets is one the spawner writes") callback {
+            ok = true
+            k = 1
+            while k <= 30 {
+                q = demos.plan(k)
+                if q.at != "" {
+                    r = run.run_new(k)
+                    run.launch(r, 0)
+                    before = run.ent_count(r)
+                    beats.pattern(r, q.at, 300.0)
+                    if run.ent_count(r) <= before { ok = false }
+                }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the HUD's numbers: thousands and tenths") callback {
+            spec.assert_str_eq(panels.thousands(1234567), "1,234,567")
+            spec.assert_str_eq(panels.thousands(1005), "1,005")
+            spec.assert_str_eq(panels.tenths(4.25), "4.3")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("Neon Drift over the engine, headless (roadhooks, highway, heavens, figs, cast, city, sound, demos)")
+    road(fw)
+    skies(fw)
+    stamping(fw)
+    sounding(fw)
+    tables(fw)
+    return spec.run_summary(fw)
+}

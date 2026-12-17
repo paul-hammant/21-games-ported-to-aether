@@ -100,3 +100,44 @@ props still cast. Not a defect, a note for every indoor game.
 ## Lakefish: small HUD text loses thin stems; additive/alpha instance alpha differs by renderer
 Text at 12 pt or less in `hudvg` drops the stems of i, l, u (hidden 1280x720): "whole" reads "who.e". 13 pt is clean.
 Per-instance alpha (`model_set_instance_alpha`) is honoured on Vulkan and ignored for additive models and for textured alpha models on OpenGL (shadows come out darker). Worked around by folding alpha into instance colour (additive) and one model per strength (alpha).
+
+## Neon Drift: no per-instance emissive (the glow path stands in)
+
+A neon game wants many small parts that give off light, each its own
+colour, in few draws. A material's emissive is one colour for every
+instance. Workaround (src/neon/figs): pools drawn on the lit shader's glow
+path (`core.model_set_exposure(m, 20.0)`, over 10), where the colour is the
+instance's own times exposure/10 and nothing lights it; an added pool sets
+the material's blend too (as Ghosthunt found). A whole highway of hazards is
+about 25 draws. The road itself is light of its own through a lit surface
+hook (emissive over a black albedo), which worked first time on both
+renderers.
+
+- **In ae3d:** an instance emissive (or "emissive = instance colour"
+  switch) on the lit path, so a glowing part can still take the light.
+
+## Hay Run: small things met
+
+- **`physics.heightfield` answers null without `physics.attach(e)`**, and
+  `heightfield_draw(null)` answers null in turn, so the first sign is a
+  crash in `core.model_set_texture` far from the cause
+  (`src/hayrun/main.ae` attaches before the script starts; Amberwick's
+  `main.ae` does the same, but nothing in `docs/heightfields.md`'s example
+  says it must). A line in the doc, or a message from `heightfield`.
+- **The engine's physics cannot be stepped by a suite.** A headless
+  `engine_new()` that is never run has no call that steps the world a
+  frame, so `hayrun.tumble` (fallen bales as rigid bodies on the height
+  field) has no suite: it is only seen in demo runs. The rules carry their
+  own fall for a bale (`hayrun.load.fall`) and the engine's bodies take
+  over through one flag (`held`), which is the seam the suites test
+  instead. In ae3d: a `physics.step(p, dt)` a test may call.
+- **`ae3d.vehicle` is a racing car** (slip-and-load tyres, a drivetrain, a
+  400 Hz step). A game whose vehicle is arcade by design (no side slip, a
+  yaw clamp, a top speed) has nothing lighter to reach for; Hay Run's rig
+  is its own code (`hayrun.drive`). Not tried and failed: read and judged.
+  A kinematic "bicycle" car with a hitch for a trailer would serve Hay Run,
+  Harvest Day's combine and the sheepdog's quad alike.
+- **Seen, not run to ground:** in `shots/hayrun/first-vk.png` the trees and
+  the rig cast shadows on the ground; in `first-gl.png`, the same frame on
+  OpenGL, they cast none. Both are instanced models (`kit.parts`) over a
+  `heightfield_draw` ground. One pair of shots, no smaller program.

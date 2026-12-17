@@ -61,3 +61,30 @@ renaming (`golf.art`, `golf.panels`, `golf.links`). An import alias
 
 Also met: `after`, `make` and `main` are reserved (as a function name, a
 function name and a parameter name); the diagnostics say so clearly.
+
+## Neon Drift: small things met
+
+- `spawn` is reserved (the actor keyword), so a module named `spawn`
+  cannot be called: `spawn.fill(r)` is a parse error ("Expected '(' after
+  'spawn'"). The spawner is `neon.beats`.
+- `list.get_string` answers `(string, err)`, so a one-line
+  `return list.get_string(l, k)` does not type-check; unpack it first.
+- Inside a builder block, a bare call resolves to the receiver module's
+  function of that name first: `paint.picture(...) { glow(...) }` written in
+  a module that has its own `glow` took the module's. The picture moved to a
+  module of its own (`neon.pictures`).
+
+## Hay Run: small things met
+
+- A game module named like an engine module is hidden even from modules
+  that never import the engine's: `src/hayrun/jobs/module.ae` imported as
+  `hayrun.jobs` from `hayrun.panels` gave "Undefined function 'jobs.count'"
+  (ae3d has `ae3d.jobs`, which `ae3d.weather` imports). It built from
+  `hayrun.sim`, which imports no engine module, so the suites passed and
+  only the game's build failed. Renamed `hayrun.sidejobs`. (Gap 2, wider
+  than it reads there.)
+- `make` is reserved as a function name and `none` as a local's (both said
+  clearly by the compiler).
+- `(p as float[])[i]` parses as an expression; a function named like one
+  of its own locals elsewhere in the module is refused, so accessor names
+  like `sx`, `tx` collide with the locals a builder naturally uses.

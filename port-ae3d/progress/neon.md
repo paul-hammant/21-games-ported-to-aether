@@ -57,12 +57,45 @@ bought with stars, and music that reacts to how the run is going.
 1. Read and list: done.
 2. Rules, headless: done. `neon.track`, `neon.sectors`, `neon.run`,
    `neon.beats` (the spawner), `neon.step`, `neon.pilot`, `neon.save`.
-3. The place: -
-4. The player: -
-5. Everything that moves: -
-6. Chrome and campaign: -
-7. Sound: -
-8. Demos, coverage, polish: -
+3. The place: done. The curved, banking road, its barriers and the lattice
+   are one lit hook (`neon.roadhooks`; its Vulkan SPIR-V `neon.roadspirv`,
+   written by `src/neon/roadspirv_gen.ae`): a straight strip laid once
+   (`neon.highway`) and bent in the vertex hook to the road at this frame's
+   travel, painted in the surface hook (the original's road, levee and grid
+   shaders). Each sector's sky (gradient, horizon bands, striped sun and halo,
+   ridges, stars) is painted in code as the engine's sky picture
+   (`neon.heavens`). City towers with lit windows, crowns, spires and
+   beacons, arches, pylons, lamp posts (`neon.city`). Fog, bloom and key
+   light by sector. No shadows (as the original).
+4. The player: done. The car in four liveries, its tilt, squash, hover bob,
+   wreck tumble, invulnerability blink, shield bubble, phase shell, engine
+   trails heating to orange; the chase lens with its counter-swipe, landing
+   dip, pull-back with speed and boost, FOV, roll with the bank, shake.
+5. Everything that moves: done. Every hazard, pickup and the interceptor as
+   figures (`neon.cast`) stamped each frame into shared instanced pools
+   (`neon.figs`, about 25 draws for the whole road): lit dark metal, unlit
+   neon glows (the engine's glow path), added fields and halos.
+6. Chrome and campaign: done. HUD plates (`neon.panels`), the sector select,
+   pause card and end panel (`neon.screens`), saves (`neon.save`).
+7. Sound: done (`neon.sound`, ae3d.synth): the reactive music (ten moods,
+   second layer when hot), engine drone, wind, ~25 effects. Not listened to.
+8. Demos, coverage, polish: 30 demos (`neon.demos`, `./demo.sh neon n`),
+   shot on both renderers in shots/neon (both renderers draw the same
+   picture in every shot looked at). Frame rate on Terminus under the pilot
+   (demo 24, hidden, 1280x720, M6): Vulkan 120 (the cap), OpenGL 83-170.
+   coverage.sh not run.
+
+Suites (tests/neon): sectors 20, run 55, world 19 = 94 cases. Shown to
+fail with mutate.sh: 35 mutations of the rules (three survived at first;
+tests were added until each was killed) and 12 of the modules over the
+engine (two survived, then killed by new cases; one, the demo table's
+count, is an equivalent mutation for this table).
+
+Shots worth a look: shots/neon/menu-*.png (the select), play-*.png (Warm Up
+under the pilot), play-s4-*.png, demo4 (gate jumped), demo6 (void),
+demo7 (drone dodged), demo9 (ramp), demo12 (mines), demo16 (warp),
+demo17 (interceptor), demo20 (wreck, WIPED OUT), demo21 (pause), demo30
+(SECTOR CLEARED).
 
 ## Deviations from the original (on purpose)
 
@@ -79,6 +112,33 @@ bought with stars, and music that reacts to how the run is going.
 - A warp gate pushed against an edge sends its far ring the other way; the
   original could put both rings in one lane.
 
+## What is missing against the original
+
+- The grade pass: scanlines, split-tone, chromatic aberration, corner zoom
+  blur, the warp streaks and the hit tint. The engine's bloom, fog and
+  exposure carry the look; a screen pass (docs/screen-pass.md) would bring
+  the rest and was not attempted.
+- The holographic text signs over hazards (JUMP, LOW, WARP, GAP): drawn as
+  chevrons and bars of light instead of words. The scrape bar's DOWN
+  chevrons and the gate's are there.
+- The far city's scrolling skyline bands (the towers and painted ridges
+  stand in), the speed lines (the original had turned them off too).
+- Touch controls (dropped, desktop).
+- A person has not played it or listened to it.
+
 ## Kit wishes
 
-(none yet)
+- `neon.figs`: figures of solids described in a block and stamped into
+  pools shared by every figure (one pool a shape and a way of drawing: lit,
+  unlit glow coloured by the instance, added). kit.parts makes a model a
+  thing; a road of a hundred things wants the pools shared. Its `dim(hex, f)`
+  (an sRGB colour scaled in linear light) belongs in kit.look or kit.paint.
+- `neon.heavens`: a sky painted in code as an equirectangular picture for
+  `engine_set_sky` (gradient, bands, a sun disc with stripes, ridges): every
+  stylised game could use the painter with its own stops.
+- `neon.roadhooks` + `neon.highway`: a strip bent along a path by a lit
+  vertex hook; the course-streaming runners (Iron Horse, Powder, Rapids) could
+  share the vertex half.
+- kit.juice could name a "ring" event (a ring of light at a place, a colour,
+  a radius) and a "duck" (the music under a crash); neon says them with
+  `juice.say` and kinds of its own (20, 21).
