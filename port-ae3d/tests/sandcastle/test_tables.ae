@@ -1,0 +1,196 @@
+// Sandcastle Defense's tables (sandcastle.tables) held to the original's
+// numbers: seven towers, seventeen foes, twenty-one beaches and the Endless
+// Tide, the gifts, the pearl upgrades, the goals. No window.
+//
+//     ./run_tests.sh sandcastle
+
+import std.spec
+import kit.rng
+import sandcastle.tables
+import sandcastle.tables (Tower, FoeKind, Beach, Wave, Group, Upgrade)
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float) -> bool { return fabs(a - b) < 0.001 }
+
+towers_spec(fw: @keep ptr) {
+    spec.describe(fw, "the towers") {
+        spec.it("there are seven, in the build bar's order") callback {
+            spec.assert_eq(tables.TOWERS, 7)
+            spec.assert_str_eq(tables.tower_at(tables.WALL).name, "Sand Wall")
+            spec.assert_str_eq(tables.tower_at(tables.URCHIN).name, "Urchin Snare")
+        }
+        spec.it("the bucket: 50 shells, 9.5 m, a drop of 14 every 0.65 s") callback {
+            t = tables.tower_at(tables.BUCKET)
+            spec.assert_eq(t.cost, 50)
+            spec.assert_true(near(t.range, 9.5))
+            spec.assert_true(near(t.rate, 0.65))
+            spec.assert_true(near(t.dmg, 14.0))
+        }
+        spec.it("a level multiplies damage by 1.55 and reload by 0.87, range +10%") callback {
+            t = tables.tower_at(tables.BUCKET)
+            spec.assert_true(near(tables.stat_dmg(t, 2, 1.0), 21.7))
+            spec.assert_true(near(tables.stat_dmg(t, 3, 1.0), 33.635))
+            spec.assert_true(near(tables.stat_rate(t, 3, 1.0), 0.65 * 0.87 * 0.87))
+            spec.assert_true(near(tables.stat_range(t, 2, 1.0), 10.45))
+        }
+        spec.it("the parasol's shade grows 13% a level to a cap of 75%") callback {
+            t = tables.tower_at(tables.PARA)
+            spec.assert_true(near(tables.stat_slow(t, 1), 0.42))
+            spec.assert_true(near(tables.stat_slow(t, 3), 0.68))
+        }
+        spec.it("a trap has six bites, two more a level, and does not block") callback {
+            t = tables.tower_at(tables.TRAP)
+            spec.assert_eq(tables.stat_charges(t, 1), 6)
+            spec.assert_eq(tables.stat_charges(t, 3), 10)
+            spec.assert_true(!t.blocks)
+        }
+        spec.it("costs: the bargain gift and upgrade, upgrades and the sale") callback {
+            spec.assert_eq(tables.cost_of(tables.BALL, 1.0, 0), 95)
+            spec.assert_eq(tables.cost_of(tables.BALL, 0.82, 0), 78)
+            spec.assert_eq(tables.cost_of(tables.BALL, 1.0, 3), 75)
+            spec.assert_eq(tables.cost_of(tables.WALL, 0.1, 3), 5)
+            spec.assert_eq(tables.up_cost(tables.BUCKET, 1, 1.0), 43)
+            spec.assert_eq(tables.up_cost(tables.BUCKET, 2, 1.0), 85)
+            spec.assert_eq(tables.sell_value(50), 30)
+        }
+        spec.it("new tools arrive as rewards: two, then the mortar, parasol, sun ray, the rest on beach 9") callback {
+            spec.assert_eq(tables.towers_on(0), 2)
+            spec.assert_eq(tables.towers_on(2), 3)
+            spec.assert_eq(tables.towers_on(3), 4)
+            spec.assert_eq(tables.towers_on(7), 5)
+            spec.assert_eq(tables.towers_on(8), 7)
+            spec.assert_eq(tables.towers_on(0 - 1), 7)
+            spec.assert_eq(tables.tower_from(tables.TRAP), 8)
+            spec.assert_true(!tables.tower_open(1, tables.BALL))
+        }
+    }
+}
+
+foes_spec(fw: @keep ptr) {
+    spec.describe(fw, "the foes") {
+        spec.it("there are seventeen kinds") callback {
+            spec.assert_eq(tables.FOES, 17)
+            spec.assert_str_eq(tables.foe_at(tables.VEIL).name, "Ghost Crab")
+        }
+        spec.it("the crab: 42 hp at 1.55 m/s, a bite of 7, 7 shells") callback {
+            c = tables.foe_at(tables.CRAB)
+            spec.assert_true(near(c.hp, 42.0))
+            spec.assert_true(near(c.spd, 1.55))
+            spec.assert_eq(c.reward, 7)
+        }
+        spec.it("gulls fly and jellies float in from the sea") callback {
+            spec.assert_true(tables.foe_at(tables.GULL).fly)
+            spec.assert_true(tables.foe_at(tables.JELLY).sea)
+            spec.assert_true(tables.airborne(tables.foe_at(tables.JELLY)))
+            spec.assert_true(!tables.airborne(tables.foe_at(tables.WORM)))
+        }
+        spec.it("each rule-breaker wears a threat ring, the plain crab none") callback {
+            spec.assert_true(tables.rule_breaker(tables.foe_at(tables.SQUID)))
+            spec.assert_true(tables.rule_breaker(tables.foe_at(tables.NEST)))
+            spec.assert_true(!tables.rule_breaker(tables.foe_at(tables.CRAB)))
+        }
+        spec.it("the ripper's slick, the nest's brood, the ghost's veil") callback {
+            r = tables.foe_at(tables.RIPPER)
+            spec.assert_true(near(r.slick_slow, 0.45))
+            n = tables.foe_at(tables.NEST)
+            spec.assert_eq(n.nest_cap, 8)
+            v = tables.foe_at(tables.VEIL)
+            spec.assert_true(near(v.veil_dr, 0.85))
+        }
+    }
+}
+
+beaches_spec(fw: @keep ptr) {
+    spec.describe(fw, "the beaches") {
+        spec.it("there are twenty-one") callback { spec.assert_eq(tables.beach_count(), 21) }
+        spec.it("First Sandbox: 120 shells, 10 s to build, two burrows, three waves") callback {
+            b = tables.beach_at(0)
+            spec.assert_str_eq(b.name, "First Sandbox")
+            spec.assert_eq(b.shells, 120)
+            spec.assert_eq(b.hole_count, 2)
+            spec.assert_true(near(tables.hole_angle(b, 1), 3.29))
+            spec.assert_eq(tables.wave_count(b), 3)
+            spec.assert_eq(tables.wave_size(tables.wave_at(b, 2)), 14)
+        }
+        spec.it("Nest Cove: eleven burrows, seven waves, four nests in the last") callback {
+            b = tables.beach_at(20)
+            spec.assert_str_eq(b.name, "Nest Cove")
+            spec.assert_eq(b.hole_count, 11)
+            spec.assert_eq(tables.wave_count(b), 7)
+            spec.assert_eq(tables.wave_tally(tables.wave_at(b, 6), tables.NEST), 4)
+        }
+        spec.it("every beach has burrows and waves, every group a count") callback {
+            ok = true
+            i = 0
+            while i < tables.beach_count() {
+                b = tables.beach_at(i)
+                if b.hole_count < 2 || tables.wave_count(b) < 3 { ok = false }
+                w = 0
+                while w < tables.wave_count(b) {
+                    if tables.wave_size(tables.wave_at(b, w)) <= 0 { ok = false }
+                    w = w + 1
+                }
+                i = i + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the ramp: wave 0 at 1, wave 5 at 1.775") callback {
+            spec.assert_true(near(tables.wave_hp(0), 1.0))
+            spec.assert_true(near(tables.wave_hp(5), 1.775))
+        }
+        spec.it("the Endless Tide: eight burrows, a king every fifth tide") callback {
+            e = tables.beach_at(0 - 1)
+            spec.assert_true(e.endless)
+            spec.assert_eq(e.hole_count, 8)
+            r = rng.seeded(7)
+            w4 = tables.endless_wave(4, r)
+            spec.assert_true(tables.wave_tally(w4, tables.KING) == 1)
+            w3 = tables.endless_wave(3, r)
+            spec.assert_eq(tables.wave_tally(w3, tables.KING), 0)
+            spec.assert_true(near(tables.endless_hp(10), 2.7))
+        }
+        spec.it("an endless tide's size: 8 + 3 x 1.19^i, before the king") callback {
+            r = rng.seeded(3)
+            spec.assert_eq(tables.wave_size(tables.endless_wave(0, r)), 11)
+            spec.assert_eq(tables.wave_size(tables.endless_wave(1, r)), 12)
+        }
+    }
+}
+
+meta_spec(fw: @keep ptr) {
+    spec.describe(fw, "gifts, pearls, goals") {
+        spec.it("twelve gifts, six upgrades, five goals") callback {
+            spec.assert_eq(tables.PERKS, 12)
+            spec.assert_str_eq(tables.perk_at(tables.P_ARMOUR).name, "IRON SAND")
+            spec.assert_eq(tables.UPGRADES, 6)
+            spec.assert_eq(tables.GOALS, 5)
+        }
+        spec.it("the upgrades' prices climb; the Moon Tide is one step") callback {
+            u = tables.upgrade_at(tables.U_PURSE)
+            spec.assert_eq(tables.upgrade_price(u, 0), 18)
+            spec.assert_eq(tables.upgrade_price(u, 2), 80)
+            spec.assert_eq(tables.upgrade_price(u, 3), 0 - 1)
+            spec.assert_eq(tables.upgrade_at(tables.U_END).levels, 1)
+        }
+        spec.it("stars by the castle left: 92 for three, 60 for two") callback {
+            spec.assert_eq(tables.stars_for(100.0), 3)
+            spec.assert_eq(tables.stars_for(91.0), 2)
+            spec.assert_eq(tables.stars_for(59.0), 1)
+        }
+        spec.it("pearls: a 260th of the score, the stars on a win, at least one") callback {
+            spec.assert_eq(tables.pearls_for(2600, true, 3), 13)
+            spec.assert_eq(tables.pearls_for(100, false, 0), 1)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("sandcastle tables")
+    towers_spec(fw)
+    foes_spec(fw)
+    beaches_spec(fw)
+    meta_spec(fw)
+    return spec.run_summary(fw)
+}

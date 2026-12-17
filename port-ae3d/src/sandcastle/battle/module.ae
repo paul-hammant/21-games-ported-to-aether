@@ -1,0 +1,985 @@
+// sandcastle.battle: a beach played, pure: its start (the burrows, the
+// pads, the purse, the field), the build countdown and the wave plan rolled
+// for it (so the holes it will use can glow), the waves and the Endless
+// Tide's, calling a wave early for shells, the tide gift drafted after each
+// wave, the two tide powers (Tidal Wave, Sand Mend), the five bonus goals
+// ticked live, the streak, building, upgrading and selling, the score, the
+// stars and the pearls. The step is one frame of all of it (sandcastle.fight
+// for the beach itself).
+//
+//     f = battle.begin(0, false, false, ups, 1, juice)
+//     battle.build(f, tables.BUCKET, x, z)
+//     battle.step(f, 1.0 / 60.0)
+
+import std.list
+import ae3d.nav
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import sandcastle.tables
+import sandcastle.tables (Tower, FoeKind, Beach, Wave, Group, Perk, Goal)
+import sandcastle.isle
+import sandcastle.isle (Spot)
+import sandcastle.fight
+import sandcastle.fight (Fight, Foe, Post, Due)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const SNAP_R = 2.4
+
+// ── A beach begun ──────────────────────────────────────────────────────
+
+// Beach `i` (-1 the Endless Tide), with or without the Storm Surge, the
+// pearl upgrades `ups` (int[6]) and a seed.
+begin(i: int, endless: bool, surge: bool, ups: ptr, seed: int, fx: *KitJuice) -> *Fight {
+    f = heap.new(Fight)
+    bi = i
+    if endless { bi = 0 - 1 }
+    b = tables.beach_at(bi)
+    f.beach = bi
+    f.endless = endless
+    f.surge = surge && !endless
+    f.fx = fx as ptr
+    f.rng = rng.seeded(seed) as ptr
+    f.foes = list.new()
+    f.posts = list.new()
+    f.shots = list.new()
+    f.slicks = list.new()
+    f.marks = list.new()
+    f.plan = list.new()
+    f.queue = list.new()
+    f.lanes = list.new()
+    f.tides = list.new()
+    f.ups = calloc(8, 4)
+    if ups != null {
+        k = 0
+        while k < tables.UPGRADES {
+            (f.ups as int[])[k] = (ups as int[])[k]
+            k = k + 1
+        }
+    }
+    f.hole_n = b.hole_count
+    f.holes = calloc(f.hole_n * 2 + 2, 8)
+    f.hole_shake = calloc(f.hole_n + 1, 8)
+    k = 0
+    while k < f.hole_n {
+        a = tables.hole_angle(b, k)
+        (f.holes as float[])[k * 2] = isle.burrow_x(a)
+        (f.holes as float[])[k * 2 + 1] = isle.burrow_z(a)
+        k = k + 1
+    }
+    f.pads = isle.pads(b.holes as float[], b.hole_count)
+    f.shells = (b.shells as float) * (1.0 + 0.12 * (fight.up_level(f, tables.U_PURSE) as float))
+    f.castle_hp = 100.0
+    f.castle_max = 100.0
+    f.min_hp = 100.0
+    f.wave = 0 - 1
+    f.phase = fight.BUILD
+    f.count_t = b.build
+    f.plan_wave = 0 - 1
+    f.wave_hp = 1.0
+    f.picked = calloc(32, 4)
+    f.draft = calloc(3, 4)
+    f.goals_was = calloc(tables.GOALS, 4)
+    reset_perks(f)
+    k_cd = 1.0 - 0.14 * (fight.up_level(f, tables.U_SURGE) as float)
+    f.wave_max = f.p_tidal * k_cd
+    f.mend_max = f.p_mend * k_cd
+    f.field = fight.new_field() as ptr
+    fight.rebuild_field(f)
+    // the goals already true at the start are marked silently (R16)
+    g = 0
+    while g < tables.GOALS {
+        if goal_ok(f, g) && !goal_dead(f, g) { (f.goals_was as int[])[g] = 1 }
+        g = g + 1
+    }
+    // the hook: every burrow rumbles the instant the beach loads
+    k = 0
+    while k < f.hole_n {
+        (f.hole_shake as float[])[k] = 0.9 + fight.rnd(f) * 0.5
+        fight.burst(f, "sand", fight.hole_x(f, k), 0.3, fight.hole_z(f, k), 14)
+        fight.ring(f, fight.hole_x(f, k), fight.hole_z(f, k), 2.4, 0.6, 0xffd9a0)
+        k = k + 1
+    }
+    fight.shake(f, 0.35)
+    title = b.name
+    if f.surge { title = "STORM SURGE - ${b.name}" }
+    sub = "Build now - wave 1 in ${num.round(b.build)}s"
+    juice.banner(fx, title, sub)
+    if b.hint != "" { juice.toast(fx, b.hint, 6.0) }
+    if f.surge { juice.toast(fx, "STORM SURGE  score x2", 3.0) }
+    fight.sound(f, "wave", 0.0)
+    return f
+}
+
+reset_perks(f: *Fight) {
+    f.p_dmg = 1.0
+    f.p_rate = 1.0
+    f.p_range = 1.0
+    f.p_income = 1.0
+    f.p_tough = 0.0
+    f.p_cheap = 1.0
+    f.p_regen = 0.0
+    f.p_crit = 0.0
+    f.p_tidal = 42.0
+    f.p_mend = 52.0
+    f.p_tower_hp = 1.0
+    f.picked_n = 0
+}
+
+beach_of(f: *Fight) -> *Beach { return tables.beach_at(f.beach) }
+
+waves_in(f: *Fight) -> int {
+    if f.endless { return 0 }
+    return tables.wave_count(beach_of(f))
+}
+
+// The wave i of this beach (the Endless Tide's rolled when asked).
+wave_of(f: *Fight, i: int) -> *Wave {
+    if f.endless {
+        while list.size(f.tides) <= i { list.add_raw(f.tides, tables.endless_wave(list.size(f.tides), fight.rng_of(f)) as ptr) }
+        return list.get_raw(f.tides, i) as *Wave
+    }
+    return tables.wave_at(beach_of(f), i)
+}
+
+last_wave(f: *Fight) -> bool { return !f.endless && f.wave >= waves_in(f) - 1 }
+
+// ── The plan of a wave: rolled when its build starts ───────────────────
+
+make_plan(f: *Fight, i: int) {
+    k = 0
+    while k < list.size(f.plan) {
+        heap.free(list.get_raw(f.plan, k))
+        k = k + 1
+    }
+    list.clear(f.plan)
+    w = wave_of(f, i)
+    t = 0.0
+    g = 0
+    while g < tables.group_count(w) {
+        gr = tables.group_at(w, g)
+        c = 0
+        while c < gr.count {
+            d = heap.new(Due)
+            d.kind = gr.kind
+            d.t = t
+            d.hole = rng.below(fight.rng_of(f), num.most_int(1, f.hole_n))
+            list.add_raw(f.plan, d as ptr)
+            t = t + gr.gap
+            c = c + 1
+        }
+        t = t + 1.2
+        g = g + 1
+    }
+    f.plan_wave = i
+}
+
+plan_for(f: *Fight, i: int) {
+    if f.plan_wave != i { make_plan(f, i) }
+}
+
+plan_size(f: *Fight) -> int { return list.size(f.plan) }
+plan_at(f: *Fight, k: int) -> *Due { return list.get_raw(f.plan, k) as *Due }
+queue_size(f: *Fight) -> int { return list.size(f.queue) }
+queue_at(f: *Fight, k: int) -> *Due { return list.get_raw(f.queue, k) as *Due }
+
+// How many of the next wave come out of burrow i (its glow).
+plan_from(f: *Fight, hole: int) -> int {
+    n = 0
+    k = 0
+    while k < plan_size(f) {
+        d = plan_at(f, k)
+        if d.hole == hole && !tables.foe_at(d.kind).sea { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+start_wave(f: *Fight, i: int) {
+    f.wave = i
+    f.wave_live = true
+    f.phase = fight.WAVE
+    if f.endless { f.wave_hp = tables.endless_hp(i) } else { f.wave_hp = tables.wave_hp(i) }
+    if f.surge { f.wave_hp = f.wave_hp * tables.SURGE_HP }
+    plan_for(f, i)
+    k = 0
+    while k < queue_size(f) {
+        heap.free(queue_at(f, k))
+        k = k + 1
+    }
+    list.clear(f.queue)
+    k = 0
+    while k < plan_size(f) {
+        list.add_raw(f.queue, plan_at(f, k) as ptr)
+        k = k + 1
+    }
+    list.clear(f.plan)
+    f.plan_wave = 0 - 1
+    f.wave_t = 0.0
+    fx = fight.fx_of(f)
+    milestone = f.endless && (i + 1) % 5 == 0
+    if last_wave(f) {
+        juice.banner(fx, "FINAL WAVE", "This is the last wave - hold the line!")
+        juice.flash(fx)
+        fight.shake(f, 0.5)
+        fight.ring(f, 0.0, 0.0, 16.0, 0.9, 0xff6a3c)
+        fight.sound(f, "horn", 0.0)
+        fight.sound(f, "horn", 2.0)
+    } else if milestone {
+        juice.banner(fx, "TIDE ${i + 1}", "Milestone tide - the sea sends a bonus.")
+        juice.flash(fx)
+        fight.shake(f, 0.4)
+        fight.sound(f, "boom", 0.0)
+        bonus = 40 + i * 8
+        f.shells = f.shells + (bonus as float)
+        fight.say(f, "+${bonus} bonus shells", 0.0, 6.2, 0.0, juice.GOOD)
+    } else {
+        word = "WAVE"
+        if f.endless { word = "TIDE" }
+        juice.banner(fx, "${word} ${i + 1}", wave_words(f, i))
+        juice.flash(fx)
+        fight.shake(f, 0.25)
+        fight.sound(f, "horn", 0.0)
+    }
+    // a one-second glance toward the holes it comes out of
+    gx = 0.0
+    gz = 0.0
+    gn = 0
+    k = 0
+    while k < queue_size(f) {
+        d = queue_at(f, k)
+        if !tables.foe_at(d.kind).sea && d.hole < f.hole_n {
+            gx = gx + fight.hole_x(f, d.hole)
+            gz = gz + fight.hole_z(f, d.hole)
+            gn = gn + 1
+        }
+        k = k + 1
+    }
+    if gn > 0 {
+        f.glance_x = gx / (gn as float) * 0.34
+        f.glance_z = gz / (gn as float) * 0.34
+        f.glance_t = 1.25
+    }
+}
+
+// "5 crabs  +  3 hermits" for a wave.
+wave_words(f: *Fight, i: int) -> string {
+    w = wave_of(f, i)
+    out = ""
+    k = 0
+    while k < tables.FOES {
+        n = tables.wave_tally(w, k)
+        if n > 0 {
+            if out != "" { out = "${out}  +  " }
+            out = "${out}${n} ${tables.foe_at(k).plural}"
+        }
+        k = k + 1
+    }
+    return out
+}
+
+// The incoming wave's threat: its hit points times its pace (R25).
+threat(f: *Fight, i: int) -> int {
+    w = wave_of(f, i)
+    mul = tables.wave_hp(i)
+    if f.endless { mul = tables.endless_hp(i) }
+    if f.surge { mul = mul * tables.SURGE_HP }
+    t = 0.0
+    k = 0
+    while k < tables.FOES {
+        n = tables.wave_tally(w, k)
+        if n > 0 {
+            d = tables.foe_at(k)
+            a = 1.0
+            if tables.airborne(d) { a = 0.85 }
+            s = 1.0
+            if d.spd > 2.4 { s = 1.25 }
+            t = t + (n as float) * d.hp * mul * a * s
+        }
+        k = k + 1
+    }
+    return num.round(t)
+}
+
+// What the standing towers put out a second.
+tower_dps(f: *Fight) -> float {
+    d = 0.0
+    k = 0
+    while k < fight.post_count(f) {
+        p = fight.post_at(f, k)
+        if !p.dead {
+            t = fight.tower_of(p)
+            if t.rate > 0.0 { d = d + fight.post_dmg(f, p) / num.most(0.25, fight.post_rate(f, p)) }
+            d = d + fight.post_dps(p)
+            if t.kind == tables.TRAP { d = d + fight.post_dmg(f, p) }
+        }
+        k = k + 1
+    }
+    return num.most(1.0, d)
+}
+
+// The pressure notch, 1 to 5, and its word.
+notch(f: *Fight, i: int) -> int {
+    if fight.live_posts(f) == 0 { return 5 }
+    ratio = (threat(f, i) as float) / num.most(1.0, tower_dps(f) * 10.0)
+    if ratio < 0.55 { return 1 }
+    if ratio < 1.0 { return 2 }
+    if ratio < 1.7 { return 3 }
+    if ratio < 2.8 { return 4 }
+    return 5
+}
+
+notch_word(f: *Fight, n: int) -> string {
+    match n {
+        1 -> { return "TRIVIAL" }
+        2 -> { return "MANAGEABLE" }
+        3 -> { return "HEAVY" }
+        4 -> { return "BRUTAL" }
+        _ -> {
+            if fight.live_posts(f) > 0 { return "OVERRUN" }
+            return "BUILD NOW"
+        }
+    }
+}
+
+// The wave's last foe gone: shells, the gift draft, or the beach won.
+end_wave(f: *Fight) {
+    f.wave_live = false
+    fight.stop_for(f, 0.22)
+    fight.shake(f, 0.45)
+    f.zoom_punch = 2.4
+    juice.flash(fight.fx_of(f))
+    fight.ring(f, 0.0, 0.0, 14.0, 0.7, 0xffe28a)
+    fight.ring(f, 0.0, 0.0, 10.0, 0.9, 0xffe28a)
+    bonus = 18 + (f.wave + 1) * 6 + num.round(f.castle_hp * 0.12)
+    f.shells = f.shells + (bonus as float)
+    fight.say(f, "+${bonus} shells", 0.0, 5.4, 0.0, juice.GOOD)
+    fight.burst(f, "confetti", 0.0, 7.0, 0.0, 40)
+    fight.sound(f, "coin", 0.0)
+    fight.sound(f, "clear_wave", 0.0)
+    if last_wave(f) {
+        win(f)
+        return
+    }
+    f.phase = fight.GIFT
+    open_draft(f)
+}
+
+// Call the next wave now, for shells: four a second left on the clock.
+call_early(f: *Fight) -> bool {
+    if f.phase != fight.BUILD || f.game_over { return false }
+    bonus = num.round(f.count_t * 4.0)
+    if bonus > 0 {
+        f.shells = f.shells + (bonus as float)
+        f.early_calls = f.early_calls + 1
+        fight.say(f, "+${bonus}", 0.0, 6.0, 0.0, juice.GOOD)
+        fight.sound(f, "coin", 0.0)
+    }
+    f.count_t = 0.0
+    start_wave(f, f.wave + 1)
+    return true
+}
+
+step_waves(f: *Fight, dt: float) {
+    shk = f.hole_shake as float[]
+    k = 0
+    while k < f.hole_n {
+        shk[k] = num.most(0.0, shk[k] - dt)
+        k = k + 1
+    }
+    if f.phase == fight.BUILD {
+        if f.endless || f.wave + 1 < waves_in(f) { plan_for(f, f.wave + 1) }
+        before = num.ceil_int(f.count_t)
+        f.count_t = f.count_t - dt
+        after = num.ceil_int(f.count_t)
+        if after != before && after <= 4 && after > 0 { fight.sound(f, "count", after as float) }
+        if f.count_t <= 0.0 { start_wave(f, f.wave + 1) }
+        return
+    }
+    if !f.wave_live { return }
+    f.wave_t = f.wave_t + dt
+    all_done = true
+    k = 0
+    while k < queue_size(f) {
+        d = queue_at(f, k)
+        if !d.done && !d.warned && f.wave_t >= d.t - 0.85 {
+            d.warned = true
+            if tables.foe_at(d.kind).sea {
+                a = fight.rnd(f) * 6.283
+                r = isle.coast_r(a) - 1.3
+                fight.ring(f, cos(a) * r, sin(a) * r, 2.6, 0.75, 0xbfefff)
+                fight.burst(f, "foam", cos(a) * r, 0.25, sin(a) * r, 10)
+            } else if d.hole < f.hole_n {
+                shk[d.hole] = 0.85
+                fight.burst(f, "sand", fight.hole_x(f, d.hole), 0.5, fight.hole_z(f, d.hole), 8)
+                fight.sound(f, "rumble", 0.0)
+            }
+        }
+        if !d.done && f.wave_t >= d.t {
+            d.done = true
+            _e = fight.emerge(f, d.kind, d.hole, f.wave_hp, false, 0.0, 0.0)
+        }
+        if !d.done { all_done = false }
+        k = k + 1
+    }
+    if all_done && fight.foe_count(f) == 0 { end_wave(f) }
+}
+
+// ── The tide gift draft ────────────────────────────────────────────────
+
+perk_offered(f: *Fight, id: int) -> bool {
+    if id == tables.P_CRIT && f.p_crit >= 0.6 { return false }
+    if id == tables.P_TOUGH && f.p_tough >= 0.44 { return false }
+    if id == tables.P_TIDAL && f.p_tidal < 13.0 { return false }
+    if id == tables.P_MEND && f.p_mend < 13.0 { return false }
+    return true
+}
+
+open_draft(f: *Fight) {
+    pool = calloc(tables.PERKS, 4) as int[]
+    n = 0
+    k = 0
+    while k < tables.PERKS {
+        if perk_offered(f, k) {
+            pool[n] = k
+            n = n + 1
+        }
+        k = k + 1
+    }
+    dr = f.draft as int[]
+    k = 0
+    while k < 3 {
+        dr[k] = 0 - 1
+        if n > 0 {
+            j = rng.below(fight.rng_of(f), n)
+            dr[k] = pool[j]
+            pool[j] = pool[n - 1]
+            n = n - 1
+        }
+        k = k + 1
+    }
+    f.draft_open = true
+    fight.sound(f, "wave", 0.0)
+}
+
+draft_at(f: *Fight, k: int) -> int { return (f.draft as int[])[num.clamp_int(k, 0, 2)] }
+
+take_perk(f: *Fight, id: int) {
+    match id {
+        0 -> { f.p_dmg = f.p_dmg * 1.18 }
+        1 -> { f.p_rate = f.p_rate * 0.86 }
+        2 -> { f.p_range = f.p_range * 1.14 }
+        3 -> { f.p_income = f.p_income * 1.3 }
+        4 -> {
+            f.castle_max = (num.round(f.castle_max * 1.3)) as float
+            f.castle_hp = f.castle_max
+        }
+        5 -> { f.p_regen = f.p_regen + 1.7 }
+        6 -> { f.p_crit = f.p_crit + 0.18 }
+        7 -> { f.p_tough = num.least(0.55, f.p_tough + 0.22) }
+        8 -> { f.p_cheap = f.p_cheap * 0.82 }
+        9 -> {
+            f.p_tidal = f.p_tidal * 0.6
+            f.wave_max = f.p_tidal
+        }
+        10 -> {
+            f.p_mend = f.p_mend * 0.6
+            f.mend_max = f.p_mend
+        }
+        _ -> {
+            f.p_tower_hp = f.p_tower_hp * 1.4
+            k = 0
+            while k < fight.post_count(f) {
+                p = fight.post_at(f, k)
+                if !p.dead {
+                    p.max_hp = (num.round(p.max_hp * 1.4)) as float
+                    p.hp = p.max_hp
+                }
+                k = k + 1
+            }
+        }
+    }
+    if f.picked_n < 32 {
+        (f.picked as int[])[f.picked_n] = id
+        f.picked_n = f.picked_n + 1
+    }
+    fight.sound(f, "star", f.picked_n as float)
+}
+
+picked_at(f: *Fight, k: int) -> int { return (f.picked as int[])[k] }
+
+// Gift k (0 to 2) of the draft taken; the next build begins.
+pick(f: *Fight, k: int) -> bool {
+    if !f.draft_open { return false }
+    id = draft_at(f, k)
+    if id < 0 { return false }
+    take_perk(f, id)
+    close_draft(f)
+    return true
+}
+
+// The draft passed over for sixty shells.
+skip_draft(f: *Fight) -> bool {
+    if !f.draft_open { return false }
+    f.shells = f.shells + 60.0
+    fight.say(f, "+60 shells", 0.0, 6.0, 0.0, juice.GOOD)
+    fight.sound(f, "coin", 0.0)
+    close_draft(f)
+    return true
+}
+
+close_draft(f: *Fight) {
+    f.draft_open = false
+    if f.game_over { return }
+    f.phase = fight.BUILD
+    f.count_t = 8.0
+    juice.toast(fight.fx_of(f), "Build up - next wave in 8s", 2.6)
+}
+
+// ── The tide powers ────────────────────────────────────────────────────
+
+power_ready(f: *Fight, which: int) -> bool {
+    if f.game_over || f.draft_open { return false }
+    if which == 0 { return f.wave_cd <= 0.0 }
+    return f.mend_cd <= 0.0
+}
+
+// Tidal Wave (0): foam rolls out from the castle, shoves every foe back,
+// stuns and hurts them. Sand Mend (1): the castle and the towers packed
+// back together.
+use_power(f: *Fight, which: int) -> bool {
+    if !power_ready(f, which) {
+        fight.sound(f, "nope", 0.0)
+        return false
+    }
+    if which == 0 { tidal_wave(f) } else { sand_mend(f) }
+    return true
+}
+
+tidal_wave(f: *Fight) {
+    f.wave_cd = f.wave_max
+    w = f.wave * 4
+    if f.endless { w = f.wave * 3 }
+    dmg = (24 + w + num.round(f.castle_max * 0.05)) as float
+    fight.ring(f, 0.0, 0.0, 26.0, 1.15, 0xffffff)
+    fight.ring(f, 0.0, 0.0, 19.0, 0.95, 0x4fd8ff)
+    fight.ring(f, 0.0, 0.0, 12.0, 0.62, 0xffffff)
+    fight.decal(f, 0.0, 0.0, 13.0, 1.6, 0x8fe0f0)
+    k = 0
+    while k < 34 {
+        a = (k as float) / 34.0 * 6.283
+        r = 3.0 + fight.rnd(f) * 1.4
+        fight.burst(f, "water", cos(a) * r, 0.6, sin(a) * r, 5)
+        k = k + 1
+    }
+    hit = 0
+    k = 0
+    while k < fight.foe_count(f) {
+        e = fight.foe_at(f, k)
+        if !e.dead {
+            dd = num.most(0.001, sqrt(e.x * e.x + e.z * e.z))
+            ux = e.x / dd
+            uz = e.z / dd
+            e.stun = 1.25
+            e.wob = 1.0
+            d = fight.kind_of(e)
+            push = 3.6
+            if d.r > 1.4 { push = 2.2 }
+            if d.fly { push = push * 0.6 }
+            nr = num.least(num.hypot(e.x + ux * push, e.z + uz * push), tables.BUILD_MAX + 0.6)
+            e.x = ux * nr
+            e.z = uz * nr
+            e.path_ver = 0 - 1
+            fight.burst(f, "water", e.x, 1.1, e.z, 8)
+            hk = 1.0
+            if e.burrowed > 0.0 { hk = 0.6 }
+            fight.hurt(f, e, dmg * hk, tables.SRC_WAVE)
+            hit = hit + 1
+        }
+        k = k + 1
+    }
+    if hit >= 4 { juice.banner(fight.fx_of(f), "TIDAL WAVE!", "") }
+    fight.shake(f, 0.55)
+    fight.stop_for(f, 0.07)
+    f.zoom_punch = 2.2
+    juice.flash(fight.fx_of(f))
+    fight.sound(f, "tidal", 0.0)
+    fight.say(f, "WASHED BACK", 0.0, 6.0, 0.0, juice.GOOD)
+}
+
+sand_mend(f: *Fight) {
+    f.mend_cd = f.mend_max
+    heal = num.round(f.castle_max * 0.28)
+    f.castle_hp = num.least(f.castle_max, f.castle_hp + (heal as float))
+    fixed = 0
+    k = 0
+    while k < fight.post_count(f) {
+        p = fight.post_at(f, k)
+        if !p.dead && p.hp < p.max_hp {
+            p.hp = num.least(p.max_hp, p.hp + p.max_hp * 0.55)
+            fixed = fixed + 1
+            fight.burst(f, "heal", p.x, 1.2, p.z, 7)
+        }
+        k = k + 1
+    }
+    fight.ring(f, 0.0, 0.0, 7.0, 0.85, 0xffe28a)
+    fight.burst(f, "gold", 0.0, 2.0, 0.0, 30)
+    fight.say(f, "+${heal} CASTLE", 0.0, 5.6, 0.0, juice.GOOD)
+    fight.shake(f, 0.2)
+    fight.sound(f, "mend", 0.0)
+    if fixed > 0 { juice.toast(fight.fx_of(f), "Towers packed back together", 2.0) }
+}
+
+step_powers(f: *Fight, dt: float) {
+    f.wave_cd = num.most(0.0, f.wave_cd - dt)
+    f.mend_cd = num.most(0.0, f.mend_cd - dt)
+}
+
+// ── Bonus goals ────────────────────────────────────────────────────────
+
+goal_ok(f: *Fight, g: int) -> bool {
+    match g {
+        0 -> { return f.castle_hp >= f.castle_max - 0.01 }
+        1 -> { return f.towers_lost == 0 && f.towers_built >= 4 }
+        2 -> { return f.min_hp >= 70.0 }
+        3 -> { return f.early_calls >= 3 }
+        _ -> { return f.best_combo >= 10 }
+    }
+}
+
+goal_dead(f: *Fight, g: int) -> bool {
+    if g == tables.G_IRON { return f.towers_lost > 0 }
+    if g == tables.G_SCARCE { return f.min_hp < 70.0 }
+    return false
+}
+
+goal_met(f: *Fight, g: int) -> bool { return goal_ok(f, g) && !goal_dead(f, g) }
+
+goals_met(f: *Fight) -> int {
+    n = 0
+    g = 0
+    while g < tables.GOALS {
+        if goal_met(f, g) { n = n + 1 }
+        g = g + 1
+    }
+    return n
+}
+
+goal_points(f: *Fight) -> int {
+    p = 0
+    g = 0
+    while g < tables.GOALS {
+        if goal_ok(f, g) { p = p + tables.goal_at(g).pts }
+        g = g + 1
+    }
+    return p
+}
+
+check_goals(f: *Fight) {
+    if f.endless || f.game_over { return }
+    was = f.goals_was as int[]
+    g = 0
+    while g < tables.GOALS {
+        now = goal_met(f, g)
+        if now && was[g] != 1 {
+            was[g] = 1
+            go = tables.goal_at(g)
+            juice.toast(fight.fx_of(f), "DONE  ${go.name}  +${go.pts}", 2.6)
+            fight.ring(f, 0.0, 0.0, 7.0, 0.7, 0x8dffc0)
+            fight.sound(f, "star", 2.0)
+            fight.shake(f, 0.1)
+        } else if !now && was[g] == 1 && goal_dead(f, g) {
+            was[g] = 2
+        }
+        g = g + 1
+    }
+}
+
+// ── Score, stars, the end ──────────────────────────────────────────────
+
+score(f: *Fight) -> int {
+    s = f.killed * 22 + num.round(f.castle_hp) * 10 + num.floor_int((f.spent as float) * 0.35) + num.floor_int(f.shells * 0.25) + goal_points(f)
+    if f.surge { return num.round((s as float) * tables.SURGE_SCORE) }
+    return s
+}
+
+stars(f: *Fight) -> int {
+    if !f.won { return 0 }
+    return tables.stars_for(f.castle_hp)
+}
+
+pearls(f: *Fight) -> int { return tables.pearls_for(score(f), f.won, stars(f)) }
+
+win(f: *Fight) {
+    if f.game_over { return }
+    f.draft_open = false
+    f.game_over = true
+    f.won = true
+    f.end_delay = 1.5
+    f.phase = fight.DONE
+    fight.sound(f, "win", 0.0)
+    juice.banner(fight.fx_of(f), "BEACH HELD!", "")
+    fight.burst(f, "confetti", 0.0, 6.0, 0.0, 60)
+}
+
+lose(f: *Fight) {
+    if f.game_over { return }
+    f.castle_hp = 0.0
+    f.min_hp = 0.0
+    f.draft_open = false
+    f.game_over = true
+    f.won = false
+    f.end_delay = 1.8
+    f.phase = fight.DONE
+    fight.sound(f, "lose", 0.0)
+    fight.burst(f, "sand", 0.0, 3.0, 0.0, 34)
+    fight.shake(f, 1.1)
+    f.zoom_punch = 3.0
+    juice.banner(fight.fx_of(f), "THE CASTLE FELL...", "")
+}
+
+// ── Building, upgrading, selling ───────────────────────────────────────
+
+cost(f: *Fight, kind: int) -> int { return tables.cost_of(kind, f.p_cheap, fight.up_level(f, tables.U_CHEAP)) }
+
+upgrade_cost(f: *Fight, p: *Post) -> int { return tables.up_cost(p.kind, p.lvl, f.p_cheap) }
+
+tower_open(f: *Fight, kind: int) -> bool { return tables.tower_open(f.beach, kind) }
+
+// May a tower stand at (x, z)? Not off the build ring, not on a burrow,
+// not on another tower.
+placement_ok(f: *Fight, x: float, z: float) -> bool {
+    d = num.hypot(x, z)
+    if d > tables.BUILD_MAX || d < tables.BUILD_MIN { return false }
+    k = 0
+    while k < f.hole_n {
+        if num.hypot(x - fight.hole_x(f, k), z - fight.hole_z(f, k)) < 2.5 { return false }
+        k = k + 1
+    }
+    k = 0
+    while k < fight.post_count(f) {
+        p = fight.post_at(f, k)
+        if !p.dead && num.hypot(x - p.x, z - p.z) < 2.35 { return false }
+        k = k + 1
+    }
+    return true
+}
+
+pad_count(f: *Fight) -> int { return list.size(f.pads) }
+pad_at(f: *Fight, k: int) -> *Spot { return isle.spot_at(f.pads, k) }
+
+pad_taken(f: *Fight, k: int) -> bool {
+    s = pad_at(f, k)
+    j = 0
+    while j < fight.post_count(f) {
+        p = fight.post_at(f, j)
+        if !p.dead && num.hypot(p.x - s.x, p.z - s.z) < 0.6 { return true }
+        j = j + 1
+    }
+    return false
+}
+
+// The nearest free pad within the snap (2.4 m) of a point, -1 none.
+snap_pad(f: *Fight, x: float, z: float) -> int {
+    best = 0 - 1
+    bd = SNAP_R
+    k = 0
+    while k < pad_count(f) {
+        s = pad_at(f, k)
+        d = num.hypot(s.x - x, s.z - z)
+        if d < bd && !pad_taken(f, k) {
+            bd = d
+            best = k
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// The free pad from pad `from` in a direction on the ground (dx, dz):
+// keyboard placement. `from` -1 starts at the one nearest the point.
+step_pad(f: *Fight, x: float, z: float, dx: float, dz: float) -> int {
+    cur = 0 - 1
+    bd = 1000000000.0
+    k = 0
+    while k < pad_count(f) {
+        s = pad_at(f, k)
+        if !pad_taken(f, k) {
+            d = num.hypot(s.x - x, s.z - z)
+            if d < bd {
+                bd = d
+                cur = k
+            }
+        }
+        k = k + 1
+    }
+    if cur < 0 { return 0 - 1 }
+    cs = pad_at(f, cur)
+    best = 0 - 1
+    bs = 1000000000.0
+    k = 0
+    while k < pad_count(f) {
+        if k != cur && !pad_taken(f, k) {
+            s = pad_at(f, k)
+            vx = s.x - cs.x
+            vz = s.z - cs.z
+            along = vx * dx + vz * dz
+            lat = num.abs(vx * dz - vz * dx)
+            if along > 0.2 {
+                sc = along + lat * 1.6
+                if sc < bs {
+                    bs = sc
+                    best = k
+                }
+            }
+        }
+        k = k + 1
+    }
+    if best < 0 { return cur }
+    return best
+}
+
+// Why a tower cannot go up at (x, z), "" when it can.
+refusal(f: *Fight, kind: int, x: float, z: float) -> string {
+    if f.game_over { return "OVER" }
+    if !tower_open(f, kind) { return "UNLOCKS ON BEACH ${tables.tower_from(kind) + 1}" }
+    if !placement_ok(f, x, z) { return "BLOCKED" }
+    c = cost(f, kind)
+    if f.shells < (c as float) { return "NEED ${c - num.floor_int(f.shells)} MORE" }
+    return ""
+}
+
+// A tower of `kind` built at (x, z), snapped to a pad near it: the new
+// tower, or null (and the refusal said on the sand).
+build(f: *Fight, kind: int, x: float, z: float) -> *Post {
+    px = x
+    pz = z
+    pad = snap_pad(f, x, z)
+    if pad >= 0 {
+        px = pad_at(f, pad).x
+        pz = pad_at(f, pad).z
+    }
+    why = refusal(f, kind, px, pz)
+    if why != "" {
+        fight.sound(f, "nope", 0.0)
+        fight.shake(f, 0.15)
+        fight.ring(f, px, pz, 2.6, 0.42, 0xff4a2c)
+        fight.say(f, why, px, 1.7, pz, juice.BAD)
+        return null
+    }
+    c = cost(f, kind)
+    f.shells = f.shells - (c as float)
+    f.spent = f.spent + c
+    f.towers_built = f.towers_built + 1
+    p = fight.raise(f, kind, px, pz, c)
+    fight.burst(f, "sand", px, 0.35, pz, 16)
+    fight.ring(f, px, pz, 2.6, 0.45, 0xffe9b8)
+    fight.decal(f, px, pz, 1.5, 3.0, 0x6b4a20)
+    fight.sound(f, "place", 0.0)
+    fight.shake(f, 0.09)
+    f.zoom_punch = num.most(f.zoom_punch, 0.6)
+    return p
+}
+
+upgrade(f: *Fight, p: *Post) -> bool {
+    if p == null || p.dead || p.lvl >= 3 || f.game_over { return false }
+    c = upgrade_cost(f, p)
+    if f.shells < (c as float) {
+        fight.sound(f, "nope", 0.0)
+        fight.say(f, "NEED ${c - num.floor_int(f.shells)} MORE", p.x, 2.2, p.z, juice.BAD)
+        return false
+    }
+    f.shells = f.shells - (c as float)
+    f.spent = f.spent + c
+    p.lvl = p.lvl + 1
+    p.invested = p.invested + c
+    p.max_hp = (tables.stat_hp(fight.tower_of(p), p.lvl, 1.0)) as float
+    p.hp = p.max_hp
+    if p.kind == tables.TRAP { p.charges = p.charges + 2 }
+    p.pop = 1.0
+    fight.burst(f, "gold", p.x, 1.2, p.z, 20)
+    fight.ring(f, p.x, p.z, 2.6, 0.5, 0xffd94e)
+    fight.say(f, "LEVEL ${p.lvl}", p.x, 2.6, p.z, juice.GOOD)
+    fight.sound(f, "build", 0.0)
+    fight.shake(f, 0.12)
+    return true
+}
+
+sell(f: *Fight, p: *Post) -> bool {
+    if p == null || p.dead || f.game_over { return false }
+    v = tables.sell_value(p.invested)
+    f.shells = f.shells + (v as float)
+    fight.say(f, "+${v}", p.x, 2.0, p.z, juice.GOOD)
+    fight.burst(f, "sand", p.x, 0.5, p.z, 14)
+    fight.decal(f, p.x, p.z, 1.4, 2.5, 0x6b4a20)
+    fight.sound(f, "coin", 0.0)
+    p.dead = true
+    p.sold = true
+    p.dead_t = 0.2
+    p.hp = 0.0 - 1.0
+    f.field_dirty = true
+    return true
+}
+
+// The standing tower nearest (x, z) within `reach`, or null.
+post_near(f: *Fight, x: float, z: float, reach: float) -> *Post {
+    best = null as *Post
+    bd = reach
+    k = 0
+    while k < fight.post_count(f) {
+        p = fight.post_at(f, k)
+        if !p.dead {
+            d = num.hypot(p.x - x, p.z - z)
+            if d < bd {
+                bd = d
+                best = p
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// ── A frame ────────────────────────────────────────────────────────────
+
+// The beach a frame on: `dt` already slowed by any hit-stop and sped by 2x.
+step(f: *Fight, dt: float) {
+    f.t = f.t + dt
+    f.hit_stop = num.most(0.0, f.hit_stop - dt)
+    f.zoom_punch = num.most(0.0, f.zoom_punch - dt * 7.0)
+    f.castle_shake = num.most(0.0, f.castle_shake - dt * 2.0)
+    f.glance_t = num.most(0.0, f.glance_t - dt)
+    if f.game_over {
+        f.end_delay = f.end_delay - dt
+        if f.end_delay <= 0.0 { f.ended = true }
+        fight.step_foes(f, dt * 0.5)
+        fight.step_shots(f, dt)
+        return
+    }
+    if f.draft_open { return }
+    if f.combo_t > 0.0 {
+        f.combo_t = f.combo_t - dt
+        if f.combo_t <= 0.0 { f.combo = 0 }
+    }
+    if f.p_regen > 0.0 && f.castle_hp > 0.0 { f.castle_hp = num.least(f.castle_max, f.castle_hp + f.p_regen * dt) }
+    if f.field_dirty { fight.rebuild_field(f) }
+    step_powers(f, dt)
+    fight.step_posts(f, dt)
+    fight.step_foes(f, dt)
+    fight.step_shots(f, dt)
+    fight.step_slicks(f, dt)
+    if f.field_dirty { fight.rebuild_field(f) }
+    if f.castle_hp <= 0.0 {
+        lose(f)
+        return
+    }
+    step_waves(f, dt)
+    check_goals(f)
+}

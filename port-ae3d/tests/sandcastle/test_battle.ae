@@ -1,0 +1,318 @@
+// A beach played headless (sandcastle.battle over sandcastle.fight): the
+// start, the build countdown, a wave out of its burrows and walking the flow
+// field to the castle, towers that shoot it down, the gift draft, the
+// powers, the goals, building and selling, the end. No window.
+
+import std.spec
+import std.list
+import ae3d.nav
+import kit.juice
+import kit.juice (KitJuice)
+import sandcastle.tables
+import sandcastle.fight
+import sandcastle.fight (Fight, Foe, Post)
+import sandcastle.battle
+
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+
+const DT = 0.016666667
+
+run_for(f: *Fight, seconds: float) {
+    n = (seconds / DT) as int
+    k = 0
+    while k < n {
+        battle.step(f, DT)
+        fight.take_marks(f)
+        juice.clear(f.fx as *KitJuice)
+        k = k + 1
+    }
+}
+
+fresh(i: int) -> *Fight { return battle.begin(i, false, false, null, 1, juice.new()) }
+
+start_spec(fw: @keep ptr) {
+    spec.describe(fw, "a beach begun") {
+        spec.it("First Sandbox: 120 shells, a full castle, two burrows, the build clock at 10") callback {
+            f = fresh(0)
+            spec.assert_eq(fight.foe_count(f), 0)
+            spec.assert_true(fabs(f.shells - 120.0) < 0.01)
+            spec.assert_true(fabs(f.castle_hp - 100.0) < 0.01)
+            spec.assert_eq(f.hole_n, 2)
+            spec.assert_true(fabs(f.count_t - 10.0) < 0.01)
+            spec.assert_eq(f.phase, fight.BUILD)
+        }
+        spec.it("the pads leave out the burrows: inner and outer rings") callback {
+            f = fresh(0)
+            spec.assert_true(battle.pad_count(f) >= 12)
+            spec.assert_true(battle.pad_count(f) <= 18)
+        }
+        spec.it("each burrow's lane reaches the castle across the flow field") callback {
+            f = fresh(0)
+            spec.assert_eq(fight.lane_count(f), 2)
+            spec.assert_true(fight.lane_length(f, 0) > 8.0)
+            spec.assert_true(fight.lane_length(f, 0) < 13.0)
+        }
+        spec.it("the deep purse upgrade adds 12% a level to the purse") callback {
+            ups = list.new()
+            u = calloc_ints(6)
+            (u as int[])[tables.U_PURSE] = 2
+            f = battle.begin(0, false, false, u, 1, juice.new())
+            spec.assert_true(fabs(f.shells - 148.8) < 0.01)
+        }
+        spec.it("the first wave's plan is rolled during the build: five crabs") callback {
+            f = fresh(0)
+            run_for(f, 1.0)
+            spec.assert_eq(battle.plan_size(f), 5)
+            spec.assert_eq(battle.plan_from(f, 0) + battle.plan_from(f, 1), 5)
+        }
+    }
+}
+
+extern calloc(count: int, size: int) -> ptr
+calloc_ints(n: int) -> ptr { return calloc(n, 4) }
+
+wave_spec(fw: @keep ptr) {
+    spec.describe(fw, "a wave") {
+        spec.it("starts when the clock runs out, foes out of the burrows") callback {
+            f = fresh(0)
+            run_for(f, 10.2)
+            spec.assert_eq(f.phase, fight.WAVE)
+            spec.assert_eq(f.wave, 0)
+            spec.assert_true(fight.foe_count(f) >= 1)
+        }
+        spec.it("calling it early pays four shells a second left") callback {
+            f = fresh(0)
+            run_for(f, 2.0)
+            before = f.shells
+            spec.assert_true(battle.call_early(f))
+            spec.assert_eq(f.early_calls, 1)
+            spec.assert_true(f.shells - before > 31.0)
+            spec.assert_eq(f.phase, fight.WAVE)
+        }
+        spec.it("unopposed crabs walk to the castle and bite it") callback {
+            f = fresh(0)
+            battle.call_early(f)
+            run_for(f, 20.0)
+            spec.assert_true(f.castle_hp < 100.0)
+        }
+        spec.it("a crab walks round a wall in its lane (the flow field)") callback {
+            f = fresh(0)
+            // a wall square across burrow 0's way in
+            hx = fight.hole_x(f, 0)
+            hz = fight.hole_z(f, 0)
+            d = sqrt(hx * hx + hz * hz)
+            wx = hx / d * 7.0
+            wz = hz / d * 7.0
+            before = fight.lane_length(f, 0)
+            p = battle.build(f, tables.WALL, wx, wz)
+            spec.assert_true(p != null)
+            battle.step(f, DT)
+            spec.assert_true(fight.lane_length(f, 0) > before)
+        }
+        spec.it("buckets by both lanes clear wave one without a bite") callback {
+            f = fresh(0)
+            k = 0
+            while k < f.hole_n {
+                hx = fight.hole_x(f, k)
+                hz = fight.hole_z(f, k)
+                d = sqrt(hx * hx + hz * hz)
+                _p = battle.build(f, tables.BUCKET, hx / d * 6.0 + hz / d * 2.2, hz / d * 6.0 - hx / d * 2.2)
+                k = k + 1
+            }
+            spec.assert_eq(fight.live_posts(f), 2)
+            battle.call_early(f)
+            run_for(f, 25.0)
+            spec.assert_true(f.killed >= 5)
+            spec.assert_true(f.castle_hp > 99.0)
+            spec.assert_true(f.draft_open)
+            spec.assert_eq(f.phase, fight.GIFT)
+        }
+    }
+}
+
+draft_spec(fw: @keep ptr) {
+    spec.describe(fw, "the gift draft") {
+        spec.it("offers three different gifts; taking one applies it") callback {
+            f = fresh(0)
+            battle.open_draft(f)
+            a = battle.draft_at(f, 0)
+            b = battle.draft_at(f, 1)
+            c = battle.draft_at(f, 2)
+            spec.assert_true(a != b && b != c && a != c)
+            battle.take_perk(f, tables.P_DMG)
+            spec.assert_true(fabs(f.p_dmg - 1.18) < 0.001)
+            battle.take_perk(f, tables.P_CASTLE)
+            spec.assert_true(fabs(f.castle_max - 130.0) < 0.01)
+            spec.assert_true(fabs(f.castle_hp - 130.0) < 0.01)
+        }
+        spec.it("a pick closes the draft and starts an eight-second build") callback {
+            f = fresh(0)
+            f.phase = fight.GIFT
+            battle.open_draft(f)
+            spec.assert_true(battle.pick(f, 1))
+            spec.assert_true(!f.draft_open)
+            spec.assert_eq(f.phase, fight.BUILD)
+            spec.assert_true(fabs(f.count_t - 8.0) < 0.01)
+            spec.assert_eq(f.picked_n, 1)
+        }
+        spec.it("skipping pays sixty shells") callback {
+            f = fresh(0)
+            battle.open_draft(f)
+            before = f.shells
+            spec.assert_true(battle.skip_draft(f))
+            spec.assert_true(fabs(f.shells - before - 60.0) < 0.01)
+        }
+        spec.it("crit stops being offered at 60%") callback {
+            f = fresh(0)
+            f.p_crit = 0.6
+            spec.assert_true(!battle.perk_offered(f, tables.P_CRIT))
+            spec.assert_true(battle.perk_offered(f, tables.P_DMG))
+        }
+    }
+}
+
+power_spec(fw: @keep ptr) {
+    spec.describe(fw, "the tide powers") {
+        spec.it("the tidal wave shoves foes back, stuns and hurts them, then cools 42 s") callback {
+            f = fresh(0)
+            e = fight.emerge(f, tables.CRAB, 0, 1.0, true, 5.0, 0.0)
+            spec.assert_true(battle.use_power(f, 0))
+            spec.assert_true(e.x > 8.0)
+            spec.assert_true(e.stun > 1.0)
+            spec.assert_true(e.hp < e.max_hp)
+            spec.assert_true(fabs(f.wave_cd - 42.0) < 0.01)
+            spec.assert_true(!battle.use_power(f, 0))
+        }
+        spec.it("sand mend heals the castle 28% of its most") callback {
+            f = fresh(0)
+            f.castle_hp = 50.0
+            spec.assert_true(battle.use_power(f, 1))
+            spec.assert_true(fabs(f.castle_hp - 78.0) < 0.01)
+            spec.assert_true(fabs(f.mend_cd - 52.0) < 0.01)
+        }
+        spec.it("the tide surge upgrade cuts the cooldowns 14% a level") callback {
+            u = calloc_ints(6)
+            (u as int[])[tables.U_SURGE] = 1
+            f = battle.begin(0, false, false, u, 1, juice.new())
+            spec.assert_true(fabs(f.wave_max - 36.12) < 0.01)
+        }
+    }
+}
+
+economy_spec(fw: @keep ptr) {
+    spec.describe(fw, "building and the economy") {
+        spec.it("a tower costs its price and blocks the ring round it") callback {
+            f = fresh(0)
+            p = battle.build(f, tables.BUCKET, 0.0, 7.0)
+            spec.assert_true(p != null)
+            spec.assert_true(fabs(f.shells - 70.0) < 0.01)
+            spec.assert_true(!battle.placement_ok(f, p.x + 1.0, p.z))
+        }
+        spec.it("no tower off the ring, on a burrow, or unaffordable, or locked") callback {
+            f = fresh(0)
+            spec.assert_true(battle.build(f, tables.WALL, 0.0, 2.0) == null)
+            spec.assert_true(battle.build(f, tables.WALL, fight.hole_x(f, 0), fight.hole_z(f, 0)) == null)
+            spec.assert_true(battle.build(f, tables.BALL, 0.0, 7.0) == null)
+            f.shells = 10.0
+            spec.assert_true(battle.build(f, tables.BUCKET, 0.0, 7.0) == null)
+            spec.assert_true(battle.refusal(f, tables.SUN, 0.0, 7.0) != "")
+        }
+        spec.it("a build near a pad snaps onto it") callback {
+            f = fresh(0)
+            s = battle.pad_at(f, 0)
+            p = battle.build(f, tables.WALL, s.x + 1.0, s.z - 0.5)
+            spec.assert_true(fabs(p.x - s.x) < 0.001)
+            spec.assert_true(battle.pad_taken(f, 0))
+        }
+        spec.it("an upgrade costs 85% of the price a level and heals it; a sale pays 60%") callback {
+            f = fresh(0)
+            f.shells = 500.0
+            p = battle.build(f, tables.BUCKET, 0.0, 7.0)
+            spec.assert_true(battle.upgrade(f, p))
+            spec.assert_eq(p.lvl, 2)
+            spec.assert_eq(p.invested, 93)
+            spec.assert_true(fabs(f.shells - 407.0) < 0.01)
+            spec.assert_true(battle.sell(f, p))
+            spec.assert_true(fabs(f.shells - 463.0) < 0.01)
+        }
+        spec.it("a kill pays the reward, the streak multiplies it") callback {
+            f = fresh(0)
+            before = f.shells
+            e = fight.emerge(f, tables.CRAB, 0, 1.0, true, 6.0, 6.0)
+            fight.hurt(f, e, 100.0, tables.SRC_DROP)
+            spec.assert_true(e.dead)
+            spec.assert_true(fabs(f.shells - before - 7.0) < 0.01)
+            e2 = fight.emerge(f, tables.CRAB, 0, 1.0, true, 6.0, -6.0)
+            fight.hurt(f, e2, 100.0, tables.SRC_DROP)
+            spec.assert_eq(f.combo, 2)
+            spec.assert_true(fabs(f.shells - before - 7.0 - 8.0) < 0.01)
+        }
+        spec.it("armour turns water drops; the sun ray goes through") callback {
+            f = fresh(0)
+            e = fight.emerge(f, tables.SHELL, 0, 1.0, true, 6.0, 6.0)
+            fight.hurt(f, e, 10.0, tables.SRC_DROP)
+            spec.assert_true(fabs(e.max_hp - e.hp - 4.0) < 0.01)
+            fight.hurt(f, e, 10.0, tables.SRC_BEAM)
+            spec.assert_true(fabs(e.max_hp - e.hp - 14.0) < 0.01)
+        }
+        spec.it("a broodmother bursts into four hatchlings") callback {
+            f = fresh(0)
+            e = fight.emerge(f, tables.BROOD, 0, 1.0, true, 6.0, 6.0)
+            fight.hurt(f, e, 1000.0, tables.SRC_BEAM)
+            spec.assert_eq(fight.live_foes(f), 4)
+        }
+    }
+}
+
+end_spec(fw: @keep ptr) {
+    spec.describe(fw, "the end") {
+        spec.it("the castle's sand gone loses the beach") callback {
+            f = fresh(0)
+            f.castle_hp = 1.0
+            fight.hurt_castle(f, 50.0, 0.0, 4.0)
+            battle.step(f, DT)
+            spec.assert_true(f.game_over)
+            spec.assert_true(!f.won)
+            spec.assert_eq(battle.stars(f), 0)
+        }
+        spec.it("the last wave cleared wins; stars by the castle left") callback {
+            f = fresh(0)
+            f.wave = 2
+            f.wave_live = true
+            battle.end_wave(f)
+            spec.assert_true(f.won)
+            spec.assert_eq(battle.stars(f), 3)
+            f.castle_hp = 70.0
+            spec.assert_eq(battle.stars(f), 2)
+        }
+        spec.it("the score: kills x22, castle x10, a third of what was spent, a quarter of the purse, the goals") callback {
+            f = fresh(0)
+            f.killed = 10
+            f.spent = 100
+            f.shells = 40.0
+            // gold run (300) and barely scratched (250) stand at the start
+            spec.assert_eq(battle.score(f), 220 + 1000 + 35 + 10 + 550)
+        }
+        spec.it("the storm surge doubles the score and the castle's hurt") callback {
+            f = battle.begin(0, false, true, null, 1, juice.new())
+            f.killed = 1
+            s = battle.score(f)
+            spec.assert_eq(s, 2 * (22 + 1000 + 30 + 550))
+            fight.hurt_castle(f, 10.0, 0.0, 4.0)
+            spec.assert_true(fabs(f.castle_hp - 79.0) < 0.01)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("sandcastle battle")
+    start_spec(fw)
+    wave_spec(fw)
+    draft_spec(fw)
+    power_spec(fw)
+    economy_spec(fw)
+    end_spec(fw)
+    return spec.run_summary(fw)
+}

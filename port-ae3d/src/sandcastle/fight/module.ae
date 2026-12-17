@@ -1,0 +1,1514 @@
+// sandcastle.fight: what happens on the beach, pure (no window): the foes
+// walking from their burrows to the castle, the towers that shoot, slow,
+// burn, snap and snare them, the shots in the air, the ripper's slicks, the
+// spitter's acid and the squid's ink, and the castle's sand. Everything the
+// player should see or hear is said through kit.juice (sounds, bursts,
+// banners, floating words) and the fight's own marks (rings and damp
+// decals on the sand), so a suite can step it a frame at a time.
+//
+// The ground foes find their way with ae3d.nav: a flow field over the
+// island toward the castle, every standing tower a dear patch in it (walls
+// and guns are walked round where a way round exists; when the castle is
+// walled in, the cheapest wall is walked into and chewed through, the
+// original's rule). Each foe keeps its own path (nav.flow_path, its corners
+// string-pulled), asked again whenever a tower goes up or comes down.
+// Sandworms tunnel straight under everything; gulls and jellies fly and float
+// straight over it.
+
+import std.list
+import ae3d.core
+import ae3d.nav
+import ae3d.nav (FlowField, Path)
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import sandcastle.tables
+import sandcastle.tables (Tower, FoeKind, Beach)
+import sandcastle.isle
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const PI = 3.141592653589793
+
+// Shots.
+const SHOT_DROP = 0
+const SHOT_BALL = 1
+const SHOT_NET = 2
+const SHOT_GOO = 3
+const SHOT_INK = 4
+
+// Marks on the sand.
+const MARK_RING = 0
+const MARK_DECAL = 1
+
+// The phases of a beach.
+const BUILD = 0
+const WAVE = 1
+const GIFT = 2
+const DONE = 3
+
+const FIELD_HALF = 16.0
+const FIELD_CELL = 0.5
+const DEAR = 1000
+const MARGIN_PRICE = 60
+
+struct Foe {
+    id: int
+    kind: int
+    x: float
+    y: float
+    z: float
+    yaw: float
+    hp: float
+    max_hp: float
+    hp_mul: float
+    spd: float
+    scale: float
+    atk_t: float
+    flash: float
+    dead: bool
+    dead_t: float
+    phase: float
+    wob: float
+    slow: float
+    snare: float
+    stun: float
+    burn: float
+    burrowed: float
+    pop: float
+    heal_t: float
+    ward_t: float
+    pulse: float
+    sh: float
+    sh_max: float
+    slip_t: float
+    nest_t: float
+    nest_left: int
+    veiled: bool
+    veil_t: float
+    crit_pop: float
+    hurt_t: float               // seconds since it was last hurt (its bar shows)
+    halted: bool                // a spitter or squid standing off
+    chewing: bool
+    path: ptr                   // *Path, or null
+    corner: int
+    path_ver: int
+    hatchling: bool
+    dmg_acc: float              // damage rolled up for one floating number
+    dmg_t: float
+}
+
+struct Post {
+    id: int
+    kind: int
+    lvl: int
+    x: float
+    z: float
+    yaw: float
+    hp: float
+    max_hp: float
+    invested: int
+    cd: float
+    flash: float
+    recoil: float
+    dead: bool
+    dead_t: float
+    pop: float
+    charges: int
+    ink: float
+    slick: bool
+    heat: float
+    snap: float
+    phase: float
+    beam_on: bool
+    beam_x: float
+    beam_y: float
+    beam_z: float
+    sold: bool
+}
+
+struct Shot {
+    kind: int
+    x: float
+    y: float
+    z: float
+    x0: float
+    y0: float
+    z0: float
+    x1: float
+    z1: float
+    t: float
+    dur: float
+    dmg: float
+    aoe: float
+    snare: float
+    foe: ptr                    // *Foe a drop follows
+    post: ptr                   // *Post acid or ink lands on
+    live: bool
+}
+
+struct Slick {
+    x: float
+    z: float
+    r: float
+    t: float
+    dur: float
+}
+
+struct Mark {
+    kind: int
+    x: float
+    z: float
+    size: float
+    dur: float
+    hex: int
+}
+
+// A foe due out of a burrow: the wave's plan, rolled when its build phase
+// starts so the holes it will use can glow.
+struct Due {
+    kind: int
+    t: float
+    hole: int
+    warned: bool
+    done: bool
+}
+
+struct Fight {
+    beach: int                  // index, -1 the Endless Tide
+    endless: bool
+    surge: bool
+    shells: float
+    castle_hp: float
+    castle_max: float
+    castle_shake: float
+    foes: ptr                   // list of *Foe
+    posts: ptr                  // list of *Post
+    shots: ptr                  // list of *Shot
+    slicks: ptr                 // list of *Slick
+    marks: ptr                  // list of *Mark, taken by the view each frame
+    holes: ptr                  // float[2 * n]: the burrows' x, z
+    hole_n: int
+    hole_shake: ptr             // float[n]
+    pads: ptr                   // list of *Spot
+    wave: int                   // the wave last started (-1 none)
+    phase: int
+    count_t: float
+    plan: ptr                   // list of *Due for the next wave
+    plan_wave: int
+    queue: ptr                  // list of *Due of the wave running
+    wave_t: float
+    wave_live: bool
+    wave_hp: float
+    killed: int
+    spent: int
+    combo: int
+    combo_t: float
+    best_combo: int
+    towers_lost: int
+    towers_built: int
+    early_calls: int
+    min_hp: float
+    // the tide gifts taken
+    p_dmg: float
+    p_rate: float
+    p_range: float
+    p_income: float
+    p_tough: float
+    p_cheap: float
+    p_regen: float
+    p_crit: float
+    p_tidal: float
+    p_mend: float
+    p_tower_hp: float
+    picked: ptr                 // int[32]: the gifts in the order taken
+    picked_n: int
+    draft: ptr                  // int[3]
+    draft_open: bool
+    // the two tide powers
+    wave_cd: float
+    wave_max: float
+    mend_cd: float
+    mend_max: float
+    goals_was: ptr              // int[5]: 1 met (toasted), 2 lost after
+    ups: ptr                    // int[6]: the pearl upgrades owned
+    game_over: bool
+    won: bool
+    end_delay: float
+    ended: bool                 // the end card is due
+    t: float
+    next_id: int
+    rng: ptr                    // *KitRng
+    fx: ptr                     // *KitJuice
+    field: ptr                  // *FlowField
+    field_ver: int
+    field_dirty: bool
+    lanes: ptr                  // list of *Path: each burrow's walk to the castle, for the sand's worn lanes
+    tides: ptr                  // list of *Wave: the Endless Tide's waves, rolled once each
+    lanes_ver: int
+    hit_stop: float
+    zoom_punch: float
+    glance_x: float
+    glance_z: float
+    glance_t: float
+}
+
+// ── Small things ───────────────────────────────────────────────────────
+
+fx_of(f: *Fight) -> *KitJuice { return f.fx as *KitJuice }
+rng_of(f: *Fight) -> *KitRng { return f.rng as *KitRng }
+rnd(f: *Fight) -> float { return rng.unit(f.rng as *KitRng) }
+
+foe_count(f: *Fight) -> int { return list.size(f.foes) }
+foe_at(f: *Fight, k: int) -> *Foe { return list.get_raw(f.foes, k) as *Foe }
+post_count(f: *Fight) -> int { return list.size(f.posts) }
+post_at(f: *Fight, k: int) -> *Post { return list.get_raw(f.posts, k) as *Post }
+shot_count(f: *Fight) -> int { return list.size(f.shots) }
+shot_at(f: *Fight, k: int) -> *Shot { return list.get_raw(f.shots, k) as *Shot }
+slick_count(f: *Fight) -> int { return list.size(f.slicks) }
+slick_at(f: *Fight, k: int) -> *Slick { return list.get_raw(f.slicks, k) as *Slick }
+mark_count(f: *Fight) -> int { return list.size(f.marks) }
+mark_at(f: *Fight, k: int) -> *Mark { return list.get_raw(f.marks, k) as *Mark }
+hole_x(f: *Fight, i: int) -> float { return (f.holes as float[])[i * 2] }
+hole_z(f: *Fight, i: int) -> float { return (f.holes as float[])[i * 2 + 1] }
+up_level(f: *Fight, id: int) -> int { return (f.ups as int[])[id] }
+kind_of(e: *Foe) -> *FoeKind { return tables.foe_at(e.kind) }
+tower_of(p: *Post) -> *Tower { return tables.tower_at(p.kind) }
+airborne(e: *Foe) -> bool { return tables.airborne(kind_of(e)) }
+
+live_foes(f: *Fight) -> int {
+    n = 0
+    k = 0
+    while k < foe_count(f) {
+        if !foe_at(f, k).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+live_posts(f: *Fight) -> int {
+    n = 0
+    k = 0
+    while k < post_count(f) {
+        if !post_at(f, k).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+ring(f: *Fight, x: float, z: float, size: float, dur: float, hex: int) {
+    m = heap.new(Mark)
+    m.kind = MARK_RING
+    m.x = x
+    m.z = z
+    m.size = size
+    m.dur = dur
+    m.hex = hex
+    list.add_raw(f.marks, m as ptr)
+}
+
+decal(f: *Fight, x: float, z: float, size: float, dur: float, hex: int) {
+    m = heap.new(Mark)
+    m.kind = MARK_DECAL
+    m.x = x
+    m.z = z
+    m.size = size
+    m.dur = dur
+    m.hex = hex
+    list.add_raw(f.marks, m as ptr)
+}
+
+take_marks(f: *Fight) {
+    k = 0
+    while k < mark_count(f) {
+        heap.free(mark_at(f, k))
+        k = k + 1
+    }
+    list.clear(f.marks)
+}
+
+burst(f: *Fight, name: string, x: float, y: float, z: float, n: int) { juice.burst(fx_of(f), name, x, y, z, n as float) }
+sound(f: *Fight, name: string, amount: float) { juice.sound(fx_of(f), name, amount) }
+say(f: *Fight, text: string, x: float, y: float, z: float, tone: int) { juice.popup(fx_of(f), text, x, y, z, tone) }
+shake(f: *Fight, amount: float) { juice.shake(fx_of(f), amount) }
+stop_for(f: *Fight, seconds: float) { f.hit_stop = num.most(f.hit_stop, seconds) }
+
+// ── A tower's numbers with the gifts ───────────────────────────────────
+
+post_dmg(f: *Fight, p: *Post) -> float { return tables.stat_dmg(tower_of(p), p.lvl, f.p_dmg) }
+post_range(f: *Fight, p: *Post) -> float { return tables.stat_range(tower_of(p), p.lvl, f.p_range) }
+post_rate(f: *Fight, p: *Post) -> float { return tables.stat_rate(tower_of(p), p.lvl, f.p_rate) }
+post_aoe(p: *Post) -> float { return tables.stat_aoe(tower_of(p), p.lvl) }
+post_snare(p: *Post) -> float { return tables.stat_snare(tower_of(p), p.lvl) }
+post_slow(p: *Post) -> float { return tables.stat_slow(tower_of(p), p.lvl) }
+post_dps(p: *Post) -> float { return tables.stat_dps(tower_of(p), p.lvl) }
+
+// ── The flow field ─────────────────────────────────────────────────────
+
+new_field() -> *FlowField { return nav.flow_new(0.0 - FIELD_HALF, 0.0 - FIELD_HALF, FIELD_HALF, FIELD_HALF, FIELD_CELL) }
+
+// Every standing tower that blocks priced into the field again, the lanes
+// asked again; each foe's path asked again when it next moves.
+rebuild_field(f: *Fight) {
+    fl = f.field as *FlowField
+    nav.flow_clear(fl)
+    // the sea beyond the sand: nothing walks there
+    k = 0
+    while k < post_count(f) {
+        p = post_at(f, k)
+        t = tower_of(p)
+        if !p.dead && t.blocks {
+            m = t.radius + 0.7
+            nav.flow_cost_rect(fl, p.x - m, p.z - m, p.x + m, p.z + m, MARGIN_PRICE)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < post_count(f) {
+        p = post_at(f, k)
+        t = tower_of(p)
+        if !p.dead && t.blocks {
+            c = t.radius * 0.8
+            nav.flow_cost_rect(fl, p.x - c, p.z - c, p.x + c, p.z + c, DEAR)
+        }
+        k = k + 1
+    }
+    _n = nav.flow_build(fl, core.vec3(0.0, 0.0, 0.0))
+    f.field_ver = f.field_ver + 1
+    f.field_dirty = false
+    // the worn lanes: each burrow's walk
+    k = 0
+    while k < list.size(f.lanes) {
+        nav.path_free(list.get_raw(f.lanes, k) as *Path)
+        k = k + 1
+    }
+    list.clear(f.lanes)
+    i = 0
+    while i < f.hole_n {
+        pa = nav.flow_path(fl, core.vec3(hole_x(f, i) * 0.93, 0.0, hole_z(f, i) * 0.93), core.vec3(0.0, 0.0, 0.0))
+        list.add_raw(f.lanes, pa as ptr)
+        i = i + 1
+    }
+    f.lanes_ver = f.lanes_ver + 1
+}
+
+lane_count(f: *Fight) -> int { return list.size(f.lanes) }
+lane_at(f: *Fight, i: int) -> *Path { return list.get_raw(f.lanes, i) as *Path }
+
+// How far a walk from the burrow i to the castle is (metres), -1 none.
+lane_length(f: *Fight, i: int) -> float {
+    pa = lane_at(f, i)
+    if pa == null || pa.count < 2 { return 0.0 - 1.0 }
+    d = 0.0
+    k = 1
+    while k < pa.count {
+        d = d + num.hypot(nav.path_point_x(pa, k) - nav.path_point_x(pa, k - 1), nav.path_point_z(pa, k) - nav.path_point_z(pa, k - 1))
+        k = k + 1
+    }
+    return d
+}
+
+// ── Making things ──────────────────────────────────────────────────────
+
+// A foe out of burrow `hole` (or of the surf for a sea kind; or at `at_x`,
+// `at_z` when `at` is set: a broodmother's hatchling, a nest's spawn).
+emerge(f: *Fight, kind: int, hole: int, hp_mul: float, at: bool, at_x: float, at_z: float) -> *Foe {
+    d = tables.foe_at(kind)
+    if f.hole_n <= 0 && !d.sea && !at { return null }
+    bi = hole
+    if bi < 0 || bi >= f.hole_n { bi = rng.below(rng_of(f), num.most_int(1, f.hole_n)) }
+    spread = 0.5
+    if d.sea { spread = 0.7 }
+    ba = rnd(f) * 2.0 * PI
+    if f.hole_n > 0 { ba = atan2(hole_z(f, bi), hole_x(f, bi)) }
+    ba = ba + (rnd(f) - 0.5) * spread
+    br = tables.BURROW_R + 0.4 + rnd(f) * 1.2
+    if d.sea { br = num.most(tables.BUILD_MAX + 1.0, isle.coast_r(ba) - 0.5) }
+    x = cos(ba) * br
+    z = sin(ba) * br
+    if at {
+        x = at_x
+        z = at_z
+    }
+    y0 = 0.0
+    if d.fly { y0 = 4.6 }
+    if d.floats { y0 = 1.2 }
+    e = heap.new(Foe)
+    f.next_id = f.next_id + 1
+    e.id = f.next_id
+    e.kind = kind
+    e.x = x
+    e.y = y0
+    e.z = z
+    e.yaw = atan2(0.0 - x, 0.0 - z)
+    e.hp_mul = hp_mul
+    e.hp = d.hp * hp_mul
+    e.max_hp = e.hp
+    sp = 1.0
+    if f.surge && !f.endless { sp = tables.SURGE_SPD }
+    e.spd = d.spd * (0.92 + rnd(f) * 0.18) * sp
+    e.scale = d.size
+    if at {
+        e.scale = e.scale * 0.62
+        e.hatchling = true
+    }
+    e.atk_t = 0.4
+    e.phase = rnd(f) * 6.28
+    e.pop = 0.35
+    if d.tunnel { e.burrowed = 1.7 }
+    e.heal_t = 0.6
+    e.ward_t = 1.2
+    e.slip_t = 0.8
+    if d.nest_every > 0.0 {
+        e.nest_t = d.nest_every * 0.7
+        e.nest_left = d.nest_cap
+    }
+    if d.veil_on > 0.0 { e.veil_t = d.veil_off }
+    e.hurt_t = 99.0
+    e.path_ver = 0 - 1
+    list.add_raw(f.foes, e as ptr)
+    if kind == tables.KING {
+        juice.banner(fx_of(f), "KING CRAB!", "")
+        juice.flash(fx_of(f))
+        shake(f, 0.6)
+        stop_for(f, 0.1)
+        ring(f, x, z, 7.0, 0.8, 0xff3b28)
+        ring(f, x, z, 4.0, 0.6, 0xffd94e)
+        burst(f, "gold", x, 1.4, z, 24)
+        sound(f, "boom", 0.0)
+        sound(f, "king", 0.0)
+    }
+    if d.sea {
+        burst(f, "foam", x, 0.35, z, 18)
+        ring(f, x, z, 2.6, 0.6, 0xbfefff)
+        sound(f, "wash", 0.0)
+    } else {
+        y = 0.5
+        if d.fly { y = 4.6 }
+        burst(f, "sand", x, y, z, 14)
+        ring(f, x, z, 2.2, 0.5, 0xffe0a8)
+        sound(f, "squeak", 0.0)
+        if d.heal { sound(f, "heal", 0.0) }
+        if d.fly { sound(f, "gull", 0.0) }
+    }
+    if f.hole_n > 0 && !at && !d.sea { (f.hole_shake as float[])[bi] = 0.55 }
+    return e
+}
+
+// A tower put down at (x, z), paid for. The rules of where it may go are
+// placement_ok's; this one only builds.
+raise(f: *Fight, kind: int, x: float, z: float, cost: int) -> *Post {
+    t = tables.tower_at(kind)
+    p = heap.new(Post)
+    f.next_id = f.next_id + 1
+    p.id = f.next_id
+    p.kind = kind
+    p.lvl = 1
+    p.x = x
+    p.z = z
+    p.yaw = atan2(0.0 - x, 0.0 - z)
+    p.max_hp = (num.round((t.hp as float) * f.p_tower_hp)) as float
+    p.hp = p.max_hp
+    p.invested = cost
+    p.cd = 0.35
+    p.pop = 1.0
+    p.charges = t.charges
+    p.phase = rnd(f) * 6.28
+    list.add_raw(f.posts, p as ptr)
+    f.field_dirty = true
+    return p
+}
+
+// ── Damage ─────────────────────────────────────────────────────────────
+
+armor_res(src: int) -> float {
+    match src {
+        0 -> { return 1.0 }
+        1 -> { return 0.45 }
+        2 -> { return 0.0 }
+        3 -> { return 0.35 }
+        4 -> { return 0.5 }
+        _ -> { return 0.7 }
+    }
+}
+
+hurt(f: *Fight, e: *Foe, amount: float, src: int) {
+    if e.dead { return }
+    d = kind_of(e)
+    dmg = amount
+    if d.armor > 0.0 { dmg = dmg * (1.0 - d.armor * armor_res(src)) }
+    if e.burrowed > 0.0 { dmg = dmg * 0.3 }
+    top = 2.2
+    if airborne(e) { top = e.y + 1.6 }
+    if e.veiled {
+        dmg = dmg * (1.0 - d.veil_dr)
+        if src != tables.SRC_BEAM {
+            burst(f, "frost", e.x, top - 1.0, e.z, 3)
+            if rnd(f) < 0.2 { say(f, "glance", e.x, top, e.z, juice.PLAIN) }
+        }
+    }
+    if src == tables.SRC_BEAM { e.burn = 0.3 }
+    // a warden's shield eats damage before the hit points do
+    if e.sh > 0.0 {
+        took = num.least(e.sh, dmg)
+        e.sh = e.sh - took
+        dmg = dmg - took
+        burst(f, "shield", e.x, top - 0.8, e.z, 3)
+        sound(f, "block", 0.0)
+        if e.sh <= 0.0 {
+            burst(f, "shield", e.x, 1.2, e.z, 12)
+            ring(f, e.x, e.z, d.r * 2.4, 0.4, 0x9fe8ff)
+            say(f, "SHIELD DOWN", e.x, top, e.z, juice.PLAIN)
+            sound(f, "shield_down", 0.0)
+        }
+        if dmg <= 0.0 {
+            e.hurt_t = 0.0
+            return
+        }
+    }
+    if f.p_crit > 0.0 && rnd(f) < f.p_crit {
+        dmg = dmg * 2.2
+        e.crit_pop = 0.45
+        say(f, "${num.round(dmg)}!", e.x, top + 0.2, e.z, juice.GOOD)
+        burst(f, "gold", e.x, top - 0.9, e.z, 6)
+        sound(f, "crit", 0.0)
+    }
+    e.hp = e.hp - dmg
+    e.flash = 0.14
+    e.hurt_t = 0.0
+    e.dmg_acc = e.dmg_acc + dmg
+    burst(f, "spark", e.x, top - 1.1, e.z, 3)
+    if e.hp <= 0.0 {
+        kill(f, e)
+    } else if src == tables.SRC_DROP && d.armor > 0.0 {
+        burst(f, "spark", e.x, 1.0, e.z, 5)
+        sound(f, "clank", 0.0)
+        if rnd(f) < 0.25 { say(f, "clank", e.x, 1.7, e.z, juice.PLAIN) }
+    } else {
+        sound(f, "squeak", 0.0)
+    }
+}
+
+kill(f: *Fight, e: *Foe) {
+    d = kind_of(e)
+    e.dead = true
+    e.dead_t = 0.0
+    f.killed = f.killed + 1
+    if f.combo_t > 0.0 { f.combo = f.combo + 1 } else { f.combo = 1 }
+    f.combo_t = 1.8
+    if f.combo > f.best_combo { f.best_combo = f.combo }
+    mult = 1.0 + num.least(0.9, ((f.combo - 1) as float) * 0.09)
+    pay = 1.0
+    if f.surge && !f.endless { pay = tables.SURGE_PAY }
+    rw = num.round((d.reward as float) * mult * (1.0 + 0.20 * (up_level(f, tables.U_GREED) as float)) * pay * f.p_income)
+    f.shells = f.shells + (rw as float)
+    if f.combo == 5 || f.combo == 10 || f.combo == 15 || f.combo == 20 || f.combo == 30 {
+        juice.flash(fx_of(f))
+        shake(f, 0.16)
+        juice.toast(fx_of(f), "STREAK x${f.combo}  shells +${num.round((mult - 1.0) * 100.0)}%", 2.6)
+        sound(f, "star", 1.0)
+    }
+    top = 1.8
+    if airborne(e) { top = e.y + 1.4 }
+    say(f, "+${rw}", e.x, top, e.z, juice.GOOD)
+    if f.combo >= 3 { sound(f, "chain", f.combo as float) }
+    y = 0.9
+    if airborne(e) { y = e.y }
+    burst(f, "die${e.kind}", e.x, y, e.z, 16)
+    burst(f, "sand", e.x, 0.4, e.z, 8)
+    sz = 1.1
+    if e.kind == tables.KING { sz = 2.4 }
+    decal(f, e.x, e.z, sz, 4.0, 0x6b4a20)
+    if e.kind == tables.KING {
+        stop_for(f, 0.09)
+        shake(f, 0.6)
+    } else {
+        stop_for(f, 0.035)
+        shake(f, 0.13)
+    }
+    f.zoom_punch = num.most(f.zoom_punch, 0.9)
+    sound(f, "pop", 0.0)
+    if e.kind == tables.KING {
+        sound(f, "boom", 0.0)
+        ring(f, e.x, e.z, 6.0, 0.7, 0xffd94e)
+        juice.banner(fx_of(f), "KING DOWN!", "")
+        juice.flash(fx_of(f))
+        shake(f, 0.5)
+    }
+    // a broodmother bursts into four hatchlings: worse in a cannon's face
+    if d.hatch > 0 {
+        k = 0
+        while k < d.hatch {
+            a = (k as float) / (d.hatch as float) * 6.283 + rnd(f) * 0.5
+            _h = emerge(f, tables.CRAB, 0, num.most(0.6, e.hp_mul * 0.55), true, e.x + cos(a) * 1.5, e.z + sin(a) * 1.5)
+            k = k + 1
+        }
+        burst(f, "brood", e.x, 1.1, e.z, 22)
+        ring(f, e.x, e.z, 4.0, 0.6, 0xb07cf0)
+        say(f, "HATCHLINGS!", e.x, 2.6, e.z, juice.BAD)
+        juice.banner(fx_of(f), "THE SHELL BURSTS", "")
+        shake(f, 0.3)
+        juice.flash(fx_of(f))
+        sound(f, "thump", 0.0)
+    }
+}
+
+hurt_post(f: *Fight, p: *Post, dmg: float) {
+    if p.dead { return }
+    p.hp = p.hp - dmg
+    p.flash = 0.15
+    burst(f, "sand", p.x, 0.9, p.z, 6)
+    if p.hp <= 0.0 {
+        p.dead = true
+        p.dead_t = 0.0
+        f.towers_lost = f.towers_lost + 1
+        burst(f, "sand", p.x, 0.7, p.z, 20)
+        decal(f, p.x, p.z, 1.6, 5.0, 0x6b4a20)
+        sound(f, "thump", 0.0)
+        shake(f, 0.18)
+        say(f, "${tower_of(p).short} LOST", p.x, 2.0, p.z, juice.BAD)
+        f.field_dirty = true
+    }
+}
+
+hurt_castle(f: *Fight, amount: float, ex: float, ez: float) {
+    dmg = amount
+    if f.p_tough > 0.0 { dmg = dmg * (1.0 - f.p_tough) }
+    dmg = dmg * (1.0 - 0.08 * (up_level(f, tables.U_WALL) as float))
+    if f.surge && !f.endless { dmg = dmg * tables.SURGE_DMG }
+    dmg = num.most(1.0, dmg)
+    f.castle_hp = num.most(0.0, f.castle_hp - dmg)
+    if f.castle_hp < f.min_hp { f.min_hp = f.castle_hp }
+    say(f, "-${num.round(dmg)}", ex, 3.2, ez, juice.BAD)
+    shake(f, 0.34)
+    stop_for(f, 0.045)
+    f.zoom_punch = num.most(f.zoom_punch, 1.4)
+    sound(f, "hurt", 0.0)
+    f.castle_shake = 0.5
+    burst(f, "sand", ex, 1.6, ez, 12)
+}
+
+// A leech's bite drinks shells out of the purse.
+steal_shells(f: *Fight, e: *Foe, amount: int) {
+    take = num.least_int(num.floor_int(f.shells), amount)
+    if take <= 0 {
+        if rnd(f) < 0.3 { say(f, "EMPTY", e.x, 2.0, e.z, juice.PLAIN) }
+        return
+    }
+    f.shells = f.shells - (take as float)
+    burst(f, "pink", e.x, 1.4, e.z, 12)
+    say(f, "-${take} SHELLS", e.x, 2.4, e.z, juice.BAD)
+    ring(f, e.x, e.z, 2.0, 0.4, 0xff5fa2)
+    sound(f, "drink", 0.0)
+    shake(f, 0.1)
+    if take >= 10 { juice.toast(fx_of(f), "LEECH DRANK ${take} SHELLS", 2.4) }
+}
+
+// ── Slicks ─────────────────────────────────────────────────────────────
+
+drop_slick(f: *Fight, x: float, z: float, d: *FoeKind) {
+    s = heap.new(Slick)
+    s.x = x
+    s.z = z
+    s.r = d.slick_r
+    s.t = d.slick_dur
+    s.dur = d.slick_dur
+    if slick_count(f) >= 26 {
+        old = slick_at(f, 0)
+        list.remove(f.slicks, 0)
+        heap.free(old)
+    }
+    list.add_raw(f.slicks, s as ptr)
+}
+
+slick_at_point(f: *Fight, x: float, z: float) -> bool {
+    k = 0
+    while k < slick_count(f) {
+        s = slick_at(f, k)
+        dx = x - s.x
+        dz = z - s.z
+        if dx * dx + dz * dz < s.r * s.r { return true }
+        k = k + 1
+    }
+    return false
+}
+
+step_slicks(f: *Fight, dt: float) {
+    k = slick_count(f) - 1
+    while k >= 0 {
+        s = slick_at(f, k)
+        s.t = s.t - dt
+        if s.t <= 0.0 {
+            list.remove(f.slicks, k)
+            heap.free(s)
+        }
+        k = k - 1
+    }
+}
+
+// ── The foes ───────────────────────────────────────────────────────────
+
+// The standing blocking tower a ground foe at (x, z) is pressed against.
+blocker(f: *Fight, e: *Foe) -> *Post {
+    d = kind_of(e)
+    k = 0
+    while k < post_count(f) {
+        p = post_at(f, k)
+        t = tower_of(p)
+        if !p.dead && t.blocks {
+            rr = d.r * 0.7 + t.radius * 0.85
+            if num.hypot(e.x - p.x, e.z - p.z) < rr + 0.35 { return p }
+        }
+        k = k + 1
+    }
+    return null
+}
+
+// Where a ground foe heads next: the next corner of its path to the castle.
+heading(f: *Fight, e: *Foe) -> Vec3 {
+    dc = sqrt(e.x * e.x + e.z * e.z)
+    straight = core.vec3(0.0 - e.x / num.most(dc, 0.001), 0.0, 0.0 - e.z / num.most(dc, 0.001))
+    if airborne(e) || e.burrowed > 0.0 { return straight }
+    fl = f.field as *FlowField
+    if e.path_ver != f.field_ver {
+        if e.path != null { nav.path_free(e.path as *Path) }
+        e.path = nav.flow_path(fl, core.vec3(e.x, 0.0, e.z), core.vec3(0.0, 0.0, 0.0)) as ptr
+        e.corner = 1
+        e.path_ver = f.field_ver
+    }
+    pa = e.path as *Path
+    if pa == null || pa.count < 2 { return straight }
+    while e.corner < pa.count - 1 {
+        cx = nav.path_point_x(pa, e.corner)
+        cz = nav.path_point_z(pa, e.corner)
+        if num.hypot(cx - e.x, cz - e.z) > 0.45 { break }
+        e.corner = e.corner + 1
+    }
+    if e.corner >= pa.count { return straight }
+    tx = nav.path_point_x(pa, e.corner)
+    tz = nav.path_point_z(pa, e.corner)
+    dx = tx - e.x
+    dz = tz - e.z
+    dl = sqrt(dx * dx + dz * dz)
+    if dl < 0.05 { return straight }
+    return core.vec3(dx / dl, 0.0, dz / dl)
+}
+
+// The nearest standing tower within `range` of a foe (skipping walls and
+// traps for an inker, and towers already inked).
+target_post(f: *Fight, e: *Foe, range: float, for_ink: bool) -> *Post {
+    best = null as *Post
+    bd = 1000000000.0
+    k = 0
+    while k < post_count(f) {
+        p = post_at(f, k)
+        skip = p.dead
+        if for_ink && (p.ink > 0.0 || p.kind == tables.WALL || p.kind == tables.TRAP) { skip = true }
+        if !skip {
+            dd = num.hypot(p.x - e.x, p.z - e.z)
+            if dd < range && dd < bd {
+                bd = dd
+                best = p
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+turn_to(e: *Foe, tx: float, tz: float, dt: float) {
+    want = atan2(tx - e.x, tz - e.z)
+    e.yaw = e.yaw + num.wrap_angle(want - e.yaw) * num.least(1.0, dt * 6.0)
+}
+
+step_foes(f: *Fight, dt: float) {
+    i = foe_count(f) - 1
+    while i >= 0 {
+        e = foe_at(f, i)
+        if e.dead {
+            e.dead_t = e.dead_t + dt
+            if e.dead_t > 0.42 {
+                if e.path != null { nav.path_free(e.path as *Path) }
+                list.remove(f.foes, i)
+                heap.free(e)
+            }
+        } else {
+            step_foe(f, e, dt)
+        }
+        i = i - 1
+    }
+    separate(f)
+}
+
+step_foe(f: *Fight, e: *Foe, dt: float) {
+    d = kind_of(e)
+    if e.pop > 0.0 { e.pop = e.pop - dt * 2.2 }
+    if e.flash > 0.0 { e.flash = e.flash - dt }
+    if e.crit_pop > 0.0 { e.crit_pop = e.crit_pop - dt }
+    if e.burn > 0.0 { e.burn = e.burn - dt }
+    e.hurt_t = e.hurt_t + dt
+    dazed = e.stun > 0.0
+    if dazed {
+        e.stun = e.stun - dt
+        e.yaw = e.yaw + dt * 7.0
+    }
+    dist_c = sqrt(e.x * e.x + e.z * e.z)
+    blocked_by = null as *Post
+    if !airborne(e) && e.burrowed <= 0.0 { blocked_by = blocker(f, e) }
+    e.chewing = blocked_by != null
+    e.wob = num.most(0.0, e.wob - dt * 4.0)
+    // a sandworm surfaces near the castle, behind your walls
+    if e.burrowed > 0.0 && dist_c < 6.4 {
+        e.burrowed = 0.0
+        e.pop = 0.5
+        burst(f, "sand", e.x, 0.5, e.z, 26)
+        ring(f, e.x, e.z, 3.4, 0.6, 0xffd9a0)
+        decal(f, e.x, e.z, 1.7, 4.5, 0x6b4a20)
+        shake(f, 0.22)
+        stop_for(f, 0.03)
+        sound(f, "thump", 0.0)
+    }
+    e.snare = num.most(0.0, e.snare - dt)
+    if d.heal { medic(f, e, dt) }
+    if d.ward_range > 0.0 { warden(f, e, dt) }
+    if d.veil_on > 0.0 { veil(f, e, dt) }
+    if d.slick_every > 0.0 && !dazed && blocked_by == null && dist_c > tables.CASTLE_ATK {
+        e.slip_t = e.slip_t - dt
+        if e.slip_t <= 0.0 {
+            e.slip_t = d.slick_every
+            drop_slick(f, e.x, e.z, d)
+            burst(f, "foam", e.x, 0.3, e.z, 7)
+            sound(f, "slick", 0.0)
+        }
+    }
+    if d.nest_every > 0.0 { nest(f, e, dt) }
+    e.halted = false
+    if dazed {
+        // washed back: no walking, no biting
+    } else if blocked_by != null {
+        e.atk_t = e.atk_t - dt
+        turn_to(e, blocked_by.x, blocked_by.z, dt)
+        if e.atk_t <= 0.0 {
+            e.atk_t = 1.0
+            e.wob = 1.0
+            hurt_post(f, blocked_by, d.dmg)
+            if d.steal > 0 { steal_shells(f, e, num.round((d.steal as float) * 0.35)) }
+            sound(f, "chew", 0.0)
+            dx = blocked_by.x - e.x
+            dz = blocked_by.z - e.z
+            dl = num.most(0.001, sqrt(dx * dx + dz * dz))
+            e.x = e.x + dx / dl * 0.05
+            e.z = e.z + dz / dl * 0.05
+        }
+    } else if dist_c < tables.CASTLE_ATK {
+        e.atk_t = e.atk_t - dt
+        turn_to(e, 0.0, 0.0, dt)
+        if e.atk_t <= 0.0 {
+            e.atk_t = 1.0
+            e.wob = 1.0
+            if d.dmg > 0.0 { hurt_castle(f, d.dmg, e.x * 0.9, e.z * 0.9) }
+            if d.steal > 0 { steal_shells(f, e, d.steal) }
+        }
+    } else {
+        // the spitter and the squid stand off and shoot at a tower
+        if d.ink_range > 0.0 {
+            tg = target_post(f, e, d.ink_range, true)
+            if tg != null {
+                e.halted = true
+                turn_to(e, tg.x, tg.z, dt)
+                e.atk_t = e.atk_t - dt
+                if e.atk_t <= 0.0 {
+                    e.atk_t = d.ink_rate
+                    e.wob = 1.0
+                    lob(f, SHOT_INK, e.x, 1.7, e.z, tg, 0.0)
+                    burst(f, "ink", e.x, 1.7, e.z, 8)
+                    say(f, "INK!", e.x, 2.6, e.z, juice.BAD)
+                    sound(f, "spit", 0.0)
+                }
+            }
+        }
+        if d.spit_range > 0.0 && !e.halted {
+            tg = target_post(f, e, d.spit_range, false)
+            if tg != null {
+                e.halted = true
+                turn_to(e, tg.x, tg.z, dt)
+                e.atk_t = e.atk_t - dt
+                if e.atk_t <= 0.0 {
+                    e.atk_t = d.spit_rate
+                    e.wob = 1.0
+                    lob(f, SHOT_GOO, e.x, 2.1, e.z, tg, d.spit_dmg)
+                    burst(f, "acid", e.x, 2.1, e.z, 7)
+                    sound(f, "spit", 0.0)
+                }
+            }
+        }
+        if !e.halted {
+            sp = e.spd * (1.0 - e.slow)
+            if e.snare > 0.0 { sp = sp * 0.45 }
+            if e.burrowed > 0.0 { sp = sp * 1.22 }
+            if e.veiled { sp = sp * 1.4 }
+            h = heading(f, e)
+            e.x = e.x + h.x * sp * dt
+            e.z = e.z + h.z * sp * dt
+            want = atan2(h.x, h.z)
+            e.yaw = e.yaw + num.wrap_angle(want - e.yaw) * num.least(1.0, dt * 9.0)
+            if e.burrowed > 0.0 && rnd(f) < dt * 10.0 { burst(f, "sand", e.x, 0.2, e.z, 3) }
+        }
+    }
+    e.phase = e.phase + dt * e.spd * 7.0
+    if blocked_by != null || dist_c < tables.CASTLE_ATK { e.phase = e.phase - dt * e.spd * 3.0 }
+    if d.fly { e.y = 4.6 + sin(e.phase * 0.4) * 0.45 }
+    if d.floats { e.y = 1.2 + sin(e.phase * 1.5) * 0.34 }
+    if e.kind == tables.SQUID { e.y = 0.55 + sin(e.phase * 1.8) * 0.22 }
+    if d.tunnel {
+        e.y = 0.0
+        if e.burrowed > 0.0 { e.y = -0.26 }
+    }
+}
+
+// A reef medic: a pulse that heals the pack near it.
+medic(f: *Fight, e: *Foe, dt: float) {
+    e.heal_t = e.heal_t - dt
+    e.pulse = num.most(0.0, e.pulse - dt * 1.8)
+    if e.heal_t > 0.0 { return }
+    e.heal_t = 1.7
+    healed = 0
+    k = 0
+    while k < foe_count(f) {
+        o = foe_at(f, k)
+        if !o.dead && o.id != e.id && o.burrowed <= 0.0 && num.hypot(o.x - e.x, o.z - e.z) <= 5.6 && o.hp < o.max_hp {
+            o.hp = num.least(o.max_hp, o.hp + o.max_hp * 0.075)
+            healed = healed + 1
+            burst(f, "heal", o.x, 1.3, o.z, 4)
+        }
+        k = k + 1
+    }
+    if healed > 0 {
+        e.pulse = 1.0
+        ring(f, e.x, e.z, 5.6, 0.75, 0x7ef0cf)
+        if rnd(f) < 0.5 { say(f, "HEAL", e.x, 2.6, e.z, juice.PLAIN) }
+        sound(f, "heal", 0.0)
+    }
+}
+
+// A warden: a shield bubble over the pack.
+warden(f: *Fight, e: *Foe, dt: float) {
+    d = kind_of(e)
+    e.ward_t = e.ward_t - dt
+    e.pulse = num.most(0.0, e.pulse - dt * 1.6)
+    if e.ward_t > 0.0 { return }
+    e.ward_t = d.ward_rate
+    n = 0
+    lvl = f.beach as float
+    k = 0.03
+    if f.endless {
+        lvl = f.wave as float
+        k = 0.06
+    }
+    amt = (num.round(d.ward_sh * (1.0 + lvl * k))) as float
+    j = 0
+    while j < foe_count(f) {
+        o = foe_at(f, j)
+        if !o.dead && o.id != e.id && num.hypot(o.x - e.x, o.z - e.z) <= d.ward_range {
+            o.sh = num.least(amt, o.sh + amt)
+            o.sh_max = num.most(o.sh_max, amt)
+            n = n + 1
+            burst(f, "shield", o.x, 1.4, o.z, 4)
+        }
+        j = j + 1
+    }
+    if n > 0 {
+        e.pulse = 1.0
+        ring(f, e.x, e.z, d.ward_range, 0.8, 0x8ff0ff)
+        say(f, "WARDED", e.x, 2.9, e.z, juice.PLAIN)
+        sound(f, "ward", 0.0)
+    }
+}
+
+// A ghost crab: veiled, then solid, then veiled.
+veil(f: *Fight, e: *Foe, dt: float) {
+    d = kind_of(e)
+    e.veil_t = e.veil_t - dt
+    if e.veil_t > 0.0 { return }
+    e.veiled = !e.veiled
+    if e.veiled {
+        e.veil_t = d.veil_on
+        say(f, "VEILED", e.x, 2.4, e.z, juice.PLAIN)
+        burst(f, "frost", e.x, 0.9, e.z, 14)
+        sound(f, "veil", 0.0)
+    } else {
+        e.veil_t = d.veil_off
+        say(f, "SOLID", e.x, 2.4, e.z, juice.GOOD)
+        ring(f, e.x, e.z, d.r * 2.2, 0.4, 0xffe28a)
+        sound(f, "solid", 0.0)
+    }
+}
+
+// A coral nest: hatchlings until it is killed.
+nest(f: *Fight, e: *Foe, dt: float) {
+    d = kind_of(e)
+    e.nest_t = e.nest_t - dt
+    e.pulse = num.most(0.0, e.pulse - dt * 1.5)
+    if e.nest_t > 0.0 { return }
+    if e.nest_left <= 0 {
+        e.nest_t = 99.0
+        return
+    }
+    e.nest_left = e.nest_left - 1
+    e.nest_t = d.nest_every
+    k = 0
+    while k < d.nest_n {
+        a = rnd(f) * 6.283
+        _h = emerge(f, tables.HOPPER, 0, num.most(0.5, e.hp_mul * 0.7), true, e.x + cos(a) * 1.7, e.z + sin(a) * 1.7)
+        k = k + 1
+    }
+    e.pulse = 1.0
+    ring(f, e.x, e.z, 3.2, 0.5, 0xff8fae)
+    burst(f, "coral", e.x, 1.2, e.z, 12)
+    say(f, "SPAWN", e.x, 3.0, e.z, juice.BAD)
+    sound(f, "squeak", 0.0)
+}
+
+// Foes of the same layer (ground or air) pushed apart, so a pack against a
+// wall reads as a pack and not one blob.
+separate(f: *Fight) {
+    n = foe_count(f)
+    i = 0
+    while i < n {
+        e = foe_at(f, i)
+        if !e.dead {
+            j = i + 1
+            while j < n {
+                o = foe_at(f, j)
+                if !o.dead && airborne(o) == airborne(e) {
+                    dx = e.x - o.x
+                    dz = e.z - o.z
+                    d2 = dx * dx + dz * dz
+                    mr = (kind_of(e).r + kind_of(o).r) * 1.3
+                    if d2 < mr * mr && d2 > 0.00001 {
+                        dd = sqrt(d2)
+                        push = (mr - dd) * 0.5 / dd
+                        e.x = e.x + dx * push
+                        e.z = e.z + dz * push
+                        o.x = o.x - dx * push
+                        o.z = o.z - dz * push
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ── The towers ─────────────────────────────────────────────────────────
+
+step_posts(f: *Fight, dt: float) {
+    // the parasols' shade first
+    k = 0
+    while k < foe_count(f) {
+        foe_at(f, k).slow = 0.0
+        k = k + 1
+    }
+    k = 0
+    while k < post_count(f) {
+        p = post_at(f, k)
+        if !p.dead && p.kind == tables.PARA {
+            r = post_range(f, p)
+            sl = post_slow(p)
+            j = 0
+            while j < foe_count(f) {
+                e = foe_at(f, j)
+                if !e.dead && num.hypot(e.x - p.x, e.z - p.z) < r { e.slow = num.most(e.slow, sl) }
+                j = j + 1
+            }
+        }
+        k = k + 1
+    }
+    i = post_count(f) - 1
+    while i >= 0 {
+        p = post_at(f, i)
+        if p.dead {
+            p.dead_t = p.dead_t + dt
+            if p.dead_t > 0.35 {
+                list.remove(f.posts, i)
+                heap.free(p)
+                f.field_dirty = true
+            }
+        } else {
+            step_post(f, p, dt)
+        }
+        i = i - 1
+    }
+}
+
+step_post(f: *Fight, p: *Post, dt: float) {
+    if p.pop > 0.0 { p.pop = num.most(0.0, p.pop - dt * 3.0) }
+    if p.flash > 0.0 { p.flash = p.flash - dt }
+    p.beam_on = false
+    if p.kind == tables.TRAP {
+        trap(f, p, dt)
+        return
+    }
+    if p.ink > 0.0 {
+        was = p.ink
+        p.ink = num.most(0.0, p.ink - dt)
+        if rnd(f) < dt * 16.0 { burst(f, "ink", p.x, 1.0, p.z, 1) }
+        if was > 0.0 && p.ink <= 0.0 {
+            burst(f, "net", p.x, 1.2, p.z, 10)
+            say(f, "CLEAR", p.x, 2.2, p.z, juice.GOOD)
+            sound(f, "clear", 0.0)
+        }
+        return
+    }
+    p.slick = p.kind != tables.WALL && slick_at_point(f, p.x, p.z)
+    if p.kind == tables.SUN {
+        sun(f, p, dt)
+    } else if p.kind == tables.BUCKET || p.kind == tables.BALL || p.kind == tables.URCHIN {
+        gun(f, p, dt)
+    }
+    if p.recoil > 0.0 { p.recoil = num.most(0.0, p.recoil - dt * 4.5) }
+}
+
+slick_k(p: *Post) -> float {
+    if p.slick { return 1.45 }
+    return 1.0
+}
+
+trap(f: *Fight, p: *Post, dt: float) {
+    p.snap = num.most(0.0, p.snap - dt * 4.5)
+    if p.cd > 0.0 { p.cd = p.cd - dt }
+    if p.charges <= 0 || p.cd > 0.0 { return }
+    r = post_range(f, p)
+    k = 0
+    while k < foe_count(f) {
+        e = foe_at(f, k)
+        if !e.dead && !airborne(e) && num.hypot(e.x - p.x, e.z - p.z) < r {
+            p.cd = 0.7
+            p.charges = p.charges - 1
+            p.snap = 1.0
+            e.snare = 1.3
+            hurt(f, e, post_dmg(f, p), tables.SRC_TRAP)
+            burst(f, "sand", e.x, 0.4, e.z, 14)
+            ring(f, e.x, e.z, 1.8, 0.4, 0xffd9a0)
+            decal(f, e.x, e.z, 1.1, 3.0, 0x6b4a20)
+            say(f, "SNAP!", p.x, 1.4, p.z, juice.GOOD)
+            sound(f, "snap", 0.0)
+            shake(f, 0.07)
+            if p.charges <= 0 { say(f, "trap spent", p.x, 1.6, p.z, juice.PLAIN) }
+            return
+        }
+        k = k + 1
+    }
+}
+
+sun(f: *Fight, p: *Post, dt: float) {
+    r = post_range(f, p)
+    tgt = null as *Foe
+    best = 0.0 - 1.0
+    k = 0
+    while k < foe_count(f) {
+        e = foe_at(f, k)
+        if !e.dead && !(e.burrowed > 0.0 && kind_of(e).tunnel) && num.hypot(e.x - p.x, e.z - p.z) < r {
+            prog = sqrt(e.x * e.x + e.z * e.z)
+            if best < 0.0 || prog < best {
+                best = prog
+                tgt = e
+            }
+        }
+        k = k + 1
+    }
+    if tgt == null {
+        p.heat = num.most(0.0, p.heat - dt * 2.0)
+        return
+    }
+    p.heat = num.least(1.0, p.heat + dt * 1.6)
+    p.beam_on = true
+    p.beam_x = tgt.x
+    p.beam_z = tgt.z
+    p.beam_y = 0.85
+    if airborne(tgt) { p.beam_y = tgt.y }
+    p.yaw = atan2(tgt.x - p.x, tgt.z - p.z)
+    sk = 1.0
+    if p.slick { sk = 0.55 }
+    hurt(f, tgt, post_dps(p) * dt * sk, tables.SRC_BEAM)
+    if rnd(f) < dt * 12.0 { burst(f, "fire", tgt.x, p.beam_y + 0.2, tgt.z, 2) }
+}
+
+// The foe nearest the castle in reach; for a lobber the spot that catches
+// the most of them.
+gun(f: *Fight, p: *Post, dt: float) {
+    p.cd = p.cd - dt
+    r = post_range(f, p)
+    lobber = p.kind != tables.BUCKET
+    area = tables.tower_at(tables.BALL).aoe
+    if p.kind == tables.URCHIN { area = post_aoe(p) }
+    tgt = null as *Foe
+    best = 1000000000.0
+    k = 0
+    while k < foe_count(f) {
+        e = foe_at(f, k)
+        if !e.dead && num.hypot(e.x - p.x, e.z - p.z) < r {
+            score = sqrt(e.x * e.x + e.z * e.z)
+            if lobber {
+                j = 0
+                while j < foe_count(f) {
+                    o = foe_at(f, j)
+                    if !o.dead && o.id != e.id && num.hypot(o.x - e.x, o.z - e.z) < area { score = score - 1.2 }
+                    j = j + 1
+                }
+            }
+            if score < best {
+                best = score
+                tgt = e
+            }
+        }
+        k = k + 1
+    }
+    if tgt == null { return }
+    ang = atan2(tgt.x - p.x, tgt.z - p.z)
+    da = num.wrap_angle(ang - p.yaw)
+    turn = 6.0
+    if p.kind == tables.BUCKET { turn = 12.0 }
+    p.yaw = p.yaw + da * num.least(1.0, dt * turn)
+    if p.cd > 0.0 { return }
+    if p.kind == tables.BUCKET {
+        if num.abs(da) >= 0.5 { return }
+        p.cd = post_rate(f, p) * slick_k(p)
+        p.recoil = 1.0
+        mx = p.x + sin(ang) * 1.05
+        mz = p.z + cos(ang) * 1.05
+        s = heap.new(Shot)
+        s.kind = SHOT_DROP
+        s.x = mx
+        s.y = 1.9
+        s.z = mz
+        s.dmg = post_dmg(f, p)
+        s.foe = tgt as ptr
+        s.live = true
+        list.add_raw(f.shots, s as ptr)
+        burst(f, "water", mx, 1.95, mz, 9)
+        sound(f, "shoot", 0.0)
+        return
+    }
+    p.cd = post_rate(f, p) * slick_k(p)
+    p.recoil = 1.0
+    dx = tgt.x - p.x
+    dz = tgt.z - p.z
+    dd = sqrt(dx * dx + dz * dz)
+    flight = num.clamp(dd / 13.0, 0.55, 1.15)
+    if p.kind == tables.URCHIN { flight = num.clamp(dd / 12.0, 0.5, 1.0) }
+    // lead the target along its way in
+    v = tgt.spd * (1.0 - tgt.slow)
+    lead = num.least(flight, dd / num.most(0.5, v))
+    dl = num.most(0.001, sqrt(tgt.x * tgt.x + tgt.z * tgt.z))
+    px = tgt.x - tgt.x / dl * v * lead
+    pz = tgt.z - tgt.z / dl * v * lead
+    s = heap.new(Shot)
+    if p.kind == tables.URCHIN { s.kind = SHOT_NET } else { s.kind = SHOT_BALL }
+    s.x0 = p.x
+    s.y0 = 2.1
+    s.z0 = p.z
+    s.x = p.x
+    s.y = 2.1
+    s.z = p.z
+    s.x1 = px
+    s.z1 = pz
+    s.dur = flight
+    s.dmg = post_dmg(f, p)
+    s.aoe = area
+    s.snare = post_snare(p)
+    s.live = true
+    list.add_raw(f.shots, s as ptr)
+    if p.kind == tables.URCHIN {
+        burst(f, "net", p.x, 2.1, p.z, 9)
+        ring(f, p.x, p.z, 1.4, 0.3, 0xc8a4ff)
+    } else {
+        burst(f, "gold", p.x, 2.2, p.z, 10)
+        ring(f, p.x, p.z, 1.6, 0.35, 0xffe0a8)
+    }
+    sound(f, "lob", 0.0)
+    shake(f, 0.05)
+}
+
+// ── Shots ──────────────────────────────────────────────────────────────
+
+// Acid or ink lobbed at a tower.
+lob(f: *Fight, kind: int, x: float, y: float, z: float, at: *Post, dmg: float) {
+    s = heap.new(Shot)
+    s.kind = kind
+    s.x0 = x
+    s.y0 = y
+    s.z0 = z
+    s.x = x
+    s.y = y
+    s.z = z
+    s.x1 = at.x
+    s.z1 = at.z
+    s.dur = 0.8
+    if kind == SHOT_INK { s.dur = 0.75 }
+    s.dmg = dmg
+    s.post = at as ptr
+    s.live = true
+    list.add_raw(f.shots, s as ptr)
+}
+
+foe_alive(f: *Fight, e: *Foe) -> bool {
+    k = 0
+    while k < foe_count(f) {
+        o = foe_at(f, k)
+        if o.id == e.id { return !o.dead }
+        k = k + 1
+    }
+    return false
+}
+
+post_alive(f: *Fight, p: *Post) -> bool {
+    k = 0
+    while k < post_count(f) {
+        o = post_at(f, k)
+        if o.id == p.id { return !o.dead }
+        k = k + 1
+    }
+    return false
+}
+
+step_shots(f: *Fight, dt: float) {
+    i = shot_count(f) - 1
+    while i >= 0 {
+        s = shot_at(f, i)
+        step_shot(f, s, dt)
+        if !s.live {
+            list.remove(f.shots, i)
+            heap.free(s)
+        }
+        i = i - 1
+    }
+}
+
+step_shot(f: *Fight, s: *Shot, dt: float) {
+    if s.kind == SHOT_DROP {
+        e = s.foe as *Foe
+        if !foe_alive(f, e) {
+            burst(f, "water", s.x, s.y, s.z, 4)
+            s.live = false
+            return
+        }
+        tx = e.x
+        ty = e.y + 0.5
+        tz = e.z
+        dx = tx - s.x
+        dy = ty - s.y
+        dz = tz - s.z
+        dd = sqrt(dx * dx + dy * dy + dz * dz)
+        step = 13.0 * dt
+        if dd < step + 0.45 {
+            hurt(f, e, s.dmg, tables.SRC_DROP)
+            burst(f, "water", tx, ty, tz, 10)
+            decal(f, tx, tz, 0.7, 1.6, 0x9fe0f0)
+            sound(f, "splat", 0.0)
+            s.live = false
+            return
+        }
+        k = step / num.most(0.001, dd)
+        s.x = s.x + dx * k
+        s.y = s.y + dy * k
+        s.z = s.z + dz * k
+        return
+    }
+    s.t = s.t + dt
+    fr = num.least(1.0, s.t / s.dur)
+    s.x = s.x0 + (s.x1 - s.x0) * fr
+    s.z = s.z0 + (s.z1 - s.z0) * fr
+    if s.kind == SHOT_GOO {
+        s.y = s.y0 + (1.0 - s.y0) * fr + sin(fr * PI) * 3.6
+    } else if s.kind == SHOT_INK {
+        s.y = s.y0 + (1.2 - s.y0) * fr + sin(fr * PI) * 3.2
+    } else {
+        peak = 4.2 + s.dur * 3.4
+        s.y = s.y0 + (1.6 - s.y0) * fr + sin(fr * PI) * peak
+    }
+    if s.kind == SHOT_GOO || s.kind == SHOT_INK {
+        p = s.post as *Post
+        if !post_alive(f, p) {
+            s.live = false
+            return
+        }
+        s.x1 = p.x
+        s.z1 = p.z
+        if fr < 1.0 { return }
+        s.live = false
+        if s.kind == SHOT_GOO {
+            hurt_post(f, p, s.dmg)
+            burst(f, "acid", p.x, 1.0, p.z, 16)
+            ring(f, p.x, p.z, 2.0, 0.45, 0xc8f04a)
+            decal(f, p.x, p.z, 1.2, 5.0, 0x9bd94a)
+            say(f, "ACID", p.x, 2.2, p.z, juice.BAD)
+            sound(f, "acid", 0.0)
+            shake(f, 0.10)
+        } else {
+            p.ink = num.least(9.0, p.ink + tables.foe_at(tables.SQUID).ink_dur)
+            burst(f, "ink", p.x, 1.2, p.z, 18)
+            ring(f, p.x, p.z, 2.4, 0.5, 0x6a2fd0)
+            decal(f, p.x, p.z, 1.3, 6.0, 0x2a1445)
+            say(f, "JAMMED", p.x, 2.4, p.z, juice.BAD)
+            sound(f, "jam", 0.0)
+            shake(f, 0.12)
+        }
+        return
+    }
+    if fr < 1.0 { return }
+    s.live = false
+    if s.kind == SHOT_NET {
+        n = 0
+        k = 0
+        while k < foe_count(f) {
+            e = foe_at(f, k)
+            if !e.dead && num.hypot(e.x - s.x1, e.z - s.z1) < s.aoe + kind_of(e).r * 0.6 {
+                e.snare = num.most(e.snare, s.snare)
+                n = n + 1
+                hurt(f, e, s.dmg, tables.SRC_NET)
+                burst(f, "net", e.x, 0.5, e.z, 5)
+            }
+            k = k + 1
+        }
+        ring(f, s.x1, s.z1, s.aoe * 1.5, 0.55, 0xc8a4ff)
+        ring(f, s.x1, s.z1, s.aoe * 0.8, 0.35, 0x8a4fe0)
+        decal(f, s.x1, s.z1, s.aoe * 0.8, 4.0, 0x6a3fa8)
+        burst(f, "net", s.x1, 0.5, s.z1, 18)
+        if n >= 2 { say(f, "SNARED x${n}", s.x1, 2.4, s.z1, juice.GOOD) }
+        shake(f, 0.12)
+        stop_for(f, 0.02)
+        sound(f, "splat", 0.0)
+        return
+    }
+    // the beachball lands
+    ring(f, s.x1, s.z1, s.aoe * 1.7, 0.55, 0xfff1c4)
+    ring(f, s.x1, s.z1, s.aoe * 0.9, 0.35, 0xffd06a)
+    burst(f, "sand", s.x1, 0.4, s.z1, 22)
+    burst(f, "gold", s.x1, 1.2, s.z1, 8)
+    decal(f, s.x1, s.z1, s.aoe * 0.85, 4.5, 0x6b4a20)
+    shake(f, 0.24)
+    stop_for(f, 0.03)
+    f.zoom_punch = num.most(f.zoom_punch, 1.2)
+    sound(f, "boom", 0.0)
+    k = 0
+    while k < foe_count(f) {
+        e = foe_at(f, k)
+        if !e.dead {
+            dd = num.hypot(e.x - s.x1, e.z - s.z1)
+            if dd < s.aoe + kind_of(e).r * 0.6 {
+                hk = 0.72
+                if dd < s.aoe * 0.5 { hk = 1.0 }
+                hurt(f, e, s.dmg * hk, tables.SRC_BALL)
+            }
+        }
+        k = k + 1
+    }
+}

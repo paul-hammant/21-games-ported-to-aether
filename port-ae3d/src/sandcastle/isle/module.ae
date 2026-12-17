@@ -1,0 +1,217 @@
+// sandcastle.isle: the island's shape, pure: the coastline (a sum of sines,
+// bays and headlands, normalised so it stays within its amplitude), the
+// sand's height (a flat build disc, a dune belt that wanders with the coast,
+// the shore face diving under the water), where a beach's burrows sit, and
+// the build pads: an inner ring of eight and an outer ring of ten hugging
+// the burrow mouths, leaving out any that would sit on a burrow or a palm.
+
+import std.list
+import kit.num
+import sandcastle.tables
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const TAU = 6.283185307179586
+const SEA_Y = -0.55
+const PADS_MOST = 18
+const PALMS = 7
+
+struct Spot {
+    x: float
+    z: float
+}
+
+var g_coast_n: float = 0.0
+var g_dunes: ptr = null
+
+coast_raw(a: float) -> float {
+    return 1.0 * sin(a * 3.0 + 1.15) + 0.58 * sin(a * 5.0 - 0.72) + 0.34 * sin(a * 8.0 + 2.3) + 0.18 * sin(a * 11.0 - 1.1)
+}
+
+// The raw sum's half range, found once over 720 angles.
+coast_norm() -> float {
+    if g_coast_n > 0.0 { return g_coast_n }
+    lo = 1000000000.0
+    hi = 0.0 - 1000000000.0
+    i = 0
+    while i < 720 {
+        v = coast_raw((i as float) / 720.0 * TAU)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1
+    }
+    g_coast_n = (hi - lo) * 0.5
+    return g_coast_n
+}
+
+coast_wob(a: float) -> float { return coast_raw(a) / coast_norm() * tables.COAST_AMP }
+
+// The coastline's radius at an angle.
+coast_r(a: float) -> float { return tables.COAST_R0 + coast_wob(a) }
+
+sstep(a: float, b: float, x: float) -> float {
+    t = num.clamp((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// Fourteen soft dunes on the back-beach, from a fixed seed (the original's LCG).
+dunes() -> float[] {
+    if g_dunes != null { return g_dunes as float[] }
+    d = calloc(14 * 4, 8) as float[]
+    s = 1337
+    i = 0
+    while i < 14 {
+        s = lcg(s)
+        a = (i as float) / 14.0 * TAU + unit_of(s) * 0.34
+        s = lcg(s)
+        r = 12.5 + unit_of(s) * 1.8
+        s = lcg(s)
+        h = 0.5 + unit_of(s) * 1.0
+        s = lcg(s)
+        w = 1.4 + unit_of(s) * 1.4
+        d[i * 4] = cos(a) * r
+        d[i * 4 + 1] = sin(a) * r
+        d[i * 4 + 2] = h
+        d[i * 4 + 3] = w
+        i = i + 1
+    }
+    g_dunes = d as ptr
+    return d
+}
+
+// s * 1664525 + 1013904223, kept to 32 bits.
+lcg(s: int) -> int {
+    v = (s as long) * (1664525 as long) + (1013904223 as long)
+    return (v & (4294967295 as long)) as int
+}
+
+unit_of(s: int) -> float {
+    v = (s as long) & (4294967295 as long)
+    return (v as float) / 4294967296.0
+}
+
+dune_field(x: float, z: float) -> float {
+    d = dunes()
+    h = 0.0
+    i = 0
+    while i < 14 {
+        dx = x - d[i * 4]
+        dz = z - d[i * 4 + 1]
+        w = d[i * 4 + 3]
+        q = (dx * dx + dz * dz) / (w * w)
+        if q < 6.0 { h = h + d[i * 4 + 2] * exp(0.0 - q * 1.15) }
+        i = i + 1
+    }
+    return h + 0.13 * sin(x * 2.1 + z * 1.3) + 0.09 * sin(x * 3.7 - z * 2.9 + 1.2)
+}
+
+// The sand's height at a point (the water is at SEA_Y).
+terrain_y(x: float, z: float) -> float {
+    r = sqrt(x * x + z * z)
+    a = atan2(z, x)
+    cr = coast_r(a)
+    y = (sin(r * 1.7 + a * 2.3) * 0.5 + sin(a * 6.1 - r * 0.9) * 0.5) * 0.075 * (1.0 - sstep(8.5, 12.2, r))
+    bw = cr - 1.30 - 0.80 * sin(a * 2.7 + 0.9) - 0.45 * sin(a * 5.3 - 2.1) - 0.30 * sin(a * 8.1 + 3.4)
+    belt = sstep(bw - 1.55, bw + 0.55, r) * (1.0 - sstep(cr + 0.1, cr + 1.5, r))
+    y = y + dune_field(x, z) * belt
+    y = y - sstep(cr - 0.45, cr + 1.15, r) * 1.45
+    y = y - sstep(cr + 0.85, cr + 4.0, r) * 3.3
+    y = y - sstep(cr + 3.4, cr + 9.0, r) * 1.5
+    return y
+}
+
+// ── Burrows, palms, pads ───────────────────────────────────────────────
+
+burrow_x(a: float) -> float { return cos(a) * tables.BURROW_R }
+burrow_z(a: float) -> float { return sin(a) * tables.BURROW_R }
+
+// The seven palms on the back-beach: their angle and size.
+palm_angle(i: int) -> float {
+    match i {
+        0 -> { return 3.42 }
+        1 -> { return 3.86 }
+        2 -> { return 4.30 }
+        3 -> { return 4.74 }
+        4 -> { return 5.18 }
+        5 -> { return 5.62 }
+        _ -> { return 2.95 }
+    }
+}
+
+palm_size(i: int) -> float {
+    match i {
+        0 -> { return 1.0 }
+        1 -> { return 0.86 }
+        2 -> { return 1.06 }
+        3 -> { return 0.92 }
+        4 -> { return 0.84 }
+        5 -> { return 0.98 }
+        _ -> { return 0.9 }
+    }
+}
+
+// Where palm i stands: inside the coast, every other one a little further in.
+palm_r(i: int) -> float {
+    a = palm_angle(i)
+    k = 0.0
+    if i % 2 == 1 { k = 0.7 }
+    return coast_r(a) - 2.5 - k
+}
+
+palm_x(i: int) -> float { return cos(palm_angle(i)) * palm_r(i) }
+palm_z(i: int) -> float { return sin(palm_angle(i)) * palm_r(i) }
+
+// The pads for a beach whose burrows are at `angles` (count of them): two
+// rings, the spots on a burrow or a palm left out.
+pads(angles: float[], count: int) -> ptr {
+    out = list.new()
+    ring = 0
+    while ring < 2 {
+        rr = 8.0
+        off = 0.39
+        n = 8
+        if ring == 1 {
+            rr = 11.0
+            off = 0.39 + 3.141592653589793 / 10.0
+            n = 10
+        }
+        i = 0
+        while i < n {
+            a = (i as float) / (n as float) * TAU + off
+            x = cos(a) * rr
+            z = sin(a) * rr
+            d = sqrt(x * x + z * z)
+            bad = d > tables.BUILD_MAX - 0.6 || d < tables.BUILD_MIN + 0.4
+            k = 0
+            while k < count && !bad {
+                bx = burrow_x(angles[k])
+                bz = burrow_z(angles[k])
+                if num.hypot(x - bx, z - bz) < 2.7 { bad = true }
+                k = k + 1
+            }
+            if !bad && rr > 9.0 {
+                p = 0
+                while p < PALMS {
+                    if num.hypot(x - palm_x(p), z - palm_z(p)) < 2.2 { bad = true }
+                    p = p + 1
+                }
+            }
+            if !bad {
+                s = heap.new(Spot)
+                s.x = x
+                s.z = z
+                list.add_raw(out, s as ptr)
+            }
+            i = i + 1
+        }
+        ring = ring + 1
+    }
+    return out
+}
+
+spot_at(pads: ptr, k: int) -> *Spot { return list.get_raw(pads, k) as *Spot }

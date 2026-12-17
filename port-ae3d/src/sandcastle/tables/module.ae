@@ -1,0 +1,971 @@
+// sandcastle.tables: Sandcastle Defense's tables, pure: the seven towers,
+// the seventeen foe kinds, the twenty-one beaches and the Endless Tide, the
+// twelve tide gifts, the six pearl upgrades, the five bonus goals, and the
+// numbers the rules read from them (a tower's stats by level, its costs,
+// the wave ramp, the Storm Surge). Each table is a block:
+//
+//     tower(BUCKET, "Bucket Cannon", 50, 130) { reach(9.5) every(0.65) hits(14.0) }
+//     foe(CRAB, "Crab", "crabs", 42.0, 1.55, 7.0, 7, 0.9) { colours(0xf0503c, 0xff7a5c, 0xdcb571) }
+//     beach("First Sandbox", 120, 10.0) { holes("0.15 3.29") wave() { pack(CRAB, 5, 1.5) } }
+
+import std.list
+import std.string
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+
+extern pow(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+// ── Kinds ──────────────────────────────────────────────────────────────
+
+const WALL = 0
+const BUCKET = 1
+const BALL = 2
+const PARA = 3
+const SUN = 4
+const TRAP = 5
+const URCHIN = 6
+const TOWERS = 7
+
+const CRAB = 0
+const HERMIT = 1
+const GULL = 2
+const SHELL = 3
+const WORM = 4
+const KING = 5
+const JELLY = 6
+const MEDIC = 7
+const SPITTER = 8
+const BROOD = 9
+const HOPPER = 10
+const SQUID = 11
+const LEECH = 12
+const WARDEN = 13
+const RIPPER = 14
+const NEST = 15
+const VEIL = 16
+const FOES = 17
+
+// The island (metres): the coast's mean radius, the burrow ring, the
+// castle's reach, the ring a tower may stand in.
+const ISLAND_R = 14.6
+const SAND_R = 13.6
+const BURROW_R = 11.7
+const CASTLE_ATK = 4.3
+const BUILD_MIN = 4.7
+const BUILD_MAX = 12.5
+const COAST_R0 = 14.30
+const COAST_AMP = 0.88
+
+// What a source of damage is (armour resists some of them).
+const SRC_DROP = 0
+const SRC_BALL = 1
+const SRC_BEAM = 2
+const SRC_TRAP = 3
+const SRC_WAVE = 4
+const SRC_NET = 5
+
+struct Tower {
+    kind: int
+    name: string
+    short: string
+    cost: int
+    hp: int
+    range: float
+    rate: float
+    dmg: float
+    aoe: float
+    slow: float
+    dps: float
+    charges: int
+    snare: float
+    blocks: bool               // a ground foe stops at it and chews
+    radius: float              // its body on the sand
+    words: string
+}
+
+struct FoeKind {
+    kind: int
+    name: string
+    plural: string
+    hp: float
+    spd: float
+    dmg: float
+    reward: int
+    r: float
+    size: float                // the drawn scale (R26's sizes)
+    armor: float
+    fly: bool
+    floats: bool
+    sea: bool
+    tunnel: bool
+    heal: bool
+    hatch: int
+    steal: int
+    spit_range: float          // 0: it does not spit
+    spit_dmg: float
+    spit_rate: float
+    ink_range: float           // 0: no ink
+    ink_rate: float
+    ink_dur: float
+    ward_range: float          // 0: no shield
+    ward_rate: float
+    ward_sh: float
+    slick_every: float         // 0: no slick
+    slick_r: float
+    slick_dur: float
+    slick_slow: float
+    nest_every: float          // 0: no nest
+    nest_n: int
+    nest_cap: int
+    veil_on: float             // 0: no veil
+    veil_off: float
+    veil_dr: float
+    c0: int                    // body, trim, belly
+    c1: int
+    c2: int
+    ring: int                  // the threat ring's colour (0: none)
+    chip: int                  // the HUD's colour for it
+}
+
+struct Group {
+    kind: int
+    count: int
+    gap: float
+}
+
+struct Wave {
+    groups: ptr                // list of *Group
+}
+
+struct Beach {
+    index: int
+    name: string
+    shells: int
+    build: float
+    tag: string
+    novelty: string
+    hint: string
+    holes: ptr                 // float[]: the burrows' angles
+    hole_count: int
+    waves: ptr                 // list of *Wave
+    endless: bool
+}
+
+struct Perk {
+    id: int
+    name: string
+    words: string
+    tint: int
+}
+
+struct Upgrade {
+    id: int
+    name: string
+    words: string
+    costs: ptr                 // int[]
+    levels: int
+}
+
+struct Goal {
+    id: int
+    name: string
+    words: string
+    pts: int
+}
+
+var g_towers: ptr = null
+var g_foes: ptr = null
+var g_beaches: ptr = null
+var g_endless: ptr = null
+var g_perks: ptr = null
+var g_upgrades: ptr = null
+var g_goals: ptr = null
+
+// ── Towers ─────────────────────────────────────────────────────────────
+
+tower_list() -> ptr { return list.new() }
+
+tower(_ctx: @into ptr, kind: int, name: string, cost: int, hp: int) -> ptr {
+    t = heap.new(Tower)
+    t.kind = kind
+    t.name = name
+    t.short = name
+    t.cost = cost
+    t.hp = hp
+    t.blocks = true
+    t.radius = 1.0
+    t.words = ""
+    list.add_raw(_ctx, t as ptr)
+    return t as ptr
+}
+
+reach(_ctx: ptr, v: float) { (_ctx as *Tower).range = v }
+every(_ctx: ptr, v: float) { (_ctx as *Tower).rate = v }
+hits(_ctx: ptr, v: float) { (_ctx as *Tower).dmg = v }
+splash(_ctx: ptr, v: float) { (_ctx as *Tower).aoe = v }
+shade(_ctx: ptr, v: float) { (_ctx as *Tower).slow = v }
+burns(_ctx: ptr, v: float) { (_ctx as *Tower).dps = v }
+bites(_ctx: ptr, n: int) { (_ctx as *Tower).charges = n }
+roots(_ctx: ptr, v: float) { (_ctx as *Tower).snare = v }
+body(_ctx: ptr, r: float) { (_ctx as *Tower).radius = r }
+open_ground(_ctx: ptr) { (_ctx as *Tower).blocks = false }
+called(_ctx: ptr, s: string) { (_ctx as *Tower).short = s }
+about(_ctx: ptr, s: string) { (_ctx as *Tower).words = s }
+
+tower_table() -> ptr {
+    return tower_list() {
+        tower(WALL, "Sand Wall", 20, 280) { called("WALL") body(1.35) about("Blocks ground crabs") }
+        tower(BUCKET, "Bucket Cannon", 50, 130) { called("BUCKET") reach(9.5) every(0.65) hits(14.0) about("Water drops at the nearest") }
+        tower(BALL, "Beachball Mortar", 95, 110) { called("MORTAR") reach(13.0) every(2.0) hits(28.0) splash(3.0) about("Lobbed splash damage") }
+        tower(PARA, "Shade Parasol", 60, 140) { called("PARASOL") reach(6.0) shade(0.42) about("Slows everything in its shade") }
+        tower(SUN, "Sun Ray Lens", 130, 120) { called("SUN RAY") reach(8.0) burns(34.0) about("A beam that ignores armour") }
+        tower(TRAP, "Crab Trap", 40, 999) { called("TRAP") reach(2.1) hits(34.0) bites(6) body(0.2) open_ground() about("Snaps and snares; does not block") }
+        tower(URCHIN, "Urchin Snare", 75, 120) { called("URCHIN") reach(10.5) every(3.4) hits(9.0) splash(2.7) roots(2.0) about("Roots a pack in place") }
+    }
+}
+
+towers() -> ptr {
+    if g_towers == null { g_towers = tower_table() }
+    return g_towers
+}
+
+tower_at(k: int) -> *Tower { return list.get_raw(towers(), num.clamp_int(k, 0, TOWERS - 1)) as *Tower }
+
+// How many of the towers (in their order) a beach has: new tools arrive as
+// rewards, not on beach one. The Endless Tide has them all.
+towers_on(beach: int) -> int {
+    if beach < 0 { return TOWERS }
+    if beach <= 1 { return 2 }
+    if beach == 2 { return 3 }
+    if beach == 3 { return 4 }
+    if beach <= 7 { return 5 }
+    return TOWERS
+}
+
+tower_open(beach: int, kind: int) -> bool { return kind < towers_on(beach) }
+
+// The first beach (an index) a tower can be built on.
+tower_from(kind: int) -> int {
+    b = 0
+    while b < 21 {
+        if tower_open(b, kind) { return b }
+        b = b + 1
+    }
+    return 0
+}
+
+// ── A tower's numbers by level (1 to 3), with the gifts' multipliers ──
+
+stat_dmg(t: *Tower, lvl: int, mul: float) -> float { return t.dmg * pow(1.55, (lvl - 1) as float) * mul }
+stat_range(t: *Tower, lvl: int, mul: float) -> float { return t.range * (1.0 + 0.1 * ((lvl - 1) as float)) * mul }
+stat_rate(t: *Tower, lvl: int, mul: float) -> float { return t.rate * pow(0.87, (lvl - 1) as float) * mul }
+stat_slow(t: *Tower, lvl: int) -> float {
+    if t.slow <= 0.0 { return 0.0 }
+    return num.least(0.75, t.slow + 0.13 * ((lvl - 1) as float))
+}
+stat_dps(t: *Tower, lvl: int) -> float { return t.dps * pow(1.5, (lvl - 1) as float) }
+stat_charges(t: *Tower, lvl: int) -> int {
+    if t.charges <= 0 { return 0 }
+    return t.charges + 2 * (lvl - 1)
+}
+stat_aoe(t: *Tower, lvl: int) -> float { return t.aoe * (1.0 + 0.09 * ((lvl - 1) as float)) }
+stat_snare(t: *Tower, lvl: int) -> float {
+    if t.snare <= 0.0 { return 0.0 }
+    return t.snare + 0.35 * ((lvl - 1) as float)
+}
+stat_hp(t: *Tower, lvl: int, mul: float) -> int { return num.round((t.hp as float) * pow(1.4, (lvl - 1) as float) * mul) }
+
+// Building costs: the gift's bargain and the pearl upgrade's.
+cost_of(kind: int, cheap: float, bargain: int) -> int {
+    t = tower_at(kind)
+    return num.most_int(5, num.round((t.cost as float) * cheap * (1.0 - 0.07 * (bargain as float))))
+}
+
+up_cost(kind: int, lvl: int, cheap: float) -> int {
+    t = tower_at(kind)
+    return num.most_int(5, num.round((t.cost as float) * 0.85 * (lvl as float) * cheap))
+}
+
+sell_value(invested: int) -> int { return num.round((invested as float) * 0.6) }
+
+// ── Foes ───────────────────────────────────────────────────────────────
+
+foe_list() -> ptr { return list.new() }
+
+foe(_ctx: @into ptr, kind: int, name: string, plural: string, hp: float, spd: float, dmg: float, reward: int, r: float) -> ptr {
+    f = heap.new(FoeKind)
+    f.kind = kind
+    f.name = name
+    f.plural = plural
+    f.hp = hp
+    f.spd = spd
+    f.dmg = dmg
+    f.reward = reward
+    f.r = r
+    f.size = 1.28
+    list.add_raw(_ctx, f as ptr)
+    return f as ptr
+}
+
+colours(_ctx: ptr, a: int, b: int, c: int) {
+    f = _ctx as *FoeKind
+    f.c0 = a
+    f.c1 = b
+    f.c2 = c
+    f.chip = a
+}
+chip_colour(_ctx: ptr, hex: int) { (_ctx as *FoeKind).chip = hex }
+threat(_ctx: ptr, hex: int) { (_ctx as *FoeKind).ring = hex }
+drawn(_ctx: ptr, s: float) { (_ctx as *FoeKind).size = s }
+armour(_ctx: ptr, v: float) { (_ctx as *FoeKind).armor = v }
+flies(_ctx: ptr) { (_ctx as *FoeKind).fly = true }
+from_sea(_ctx: ptr) {
+    f = _ctx as *FoeKind
+    f.floats = true
+    f.sea = true
+}
+tunnels(_ctx: ptr) { (_ctx as *FoeKind).tunnel = true }
+heals(_ctx: ptr) { (_ctx as *FoeKind).heal = true }
+hatches(_ctx: ptr, n: int) { (_ctx as *FoeKind).hatch = n }
+drinks(_ctx: ptr, n: int) { (_ctx as *FoeKind).steal = n }
+spits(_ctx: ptr, range: float, dmg: float, rate: float) {
+    f = _ctx as *FoeKind
+    f.spit_range = range
+    f.spit_dmg = dmg
+    f.spit_rate = rate
+}
+inks(_ctx: ptr, range: float, rate: float, dur: float) {
+    f = _ctx as *FoeKind
+    f.ink_range = range
+    f.ink_rate = rate
+    f.ink_dur = dur
+}
+wards(_ctx: ptr, range: float, rate: float, sh: float) {
+    f = _ctx as *FoeKind
+    f.ward_range = range
+    f.ward_rate = rate
+    f.ward_sh = sh
+}
+slicks(_ctx: ptr, every: float, r: float, dur: float, slow: float) {
+    f = _ctx as *FoeKind
+    f.slick_every = every
+    f.slick_r = r
+    f.slick_dur = dur
+    f.slick_slow = slow
+}
+nests(_ctx: ptr, every: float, n: int, cap: int) {
+    f = _ctx as *FoeKind
+    f.nest_every = every
+    f.nest_n = n
+    f.nest_cap = cap
+}
+veils(_ctx: ptr, on: float, off: float, dr: float) {
+    f = _ctx as *FoeKind
+    f.veil_on = on
+    f.veil_off = off
+    f.veil_dr = dr
+}
+
+foe_table() -> ptr {
+    return foe_list() {
+        foe(CRAB, "Crab", "crabs", 42.0, 1.55, 7.0, 7, 0.9) { colours(0xf0503c, 0xff7a5c, 0xdcb571) }
+        foe(HERMIT, "Hermit", "hermits", 26.0, 2.85, 6.0, 8, 0.75) { colours(0xff9d3c, 0xffc98f, 0xdcb571) drawn(1.06) }
+        foe(GULL, "Gull", "gulls", 22.0, 3.15, 8.0, 9, 0.8) { colours(0xffffff, 0xffa63c, 0xdfe7ee) chip_colour(0xeef4f8) flies() drawn(1.12) }
+        foe(SHELL, "Shellback", "SHELLBACKS", 115.0, 1.05, 10.0, 16, 1.05) { colours(0x8fb6cf, 0xd6e6f0, 0xdcb571) armour(0.6) }
+        foe(WORM, "Sandworm", "WORMS", 95.0, 2.05, 12.0, 14, 0.95) { colours(0xc05a34, 0x7a3a1e, 0x4a2410) tunnels() }
+        foe(KING, "King Crab", "KING CRAB", 440.0, 1.0, 32.0, 60, 2.0) { colours(0xf0503c, 0xffd94e, 0xdcb571) chip_colour(0xff3b28) threat(0xff3b28) drawn(1.26) }
+        foe(JELLY, "Tide Jelly", "JELLIES", 88.0, 1.20, 11.0, 13, 0.95) { colours(0xff86e0, 0xc07bff, 0xbfe9ff) from_sea() armour(0.3) drawn(0.98) }
+        foe(MEDIC, "Reef Medic", "MEDICS", 74.0, 1.45, 5.0, 18, 0.85) { colours(0x7ef0cf, 0x39c9a4, 0xdcb571) heals() threat(0x39c9a4) }
+        foe(SPITTER, "Spitter", "SPITTERS", 88.0, 1.10, 11.0, 20, 0.95) { colours(0x9bd94a, 0x5f9b23, 0xdcb571) armour(0.2) spits(7.2, 26.0, 2.6) threat(0x9bd94a) }
+        foe(BROOD, "Broodmother", "BROODMOTHERS", 150.0, 1.15, 12.0, 24, 1.1) { colours(0xb07cf0, 0x7a4fc0, 0xdcb571) hatches(4) threat(0xb07cf0) }
+        foe(HOPPER, "Sandhopper", "SANDHOPPERS", 17.0, 3.30, 4.0, 4, 0.6) { colours(0xffa41f, 0xb85c10, 0x6a3a10) }
+        foe(SQUID, "Inksquid", "INKSQUIDS", 96.0, 1.25, 10.0, 22, 1.0) { colours(0x5b3fa8, 0x2a1a5e, 0xdcb571) chip_colour(0xa184ff) inks(7.0, 4.2, 5.0) threat(0x7b5bff) drawn(1.42) }
+        foe(LEECH, "Leech", "LEECHES", 64.0, 2.35, 8.0, 20, 0.85) { colours(0x3a2b52, 0xff5fa2, 0xdcb571) chip_colour(0xff5fa2) drinks(14) threat(0xff5fa2) drawn(1.34) }
+        foe(WARDEN, "Warden", "WARDENS", 130.0, 0.95, 9.0, 26, 1.05) { colours(0xff7f9e, 0xffd6e0, 0xdcb571) chip_colour(0xff9db4) wards(6.4, 3.4, 34.0) threat(0xff9db4) drawn(1.42) }
+        foe(RIPPER, "Surf Ripper", "SURF RIPPERS", 74.0, 2.70, 9.0, 18, 0.9) { colours(0x2fd6c8, 0x0e8fa8, 0xdcb571) slicks(1.1, 2.5, 5.5, 0.45) threat(0x2fd6c8) }
+        foe(NEST, "Coral Nest", "CORAL NESTS", 250.0, 0.52, 0.0, 38, 1.6) { colours(0xff8fae, 0xffd6e0, 0xdcb571) nests(3.6, 2, 8) threat(0xff8fae) drawn(1.5) }
+        foe(VEIL, "Ghost Crab", "GHOST CRABS", 104.0, 1.70, 10.0, 22, 0.95) { colours(0xbfe9ff, 0x6fc8f0, 0xdcb571) veils(2.8, 2.0, 0.85) threat(0x9fe8ff) }
+    }
+}
+
+foes() -> ptr {
+    if g_foes == null { g_foes = foe_table() }
+    return g_foes
+}
+
+foe_at(k: int) -> *FoeKind { return list.get_raw(foes(), num.clamp_int(k, 0, FOES - 1)) as *FoeKind }
+
+// Flyers and floaters: over walls, out of the traps' reach.
+airborne(k: *FoeKind) -> bool { return k.fly || k.floats }
+
+// A kind that breaks a rule wears a threat ring.
+rule_breaker(k: *FoeKind) -> bool { return k.ring != 0 }
+
+// ── Beaches ────────────────────────────────────────────────────────────
+
+beach_list() -> ptr { return list.new() }
+
+beach(_ctx: @into ptr, name: string, shells: int, build: float) -> ptr {
+    b = heap.new(Beach)
+    b.index = list.size(_ctx)
+    b.name = name
+    b.shells = shells
+    b.build = build
+    b.tag = ""
+    b.novelty = ""
+    b.hint = ""
+    b.waves = list.new()
+    list.add_raw(_ctx, b as ptr)
+    return b as ptr
+}
+
+tagged(_ctx: ptr, tag: string, novelty: string) {
+    b = _ctx as *Beach
+    b.tag = tag
+    b.novelty = novelty
+}
+
+hint(_ctx: ptr, words: string) { (_ctx as *Beach).hint = words }
+
+// The burrows' angles, in radians, as words: "0.15 3.29".
+holes(_ctx: ptr, angles: string) {
+    b = _ctx as *Beach
+    parts = string.split(angles, " ")
+    n = string.array_size(parts)
+    out = calloc(n + 1, 8) as float[]
+    k = 0
+    i = 0
+    while i < n {
+        v, err = string.to_float(string.array_get(parts, i))
+        if err == "" {
+            out[k] = v
+            k = k + 1
+        }
+        i = i + 1
+    }
+    string.array_free(parts)
+    b.holes = out as ptr
+    b.hole_count = k
+}
+
+wave(_ctx: @into ptr) -> ptr {
+    w = heap.new(Wave)
+    w.groups = list.new()
+    list.add_raw((_ctx as *Beach).waves, w as ptr)
+    return w as ptr
+}
+
+// `count` foes of a kind, `gap` seconds apart.
+pack(_ctx: ptr, kind: int, count: int, gap: float) {
+    g = heap.new(Group)
+    g.kind = kind
+    g.count = count
+    g.gap = gap
+    list.add_raw((_ctx as *Wave).groups, g as ptr)
+}
+
+beach_table() -> ptr {
+    return beach_list() {
+        beach("First Sandbox", 120, 10.0) {
+            holes("0.15 3.29")
+            hint("Two burrows, one beach. Walls in front, Bucket Cannons behind them.")
+            wave() { pack(CRAB, 5, 1.5) }
+            wave() { pack(CRAB, 10, 0.95) }
+            wave() { pack(CRAB, 9, 0.85) pack(HERMIT, 5, 1.0) }
+        }
+        beach("Twin Dunes", 130, 12.0) {
+            holes("0.7 2.44 3.84")
+            wave() { pack(CRAB, 7, 1.3) }
+            wave() { pack(CRAB, 7, 1.0) pack(HERMIT, 5, 1.1) }
+            wave() { pack(CRAB, 11, 0.85) }
+            wave() { pack(HERMIT, 9, 0.8) pack(CRAB, 6, 0.9) }
+        }
+        beach("Gull Patrol", 140, 12.0) {
+            holes("0 1.57 3.14 4.71")
+            tagged("GULLS", "gulls")
+            hint("Gulls fly over walls and dive straight at the castle.")
+            wave() { pack(CRAB, 7, 1.2) }
+            wave() { pack(GULL, 5, 1.3) pack(CRAB, 5, 1.1) }
+            wave() { pack(CRAB, 9, 1.0) pack(GULL, 6, 1.0) }
+            wave() { pack(GULL, 8, 0.9) pack(HERMIT, 6, 1.0) }
+        }
+        beach("Speedy Shells", 150, 11.0) {
+            holes("0.5 1.9 3.3 4.6")
+            tagged("PARASOL", "parasol + fast hermits")
+            hint("Hermit crabs are fast. The Shade Parasol slows everything in its shade.")
+            wave() { pack(HERMIT, 9, 0.85) }
+            wave() { pack(CRAB, 9, 1.0) pack(HERMIT, 7, 0.7) }
+            wave() { pack(GULL, 7, 0.9) pack(HERMIT, 9, 0.6) }
+            wave() { pack(CRAB, 14, 0.7) pack(GULL, 6, 0.9) }
+        }
+        beach("The King Arrives", 180, 13.0) {
+            holes("0.4 1.7 2.9 4.1 5.4")
+            tagged("KING", "king crab boss")
+            hint("The King Crab shrugs off single cannons. Mortars and upgrades!")
+            wave() { pack(CRAB, 9, 1.0) pack(HERMIT, 6, 0.9) }
+            wave() { pack(GULL, 8, 0.8) pack(CRAB, 8, 1.0) }
+            wave() { pack(HERMIT, 14, 0.5) }
+            wave() { pack(KING, 1, 1.0) pack(CRAB, 7, 1.1) pack(HERMIT, 7, 0.9) }
+        }
+        beach("Storm Front", 190, 11.0) {
+            holes("0.3 1.3 2.3 3.3 4.3 5.3")
+            tagged("SWARM", "sandhopper floods")
+            hint("Sandhoppers come in floods. Single cannons cannot sweep them; splash damage can.")
+            wave() { pack(CRAB, 12, 0.8) pack(GULL, 7, 0.9) }
+            wave() { pack(HOPPER, 18, 0.35) }
+            wave() { pack(HERMIT, 16, 0.45) pack(HOPPER, 12, 0.4) }
+            wave() { pack(CRAB, 14, 0.65) pack(GULL, 9, 0.8) pack(HOPPER, 14, 0.4) }
+            wave() { pack(KING, 1, 1.0) pack(CRAB, 10, 0.9) pack(HOPPER, 16, 0.4) }
+        }
+        beach("The Long Tide", 210, 11.0) {
+            holes("0.2 1.1 2.1 3.1 4.1 5.1")
+            tagged("ACID", "acid spitters")
+            hint("Spitters stop outside your guns and lob acid at your TOWERS. Kill them first or lose your line.")
+            wave() { pack(HERMIT, 12, 0.6) pack(CRAB, 9, 0.9) }
+            wave() { pack(SPITTER, 3, 1.6) pack(CRAB, 10, 0.8) }
+            wave() { pack(GULL, 11, 0.7) pack(SPITTER, 4, 1.3) pack(HERMIT, 9, 0.6) }
+            wave() { pack(CRAB, 18, 0.55) pack(GULL, 7, 0.9) pack(SPITTER, 5, 1.1) }
+            wave() { pack(KING, 2, 5.0) pack(HERMIT, 11, 0.7) pack(SPITTER, 4, 1.2) }
+        }
+        beach("Crabpocalypse", 260, 12.0) {
+            holes("0 0.9 1.8 2.7 3.6 4.5 5.4")
+            tagged("BROOD", "broodmothers + floods")
+            hint("Broodmothers burst into hatchlings when they die. Kill them far from the castle.")
+            wave() { pack(CRAB, 16, 0.6) pack(HERMIT, 9, 0.7) }
+            wave() { pack(BROOD, 2, 2.2) pack(HOPPER, 16, 0.4) }
+            wave() { pack(GULL, 13, 0.6) pack(CRAB, 11, 0.8) pack(HOPPER, 14, 0.4) }
+            wave() { pack(BROOD, 3, 1.6) pack(HERMIT, 20, 0.4) pack(SPITTER, 3, 1.4) }
+            wave() { pack(KING, 2, 4.0) pack(GULL, 11, 0.7) pack(BROOD, 2, 1.6) }
+            wave() { pack(KING, 4, 2.6) pack(CRAB, 18, 0.5) pack(HERMIT, 13, 0.5) pack(HOPPER, 20, 0.35) }
+        }
+        beach("Shellback Beach", 190, 14.0) {
+            holes("0.2 1.4 2.6 3.8 5.0")
+            tagged("ARMOR", "armoured shellbacks + sun ray")
+            hint("Shellbacks wear iron shells: water drops glance off. The Sun Ray melts armour.")
+            wave() { pack(CRAB, 9, 1.0) }
+            wave() { pack(SHELL, 2, 2.4) pack(CRAB, 7, 0.9) }
+            wave() { pack(SHELL, 4, 1.6) pack(HERMIT, 8, 0.9) }
+            wave() { pack(GULL, 7, 0.9) pack(SHELL, 4, 1.4) }
+            wave() { pack(SHELL, 7, 1.0) pack(CRAB, 11, 0.7) }
+        }
+        beach("Under the Sand", 200, 14.0) {
+            holes("0.6 1.9 3.2 4.5 5.8")
+            tagged("WORMS", "tunnelling worms + crab traps")
+            hint("Sandworms tunnel under your walls and burst out behind them. Traps bite them hard.")
+            wave() { pack(CRAB, 8, 1.0) pack(WORM, 2, 2.4) }
+            wave() { pack(WORM, 3, 1.9) pack(HERMIT, 9, 0.8) }
+            wave() { pack(WORM, 5, 1.5) pack(GULL, 7, 0.9) pack(CRAB, 8, 0.9) }
+            wave() { pack(WORM, 7, 1.1) pack(SHELL, 2, 2.2) pack(CRAB, 10, 0.8) }
+        }
+        beach("Low Tide Raid", 225, 12.0) {
+            holes("0.1 0.9 1.7 2.5 3.3 4.1 4.9 5.7")
+            tagged("EVERYTHING", "everything at once")
+            hint("The tide brought everything at once. Slow the pack, then burn it down.")
+            wave() { pack(HERMIT, 12, 0.6) pack(SHELL, 3, 2.0) }
+            wave() { pack(WORM, 5, 1.4) pack(GULL, 9, 0.8) pack(SPITTER, 3, 1.5) }
+            wave() { pack(SHELL, 6, 1.2) pack(CRAB, 14, 0.6) pack(HOPPER, 16, 0.4) }
+            wave() { pack(KING, 1, 1.0) pack(WORM, 4, 1.6) pack(HERMIT, 10, 0.7) pack(BROOD, 2, 1.7) }
+            wave() { pack(SHELL, 9, 0.9) pack(GULL, 10, 0.7) pack(WORM, 5, 1.4) pack(SPITTER, 4, 1.2) }
+        }
+        beach("Kraken Tide", 300, 14.0) {
+            holes("0 0.8 1.6 2.4 3.2 4.0 4.8 5.6")
+            tagged("FINAL", "3 kings + worm swarm")
+            hint("Three kings, worms under the sand, armour on top. Hold the last beach.")
+            wave() { pack(CRAB, 14, 0.7) pack(SHELL, 4, 1.8) }
+            wave() { pack(WORM, 7, 1.2) pack(GULL, 10, 0.7) }
+            wave() { pack(SHELL, 8, 1.0) pack(HERMIT, 14, 0.5) }
+            wave() { pack(KING, 2, 3.5) pack(WORM, 6, 1.3) }
+            wave() { pack(GULL, 14, 0.55) pack(SHELL, 7, 1.1) pack(CRAB, 14, 0.6) }
+            wave() { pack(KING, 3, 3.0) pack(WORM, 8, 1.0) pack(SHELL, 6, 1.2) pack(HERMIT, 12, 0.6) }
+        }
+        beach("Jelly Shore", 240, 14.0) {
+            holes("0.15 1.2 2.3 3.4 4.5 5.6")
+            tagged("FLOATERS", "tide jellies")
+            hint("Jellies wash in from the SEA and float over your walls. Keep guns on the shoreline!")
+            wave() { pack(CRAB, 10, 0.9) pack(HERMIT, 7, 0.9) }
+            wave() { pack(JELLY, 4, 1.6) pack(CRAB, 8, 0.9) }
+            wave() { pack(JELLY, 6, 1.2) pack(GULL, 8, 0.85) }
+            wave() { pack(JELLY, 8, 1.0) pack(HERMIT, 10, 0.6) }
+            wave() { pack(JELLY, 10, 0.8) pack(SHELL, 4, 1.6) pack(CRAB, 12, 0.6) }
+        }
+        beach("Reef Medic", 250, 14.0) {
+            holes("0.3 1.35 2.4 3.45 4.5 5.55")
+            tagged("HEALERS", "reef medics")
+            hint("Reef medics heal everything near them. Spot the glowing bulb and snipe it first.")
+            wave() { pack(HERMIT, 12, 0.6) pack(MEDIC, 2, 2.2) }
+            wave() { pack(CRAB, 14, 0.7) pack(MEDIC, 3, 1.8) }
+            wave() { pack(JELLY, 7, 1.0) pack(MEDIC, 3, 1.7) }
+            wave() { pack(SHELL, 6, 1.3) pack(MEDIC, 4, 1.5) pack(HERMIT, 12, 0.6) }
+            wave() { pack(MEDIC, 6, 1.2) pack(WORM, 6, 1.2) pack(CRAB, 14, 0.6) }
+        }
+        beach("The Long Night", 300, 15.0) {
+            holes("0 0.8 1.6 2.4 3.2 4.0 4.8 5.6")
+            tagged("FINALE", "jellies + medics + 4 kings")
+            hint("Everything the sea has: armour, worms, floaters and medics. Hold the last beach.")
+            wave() { pack(CRAB, 16, 0.6) pack(JELLY, 6, 1.1) }
+            wave() { pack(WORM, 8, 1.0) pack(MEDIC, 4, 1.5) }
+            wave() { pack(SHELL, 9, 0.9) pack(JELLY, 9, 0.85) }
+            wave() { pack(KING, 2, 3.0) pack(HERMIT, 16, 0.5) }
+            wave() { pack(GULL, 16, 0.5) pack(MEDIC, 5, 1.3) pack(JELLY, 10, 0.8) }
+            wave() { pack(KING, 4, 2.4) pack(SHELL, 8, 0.9) pack(WORM, 9, 0.9) pack(JELLY, 12, 0.7) }
+        }
+        beach("Acid Tide", 320, 14.0) {
+            holes("0 0.75 1.5 2.25 3.0 3.75 4.5 5.25")
+            tagged("SIEGE", "spitter siege + medics")
+            hint("Spitters shell your towers from outside the fight. Parasols slow them; mortars outrange them.")
+            wave() { pack(SPITTER, 5, 1.4) pack(CRAB, 12, 0.7) }
+            wave() { pack(SPITTER, 6, 1.2) pack(SHELL, 5, 1.5) pack(HOPPER, 18, 0.4) }
+            wave() { pack(BROOD, 3, 1.6) pack(MEDIC, 4, 1.5) pack(CRAB, 14, 0.6) }
+            wave() { pack(SPITTER, 8, 1.1) pack(GULL, 14, 0.6) pack(WORM, 6, 1.2) }
+            wave() { pack(KING, 2, 3.2) pack(SPITTER, 6, 1.2) pack(SHELL, 7, 1.1) pack(HOPPER, 20, 0.35) }
+            wave() { pack(SPITTER, 10, 1.0) pack(BROOD, 4, 1.5) pack(MEDIC, 5, 1.3) pack(CRAB, 18, 0.55) }
+        }
+        beach("Brood Bloom", 340, 14.0) {
+            holes("0 0.7 0.98 1.68 2.38 3.08 3.78 4.48 5.18 5.88")
+            tagged("HIVE", "brood hive + every foe")
+            hint("A hive of broodmothers. Every one you kill bursts into hatchlings: kill them at the far end.")
+            wave() { pack(HOPPER, 24, 0.35) pack(CRAB, 12, 0.7) }
+            wave() { pack(BROOD, 4, 1.5) pack(SPITTER, 4, 1.4) }
+            wave() { pack(JELLY, 9, 0.9) pack(BROOD, 4, 1.4) pack(MEDIC, 4, 1.4) }
+            wave() { pack(SHELL, 8, 1.1) pack(WORM, 8, 1.1) pack(BROOD, 5, 1.3) }
+            wave() { pack(KING, 3, 3.0) pack(SPITTER, 7, 1.2) pack(HOPPER, 26, 0.35) }
+            wave() { pack(BROOD, 7, 1.2) pack(SHELL, 9, 1.0) pack(JELLY, 11, 0.8) pack(MEDIC, 6, 1.2) }
+            wave() { pack(KING, 5, 2.6) pack(BROOD, 6, 1.2) pack(SPITTER, 9, 1.1) pack(WORM, 10, 1.0) pack(GULL, 16, 0.5) }
+        }
+        beach("Ink Tide", 330, 14.0) {
+            holes("0 0.72 1.44 2.16 2.88 3.6 4.32 5.04 5.76")
+            tagged("INK", "ink squids jam your guns")
+            hint("Inksquids stop at range and ink a TOWER dark: a jammed gun cannot fire for 5s. Spread your guns out and kill the squids first.")
+            wave() { pack(CRAB, 14, 0.7) pack(HERMIT, 10, 0.7) }
+            wave() { pack(SQUID, 2, 1.6) pack(CRAB, 12, 0.8) pack(HOPPER, 16, 0.4) }
+            wave() { pack(SQUID, 3, 1.5) pack(GULL, 12, 0.7) pack(SHELL, 5, 1.5) }
+            wave() { pack(SQUID, 4, 1.3) pack(BROOD, 3, 1.6) pack(MEDIC, 4, 1.5) pack(CRAB, 14, 0.6) }
+            wave() { pack(KING, 2, 3.2) pack(SQUID, 4, 1.3) pack(SPITTER, 6, 1.2) pack(HOPPER, 22, 0.35) }
+            wave() { pack(SQUID, 6, 1.1) pack(SHELL, 9, 1.0) pack(WORM, 8, 1.1) pack(JELLY, 10, 0.8) }
+        }
+        beach("Leech Reef", 360, 14.0) {
+            holes("0 0.63 1.26 1.89 2.52 3.15 3.78 4.41 5.04 5.67")
+            tagged("LEECH", "leeches + wardens")
+            hint("Leeches DRINK your shells with every bite, and Wardens raise shield bubbles over the pack: shields eat damage before HP, so bring burst.")
+            wave() { pack(HERMIT, 16, 0.6) pack(LEECH, 3, 1.5) }
+            wave() { pack(LEECH, 5, 1.4) pack(WARDEN, 2, 1.6) pack(CRAB, 14, 0.7) }
+            wave() { pack(WARDEN, 3, 1.5) pack(SHELL, 7, 1.2) pack(GULL, 13, 0.7) pack(LEECH, 4, 1.4) }
+            wave() { pack(LEECH, 7, 1.2) pack(SQUID, 4, 1.4) pack(BROOD, 4, 1.5) pack(MEDIC, 5, 1.4) }
+            wave() { pack(KING, 2, 3.0) pack(WARDEN, 4, 1.4) pack(WORM, 8, 1.1) pack(JELLY, 10, 0.85) }
+            wave() { pack(LEECH, 9, 1.0) pack(SHELL, 10, 0.9) pack(SPITTER, 8, 1.1) pack(HOPPER, 26, 0.35) }
+            wave() { pack(KING, 4, 2.6) pack(WARDEN, 5, 1.2) pack(LEECH, 8, 1.0) pack(BROOD, 6, 1.2) pack(GULL, 16, 0.55) pack(WORM, 10, 1.0) }
+        }
+        beach("Ripper Run", 340, 14.0) {
+            holes("0 0.64 1.28 1.92 2.56 3.2 3.84 4.48 5.12 5.76")
+            tagged("SLICK", "surf rippers slick your guns")
+            hint("Surf Rippers are fast and leave a WET SLICK wherever they run. A gun standing in a slick reloads 45% slower.")
+            wave() { pack(CRAB, 14, 0.7) pack(HERMIT, 10, 0.7) }
+            wave() { pack(RIPPER, 2, 1.6) pack(CRAB, 12, 0.8) pack(HOPPER, 16, 0.4) }
+            wave() { pack(RIPPER, 4, 1.4) pack(GULL, 12, 0.7) pack(SHELL, 5, 1.4) }
+            wave() { pack(RIPPER, 5, 1.2) pack(SPITTER, 4, 1.4) pack(MEDIC, 4, 1.4) pack(CRAB, 14, 0.6) }
+            wave() { pack(RIPPER, 7, 1.1) pack(KING, 2, 3.0) pack(WARDEN, 3, 1.5) pack(HOPPER, 22, 0.35) }
+            wave() { pack(RIPPER, 9, 1.0) pack(SHELL, 10, 0.9) pack(BROOD, 5, 1.2) pack(GULL, 16, 0.55) }
+        }
+        beach("Nest Cove", 380, 15.0) {
+            holes("0 0.55 1.1 1.65 2.2 2.75 3.3 3.85 4.4 4.95 5.5")
+            tagged("NEST", "coral nests + ghost crabs")
+            hint("Coral NESTS never stop pumping out hatchlings. Ghost Crabs turn VEILED and eat 85% of your damage until they surface. The Urchin Snare roots a pack in place.")
+            wave() { pack(HERMIT, 16, 0.6) pack(VEIL, 3, 1.5) }
+            wave() { pack(NEST, 1, 1.0) pack(CRAB, 14, 0.7) pack(HOPPER, 14, 0.4) }
+            wave() { pack(VEIL, 5, 1.4) pack(NEST, 1, 1.0) pack(SHELL, 6, 1.3) pack(RIPPER, 3, 1.5) }
+            wave() { pack(NEST, 2, 1.6) pack(SQUID, 4, 1.4) pack(MEDIC, 5, 1.3) pack(CRAB, 16, 0.6) }
+            wave() { pack(VEIL, 7, 1.2) pack(NEST, 2, 1.5) pack(WORM, 8, 1.1) pack(JELLY, 10, 0.85) }
+            wave() { pack(NEST, 3, 1.4) pack(KING, 2, 3.0) pack(RIPPER, 7, 1.1) pack(SPITTER, 7, 1.1) pack(HOPPER, 24, 0.35) }
+            wave() { pack(NEST, 4, 1.2) pack(VEIL, 9, 1.0) pack(SHELL, 11, 0.9) pack(WARDEN, 5, 1.2) pack(GULL, 16, 0.55) pack(WORM, 10, 0.9) }
+        }
+    }
+}
+
+beaches() -> ptr {
+    if g_beaches == null { g_beaches = beach_table() }
+    return g_beaches
+}
+
+beach_count() -> int { return list.size(beaches()) }
+
+// Beach i, or the Endless Tide for i < 0.
+beach_at(i: int) -> *Beach {
+    if i < 0 { return endless_beach() }
+    return list.get_raw(beaches(), num.clamp_int(i, 0, beach_count() - 1)) as *Beach
+}
+
+wave_count(b: *Beach) -> int { return list.size(b.waves) }
+wave_at(b: *Beach, i: int) -> *Wave { return list.get_raw(b.waves, num.clamp_int(i, 0, wave_count(b) - 1)) as *Wave }
+group_count(w: *Wave) -> int { return list.size(w.groups) }
+group_at(w: *Wave, i: int) -> *Group { return list.get_raw(w.groups, i) as *Group }
+hole_angle(b: *Beach, i: int) -> float { return (b.holes as float[])[i] }
+
+// How many foes of a kind a wave sends (the incoming chip).
+wave_tally(w: *Wave, kind: int) -> int {
+    n = 0
+    i = 0
+    while i < group_count(w) {
+        g = group_at(w, i)
+        if g.kind == kind { n = n + g.count }
+        i = i + 1
+    }
+    return n
+}
+
+wave_size(w: *Wave) -> int {
+    n = 0
+    i = 0
+    while i < group_count(w) {
+        n = n + group_at(w, i).count
+        i = i + 1
+    }
+    return n
+}
+
+// ── The Endless Tide ───────────────────────────────────────────────────
+
+endless_beach() -> *Beach {
+    if g_endless == null {
+        b = heap.new(Beach)
+        b.index = -1
+        b.name = "Endless Tide"
+        b.shells = 240
+        b.build = 16.0
+        b.tag = "ENDLESS"
+        b.novelty = ""
+        b.hint = "The tide never stops. Every wave is bigger and stronger: survive as deep as you can."
+        b.waves = list.new()
+        b.endless = true
+        holes(b as ptr, "0.1 0.95 1.8 2.65 3.5 4.35 5.2 6.0")
+        g_endless = b as ptr
+    }
+    return g_endless as *Beach
+}
+
+// Tide i of the Endless Tide (0 first): more foes, new kinds as it deepens,
+// a king every fifth.
+endless_wave(i: int, r: *KitRng) -> *Wave {
+    w = heap.new(Wave)
+    w.groups = list.new()
+    n = i + 1
+    pool = calloc(FOES, 4) as int[]
+    m = 0
+    pool[m] = CRAB
+    m = m + 1
+    pool[m] = HERMIT
+    m = m + 1
+    pool[m] = GULL
+    m = m + 1
+    if n >= 3 { pool[m] = SHELL; m = m + 1 }
+    if n >= 4 { pool[m] = MEDIC; m = m + 1 }
+    if n >= 5 { pool[m] = HOPPER; m = m + 1 }
+    if n >= 6 { pool[m] = WORM; m = m + 1 }
+    if n >= 7 { pool[m] = JELLY; m = m + 1 }
+    if n >= 8 { pool[m] = SPITTER; m = m + 1 }
+    if n >= 10 { pool[m] = BROOD; m = m + 1 }
+    if n >= 11 { pool[m] = SQUID; m = m + 1 }
+    if n >= 12 { pool[m] = WARDEN; m = m + 1 }
+    if n >= 13 { pool[m] = LEECH; m = m + 1 }
+    if n >= 14 { pool[m] = RIPPER; m = m + 1 }
+    if n >= 15 { pool[m] = VEIL; m = m + 1 }
+    if n >= 17 { pool[m] = NEST; m = m + 1 }
+    left = num.round(8.0 + pow(1.19, i as float) * 3.0)
+    gap = num.most(0.3, 1.1 - (i as float) * 0.05)
+    guard = 0
+    while left > 0 && guard < 14 {
+        guard = guard + 1
+        kind = pool[rng.below(r, m)]
+        c = 1 + num.floor_int(rng.unit(r) * (1.6 + (i as float) * 0.55))
+        c = num.most_int(1, num.least_int(left, c))
+        g = heap.new(Group)
+        g.kind = kind
+        g.count = c
+        g.gap = gap
+        list.add_raw(w.groups, g as ptr)
+        left = left - c
+    }
+    if n % 5 == 0 {
+        g = heap.new(Group)
+        g.kind = KING
+        g.count = 1 + i / 7
+        g.gap = 3.2
+        list.add_raw(w.groups, g as ptr)
+    }
+    return w
+}
+
+endless_hp(i: int) -> float { return 1.0 + (i as float) * 0.17 }
+
+// Every wave of a beach a little stronger than the last (R24's curve).
+wave_hp(i: int) -> float {
+    f = i as float
+    return 1.0 + f * 0.075 + f * f * 0.016
+}
+
+// ── Storm Surge: a replay modifier ─────────────────────────────────────
+
+const SURGE_HP = 1.5
+const SURGE_SPD = 1.1
+const SURGE_DMG = 2.1
+const SURGE_SCORE = 2.0
+const SURGE_PAY = 1.3
+
+// ── Tide gifts (a draft of three after every wave) ─────────────────────
+
+const P_DMG = 0
+const P_RATE = 1
+const P_RANGE = 2
+const P_INCOME = 3
+const P_CASTLE = 4
+const P_REGEN = 5
+const P_CRIT = 6
+const P_TOUGH = 7
+const P_CHEAP = 8
+const P_TIDAL = 9
+const P_MEND = 10
+const P_ARMOUR = 11
+const PERKS = 12
+
+perk_list() -> ptr { return list.new() }
+
+gift(_ctx: ptr, id: int, name: string, words: string, tint: int) {
+    p = heap.new(Perk)
+    p.id = id
+    p.name = name
+    p.words = words
+    p.tint = tint
+    list.add_raw(_ctx, p as ptr)
+}
+
+perk_table() -> ptr {
+    return perk_list() {
+        gift(P_DMG, "SALT SHARPENED", "Every tower hits +18% harder", 0xe0452c)
+        gift(P_RATE, "QUICK BUCKETS", "Towers reload 14% faster", 0x2f6fd8)
+        gift(P_RANGE, "SEA GLASS LENS", "All towers reach +14% further", 0x3fb6d8)
+        gift(P_INCOME, "SHELL HOARDER", "Every crab drops +30% shells", 0xe0902b)
+        gift(P_CASTLE, "PACKED SAND", "Castle max +30% and fully mended", 0xcfa367)
+        gift(P_REGEN, "LIVING DUNES", "The castle slowly rebuilds itself", 0x39b877)
+        gift(P_CRIT, "CRAB CRACKER", "+18% chance to crit for double", 0xe0356a)
+        gift(P_TOUGH, "WET SHELL WALL", "Crabs do -22% to your castle", 0x4b74a8)
+        gift(P_CHEAP, "BARGAIN TIDE", "Building and upgrades cost -18%", 0x7a5ad6)
+        gift(P_TIDAL, "STORM CALLER", "Tidal Wave recharges 40% faster", 0x1f6fd0)
+        gift(P_MEND, "SANDSMITH", "Sand Mend recharges 40% faster", 0xe8a83c)
+        gift(P_ARMOUR, "IRON SAND", "Towers gain +40% max HP and heal", 0x6d8ea8)
+    }
+}
+
+perks() -> ptr {
+    if g_perks == null { g_perks = perk_table() }
+    return g_perks
+}
+
+perk_at(k: int) -> *Perk { return list.get_raw(perks(), num.clamp_int(k, 0, PERKS - 1)) as *Perk }
+
+// ── Pearl upgrades (permanent, bought on the beach board) ──────────────
+
+const U_PURSE = 0
+const U_WALL = 1
+const U_CHEAP = 2
+const U_SURGE = 3
+const U_GREED = 4
+const U_END = 5
+const UPGRADES = 6
+
+upgrade_list() -> ptr { return list.new() }
+
+upgrade(_ctx: ptr, id: int, name: string, words: string, costs: string) {
+    u = heap.new(Upgrade)
+    u.id = id
+    u.name = name
+    u.words = words
+    parts = string.split(costs, " ")
+    n = string.array_size(parts)
+    c = calloc(n + 1, 4) as int[]
+    i = 0
+    while i < n {
+        v, err = string.to_int(string.array_get(parts, i))
+        if err == "" { c[i] = v }
+        i = i + 1
+    }
+    string.array_free(parts)
+    u.costs = c as ptr
+    u.levels = n
+    list.add_raw(_ctx, u as ptr)
+}
+
+upgrade_table() -> ptr {
+    return upgrade_list() {
+        upgrade(U_PURSE, "DEEP PURSE", "+12% starting shells", "18 40 80")
+        upgrade(U_WALL, "REEF RAMPART", "castle takes -8% damage", "24 52 96")
+        upgrade(U_CHEAP, "BARGAIN", "towers cost -7%", "26 58 104")
+        upgrade(U_SURGE, "TIDE SURGE", "tide powers -14% cooldown", "30 66 110")
+        upgrade(U_GREED, "SHELL DIVE", "+20% shells from kills", "28 62 110")
+        upgrade(U_END, "MOON TIDE", "unlock ENDLESS TIDE now", "70")
+    }
+}
+
+upgrades() -> ptr {
+    if g_upgrades == null { g_upgrades = upgrade_table() }
+    return g_upgrades
+}
+
+upgrade_at(k: int) -> *Upgrade { return list.get_raw(upgrades(), num.clamp_int(k, 0, UPGRADES - 1)) as *Upgrade }
+
+// What the next level of an upgrade costs, -1 when it is at its top.
+upgrade_price(u: *Upgrade, have: int) -> int {
+    if have >= u.levels { return 0 - 1 }
+    return (u.costs as int[])[have]
+}
+
+// ── Bonus goals (five a beach, scored on the end card) ─────────────────
+
+const G_GOLD = 0
+const G_IRON = 1
+const G_SCARCE = 2
+const G_EARLY = 3
+const G_STREAK = 4
+const GOALS = 5
+
+goal_list() -> ptr { return list.new() }
+
+goal(_ctx: ptr, id: int, name: string, words: string, pts: int) {
+    g = heap.new(Goal)
+    g.id = id
+    g.name = name
+    g.words = words
+    g.pts = pts
+    list.add_raw(_ctx, g as ptr)
+}
+
+goal_table() -> ptr {
+    return goal_list() {
+        goal(G_GOLD, "GOLD RUN", "finish untouched", 300)
+        goal(G_IRON, "IRON SAND", "lose no tower", 250)
+        goal(G_SCARCE, "BARELY SCRATCHED", "never below 70% HP", 250)
+        goal(G_EARLY, "EARLY BIRD", "call 3 waves early", 200)
+        goal(G_STREAK, "CRAB CRACKER", "a streak of 10 kills", 200)
+    }
+}
+
+goals() -> ptr {
+    if g_goals == null { g_goals = goal_table() }
+    return g_goals
+}
+
+goal_at(k: int) -> *Goal { return list.get_raw(goals(), num.clamp_int(k, 0, GOALS - 1)) as *Goal }
+
+// Stars for a won beach by the castle left (percent).
+stars_for(hp: float) -> int {
+    if hp >= 92.0 { return 3 }
+    if hp >= 60.0 { return 2 }
+    return 1
+}
+
+// Pearls a run pays, win or lose.
+pearls_for(score: int, won: bool, stars: int) -> int {
+    p = num.round((score as float) / 260.0)
+    if won { p = p + stars }
+    return num.most_int(1, p)
+}
