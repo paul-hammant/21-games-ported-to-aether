@@ -1,0 +1,1991 @@
+// golf.sim: one hole in play, with no engine. A hole from golf.holes becomes
+// a Sim; sim.shoot(s, angle, power) putts the ball, sim.step(s, dt) runs the
+// moving parts and rolls the ball at a fixed 120 Hz, and leaves what
+// happened in s.events (a bounce, a gate, a shard, the cup) for the picture
+// and the sound to answer.
+//
+// The ball's motion is the original's own, line for line (it is the game):
+// moon gravity 3.6, a ball of radius 0.22, spheres against oriented boxes
+// and spheres with the original's restitution and its 0.94 tangential
+// scrub, turf drag that settles a putt in about 2.5 s, and every hazard's
+// push in the original's order. Two things are the port's: the moving
+// parts run on the hole's own clock (the original ran them on the page's
+// clock, so their phase on arrival depended on how long the tab had been
+// open), and they step with the ball at 120 Hz instead of once a frame.
+// A suite holds the roll against the original's, shot by shot
+// (tests/golf/test_match.ae).
+
+import std.list
+import golf.holes
+import golf.holes (Hole, Piece)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern hypot(x: float, y: float) -> float
+
+const PI = 3.141592653589793
+
+// The original's constants.
+const G_MOON = 3.6
+const BALL_R = 0.22
+const MIN_SHOT = 1.8
+const MAX_SHOT = 11.5
+const RAIL_ACCEL = 15.0
+const SPIN_ACC = 3.1
+const FIXED = 0.008333333333333333
+const SINK_SECONDS = 1.45
+
+// The hole's state.
+const READY = 0
+const ROLLING = 1
+const FALLING = 2           // off the course: drifting, then reeled back in a beam
+const SUNK = 3
+const DONE = 4              // sunk and celebrated, or picked up: the next hole is due
+
+// A box's kind.
+const K_STATIC = 0
+const K_GROUND = 1          // the turf's own slab: the camera ignores it
+const K_SWEEP = 2           // a sweeper's arm
+const K_BLADE = 3           // the windmill's blades
+const K_FERRY = 4
+const K_CRUMBLE = 5
+const K_DOOR = 6
+
+// What happened (Ev.kind), for the picture and the sound.
+const EV_PUTT = 1           // v: power
+const EV_BOUNCE = 2         // v: how hard (a wall or a slab)
+const EV_BUMP = 3           // a bumper or a pod
+const EV_GATE = 4           // n: that gate's hits
+const EV_PAD = 5
+const EV_PORTAL = 6         // x, z where it came out
+const EV_RAIL = 7
+const EV_CRACK = 8          // a boulder dented
+const EV_SHATTER = 9        // a boulder broken: x, z, v its radius
+const EV_DROP = 10          // a crumble bridge fell
+const EV_BACK = 11          // and came back
+const EV_SLAM = 12          // a blast door shut
+const EV_LOOP = 13          // into the loop
+const EV_ORBIT = 14         // round it
+const EV_STALL = 15         // not fast enough: dropped out
+const EV_SHARD = 16         // n: shards now, v: 1 when the sweep is complete
+const EV_SINK = 17
+const EV_RIM = 18           // raced over the lip
+const EV_LOST = 19          // adrift in space: +1
+const EV_RIFT = 20          // down a crevasse: +2
+const EV_HOME = 21          // the beam has the ball back at the last shot
+const EV_READY = 22         // v: distance to the cup
+const EV_PICKUP = 23        // the stroke limit: the hole is picked up
+const EV_LAST = 24          // one putt left before the limit
+const EV_SPIN = 25          // on a spin deck (once a roll)
+const EV_DONE = 26          // the celebration is over
+
+struct Ev {
+    kind: int
+    x: float
+    y: float
+    z: float
+    v: float
+    n: int
+}
+
+// An oriented box: centre, half extents, the rotation (local to world, by
+// columns), the bounce, its velocity, its kind.
+struct Box {
+    cx: float
+    cy: float
+    cz: float
+    ex: float
+    ey: float
+    ez: float
+    r00: float
+    r01: float
+    r02: float
+    r10: float
+    r11: float
+    r12: float
+    r20: float
+    r21: float
+    r22: float
+    rest: float
+    kind: int
+    vx: float
+    vy: float
+    vz: float
+    off: bool
+    group: int              // a crumble bridge's index
+    piece: int              // the table's piece it came from
+}
+
+struct Sphere {
+    cx: float
+    cy: float
+    cz: float
+    r: float
+    rest: float
+    vx: float
+    vy: float
+    vz: float
+    moving: bool            // a pod: bounces off its own velocity
+    crack: bool
+    hp: float
+    max_hp: float
+    broken: bool
+    off: bool
+    flash: float
+    pulse: float
+    piece: int
+}
+
+// Every hazard that acts where the ball is, as one shape: a centre, a
+// radius or a width and depth, a direction, a power and its extras.
+struct Zone {
+    kind: int
+    x: float
+    y: float
+    z: float
+    r: float
+    w: float
+    d: float
+    fx: float
+    fz: float
+    ax: float
+    az: float
+    power: float
+    lx: float               // a catapult's throw
+    ly: float
+    lz: float
+    launch: bool
+    lift: float
+    pull: float
+    cd: float               // a gate's own cooldown
+    hits: int
+    hot: float              // lit while the ball is on it
+    partner: int            // a portal's twin
+    piece: int
+}
+
+struct Crumble {
+    t: float
+    st: int                 // 0 idle, 1 wait, 2 fall, 3 rise
+    delay: float
+    hold: float
+    first: int              // its tiles are boxes first .. first + count - 1
+    count: int
+    x: float
+    z: float
+    w: float
+    d: float
+    y0: float
+    tile_y: float           // how far the tiles have fallen (all fall alike)
+    vy: float
+}
+
+struct Mover {
+    kind: int               // FERRY, DRIFTER, SWEEPER, DOOR
+    idx: int                // its box or sphere
+    base: float
+    amp: float
+    speed: float
+    phase: float
+    axis: int               // a pod: 0 along x, 2 along z
+    home: float             // a door's open height
+    travel: float
+    px: float
+    has_px: bool
+    k: float                // a door's closing, 0 open .. 1 shut
+    last_k: float
+    piece: int
+}
+
+struct Ball {
+    px: float
+    py: float
+    pz: float
+    vx: float
+    vy: float
+    vz: float
+    grounded: bool
+    ground: int             // the box under it, or -1
+    gnx: float
+    gny: float
+    gnz: float
+    silent: bool            // the aim preview's ball: no events, breaks nothing
+    hit: bool
+    pad_cd: float
+    tp_cd: float
+    rail_cd: float
+    gate_cd: float
+    sand_t: float
+    spun: bool
+}
+
+struct Loop {
+    x: float
+    y: float
+    z: float
+    r: float
+    gap: float
+}
+
+struct LoopRide {
+    on: bool
+    lp: int
+    th: float
+    th0: float
+    v: float
+    rb: float
+}
+
+// The ball's livery perks (the original's GEARFX).
+struct Gear {
+    power: float
+    grip: float
+    rest: float
+    smash: float
+}
+
+struct Shard {
+    x: float
+    y: float
+    z: float
+    got: bool
+    t: float
+}
+
+struct Sim {
+    hole: ptr               // *Hole
+    index: int              // 0-based
+    par: int
+    boxes: ptr              // list of *Box, in the original's order
+    spheres: ptr            // list of *Sphere
+    sand: ptr               // lists of *Zone, a kind each
+    ice: ptr
+    pads: ptr
+    portals: ptr
+    vents: ptr
+    rails: ptr
+    spins: ptr
+    gates: ptr
+    rifts: ptr
+    lifts: ptr
+    gusts: ptr
+    wells: ptr
+    plats: ptr              // the platforms, for the shards and the framing: *Zone (x, y, z, w, d)
+    walls: ptr              // the walls: *Zone (x, z, w = length, r = yaw)
+    crumbles: ptr           // list of *Crumble
+    movers: ptr             // list of *Mover
+    loops: ptr              // list of *Loop
+    shards: ptr             // list of *Shard
+    has_windmill: bool
+    wm_angle: float
+    wm_speed: float
+    wm_hub_x: float
+    wm_hub_y: float
+    wm_hub_z: float
+    wm_box: int
+    ride: LoopRide
+    b: ptr                  // *Ball
+    gear: Gear
+    tee_x: float
+    tee_y: float
+    tee_z: float
+    cup_x: float
+    cup_y: float
+    cup_z: float
+    last_x: float           // where the last shot was played from
+    last_y: float
+    last_z: float
+    st: int
+    t: float                // the hole's clock
+    acc: float
+    strokes: int
+    falls: int
+    got: int                // shards taken
+    sweep: bool             // every shard taken
+    still_t: float
+    fall_t: float
+    returning: bool
+    ret_x: float
+    ret_y: float
+    ret_z: float
+    sink_t: float
+    travel_t: float
+    lip_shown: bool
+    warned: bool
+    picked: bool
+    events: ptr             // list of *Ev
+}
+
+// ── Building ──────────────────────────────────────────────────────────
+
+ident_box(cx: float, cy: float, cz: float, sx: float, sy: float, sz: float, rest: float, kind: int) -> *Box {
+    o = heap.new(Box)
+    o.cx = cx
+    o.cy = cy
+    o.cz = cz
+    o.ex = sx / 2.0
+    o.ey = sy / 2.0
+    o.ez = sz / 2.0
+    o.r00 = 1.0
+    o.r11 = 1.0
+    o.r22 = 1.0
+    o.rest = rest
+    o.kind = kind
+    o.group = -1
+    o.piece = -1
+    return o
+}
+
+// The rotation of the original's Euler (pitch, yaw, roll) in 'YXZ' order:
+// Ry(yaw) * Rx(pitch) * Rz(roll).
+set_euler(o: *Box, pitch: float, yaw: float, roll: float) {
+    cy = cos(yaw)
+    sy = sin(yaw)
+    cp = cos(pitch)
+    sp = sin(pitch)
+    cr = cos(roll)
+    sr = sin(roll)
+    o.r00 = cy * cr + sy * sp * sr
+    o.r01 = sy * sp * cr - cy * sr
+    o.r02 = sy * cp
+    o.r10 = cp * sr
+    o.r11 = cp * cr
+    o.r12 = 0.0 - sp
+    o.r20 = cy * sp * sr - sy * cr
+    o.r21 = sy * sr + cy * sp * cr
+    o.r22 = cy * cp
+}
+
+// A turn of `a` about z (the windmill's blades).
+set_turn_z(o: *Box, a: float) {
+    c = cos(a)
+    s = sin(a)
+    o.r00 = c
+    o.r01 = 0.0 - s
+    o.r02 = 0.0
+    o.r10 = s
+    o.r11 = c
+    o.r12 = 0.0
+    o.r20 = 0.0
+    o.r21 = 0.0
+    o.r22 = 1.0
+}
+
+// A turn of `a` about y (a sweeper's arm).
+set_turn_y(o: *Box, a: float) {
+    c = cos(a)
+    s = sin(a)
+    o.r00 = c
+    o.r01 = 0.0
+    o.r02 = s
+    o.r10 = 0.0
+    o.r11 = 1.0
+    o.r12 = 0.0
+    o.r20 = 0.0 - s
+    o.r21 = 0.0
+    o.r22 = c
+}
+
+add_box(s: *Sim, o: *Box) -> int {
+    list.add_raw(s.boxes, o as ptr)
+    return list.size(s.boxes) - 1
+}
+
+add_sphere(s: *Sim, x: float, y: float, z: float, r: float, rest: float, piece: int) -> int {
+    o = heap.new(Sphere)
+    o.cx = x
+    o.cy = y
+    o.cz = z
+    o.r = r
+    o.rest = rest
+    o.piece = piece
+    list.add_raw(s.spheres, o as ptr)
+    return list.size(s.spheres) - 1
+}
+
+zone(s: *Sim, into: ptr, kind: int, x: float, y: float, z: float, piece: int) -> *Zone {
+    o = heap.new(Zone)
+    o.kind = kind
+    o.x = x
+    o.y = y
+    o.z = z
+    o.partner = -1
+    o.piece = piece
+    list.add_raw(into, o as ptr)
+    return o
+}
+
+mover(s: *Sim, kind: int, idx: int, piece: int) -> *Mover {
+    m = heap.new(Mover)
+    m.kind = kind
+    m.idx = idx
+    m.piece = piece
+    list.add_raw(s.movers, m as ptr)
+    return m
+}
+
+// Lays one piece of the table as the original's builder did.
+lay(s: *Sim, p: *Piece, k: int) {
+    kind = p.kind
+    if kind == holes.PLAT {
+        t = 0.62
+        hull = ident_box(p.x, p.y - 0.16 - t / 2.0, p.z, p.a, t, p.b, 0.5, K_STATIC)
+        hull.piece = k
+        _h = add_box(s, hull)
+        g = ident_box(p.x, p.y - 0.09, p.z, p.a, 0.18, p.b, 0.5, K_GROUND)
+        g.piece = k
+        _g = add_box(s, g)
+        z = zone(s, s.plats, holes.PLAT, p.x, p.y, p.z, k)
+        z.w = p.a
+        z.d = p.b
+    } else if kind == holes.WALL {
+        h = p.c
+        o = ident_box(p.x, p.y + h / 2.0 - 0.05, p.z, 0.28, h, p.a, 0.46, K_STATIC)
+        set_euler(o, 0.0, p.b, 0.0)
+        o.piece = k
+        _w = add_box(s, o)
+        z = zone(s, s.walls, holes.WALL, p.x, p.y, p.z, k)
+        z.w = p.a
+        z.r = p.b
+    } else if kind == holes.BUMPER {
+        _b = add_sphere(s, p.x, p.y, p.z, p.a, 1.4, k)
+    } else if kind == holes.RAMP {
+        w = p.a
+        run = p.b
+        rise = p.c
+        yaw = p.d
+        ang = atan2(rise, run)
+        len = hypot(run, rise) + 0.4
+        dx = sin(yaw)
+        dz = cos(yaw)
+        x1 = p.x + dx * run
+        y1 = p.y + 0.0 * run + rise
+        z1 = p.z + dz * run
+        mx = (p.x + x1) * 0.5
+        my = (p.y + y1) * 0.5
+        mz = (p.z + z1) * 0.5
+        o = ident_box(mx, my - 0.14, mz, w, 0.3, len, 0.42, K_STATIC)
+        set_euler(o, 0.0 - ang, yaw, 0.0)
+        o.piece = k
+        _r = add_box(s, o)
+    } else if kind == holes.SWEEPER {
+        o = ident_box(p.x, p.y + 0.2, p.z, p.a, 0.26, 0.2, 0.7, K_SWEEP)
+        o.piece = k
+        i = add_box(s, o)
+        m = mover(s, holes.SWEEPER, i, k)
+        m.speed = p.b
+        m.phase = p.c
+    } else if kind == holes.DRIFTER {
+        pr = p.a
+        i = add_sphere(s, p.x, p.y + pr + 0.06, p.z, pr, 1.2, k)
+        sp = list.get_raw(s.spheres, i) as *Sphere
+        sp.moving = true
+        m = mover(s, holes.DRIFTER, i, k)
+        m.amp = p.b
+        m.speed = p.c
+        m.phase = p.d
+        if p.word == "z" {
+            m.axis = 2
+            m.base = p.z
+        } else {
+            m.axis = 0
+            m.base = p.x
+        }
+    } else if kind == holes.WELL {
+        z = zone(s, s.wells, holes.WELL, p.x, p.y, p.z, k)
+        z.r = p.a
+        z.power = p.b
+        z.w = p.c
+        _s = add_sphere(s, p.x, p.y, p.z, p.a, 1.25, k)
+    } else if kind == holes.CRACKER {
+        cr = p.a
+        i = add_sphere(s, p.x, p.y + cr * 0.9, p.z, cr * 0.94, 0.72, k)
+        sp = list.get_raw(s.spheres, i) as *Sphere
+        sp.crack = true
+        sp.hp = p.b
+        sp.max_hp = p.b
+    } else if kind == holes.DOOR {
+        pw = p.a * 2.0
+        lift = 0.62
+        hh = 0.56
+        o = ident_box(p.x, p.y + hh / 2.0 + lift, p.z, pw, hh, 0.24, 0.72, K_DOOR)
+        o.piece = k
+        i = add_box(s, o)
+        m = mover(s, holes.DOOR, i, k)
+        m.home = p.y + hh / 2.0 + lift
+        m.travel = lift
+        m.speed = p.b
+        m.phase = p.c
+    } else if kind == holes.CRUMBLE {
+        c = heap.new(Crumble)
+        cols = p.n
+        rows = p.m
+        tw = p.a / (cols as float)
+        td = p.b / (rows as float)
+        c.delay = p.c
+        c.hold = p.d
+        c.x = p.x
+        c.z = p.z
+        c.w = p.a
+        c.d = p.b
+        c.y0 = p.y - 0.13
+        c.tile_y = c.y0
+        c.first = list.size(s.boxes)
+        c.count = cols * rows
+        gi = list.size(s.crumbles)
+        r = 0
+        while r < rows {
+            cc = 0
+            while cc < cols {
+                x = p.x - p.a / 2.0 + tw * ((cc as float) + 0.5)
+                z = p.z - p.b / 2.0 + td * ((r as float) + 0.5)
+                o = ident_box(x, p.y - 0.13, z, tw - 0.06, 0.26, td - 0.06, 0.35, K_CRUMBLE)
+                o.group = gi
+                o.piece = k
+                _t = add_box(s, o)
+                cc = cc + 1
+            }
+            r = r + 1
+        }
+        list.add_raw(s.crumbles, c as ptr)
+    } else if kind == holes.WINDMILL {
+        s.has_windmill = true
+        s.wm_speed = p.a
+        s.wm_angle = 0.0
+        s.wm_hub_x = 0.0
+        s.wm_hub_y = p.y
+        s.wm_hub_z = p.z
+        blade = 1.2
+        o = ident_box(0.0, p.y, p.z, 0.46, blade * 2.0, 0.14, 0.85, K_BLADE)
+        o.piece = k
+        s.wm_box = add_box(s, o)
+        o2 = ident_box(0.0, p.y, p.z, 0.46, blade * 2.0, 0.14, 0.85, K_BLADE)
+        o2.piece = k
+        _b2 = add_box(s, o2)
+    } else if kind == holes.FERRY {
+        o = ident_box(p.x, p.y - 0.22, p.z, p.a, 0.44, p.b, 0.35, K_FERRY)
+        o.piece = k
+        i = add_box(s, o)
+        m = mover(s, holes.FERRY, i, k)
+        m.base = p.x
+        m.amp = p.c
+        m.speed = p.d
+        m.phase = p.e
+    } else if kind == holes.LOOP {
+        l = heap.new(Loop)
+        l.x = 0.0
+        l.y = p.y
+        l.z = p.z
+        l.r = p.a
+        l.gap = p.b
+        list.add_raw(s.loops, l as ptr)
+    } else if kind == holes.BUNKER {
+        z = zone(s, s.sand, kind, p.x, p.y, p.z, k)
+        z.r = p.a * 1.06
+    } else if kind == holes.FROST {
+        z = zone(s, s.ice, kind, p.x, p.y, p.z, k)
+        z.r = p.a * 1.02
+    } else if kind == holes.PAD {
+        z = zone(s, s.pads, kind, p.x, p.y, p.z, k)
+        z.r = p.a
+        z.power = p.b
+        if p.n == 1 {
+            z.launch = true
+            z.lx = p.c
+            z.ly = p.d
+            z.lz = p.e
+        }
+    } else if kind == holes.PORTAL {
+        z = zone(s, s.portals, kind, p.x, p.y, p.z, k)
+        z.r = p.a
+        z.d = p.b
+    } else if kind == holes.VENT {
+        z = zone(s, s.vents, kind, p.x, p.y, p.z, k)
+        z.r = p.a
+        vl = sqrt(p.b * p.b + p.c * p.c)
+        z.fx = p.b / vl
+        z.fz = p.c / vl
+        z.power = p.d
+    } else if kind == holes.RAIL {
+        z = zone(s, s.rails, kind, p.x, p.y, p.z, k)
+        z.w = p.a
+        z.d = p.b
+        rl = sqrt(p.c * p.c + p.d * p.d)
+        z.fx = p.c / rl
+        z.fz = p.d / rl
+        z.ax = 0.0 - z.fz
+        z.az = z.fx
+        z.power = p.e
+    } else if kind == holes.SPIN {
+        z = zone(s, s.spins, kind, p.x, p.y, p.z, k)
+        z.r = p.a
+        z.power = p.b
+    } else if kind == holes.GATE {
+        z = zone(s, s.gates, kind, p.x, p.y, p.z, k)
+        z.fx = sin(p.a)
+        z.fz = cos(p.a)
+        z.r = p.b
+        z.power = p.c
+    } else if kind == holes.RIFT {
+        z = zone(s, s.rifts, kind, p.x, p.y, p.z, k)
+        z.w = p.a
+        z.d = p.b
+    } else if kind == holes.LIFT {
+        z = zone(s, s.lifts, kind, p.x, p.y, p.z, k)
+        z.r = p.a
+        z.lift = p.b
+        z.pull = p.c
+    } else if kind == holes.GUST {
+        z = zone(s, s.gusts, kind, p.x, p.y, p.z, k)
+        z.w = p.a
+        z.d = p.b
+        gl = hypot(p.c, p.d)
+        if gl == 0.0 { gl = 1.0 }
+        z.fx = p.c / gl
+        z.fz = p.d / gl
+        z.power = p.e
+    }
+}
+
+// A hole made ready to play: everything laid, the ball on the tee.
+new_sim(h: *Hole) -> *Sim {
+    s = heap.new(Sim)
+    s.hole = h as ptr
+    s.index = h.number - 1
+    s.par = h.par
+    s.boxes = list.new()
+    s.spheres = list.new()
+    s.sand = list.new()
+    s.ice = list.new()
+    s.pads = list.new()
+    s.portals = list.new()
+    s.vents = list.new()
+    s.rails = list.new()
+    s.spins = list.new()
+    s.gates = list.new()
+    s.rifts = list.new()
+    s.lifts = list.new()
+    s.gusts = list.new()
+    s.wells = list.new()
+    s.plats = list.new()
+    s.walls = list.new()
+    s.crumbles = list.new()
+    s.movers = list.new()
+    s.loops = list.new()
+    s.shards = list.new()
+    s.events = list.new()
+    s.b = heap.new(Ball) as ptr
+    s.gear = Gear { power: 1.0, grip: 1.0, rest: 1.0, smash: 1.0 }
+    i = 0
+    while i < holes.pieces(h) {
+        lay(s, holes.piece_at(h, i), i)
+        i = i + 1
+    }
+    if h.linked && list.size(s.portals) >= 2 {
+        n = list.size(s.portals)
+        a = list.get_raw(s.portals, n - 2) as *Zone
+        b = list.get_raw(s.portals, n - 1) as *Zone
+        a.partner = n - 1
+        b.partner = n - 2
+    }
+    s.tee_x = h.tee_x
+    s.tee_y = h.tee_y
+    s.tee_z = h.tee_z
+    s.cup_x = h.cup_x
+    s.cup_y = h.cup_y
+    s.cup_z = h.cup_z
+    bl(s).ground = -1
+    bl(s).gny = 1.0
+    place_ball(s, h.tee_x, h.tee_y, h.tee_z)
+    s.last_x = h.tee_x
+    s.last_y = h.tee_y
+    s.last_z = h.tee_z
+    s.st = READY
+    s.travel_t = 99.0
+    s.ride.on = false
+    s.ride.lp = -1
+    place_shards(s)
+    return s
+}
+
+free_sim(s: *Sim) {
+    events_clear(s)
+    // the pieces are small; the lists are dropped with the sim
+    list.free(s.boxes)
+    list.free(s.spheres)
+    list.free(s.events)
+}
+
+place_ball(s: *Sim, x: float, y: float, z: float) {
+    bl(s).px = x
+    bl(s).py = y
+    bl(s).pz = z
+    bl(s).vx = 0.0
+    bl(s).vy = 0.0
+    bl(s).vz = 0.0
+}
+
+// ── Reading ───────────────────────────────────────────────────────────
+
+box_at(s: *Sim, i: int) -> *Box { return list.get_raw(s.boxes, i) as *Box }
+sphere_at(s: *Sim, i: int) -> *Sphere { return list.get_raw(s.spheres, i) as *Sphere }
+zone_at(l: ptr, i: int) -> *Zone { return list.get_raw(l, i) as *Zone }
+crumble_at(s: *Sim, i: int) -> *Crumble { return list.get_raw(s.crumbles, i) as *Crumble }
+mover_at(s: *Sim, i: int) -> *Mover { return list.get_raw(s.movers, i) as *Mover }
+shard_at(s: *Sim, i: int) -> *Shard { return list.get_raw(s.shards, i) as *Shard }
+loop_at(s: *Sim, i: int) -> *Loop { return list.get_raw(s.loops, i) as *Loop }
+size(l: ptr) -> int { return list.size(l) }
+bl(s: *Sim) -> *Ball { return s.b as *Ball }
+speed(s: *Sim) -> float { return sqrt(bl(s).vx * bl(s).vx + bl(s).vy * bl(s).vy + bl(s).vz * bl(s).vz) }
+max_strokes(s: *Sim) -> int { return s.par + 3 }
+shot_speed(s: *Sim, power: float) -> float { return (MIN_SHOT + power * (MAX_SHOT - MIN_SHOT)) * s.gear.power }
+pin_dist(s: *Sim) -> float { return hypot(s.cup_x - bl(s).px, s.cup_z - bl(s).pz) }
+
+event_count(s: *Sim) -> int { return list.size(s.events) }
+event_at(s: *Sim, i: int) -> *Ev { return list.get_raw(s.events, i) as *Ev }
+events_clear(s: *Sim) { list.clear(s.events) }
+count_events(s: *Sim, kind: int) -> int {
+    n = 0
+    i = 0
+    while i < list.size(s.events) {
+        if event_at(s, i).kind == kind { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+say(s: *Sim, kind: int, x: float, y: float, z: float, v: float, n: int) {
+    e = heap.new(Ev)
+    e.kind = kind
+    e.x = x
+    e.y = y
+    e.z = z
+    e.v = v
+    e.n = n
+    list.add_raw(s.events, e as ptr)
+}
+
+say_at_ball(s: *Sim, kind: int, v: float, n: int) {
+    if bl(s).silent { return }
+    say(s, kind, bl(s).px, bl(s).py, bl(s).pz, v, n)
+}
+
+in_sand(s: *Sim, x: float, z: float) -> bool { return zone_hit(s.sand, x, z) }
+in_ice(s: *Sim, x: float, z: float) -> bool { return zone_hit(s.ice, x, z) }
+
+zone_hit(l: ptr, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(l) {
+        o = zone_at(l, i)
+        dx = x - o.x
+        dz = z - o.z
+        if dx * dx + dz * dz < o.r * o.r { return true }
+        i = i + 1
+    }
+    return false
+}
+
+in_rift(s: *Sim, x: float, y: float, z: float) -> int {
+    i = 0
+    while i < list.size(s.rifts) {
+        r = zone_at(s.rifts, i)
+        if fabs(x - r.x) < r.w / 2.0 && fabs(z - r.z) < r.d / 2.0 && y < r.y + 0.34 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// ── Collisions (the original's collideBox and collideSphere) ──────────
+
+collide_box(s: *Sim, b: *Ball, oi: int) {
+    o = box_at(s, oi)
+    dx = b.px - o.cx
+    dy = b.py - o.cy
+    dz = b.pz - o.cz
+    // into the box's frame: R transposed
+    lx = o.r00 * dx + o.r10 * dy + o.r20 * dz
+    ly = o.r01 * dx + o.r11 * dy + o.r21 * dz
+    lz = o.r02 * dx + o.r12 * dy + o.r22 * dz
+    ex = o.ex
+    ey = o.ey
+    ez = o.ez
+    nx = clampf(lx, 0.0 - ex, ex)
+    ny = clampf(ly, 0.0 - ey, ey)
+    nz = clampf(lz, 0.0 - ez, ez)
+    qx = lx - nx
+    qy = ly - ny
+    qz = lz - nz
+    dist = sqrt(qx * qx + qy * qy + qz * qz)
+    pen = 0.0
+    if dist < 0.000001 {
+        px = ex - fabs(lx)
+        py = ey - fabs(ly)
+        pz = ez - fabs(lz)
+        if px <= py && px <= pz {
+            qx = sgn1(lx)
+            qy = 0.0
+            qz = 0.0
+            pen = px + BALL_R
+        } else if py <= pz {
+            qx = 0.0
+            qy = sgn1(ly)
+            qz = 0.0
+            pen = py + BALL_R
+        } else {
+            qx = 0.0
+            qy = 0.0
+            qz = sgn1(lz)
+            pen = pz + BALL_R
+        }
+    } else {
+        if dist >= BALL_R { return }
+        qx = qx / dist
+        qy = qy / dist
+        qz = qz / dist
+        pen = BALL_R - dist
+    }
+    // the normal back into the world
+    wx = o.r00 * qx + o.r01 * qy + o.r02 * qz
+    wy = o.r10 * qx + o.r11 * qy + o.r12 * qz
+    wz = o.r20 * qx + o.r21 * qy + o.r22 * qz
+    b.px = b.px + wx * pen
+    b.py = b.py + wy * pen
+    b.pz = b.pz + wz * pen
+    // what the surface is doing where the ball touches it
+    sx = o.vx
+    sy = o.vy
+    sz = o.vz
+    respond = true
+    if o.kind == K_SWEEP {
+        // The original reads the arm's speed as a vector it is not (a
+        // number copied into a Vector3 is NaN), so its contact velocity is
+        // NaN and the bounce below is skipped: an arm only pushes the ball
+        // out of itself. Kept, as that is how the original plays.
+        respond = false
+    }
+    if o.kind == K_BLADE && s.has_windmill {
+        // omega (0, 0, speed) x (ball - hub), at most 1.6
+        hx = b.px - s.wm_hub_x
+        hy = b.py - s.wm_hub_y
+        sx = 0.0 * 0.0 - s.wm_speed * hy
+        sy = s.wm_speed * hx - 0.0 * 0.0
+        sz = 0.0 * hy - 0.0 * hx
+        sl = sqrt(sx * sx + sy * sy + sz * sz)
+        if sl > 1.6 {
+            sx = sx * (1.6 / sl)
+            sy = sy * (1.6 / sl)
+            sz = sz * (1.6 / sl)
+        }
+    }
+    if respond {
+        ux = b.vx - sx
+        uy = b.vy - sy
+        uz = b.vz - sz
+        vn = ux * wx + uy * wy + uz * wz
+        if vn < 0.0 {
+            if vn < 0.0 - 0.9 {
+                k = 0.0 - vn * (1.0 + o.rest * s.gear.rest)
+                ux = ux + wx * k
+                uy = uy + wy * k
+                uz = uz + wz * k
+                tn = wx * ux + wy * uy + wz * uz
+                ux = (ux + wx * (0.0 - tn)) * 0.94 + wx * tn
+                uy = (uy + wy * (0.0 - tn)) * 0.94 + wy * tn
+                uz = (uz + wz * (0.0 - tn)) * 0.94 + wz * tn
+                b.vx = ux + sx
+                b.vy = uy + sy
+                b.vz = uz + sz
+                if 0.0 - vn > 1.5 {
+                    b.hit = true
+                    say_at_ball(s, EV_BOUNCE, 0.0 - vn, 0)
+                }
+            } else {
+                ux = ux + wx * (0.0 - vn)
+                uy = uy + wy * (0.0 - vn)
+                uz = uz + wz * (0.0 - vn)
+                b.vx = ux + sx
+                b.vy = uy + sy
+                b.vz = uz + sz
+            }
+        }
+    }
+    if wy > 0.55 {
+        b.grounded = true
+        b.ground = oi
+        b.gnx = wx
+        b.gny = wy
+        b.gnz = wz
+    }
+}
+
+collide_sphere(s: *Sim, b: *Ball, oi: int) {
+    o = sphere_at(s, oi)
+    dx = b.px - o.cx
+    dy = b.py - o.cy
+    dz = b.pz - o.cz
+    rr = o.r + BALL_R
+    d = sqrt(dx * dx + dy * dy + dz * dz)
+    if d >= rr || d < 0.000001 { return }
+    dx = dx / d
+    dy = dy / d
+    dz = dz / d
+    b.px = o.cx + dx * (rr + 0.001)
+    b.py = o.cy + dy * (rr + 0.001)
+    b.pz = o.cz + dz * (rr + 0.001)
+    ux = b.vx
+    uy = b.vy
+    uz = b.vz
+    if o.moving {
+        ux = ux - o.vx
+        uy = uy - o.vy
+        uz = uz - o.vz
+    }
+    vn = ux * dx + uy * dy + uz * dz
+    smash = s.gear.smash
+    if o.crack && !o.broken && vn < 0.0 {
+        dmg = (0.0 - vn) * smash - 1.6 * smash + 1.6
+        if !b.silent {
+            o.flash = 1.0
+            if dmg >= o.hp {
+                o.hp = o.hp - dmg
+                break_cracker(s, oi)
+                b.vx = b.vx * 0.6
+                b.vy = b.vy * 0.6
+                b.vz = b.vz * 0.6
+                b.hit = true
+                return
+            }
+        }
+    }
+    if vn < 0.0 {
+        k = 0.0 - vn * (1.0 + o.rest * s.gear.rest)
+        ux = ux + dx * k
+        uy = uy + dy * k
+        uz = uz + dz * k
+        if o.moving {
+            ux = ux + o.vx
+            uy = uy + o.vy
+            uz = uz + o.vz
+        }
+        b.vx = ux
+        b.vy = uy
+        b.vz = uz
+        sp = sqrt(b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+        if sp > 13.0 {
+            b.vx = b.vx * (13.0 / sp)
+            b.vy = b.vy * (13.0 / sp)
+            b.vz = b.vz * (13.0 / sp)
+        }
+        o.pulse = 1.0
+        b.hit = true
+        say_at_ball(s, EV_BUMP, 0.0 - vn, oi)
+        if o.crack && !o.broken && !b.silent {
+            o.flash = 1.0
+            dent = (0.0 - vn) * smash - 1.6 * smash + 1.6
+            if dent < 0.0 { dent = 0.0 }
+            o.hp = o.hp - dent
+            if dent > 0.0 { say(s, EV_CRACK, o.cx, o.cy, o.cz, dent, oi) }
+            if o.hp <= 0.0 { break_cracker(s, oi) }
+        }
+    }
+}
+
+break_cracker(s: *Sim, oi: int) {
+    o = sphere_at(s, oi)
+    if o.broken { return }
+    o.broken = true
+    o.off = true
+    say(s, EV_SHATTER, o.cx, o.cy, o.cz, o.r, oi)
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// Math.sign(v) || 1
+sgn1(v: float) -> float {
+    if v < 0.0 { return 0.0 - 1.0 }
+    return 1.0
+}
+
+// ── The ball's step (the original's stepBall) ─────────────────────────
+
+step_ball(s: *Sim, b: *Ball, dt: float) {
+    b.hit = false
+    if b.pad_cd > 0.0 { b.pad_cd = b.pad_cd - dt }
+    if b.tp_cd > 0.0 { b.tp_cd = b.tp_cd - dt }
+    if b.rail_cd > 0.0 { b.rail_cd = b.rail_cd - dt }
+    if b.gate_cd > 0.0 { b.gate_cd = b.gate_cd - dt }
+    // solar gates: cross a ring's plane and it adds its push along its axis
+    i = 0
+    while i < list.size(s.gates) {
+        gt = zone_at(s.gates, i)
+        i = i + 1
+        if gt.cd > 0.0 { gt.cd = gt.cd - dt }
+        if b.gate_cd > 0.0 || gt.cd > 0.0 { continue }
+        dx = b.px - gt.x
+        dy = b.py - gt.y
+        dz = b.pz - gt.z
+        along = dx * gt.fx + dz * gt.fz
+        if fabs(along) > 0.36 || fabs(dy) > gt.r * 0.98 { continue }
+        lat = fabs(dx * gt.fz - dz * gt.fx)
+        if lat > gt.r * 0.92 { continue }
+        b.vx = b.vx + gt.fx * gt.power
+        b.vz = b.vz + gt.fz * gt.power
+        sp = sqrt(b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+        if sp > 16.5 {
+            b.vx = b.vx * (16.5 / sp)
+            b.vy = b.vy * (16.5 / sp)
+            b.vz = b.vz * (16.5 / sp)
+        }
+        gt.hits = gt.hits + 1
+        if b.silent { continue }
+        b.gate_cd = 0.8
+        gt.cd = 0.25
+        gt.hot = 1.0
+        say_at_ball(s, EV_GATE, 0.0, gt.hits)
+    }
+    // gravity wells: a pull toward the core, strongest near it
+    i = 0
+    while i < list.size(s.wells) {
+        w = zone_at(s.wells, i)
+        i = i + 1
+        dx = w.x - b.px
+        dy = w.y - b.py
+        dz = w.z - b.pz
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d < w.w && d > 0.001 {
+            dx = dx / d
+            dy = dy / d
+            dz = dz / d
+            k = 1.0 - d / w.w
+            f = w.power * k * k * dt
+            b.vx = b.vx + dx * f
+            b.vy = b.vy + dy * f
+            b.vz = b.vz + dz * f
+        }
+    }
+    // jet vents: a push downwind in the gas column
+    i = 0
+    while i < list.size(s.vents) {
+        v = zone_at(s.vents, i)
+        i = i + 1
+        dx = b.px - v.x
+        dz = b.pz - v.z
+        d = sqrt(dx * dx + dz * dz)
+        if d < v.r + 1.7 && b.py < v.y + 1.5 {
+            k = 1.0 - d / (v.r + 1.7)
+            if k < 0.0 { k = 0.0 }
+            b.vx = b.vx + v.fx * v.power * (0.35 + 0.65 * k) * dt
+            b.vz = b.vz + v.fz * v.power * (0.35 + 0.65 * k) * dt
+            v.hot = 1.0
+        }
+    }
+    // lift fields: inside a bubble the moon barely pulls
+    i = 0
+    while i < list.size(s.lifts) {
+        lf = zone_at(s.lifts, i)
+        i = i + 1
+        dx = b.px - lf.x
+        dy = b.py - lf.y
+        dz = b.pz - lf.z
+        d = sqrt(dx * dx + dy * dy + dz * dz)
+        if d < lf.r {
+            k = 1.0 - d / lf.r
+            b.vy = b.vy + G_MOON * lf.lift * (0.55 + 0.45 * k) * dt
+            hover = lf.y + lf.r * 0.42
+            b.vy = b.vy + (hover - b.py) * 2.6 * dt
+            damp = 1.0 - 1.5 * dt
+            if damp < 0.0 { damp = 0.0 }
+            b.vy = b.vy * damp
+            b.vx = b.vx - dx * lf.pull * k * dt * 0.7
+            b.vz = b.vz - dz * lf.pull * k * dt * 0.7
+            if !b.silent { lf.hot = 1.0 }
+        }
+    }
+    // gust lanes: a steady push wherever the ball is inside the stream
+    i = 0
+    while i < list.size(s.gusts) {
+        g = zone_at(s.gusts, i)
+        i = i + 1
+        dx = b.px - g.x
+        dz = b.pz - g.z
+        if fabs(dx) < g.w * 0.5 + 0.6 && fabs(dz) < g.d * 0.5 + 0.6 && b.py < g.y + 1.3 {
+            ea = g.w * 0.5 + 0.6 - fabs(dx)
+            eb = g.d * 0.5 + 0.6 - fabs(dz)
+            if eb < ea { ea = eb }
+            edge = ea / 0.6
+            if edge > 1.0 { edge = 1.0 }
+            f = g.power * (0.55 + 0.45 * edge) * dt
+            b.vx = b.vx + g.fx * f
+            b.vy = b.vy + 0.0 * f
+            b.vz = b.vz + g.fz * f
+            if !b.silent { g.hot = 1.0 }
+        }
+    }
+    b.vy = b.vy - G_MOON * dt
+    air = 1.0 - 0.02 * dt
+    b.vx = b.vx * air
+    b.vy = b.vy * air
+    b.vz = b.vz * air
+    b.px = b.px + b.vx * dt
+    b.py = b.py + b.vy * dt
+    b.pz = b.pz + b.vz * dt
+    b.grounded = false
+    b.ground = -1
+    i = 0
+    while i < list.size(s.boxes) {
+        if !box_at(s, i).off { collide_box(s, b, i) }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.spheres) {
+        if !sphere_at(s, i).off { collide_sphere(s, b, i) }
+        i = i + 1
+    }
+    if b.grounded && b.ground >= 0 {
+        gb = box_at(s, b.ground)
+        if gb.vx * gb.vx + gb.vy * gb.vy + gb.vz * gb.vz > 0.0 {
+            b.px = b.px + gb.vx * dt
+            b.py = b.py + gb.vy * dt
+            b.pz = b.pz + gb.vz * dt
+        }
+        // a crumble tile under the ball starts the countdown
+        if gb.kind == K_CRUMBLE && !b.silent { trigger_crumble(s, gb.group) }
+    }
+    // wormholes: roll onto a ring and leave from its twin with the same speed
+    if b.grounded && b.tp_cd <= 0.0 {
+        i = 0
+        while i < list.size(s.portals) {
+            p = zone_at(s.portals, i)
+            i = i + 1
+            if p.partner < 0 { continue }
+            dx = b.px - p.x
+            dz = b.pz - p.z
+            if dx * dx + dz * dz < p.r * p.r * 0.85 && b.py < p.y + 0.5 {
+                q = zone_at(s.portals, p.partner)
+                b.px = q.x
+                b.py = q.y + BALL_R
+                b.pz = q.z + 0.02 * p.d
+                b.tp_cd = 0.45
+                say_at_ball(s, EV_PORTAL, 0.0, i - 1)
+                break
+            }
+        }
+    }
+    if b.grounded {
+        sp = sqrt(b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+        sand = in_sand(s, b.px, b.pz)
+        ice = in_ice(s, b.px, b.pz)
+        if sand { b.sand_t = b.sand_t + dt } else { b.sand_t = 0.0 }
+        // bounce pads: the dish catches the ball, centres it and fires it
+        if b.pad_cd <= 0.0 && b.vy <= 0.4 {
+            i = 0
+            while i < list.size(s.pads) {
+                p = zone_at(s.pads, i)
+                i = i + 1
+                dx = b.px - p.x
+                dz = b.pz - p.z
+                tr = p.r * 0.9
+                if dx * dx + dz * dz < tr * tr && b.py < p.y + 0.6 && b.py > p.y - 0.4 {
+                    b.px = p.x
+                    b.py = p.y + BALL_R
+                    b.pz = p.z
+                    if p.launch {
+                        b.vx = p.lx
+                        b.vy = p.ly
+                        b.vz = p.lz
+                    } else {
+                        b.vy = p.power
+                    }
+                    b.grounded = false
+                    b.ground = -1
+                    b.pad_cd = 0.5
+                    p.hot = 1.0
+                    say_at_ball(s, EV_PAD, 0.0, i - 1)
+                    break
+                }
+            }
+        }
+        // mag rails: the coils pump the ball up to the strip's speed
+        i = 0
+        while i < list.size(s.rails) {
+            r = zone_at(s.rails, i)
+            i = i + 1
+            dx = b.px - r.x
+            dz = b.pz - r.z
+            al = dx * r.fx + dz * r.fz
+            ac = dx * r.ax + dz * r.az
+            if fabs(ac) > r.w / 2.0 + 0.32 || fabs(al) > r.d / 2.0 + 0.32 { continue }
+            cur = b.vx * r.fx + b.vz * r.fz
+            if cur < r.power {
+                add = r.power - cur
+                if RAIL_ACCEL * dt < add { add = RAIL_ACCEL * dt }
+                b.vx = b.vx + r.fx * add
+                b.vz = b.vz + r.fz * add
+            }
+            r.hot = 1.0
+            if !b.silent && b.rail_cd <= 0.0 {
+                b.rail_cd = 0.5
+                say_at_ball(s, EV_RAIL, 0.0, i - 1)
+            }
+        }
+        // spin decks: a tangential throw and a gentle inward pull
+        i = 0
+        while i < list.size(s.spins) {
+            sd = zone_at(s.spins, i)
+            i = i + 1
+            dx = b.px - sd.x
+            dz = b.pz - sd.z
+            d = sqrt(dx * dx + dz * dz)
+            if d > sd.r || d < 0.001 { continue }
+            k = 1.0 - d / sd.r
+            acc = sd.power * SPIN_ACC * (0.35 + 0.65 * k) * dt
+            b.vx = b.vx + ((0.0 - dz) / d) * acc
+            b.vz = b.vz + (dx / d) * acc
+            b.vx = b.vx - (dx / d) * 1.7 * k * dt
+            b.vz = b.vz - (dz / d) * 1.7 * k * dt
+            hs = hypot(b.vx, b.vz)
+            if hs > 13.0 {
+                b.vx = b.vx * (13.0 / hs)
+                b.vz = b.vz * (13.0 / hs)
+            }
+            sd.hot = 1.0
+            if !b.silent && !b.spun {
+                b.spun = true
+                say_at_ball(s, EV_SPIN, 0.0, i - 1)
+            }
+        }
+        if sp > 0.0 {
+            // turf drag; sand eats speed; frost barely slows it
+            m1 = 1.0
+            if sp < 0.9 { m1 = 2.3 }
+            m2 = 1.0
+            if sand { m2 = 5.5 }
+            m3 = 1.0
+            if ice { m3 = 0.11 / s.gear.grip }
+            dec = (1.8 + sp * 0.26) * m1 * m2 * m3 * dt
+            ns = sp - dec
+            if ns < 0.0 { ns = 0.0 }
+            f = ns / sp
+            b.vx = b.vx * f
+            b.vy = b.vy * f
+            b.vz = b.vz * f
+        }
+    }
+}
+
+// ── The moving parts (the physics of the original's updateDynamics) ───
+
+dynamics(s: *Sim, t: float, dt: float) {
+    update_crumble(s, dt)
+    if s.has_windmill {
+        s.wm_angle = s.wm_angle + s.wm_speed * dt
+        set_turn_z(box_at(s, s.wm_box), s.wm_angle)
+        set_turn_z(box_at(s, s.wm_box + 1), s.wm_angle + PI / 2.0)
+    }
+    i = 0
+    while i < list.size(s.movers) {
+        m = mover_at(s, i)
+        i = i + 1
+        if m.kind == holes.SWEEPER {
+            set_turn_y(box_at(s, m.idx), t * m.speed)
+        } else if m.kind == holes.DRIFTER {
+            pod = sphere_at(s, m.idx)
+            off = sin(t * m.speed + m.phase) * m.amp
+            vel = cos(t * m.speed + m.phase) * m.amp * m.speed
+            // The original sets the pod's other coordinate to its base too
+            // (c.set(base + off, y, base) for a pod along x), so a pod
+            // laid at (0, -2.4) rides the line z = 0. Its picture follows
+            // the same point, so that is where the player saw it: kept.
+            if m.axis == 0 {
+                pod.cx = m.base + off
+                pod.cz = m.base
+                pod.vx = vel
+                pod.vz = 0.0
+            } else {
+                pod.cx = m.base
+                pod.cz = m.base + off
+                pod.vz = vel
+                pod.vx = 0.0
+            }
+        } else if m.kind == holes.DOOR {
+            o = box_at(s, m.idx)
+            raw = 0.5 - 0.5 * cos(t * m.speed + m.phase)
+            k = raw * raw * (3.0 - 2.0 * raw)
+            ny = m.home - k * m.travel
+            if !m.has_px {
+                m.px = ny
+                m.has_px = true
+            }
+            if dt > 0.0001 {
+                o.vy = clampf((ny - m.px) / dt, 0.0 - 9.0, 9.0)
+            } else {
+                o.vy = 0.0
+            }
+            m.px = ny
+            o.cy = ny
+            if k > 0.9 && m.last_k <= 0.9 { say(s, EV_SLAM, o.cx, m.home - m.travel, o.cz, 0.0, i - 1) }
+            m.last_k = k
+            m.k = k
+        } else if m.kind == holes.FERRY {
+            o = box_at(s, m.idx)
+            o.cx = m.base + sin(t * m.speed + m.phase) * m.amp
+            o.vx = cos(t * m.speed + m.phase) * m.amp * m.speed
+        }
+    }
+    // the glow of what the ball touched fades
+    fade_hot(s.rails, dt * 2.2)
+    fade_hot(s.spins, dt * 2.4)
+    fade_hot(s.gates, dt * 2.6)
+    fade_hot(s.pads, dt * 2.0)
+    fade_hot(s.vents, dt * 2.0)
+    fade_hot(s.lifts, dt * 2.2)
+    fade_hot(s.gusts, dt * 2.0)
+    i = 0
+    while i < list.size(s.spheres) {
+        ball_o = sphere_at(s, i)
+        i = i + 1
+        if ball_o.pulse > 0.0 { ball_o.pulse = ball_o.pulse - dt * 3.0 }
+        if ball_o.pulse < 0.0 { ball_o.pulse = 0.0 }
+        if ball_o.flash > 0.0 { ball_o.flash = ball_o.flash - dt * 3.2 }
+        if ball_o.flash < 0.0 { ball_o.flash = 0.0 }
+    }
+}
+
+fade_hot(l: ptr, by: float) {
+    i = 0
+    while i < list.size(l) {
+        z = zone_at(l, i)
+        z.hot = z.hot - by
+        if z.hot < 0.0 { z.hot = 0.0 }
+        i = i + 1
+    }
+}
+
+trigger_crumble(s: *Sim, gi: int) {
+    g = crumble_at(s, gi)
+    if g.st != 0 { return }
+    g.st = 1
+    g.t = 0.0
+    g.vy = 0.0
+}
+
+update_crumble(s: *Sim, dt: float) {
+    i = 0
+    while i < list.size(s.crumbles) {
+        g = crumble_at(s, i)
+        i = i + 1
+        g.t = g.t + dt
+        if g.st == 0 { continue }
+        if g.st == 1 {
+            if g.t >= g.delay {
+                g.st = 2
+                g.t = 0.0
+                tiles_off(s, g, true)
+                say(s, EV_DROP, g.x, g.y0, g.z, 0.0, i - 1)
+            }
+            continue
+        }
+        if g.st == 2 {
+            g.vy = g.vy - 7.5 * dt
+            g.tile_y = g.tile_y + g.vy * dt
+            if g.tile_y < g.y0 - 9.0 || g.t > g.hold {
+                g.st = 3
+                g.t = 0.0
+            }
+            continue
+        }
+        if g.t / 0.55 >= 1.0 {
+            g.st = 0
+            g.t = 0.0
+            g.tile_y = g.y0
+            tiles_off(s, g, false)
+            say(s, EV_BACK, g.x, g.y0, g.z, 0.0, i - 1)
+        }
+    }
+}
+
+tiles_off(s: *Sim, g: *Crumble, off: bool) {
+    k = 0
+    while k < g.count {
+        box_at(s, g.first + k).off = off
+        k = k + 1
+    }
+}
+
+// How far a crumble bridge's tiles hang below their place, for the picture.
+crumble_drop(g: *Crumble) -> float {
+    if g.st == 2 { return g.y0 - g.tile_y }
+    if g.st == 3 {
+        k = g.t / 0.55
+        if k > 1.0 { k = 1.0 }
+        return 2.2 * (1.0 - k)
+    }
+    return 0.0
+}
+
+// ── The loop-the-loop (a scripted ride, as in the original) ───────────
+
+loop_trigger(s: *Sim) {
+    if s.ride.on { return }
+    b = bl(s)
+    i = 0
+    while i < list.size(s.loops) {
+        l = loop_at(s, i)
+        if fabs(b.px - l.x) < 0.8 && b.pz > l.z - 1.6 && b.pz < l.z - 0.25 && b.py < 0.9 && b.vz > 3.3 {
+            v = speed(s) * 0.96
+            if v < 5.1 { v = 5.1 }
+            s.ride = LoopRide { on: true, lp: i, th: 0.0 - l.gap * 0.9, th0: 0.0 - l.gap * 0.9, v: v, rb: l.r - 0.18 - BALL_R }
+            say(s, EV_LOOP, b.px, b.py, b.pz, v, i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+ride_loop(s: *Sim, dt: float) {
+    l = loop_at(s, s.ride.lp)
+    s.ride.v = s.ride.v - G_MOON * sin(s.ride.th) * dt
+    s.ride.th = s.ride.th + (s.ride.v / s.ride.rb) * dt
+    if s.ride.v < 1.1 {
+        s.ride.on = false
+        bl(s).vx = 0.0
+        bl(s).vy = 0.0 - 1.0
+        bl(s).vz = 0.0 - 0.6
+        say(s, EV_STALL, bl(s).px, bl(s).py, bl(s).pz, 0.0, 0)
+        return
+    }
+    if s.ride.th - s.ride.th0 >= PI * 2.0 {
+        s.ride.on = false
+        bl(s).py = BALL_R
+        bl(s).pz = l.z + 0.35
+        out = s.ride.v * 0.85
+        if out < 3.0 { out = 3.0 }
+        bl(s).vx = 0.0
+        bl(s).vy = 0.0
+        bl(s).vz = out
+        say(s, EV_ORBIT, bl(s).px, bl(s).py, bl(s).pz, out, 0)
+        return
+    }
+    rb = s.ride.rb
+    th = s.ride.th
+    bl(s).px = l.x
+    bl(s).py = l.y - rb * cos(th)
+    bl(s).pz = l.z + rb * sin(th)
+    bl(s).vx = 0.0
+    bl(s).vy = rb * sin(th) * (s.ride.v / rb)
+    bl(s).vz = rb * cos(th) * (s.ride.v / rb)
+}
+
+// How far round the loop the ride is, 0..1, for the sound's sweep.
+ride_share(s: *Sim) -> float {
+    if !s.ride.on { return 0.0 }
+    k = (s.ride.th - s.ride.th0) / (PI * 2.0)
+    return clampf(k, 0.0, 1.0)
+}
+
+// ── Play ──────────────────────────────────────────────────────────────
+
+// Putts the ball along `angle` (0 is down the lane, +z; positive toward
+// +x) at a power from 0 to 1. Only from READY.
+shoot(s: *Sim, angle: float, power: float) -> bool {
+    if s.st != READY { return false }
+    s.strokes = s.strokes + 1
+    if s.strokes == max_strokes(s) - 1 && !s.warned {
+        s.warned = true
+        say(s, EV_LAST, bl(s).px, bl(s).py, bl(s).pz, 0.0, s.strokes)
+    }
+    s.travel_t = 0.0
+    s.lip_shown = false
+    s.last_x = bl(s).px
+    s.last_y = bl(s).py
+    s.last_z = bl(s).pz
+    sp = shot_speed(s, power)
+    bl(s).vx = sin(angle) * sp
+    bl(s).vy = 0.0
+    bl(s).vz = cos(angle) * sp
+    bl(s).spun = false
+    s.st = ROLLING
+    s.still_t = 0.0
+    say(s, EV_PUTT, bl(s).px, bl(s).py, bl(s).pz, power, s.strokes)
+    return true
+}
+
+// Runs the hole for dt seconds of play, in fixed 1/120 s steps.
+step(s: *Sim, dt: float) {
+    s.acc = s.acc + dt
+    n = 0
+    while s.acc >= FIXED && n < 24 {
+        step_fixed(s)
+        s.acc = s.acc - FIXED
+        n = n + 1
+    }
+}
+
+step_fixed(s: *Sim) {
+    s.t = s.t + FIXED
+    dynamics(s, s.t, FIXED)
+    if s.st == ROLLING || s.st == FALLING {
+        s.travel_t = s.travel_t + FIXED
+        if s.ride.on {
+            ride_loop(s, FIXED)
+        } else if !s.returning {
+            step_ball(s, bl(s), FIXED)
+            if s.st == ROLLING { loop_trigger(s) }
+        }
+        post_step(s, FIXED)
+    } else if s.st == SUNK {
+        s.sink_t = s.sink_t + FIXED
+        k = FIXED * 7.0
+        if k > 1.0 { k = 1.0 }
+        bl(s).px = bl(s).px + (s.cup_x - bl(s).px) * k
+        bl(s).py = bl(s).py + (s.cup_y - 0.16 - bl(s).py) * k
+        bl(s).pz = bl(s).pz + (s.cup_z - bl(s).pz) * k
+        bl(s).vx = 0.0
+        bl(s).vy = 0.0
+        bl(s).vz = 0.0
+        if s.sink_t > SINK_SECONDS {
+            s.st = DONE
+            say(s, EV_DONE, s.cup_x, s.cup_y, s.cup_z, 0.0, 0)
+        }
+    }
+}
+
+post_step(s: *Sim, dt: float) {
+    if s.st == ROLLING {
+        cup_check(s, dt)
+        check_shards(s)
+        if s.st != ROLLING { return }
+        if s.ride.on { return }
+        if in_rift(s, bl(s).px, bl(s).py, bl(s).pz) >= 0 {
+            lost(s, true)
+            return
+        }
+        if bl(s).py < 0.0 - 9.0 || fabs(bl(s).px) > 45.0 || fabs(bl(s).pz) > 45.0 {
+            lost(s, false)
+            return
+        }
+        if speed(s) < 0.24 {
+            s.still_t = s.still_t + dt
+            if s.still_t > 0.18 {
+                bl(s).vx = 0.0
+                bl(s).vy = 0.0
+                bl(s).vz = 0.0
+                s.st = READY
+                if s.strokes >= max_strokes(s) {
+                    pick_up(s)
+                    return
+                }
+                say(s, EV_READY, bl(s).px, bl(s).py, bl(s).pz, hypot3(bl(s).px - s.cup_x, bl(s).py - s.cup_y, bl(s).pz - s.cup_z), s.strokes)
+            }
+        } else {
+            s.still_t = 0.0
+        }
+    } else if s.st == FALLING {
+        s.fall_t = s.fall_t + dt
+        if s.fall_t > 0.5 && !s.returning {
+            s.returning = true
+            s.ret_x = bl(s).px
+            s.ret_y = bl(s).py
+            s.ret_z = bl(s).pz
+            bl(s).vx = 0.0
+            bl(s).vy = 0.0
+            bl(s).vz = 0.0
+        }
+        if s.returning {
+            k = (s.fall_t - 0.5) / 0.55
+            if k > 1.0 { k = 1.0 }
+            e = k * k * (3.0 - 2.0 * k)
+            bl(s).px = s.ret_x + (s.last_x - s.ret_x) * e
+            bl(s).py = s.ret_y + (s.last_y - s.ret_y) * e + sin(e * PI) * 1.5
+            bl(s).pz = s.ret_z + (s.last_z - s.ret_z) * e
+            if k >= 1.0 {
+                place_ball(s, s.last_x, s.last_y, s.last_z)
+                s.returning = false
+                s.st = READY
+                say(s, EV_HOME, bl(s).px, bl(s).py, bl(s).pz, 0.0, s.strokes)
+            }
+        }
+    }
+}
+
+hypot3(x: float, y: float, z: float) -> float { return sqrt(x * x + y * y + z * z) }
+
+cup_check(s: *Sim, dt: float) {
+    dx = bl(s).px - s.cup_x
+    dz = bl(s).pz - s.cup_z
+    dist = hypot(dx, dz)
+    if bl(s).py < s.cup_y + 0.3 && bl(s).py > s.cup_y - 0.3 {
+        sp = speed(s)
+        // the cup's suction: a decent line always drops
+        if dist < 0.8 && sp < 4.6 && bl(s).grounded {
+            l = sqrt(dx * dx + dz * dz)
+            if l > 0.0 {
+                bl(s).vx = bl(s).vx + ((0.0 - dx) / l) * 9.0 * dt
+                bl(s).vz = bl(s).vz + ((0.0 - dz) / l) * 9.0 * dt
+            }
+        }
+        if dist < 0.26 && sp < 5.6 {
+            sink(s)
+        } else if dist < 0.62 && sp > 3.6 && !s.lip_shown {
+            s.lip_shown = true
+            say(s, EV_RIM, bl(s).px, bl(s).py, bl(s).pz, sp, 0)
+        }
+    }
+}
+
+sink(s: *Sim) {
+    if s.st == SUNK { return }
+    s.st = SUNK
+    s.sink_t = 0.0
+    s.ride.on = false
+    say(s, EV_SINK, s.cup_x, s.cup_y, s.cup_z, 0.0, s.strokes)
+}
+
+// The ball is gone: +1 stroke (+2 down a rift) and back to the last spot.
+lost(s: *Sim, rift: bool) {
+    s.strokes = s.strokes + 1
+    s.falls = s.falls + 1
+    if s.strokes == max_strokes(s) - 1 && !s.warned {
+        s.warned = true
+        say(s, EV_LAST, bl(s).px, bl(s).py, bl(s).pz, 0.0, s.strokes)
+    }
+    if rift {
+        s.strokes = s.strokes + 1
+        say(s, EV_RIFT, bl(s).px, bl(s).py, bl(s).pz, 0.0, s.strokes)
+        place_ball(s, s.last_x, s.last_y, s.last_z)
+        s.st = READY
+        if s.strokes >= max_strokes(s) { pick_up(s) }
+        return
+    }
+    s.st = FALLING
+    s.fall_t = 0.0
+    s.returning = false
+    say(s, EV_LOST, bl(s).px, bl(s).py, bl(s).pz, 0.0, s.strokes)
+}
+
+pick_up(s: *Sim) {
+    s.picked = true
+    s.st = DONE
+    say(s, EV_PICKUP, bl(s).px, bl(s).py, bl(s).pz, 0.0, max_strokes(s))
+}
+
+// ── Moon shards (the original's placeShards, its seeded generator and all)
+
+struct Seed {
+    s: long
+}
+
+seed_next(r: *Seed) -> float {
+    r.s = (r.s * 1664525 + 1013904223) % 4294967296
+    return (r.s as float) / 4294967296.0
+}
+
+struct Cand {
+    x: float
+    y: float
+    z: float
+}
+
+cand_ok(s: *Sim, x: float, z: float, tee_r: float, cup_r: float, haz_r: float) -> bool {
+    if hypot(x - s.tee_x, z - s.tee_z) < tee_r { return false }
+    if hypot(x - s.cup_x, z - s.cup_z) < cup_r { return false }
+    bad = false
+    i = 0
+    while i < list.size(s.sand) {
+        o = zone_at(s.sand, i)
+        if hypot(x - o.x, z - o.z) < o.r + haz_r { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.ice) {
+        o = zone_at(s.ice, i)
+        if hypot(x - o.x, z - o.z) < o.r + haz_r { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.pads) {
+        o = zone_at(s.pads, i)
+        if hypot(x - o.x, z - o.z) < o.r + haz_r + 0.2 { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.portals) {
+        o = zone_at(s.portals, i)
+        if hypot(x - o.x, z - o.z) < o.r + haz_r + 0.3 { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.wells) {
+        o = zone_at(s.wells, i)
+        if hypot(x - o.x, z - o.z) < o.r + 0.9 { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.rifts) {
+        o = zone_at(s.rifts, i)
+        if fabs(x - o.x) < o.w / 2.0 + 0.5 && fabs(z - o.z) < o.d / 2.0 + 0.5 { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.vents) {
+        o = zone_at(s.vents, i)
+        if hypot(x - o.x, z - o.z) < o.r + haz_r + 0.9 { bad = true }
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(s.movers) {
+        m = mover_at(s, i)
+        i = i + 1
+        if m.kind != holes.DRIFTER { continue }
+        pod = sphere_at(s, m.idx)
+        if m.axis == 0 {
+            if fabs(x - m.base) < m.amp + pod.r && fabs(z - pod.cz) < 0.9 { bad = true }
+        } else {
+            if fabs(x - pod.cx) < 0.9 && fabs(z - m.base) < m.amp + pod.r { bad = true }
+        }
+    }
+    i = 0
+    while i < list.size(s.walls) {
+        w = zone_at(s.walls, i)
+        i = i + 1
+        dx = x - w.x
+        dz = z - w.z
+        along = fabs(dx)
+        across = fabs(dz)
+        if w.r < 0.01 {
+            along = fabs(dz)
+            across = fabs(dx)
+        }
+        if along < w.w / 2.0 + 0.25 && across < 0.55 { bad = true }
+    }
+    return !bad
+}
+
+place_shards(s: *Sim) {
+    list.clear(s.shards)
+    seed = heap.new(Seed)
+    seed.s = (1337 + (s.index + 3) * 7919) as long
+    cands = list.new()
+    relax = 0
+    while relax < 3 {
+        tee_r = 1.7
+        cup_r = 1.2
+        haz_r = 0.34
+        if relax == 1 {
+            tee_r = 1.1
+            cup_r = 0.75
+            haz_r = 0.2
+        } else if relax == 2 {
+            tee_r = 0.7
+            cup_r = 0.5
+            haz_r = 0.0
+        }
+        list.clear(cands)
+        i = 0
+        while i < list.size(s.plats) {
+            p = zone_at(s.plats, i)
+            i = i + 1
+            if p.w < 1.9 || p.d < 1.5 { continue }
+            di = 0
+            while di < 5 {
+                dz = 0.0 - 0.36 + 0.18 * (di as float)
+                if di == 2 { dz = 0.0 }
+                if di == 3 { dz = 0.18 }
+                if di == 4 { dz = 0.36 }
+                if di == 1 { dz = 0.0 - 0.18 }
+                if di == 0 { dz = 0.0 - 0.36 }
+                oi = 0
+                while oi < 3 {
+                    ox = 0.0 - 0.27
+                    if oi == 1 { ox = 0.0 }
+                    if oi == 2 { ox = 0.27 }
+                    x = p.x + ox * p.w
+                    z = p.z + dz * p.d
+                    oi = oi + 1
+                    if !cand_ok(s, x, z, tee_r, cup_r, haz_r) { continue }
+                    near = false
+                    k = 0
+                    while k < list.size(cands) {
+                        c = list.get_raw(cands, k) as *Cand
+                        if hypot3(c.x - x, c.y - p.y, c.z - z) < 1.0 { near = true }
+                        k = k + 1
+                    }
+                    if near { continue }
+                    c = heap.new(Cand)
+                    c.x = x
+                    c.y = p.y
+                    c.z = z
+                    list.add_raw(cands, c as ptr)
+                }
+                di = di + 1
+            }
+        }
+        if list.size(cands) >= 3 { break }
+        relax = relax + 1
+    }
+    n = list.size(cands)
+    if n == 0 { return }
+    // by z, the original's stable sort
+    order = list.new()
+    k = 0
+    while k < n {
+        c = list.get_raw(cands, k) as *Cand
+        list.add_raw(order, c as ptr)
+        j = list.size(order) - 1
+        while j > 0 && (list.get_raw(order, j - 1) as *Cand).z > c.z {
+            list.set(order, j, list.get_raw(order, j - 1))
+            j = j - 1
+        }
+        list.set(order, j, c as ptr)
+        k = k + 1
+    }
+    first_n = 2
+    if n < 2 { first_n = n }
+    picks = list.new()
+    list.add_raw(picks, list.get_raw(order, (seed_next(seed) * (first_n as float)) as int))
+    want = 3
+    if n < 3 { want = n }
+    while list.size(picks) < want {
+        best = null
+        bd = 0.0 - 1.0
+        k = 0
+        while k < n {
+            c = list.get_raw(cands, k) as *Cand
+            k = k + 1
+            if picked(picks, c as ptr) { continue }
+            d = 1000000000.0
+            j = 0
+            while j < list.size(picks) {
+                q = list.get_raw(picks, j) as *Cand
+                dd = hypot3(c.x - q.x, c.y - q.y, c.z - q.z)
+                if dd < d { d = dd }
+                j = j + 1
+            }
+            if d > bd {
+                bd = d
+                best = c as ptr
+            }
+        }
+        if best == null { break }
+        list.add_raw(picks, best)
+    }
+    k = 0
+    while k < list.size(picks) {
+        c = list.get_raw(picks, k) as *Cand
+        sh = heap.new(Shard)
+        sh.x = c.x
+        sh.y = c.y
+        sh.z = c.z
+        sh.t = seed_next(seed) * 6.0
+        list.add_raw(s.shards, sh as ptr)
+        k = k + 1
+    }
+}
+
+picked(l: ptr, c: ptr) -> bool {
+    i = 0
+    while i < list.size(l) {
+        if list.get_raw(l, i) == c { return true }
+        i = i + 1
+    }
+    return false
+}
+
+check_shards(s: *Sim) {
+    i = 0
+    while i < list.size(s.shards) {
+        sh = shard_at(s, i)
+        i = i + 1
+        if sh.got { continue }
+        dx = bl(s).px - sh.x
+        dz = bl(s).pz - sh.z
+        if dx * dx + dz * dz > 0.42 || fabs(bl(s).py - sh.y) > 1.5 { continue }
+        sh.got = true
+        s.got = s.got + 1
+        all = true
+        k = 0
+        while k < list.size(s.shards) {
+            if !shard_at(s, k).got { all = false }
+            k = k + 1
+        }
+        sweep = 0.0
+        if all {
+            s.sweep = true
+            sweep = 1.0
+        }
+        say(s, EV_SHARD, sh.x, sh.y, sh.z, sweep, s.got)
+    }
+}
+
+// ── The aim preview: the real physics on a dummy ball ─────────────────
+
+struct Preview {
+    pts: ptr                // list of *Cand, every other step
+    fell: bool
+    reach: float            // furthest along the shot line
+    end_x: float
+    end_y: float
+    end_z: float
+}
+
+// Runs a silent copy of the ball for the shot (the original's
+// simulateShot): what the dotted line shows. The moving parts are not
+// stepped (as in the original, the preview sees them where they are).
+preview(s: *Sim, angle: float, power: float) -> *Preview {
+    pv = heap.new(Preview)
+    pv.pts = list.new()
+    b = heap.new(Ball)
+    b.px = bl(s).px
+    b.py = bl(s).py
+    b.pz = bl(s).pz
+    sp = shot_speed(s, power)
+    dx = sin(angle)
+    dz = cos(angle)
+    b.vx = dx * sp
+    b.vz = dz * sp
+    b.ground = -1
+    b.silent = true
+    hits = 0
+    quiet = 0
+    i = 0
+    while i < 460 {
+        step_ball(s, b, FIXED * 2.0)
+        if i % 2 == 0 {
+            c = heap.new(Cand)
+            c.x = b.px
+            c.y = b.py
+            c.z = b.pz
+            list.add_raw(pv.pts, c as ptr)
+        }
+        along = (b.px - bl(s).px) * dx + (b.pz - bl(s).pz) * dz
+        if along > pv.reach { pv.reach = along }
+        if b.hit {
+            hits = hits + 1
+            quiet = 0
+            if hits >= 6 { break }
+        } else {
+            quiet = quiet + 1
+        }
+        if b.py < 0.0 - 8.0 || fabs(b.px) > 40.0 || fabs(b.pz) > 40.0 {
+            pv.fell = true
+            break
+        }
+        if b.grounded && sqrt(b.vx * b.vx + b.vy * b.vy + b.vz * b.vz) < 0.45 { break }
+        if hits > 0 && quiet > 100 { break }
+        i = i + 1
+    }
+    pv.end_x = b.px
+    pv.end_y = b.py
+    pv.end_z = b.pz
+    return pv
+}
+
+preview_count(pv: *Preview) -> int { return list.size(pv.pts) }
+preview_at(pv: *Preview, i: int) -> *Cand { return list.get_raw(pv.pts, i) as *Cand }
