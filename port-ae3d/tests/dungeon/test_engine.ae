@@ -1,0 +1,247 @@
+// The crypt's engine-side modules over a headless engine (made, never run):
+// the keys bound under the game's own names, every depth's room built with
+// its lamps and pillars, the horde drawn, the light of what happens, the
+// knight's torch, the camera's framing, the save written and read back,
+// the demos' table. Nothing is drawn.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+import dungeon.fight
+import dungeon.traps
+import dungeon.controls
+import dungeon.paint
+import dungeon.crypt
+import dungeon.look
+import dungeon.figures
+import dungeon.fx
+import dungeon.knight
+import dungeon.view
+import dungeon.campaign
+import dungeon.demos
+import dungeon.bot
+
+extern calloc(count: int, size: int) -> ptr
+
+main() {
+    fw = spec.init()
+    e = engine.engine_new()
+    spec.describe(fw, "the keys") {
+        keys = engine.engine_input(e)
+        controls.bind(keys)
+        spec.it("every action is the game's own, bound") callback {
+            spec.assert_true(input.action_named(keys, "walk_x") != null && input.action_named(keys, "walk_z") != null)
+            spec.assert_true(input.action_named(keys, "slash") != null && input.action_named(keys, "roll") != null)
+            spec.assert_true(input.action_named(keys, "boon1") != null && input.action_named(keys, "oath") != null)
+        }
+    }
+    spec.describe(fw, "the crypt") {
+        paint.common()
+        lk = look.look(e)
+        spec.it("every depth builds its room with its lamps and pillars") callback {
+            n = 0
+            ok = true
+            while n < 26 {
+                f = arena.fight(n, boons.run_new(), calloc(16, 4), 0, 3)
+                traps.build(f)
+                look.depth(lk, e, f)
+                c = crypt.build(e, f, false)
+                if list.size(c.lamps) < 8 { ok = false }
+                if c.pillars != list.size(f.pillars) { ok = false }
+                if list.size(c.pillar_models) != c.pillars * 3 { ok = false }
+                crypt.frame(c, f, 1.0, 0.0, 12.0, 0.016)
+                crypt.remove(c, e)
+                n = n + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a pillar between the lens and the knight fades") callback {
+            f = arena.fight(13, boons.run_new(), calloc(16, 4), 0, 3)
+            c = crypt.build(e, f, false)
+            spec.assert_true(c.pillars > 0)
+            p = list.get_raw(f.pillars, 0) as *Pillar
+            h = arena.hero_of(f)
+            h.x = p.x
+            h.z = p.z - 3.0
+            k = 0
+            while k < 30 {
+                crypt.frame(c, f, 1.0, p.x, p.z + 4.0, 0.033)
+                k = k + 1
+            }
+            spec.assert_true((c.pillar_fade as float[])[0] < 0.1)
+            crypt.remove(c, e)
+        }
+        spec.it("a pillar filling the near edge of the lens fades too") callback {
+            f = arena.fight(13, boons.run_new(), calloc(16, 4), 0, 3)
+            c = crypt.build(e, f, false)
+            p = list.get_raw(f.pillars, 0) as *Pillar
+            h = arena.hero_of(f)
+            h.x = p.x - 12.0
+            h.z = p.z
+            k = 0
+            while k < 30 {
+                crypt.frame(c, f, 1.0, p.x + 2.0, p.z + 5.0, 0.033)
+                k = k + 1
+            }
+            spec.assert_true((c.pillar_fade as float[])[0] < 0.1)
+            crypt.remove(c, e)
+        }
+        spec.it("an unlit depth's lamps are nearly out") callback {
+            f = arena.fight(15, boons.run_new(), calloc(16, 4), 0, 3)
+            c = crypt.build(e, f, false)
+            lp = list.get_raw(c.lamps, 0) as *Lamp
+            spec.assert_true(f.dark && lp.base < 1.0)
+            crypt.remove(c, e)
+        }
+    }
+    spec.describe(fw, "the horde and the light") {
+        fg = figures.figures(e)
+        x = fx.fx(e)
+        kn = knight.knight(e)
+        spec.it("every family drawn, a figure each") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            list.clear(f.foes)
+            k = 0
+            while k < foes.KINDS {
+                g = arena.spawn_foe(f, k, (k as float) - 10.0, 0.0, 1.0, 1.0, 0.0, foes.NO_AFFIX)
+                g.spawn_t = 0.0
+                k = k + 1
+            }
+            figures.draw(fg, f, 1.0)
+            spec.assert_true(figures.drawn(fg) > foes.KINDS * 5)
+        }
+        spec.it("a dead foe is not drawn") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            list.clear(f.foes)
+            g = arena.spawn_foe(f, foes.SLIME, 0.0, 0.0, 1.0, 1.0, 0.0, foes.NO_AFFIX)
+            g.spawn_t = 0.0
+            figures.draw(fg, f, 1.0)
+            n = figures.drawn(fg)
+            g.dead = true
+            figures.draw(fg, f, 1.0)
+            spec.assert_true(n > 0 && figures.drawn(fg) == 0)
+        }
+        spec.it("a kill's light, its sparks, its wake are drawn") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            h = arena.hero_of(f)
+            g = arena.spawn_foe(f, foes.SLIME, h.x, h.z - 2.0, 1.0, 1.0, 0.0, foes.NO_AFFIX)
+            g.spawn_t = 0.0
+            g.hp = 1.0
+            it = fight.intent_none()
+            it.ax = h.x
+            it.az = h.z - 5.0
+            it.attack = true
+            _d = fight.step(f, 0.016, it)
+            fx.draw(x, f, 1.0, 0.016)
+            spec.assert_true(g.dead && list.size(f.trails) == 1 && fx.laid(x.wake) == 1 && fx.laid(x.rings) > 0)
+        }
+        spec.it("the portal's light comes up once the room is clear") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            f.cleared = true
+            k = 0
+            while k < 60 {
+                fx.draw(x, f, 1.0, 0.033)
+                k = k + 1
+            }
+            spec.assert_true((x.portal_light as *Light).intensity > 2.0)
+        }
+        spec.it("the knight's torch carries a shadow and follows him") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            knight.frame(kn, f, 1.0, 0.016, 0.0, 0.0, false)
+            t = kn.torch as *Light
+            h = arena.hero_of(f)
+            spec.assert_true(core.light_shadows(t))
+            spec.assert_near(t.position.z, h.z + 1.4, 0.001)
+        }
+        spec.it("the camera keeps the knight in his box") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 3)
+            list.clear(f.foes)
+            v = view.view_new()
+            k = 0
+            while k < 120 {
+                view.follow(v, f, 0.0, 0.0, 0.016, 0.0)
+                k = k + 1
+            }
+            h = arena.hero_of(f)
+            p = view.ndc(v, v.tx, v.tz, v.dist, h.x, h.z)
+            spec.assert_true(p.y < 0.0 && p.y > -0.45 && arena.absf(p.x) < 0.3)
+        }
+    }
+    spec.describe(fw, "the save") {
+        spec.it("written and read back") callback {
+            c = campaign.fresh()
+            c.u = 7
+            c.wallet = 345
+            c.oath = 1
+            (c.stars as int[])[3] = 2
+            (c.best as int[])[3] = 1234
+            (c.relics as int[])[boons.relic_index("sunder")] = 1
+            d = campaign.fresh()
+            spec.assert_true(campaign.read(d, campaign.write(c)))
+            spec.assert_true(d.u == 7 && d.wallet == 345 && d.oath == 1 && campaign.stars_at(d, 3) == 2 && campaign.best_at(d, 3) == 1234)
+            spec.assert_eq((d.relics as int[])[boons.relic_index("sunder")], 1)
+        }
+        spec.it("a stranger's file is not trusted") callback {
+            d = campaign.fresh()
+            spec.assert_true(!campaign.read(d, "harvest 1 34 0 0\n3 100 0 0\n"))
+        }
+        spec.it("the altar takes the purse and masters a relic") callback {
+            c = campaign.fresh()
+            c.wallet = 1000
+            k = boons.relic_index("heart")
+            ok = campaign.buy(c, k) && campaign.buy(c, k) && campaign.buy(c, k)
+            spec.assert_true(ok && !campaign.buy(c, k) && c.wallet == 1000 - 70 - 140 - 210)
+        }
+        spec.it("a short purse buys nothing") callback {
+            c = campaign.fresh()
+            c.wallet = 50
+            spec.assert_true(!campaign.buy(c, boons.relic_index("heart")) && c.wallet == 50)
+        }
+        spec.it("a win opens the next depth and banks the plunder") callback {
+            c = campaign.fresh()
+            f = arena.fight(2, boons.run_new(), calloc(16, 4), 0, 3)
+            f.gold = 50
+            f.stars = 3
+            f.score = 900
+            r = campaign.record_win(c, f)
+            spec.assert_true(c.u == 3 && c.wallet == 50 && r.new_best && campaign.unlocked(c, 3, false) && !campaign.unlocked(c, 4, false))
+        }
+    }
+    spec.describe(fw, "the demos") {
+        spec.it("twenty-four, numbered from one") callback {
+            spec.assert_eq(demos.count(), 24)
+            spec.assert_true(demos.plan(24).number == 24 && demos.plan(99).number == 0)
+        }
+        spec.it("the autopilot clears depth 1 in under a minute, hurt at most twice (the original: 21.8 s, untouched)") callback {
+            f = arena.fight(0, boons.run_new(), calloc(16, 4), 0, 1 * 7919 + 1)
+            traps.build(f)
+            t = 0.0
+            while t < 60.0 && !f.won && !f.lost {
+                it = bot.drive(f, fight.intent_none(), true)
+                _d = fight.step(f, 1.0 / 60.0, it)
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_true(f.won && f.hits <= 2)
+        }
+        spec.it("and depth 12, the colossus, with a knight who cannot die") callback {
+            f = arena.fight(11, boons.run_new(), calloc(16, 4), 0, 12 * 7919 + 1)
+            traps.build(f)
+            t = 0.0
+            while t < 240.0 && !f.won {
+                h = arena.hero_of(f)
+                h.inv = 1.0
+                it = bot.drive(f, fight.intent_none(), true)
+                _d = fight.step(f, 1.0 / 60.0, it)
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_true(f.won)
+        }
+    }
+    return spec.run_summary(fw)
+}
