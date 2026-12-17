@@ -1,0 +1,431 @@
+// dungeon.chrome: the HUD, drawn with ae3d.hudvg on smoked glass in brass
+// (the original's DOM chrome). Top left the depth's plaque: its number and
+// name, the biome, the objective bar (the wave and the foes left, or THE
+// PORTAL OPEN), the two bounties pinned under it (R14) and the oath chip
+// (R19). Top right the score, the plunder, the chain and its best, the
+// boons and the relics. Bottom left the hearts (the last one beats) and
+// the dash gauge. The fury plaque with its draining bar (R19), the boss bar
+// at the bottom of the frame (R18), the banner and the hint, the floating
+// numbers and words (R21: white for a cut, amber for a big one, clamped to
+// the frame, R15), the off-screen threat pips at the frame's edge (R14),
+// the vignette (the grade pass's, R12), the red pulse of a hurt at the
+// edges, and the drain of colour on the death beat (R15).
+//
+//     c = chrome.chrome()
+//     chrome.take(c, fx)                      // the frame's juice events
+//     chrome.draw(c, e, f, run, relics, oath, dt)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+struct Word {
+    text: string
+    x: float
+    y: float
+    z: float
+    colour: int
+    big: bool
+    t: float
+}
+
+struct Chrome {
+    words: ptr              // list of *Word
+    banner: string
+    banner_sub: string
+    banner_t: float
+    hint: string
+    hint_t: float
+    hint_dur: float
+    hurt_t: float
+    clock: float
+    hud_on: bool
+}
+
+chrome() -> *Chrome {
+    c = heap.new(Chrome)
+    c.words = list.new()
+    c.banner = ""
+    c.banner_sub = ""
+    c.hint = ""
+    c.banner_t = 99.0
+    c.hint_t = 99.0
+    c.hurt_t = 99.0
+    c.hud_on = core.env_int("DUNGEON_HUD", 1) != 0
+    return c
+}
+
+reset(c: *Chrome) {
+    k = 0
+    while k < list.size(c.words) {
+        heap.free(list.get_raw(c.words, k) as *Word)
+        k = k + 1
+    }
+    list.clear(c.words)
+    c.banner_t = 99.0
+    c.hint_t = 99.0
+    c.hurt_t = 99.0
+}
+
+// The frame's banners, hints, floating words and hurts.
+take(c: *Chrome, fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BANNER {
+            c.banner = string.copy(ev.text)
+            c.banner_sub = string.copy(ev.sub)
+            c.banner_t = 0.0
+        } else if ev.kind == juice.TOAST {
+            c.hint = string.copy(ev.text)
+            c.hint_t = 0.0
+            c.hint_dur = ev.amount
+        } else if ev.kind == juice.POPUP {
+            w = heap.new(Word)
+            w.text = string.copy(ev.text)
+            w.x = ev.x
+            w.y = ev.y
+            w.z = ev.z
+            w.colour = ev.amount as int
+            w.big = ev.tone == juice.GOOD
+            if list.size(c.words) > 24 {
+                heap.free(list.get_raw(c.words, 0) as *Word)
+                list.remove(c.words, 0)
+            }
+            list.add_raw(c.words, w as ptr)
+        } else if ev.kind == juice.FLASH {
+            c.hurt_t = 0.0
+        }
+        k = k + 1
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+cream(a: float) -> Vec4 { return hud.rgba(0.96, 0.90, 0.74, a) }
+dim(a: float) -> Vec4 { return hud.rgba(0.62, 0.56, 0.48, a) }
+gold(a: float) -> Vec4 { return hud.rgba(0.94, 0.78, 0.37, a) }
+glass(a: float) -> Vec4 { return hud.rgba(0.05, 0.035, 0.045, a) }
+rim(a: float) -> Vec4 { return hud.rgba(0.78, 0.62, 0.34, a) }
+red(a: float) -> Vec4 { return hud.rgba(1.0, 0.33, 0.40, a) }
+cyan(a: float) -> Vec4 { return hud.rgba(0.55, 0.92, 1.0, a) }
+green(a: float) -> Vec4 { return hud.rgba(0.49, 1.0, 0.6, a) }
+
+hexc(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+clampf(v: float, a: float, b: float) -> float {
+    if v < a { return a }
+    if v > b { return b }
+    return v
+}
+
+fade(t: float, dur: float) -> float {
+    if t < 0.15 { return t / 0.15 }
+    if t > dur - 0.5 { return maxf(0.0, (dur - t) / 0.5) }
+    return 1.0
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+draw(c: *Chrome, e: *Engine, f: *Fight, run: *Run, relics: ptr, oath_i: int, dt: float) {
+    c.clock = c.clock + dt
+    c.banner_t = c.banner_t + dt
+    c.hint_t = c.hint_t + dt
+    c.hurt_t = c.hurt_t + dt
+    k = list.size(c.words) - 1
+    while k >= 0 {
+        w = list.get_raw(c.words, k) as *Word
+        w.t = w.t + dt
+        if w.t > 1.1 {
+            heap.free(w)
+            list.remove(c.words, k)
+        }
+        k = k - 1
+    }
+    if !c.hud_on { return }
+    ui = engine.engine_hud(e)
+    sk = hud.scale(ui)
+    win = engine.engine_window(e)
+    fbw = platform.window_fb_width(win)
+    fbh = platform.window_fb_height(win)
+    sw = (fbw as float) / sk
+    sh = (fbh as float) / sk
+    cam = engine.engine_camera(e)
+    h = arena.hero_of(f)
+    d = f.depth as *Depth
+    bi = f.biome as *Biome
+    alive = arena.alive_count(f)
+    title = "DEPTH ${f.idx + 1} - ${string.to_upper(d.name)}"
+    obj = "WAVE ${f.wave + 1} / ${f.wave_max}   -   ${alive} FOE"
+    if alive != 1 { obj = "${obj}S" }
+    obj = "${obj} LEFT"
+    obj_k = 1.0 - (alive as float) / maxf(1.0, (depths.wave_size(f.waves as *Waves, arena.min_int(f.wave, f.wave_max - 1)) as float))
+    if f.wave_pend { obj = "MORE ARE COMING" }
+    if f.cleared {
+        obj = "THE PORTAL IS OPEN - GO"
+        obj_k = 1.0
+    }
+    o = boons.oath(oath_i)
+    bglyphs = boons.glyphs(run)
+    rglyphs = relic_glyphs(relics)
+    banner_a = 0.0
+    if c.banner_t < 2.0 { banner_a = fade(c.banner_t, 2.0) }
+    hint_a = 0.0
+    if c.hint_t < c.hint_dur { hint_a = fade(c.hint_t, c.hint_dur) }
+    hurt_a = 0.0
+    if c.hurt_t < 0.3 { hurt_a = 1.0 - c.hurt_t / 0.3 }
+    boss = f.boss as *Foe
+    fury_k = h.fury / arena.FURY_T
+    dash_k = 1.0
+    if h.dash_cd > 0.0 { dash_k = 1.0 - h.dash_cd / (arena.DASH_CD * f.mods.dash_cd) }
+    hp_beat = h.hp == 1 && sin(c.clock * 9.0) > 0.0
+    hudvg.draw(ui) {
+        group() {
+            scale(sk, sk)
+            // the lens's vignette, and a hurt's red pulse at the edges
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                stroke(140.0, hud.rgba(0.0, 0.0, 0.0, 0.45))
+                feather(220.0)
+            }
+            if hurt_a > 0.0 || h.hp == 1 {
+                pa = hurt_a * 0.6
+                if h.hp == 1 && !f.dead { pa = maxf(pa, 0.18 + 0.1 * sin(c.clock * 6.0)) }
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(90.0, hud.rgba(0.55, 0.02, 0.05, pa))
+                    feather(140.0)
+                }
+            }
+            if f.dead {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.05, 0.03, 0.04, minf(0.55, f.death_fall * 0.6))) }
+            }
+            // the plaque, top left
+            ph = 104.0 + 22.0 * (list.size(f.bounties) as float)
+            panel(18.0, 18.0, 380.0, ph) {
+                radius(9.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                text(16.0, 11.0, 17.0, title) { colour(gold(1.0)) }
+                text(16.0, 35.0, 11.0, string.to_upper(bi.name)) { colour(hexc(bi.gem_pool, 0.9)) }
+                if oath_i > 0 {
+                    panel(270.0, 33.0, 96.0, 18.0) {
+                        radius(9.0)
+                        fill(hud.rgba(0.5, 0.06, 0.1, 0.85))
+                        text(48.0, 3.0, 10.0, "OATH - ${o.name}") { centre() colour(hud.rgba(1.0, 0.75, 0.78, 1.0)) }
+                    }
+                }
+                panel(16.0, 58.0, 348.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.6))
+                }
+                panel(16.0, 58.0, 348.0 * clampf(obj_k, 0.0, 1.0), 10.0) {
+                    radius(5.0)
+                    if f.cleared { fill(cyan(0.9)) } else { fill(hud.rgba(0.85, 0.35, 0.22, 0.95)) }
+                }
+                text(16.0, 74.0, 12.0, obj) { colour(cream(0.95)) }
+                bk = 0
+                while bk < list.size(f.bounties) {
+                    b = list.get_raw(f.bounties, bk) as *BountyState
+                    by = 98.0 + (bk as float) * 22.0
+                    mark = "o"
+                    col = cream(0.85)
+                    if b.done {
+                        mark = "v"
+                        col = green(1.0)
+                    }
+                    if b.lost {
+                        mark = "x"
+                        col = dim(0.7)
+                    }
+                    text(16.0, by, 11.5, "${mark}  ${b.label}") { colour(col) }
+                    bk = bk + 1
+                }
+            }
+            // the score, the plunder and the chain, top right
+            panel(sw - 18.0 - 250.0, 18.0, 250.0, 104.0) {
+                radius(9.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                text(16.0, 12.0, 11.0, "SCORE") { colour(dim(1.0)) }
+                text(234.0, 8.0, 30.0, "${f.score}") { right() colour(cream(1.0)) }
+                text(16.0, 50.0, 14.0, "PLUNDER  ${f.gold}") { colour(gold(1.0)) }
+                if f.combo >= 2 {
+                    text(234.0, 50.0, 14.0, "CHAIN x${f.combo}") { right() colour(hud.rgba(1.0, 0.85, 0.42, 1.0)) }
+                } else {
+                    text(234.0, 50.0, 11.0, "best chain ${f.best}") { right() colour(dim(1.0)) }
+                }
+                if bglyphs != "" { text(16.0, 76.0, 13.0, "BOONS  ${bglyphs}") { colour(hud.rgba(0.8, 0.7, 1.0, 1.0)) } }
+                if rglyphs != "" { text(234.0, 76.0, 13.0, rglyphs) { right() colour(gold(0.9)) } }
+            }
+            // hearts and the dash, bottom left
+            panel(18.0, sh - 86.0, 50.0 + 30.0 * (f.mods.max_hp as float), 68.0) {
+                radius(9.0)
+                fill(glass(0.72))
+                stroke(1.0, rim(0.45))
+                hk = 0
+                while hk < f.mods.max_hp {
+                    full = hk < h.hp
+                    big = full && hp_beat
+                    heart(28.0 + (hk as float) * 30.0, 22.0, full, big)
+                    hk = hk + 1
+                }
+                text(16.0, 42.0, 10.0, "ROLL") { colour(dim(1.0)) }
+                panel(52.0, 46.0, 30.0 * (f.mods.max_hp as float) - 10.0, 7.0) {
+                    radius(3.5)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.6))
+                }
+                panel(52.0, 46.0, (30.0 * (f.mods.max_hp as float) - 10.0) * clampf(dash_k, 0.0, 1.0), 7.0) {
+                    radius(3.5)
+                    if dash_k >= 1.0 { fill(cyan(1.0)) } else { fill(hud.rgba(0.35, 0.55, 0.65, 1.0)) }
+                }
+            }
+            // FURY, burning down
+            if h.fury > 0.0 {
+                panel(sw * 0.5 - 130.0, sh - 128.0, 260.0, 36.0) {
+                    radius(10.0)
+                    fill(hud.rgba(0.35, 0.10, 0.02, 0.85))
+                    stroke(1.5, hud.rgba(1.0, 0.6, 0.2, 0.95))
+                    text(130.0, 4.0, 14.0, "FURY") { centre() colour(hud.rgba(1.0, 0.8, 0.4, 1.0)) }
+                    panel(12.0, 24.0, 236.0 * clampf(fury_k, 0.0, 1.0), 6.0) {
+                        radius(3.0)
+                        fill(hud.rgba(1.0, 0.6, 0.15, 1.0))
+                    }
+                }
+            }
+            // the boss's bar at the bottom of the frame (R18)
+            if boss != null && !boss.dead && boss.spawn_t <= 0.0 {
+                bf = boss.fam as *Family
+                bk2 = clampf(boss.hp / boss.maxhp, 0.0, 1.0)
+                panel(sw * 0.5 - 260.0, sh - 64.0, 520.0, 42.0) {
+                    radius(8.0)
+                    fill(glass(0.8))
+                    stroke(1.0, red(0.6))
+                    phase = ""
+                    if boss.phase2 { phase = "  -  PHASE TWO" }
+                    text(260.0, 5.0, 13.0, "${bf.boss_name}${phase}") { centre() colour(red(1.0)) }
+                    panel(14.0, 26.0, 492.0, 9.0) {
+                        radius(4.5)
+                        fill(hud.rgba(0.0, 0.0, 0.0, 0.7))
+                    }
+                    panel(14.0, 26.0, 492.0 * bk2, 9.0) {
+                        radius(4.5)
+                        fill(hud.rgba(0.85, 0.15, 0.2, 1.0))
+                    }
+                }
+            }
+            // the banner and the hint
+            if banner_a > 0.01 {
+                text(sw * 0.5, sh * 0.20, 40.0, c.banner) { centre() colour(gold(banner_a)) }
+                if c.banner_sub != "" { text(sw * 0.5, sh * 0.20 + 50.0, 15.0, c.banner_sub) { centre() colour(cream(banner_a * 0.85)) } }
+            }
+            if hint_a > 0.01 {
+                hw = hud.measure_width(ui, c.hint, 15.0 * sk) / sk + 40.0
+                panel(sw * 0.5 - hw * 0.5, sh - 166.0, hw, 30.0) {
+                    radius(15.0)
+                    fill(glass(0.65 * hint_a))
+                    text(hw * 0.5, 7.0, 15.0, c.hint) { centre() colour(cream(hint_a)) }
+                }
+            }
+            // the floating words
+            wk = 0
+            while wk < list.size(c.words) {
+                w = list.get_raw(c.words, wk) as *Word
+                p = core.camera_world_to_screen(cam, core.vec3(w.x, w.y + w.t * 1.2, w.z), fbw, fbh)
+                if p.w > 0.01 {
+                    a = 1.0
+                    if w.t > 0.7 { a = (1.1 - w.t) / 0.4 }
+                    size = 15.0
+                    if w.big { size = 21.0 }
+                    wx = clampf(p.x / sk, 40.0, sw - 40.0)
+                    wy = clampf(p.y / sk, 40.0, sh - 40.0)
+                    text(wx, wy, size, w.text) { centre() colour(hexc(w.colour, a)) outline(2.0, hud.rgba(0.0, 0.0, 0.0, a * 0.8)) }
+                }
+                wk = wk + 1
+            }
+            // the off-screen threat pips (R14)
+            pk = 0
+            while pk < arena.foe_count(f) {
+                fe = arena.foe_at(f, pk)
+                if !fe.dead && fe.spawn_t <= 0.0 && fe.state != arena.ST_BURIED {
+                    p = core.camera_world_to_screen(cam, core.vec3(fe.x, 1.0, fe.z), fbw, fbh)
+                    qx = p.x / sk
+                    qy = p.y / sk
+                    off = p.w <= 0.01 || qx < 0.0 || qx > sw || qy < 0.0 || qy > sh
+                    if off {
+                        dx = fe.x - h.x
+                        dz = fe.z - h.z
+                        ang = atan2(dx, 0.0 - dz)
+                        cx = sw * 0.5 + sin(ang) * (sw * 0.5 - 26.0)
+                        cy = sh * 0.5 - cos(ang) * (sh * 0.5 - 26.0)
+                        cx = clampf(cx, 22.0, sw - 22.0)
+                        cy = clampf(cy, 22.0, sh - 22.0)
+                        col = hud.rgba(1.0, 0.45, 0.3, 0.85)
+                        if fe.tel > 0.0 { col = hud.rgba(1.0, 0.2, 0.15, 1.0) }
+                        circle(cx, cy, 7.0) { fill(col) stroke(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+                    }
+                }
+                pk = pk + 1
+            }
+        }
+    }
+}
+
+relic_glyphs(relics: ptr) -> string {
+    lv = relics as int[]
+    s = ""
+    k = 0
+    while k < boons.relic_count() {
+        n = lv[k]
+        if n > 0 {
+            r = boons.relic_at(k)
+            if s != "" { s = "${s} " }
+            s = "${s}${r.glyph}"
+            if n > 1 { s = "${s}${n}" }
+        }
+        k = k + 1
+    }
+    return s
+}
+
+heart(_ctx: ptr, x: float, y: float, full: bool, big: bool) {
+    col = hud.rgba(0.95, 0.25, 0.32, 1.0)
+    if !full { col = hud.rgba(1.0, 1.0, 1.0, 0.14) }
+    s = 1.0
+    if big { s = 1.18 }
+    hudvg.circle(_ctx, x - 5.0 * s, y - 3.0 * s, 6.5 * s) { fill(col) }
+    hudvg.circle(_ctx, x + 5.0 * s, y - 3.0 * s, 6.5 * s) { fill(col) }
+    hudvg.polygon(_ctx) {
+        point(x - 11.2 * s, y - 1.0 * s)
+        point(x + 11.2 * s, y - 1.0 * s)
+        point(x, y + 11.0 * s)
+        fill(col)
+    }
+}

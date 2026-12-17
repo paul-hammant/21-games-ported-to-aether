@@ -1,0 +1,716 @@
+// dungeon.figures: the twenty families drawn. Each family is a figure of
+// solids described once in a block (the original's buildEnemyMesh, a
+// THREE.Group a foe), and every live foe is drawn through a handful of
+// instanced models shared by the whole horde: lit solids (boxes, balls,
+// cylinders, cones, rings, crystals; R19's grime multiplied into all of
+// them), and unlit glowing ones (eyes, gems, fuses, orbs). Parts in a limb
+// move with the foe's state: a bat's wings beat, a skeleton's blade winds
+// back, a mimic's lid gapes, a bulwark's shield drops while it reels, a
+// cultist's orb circles. A wind-up tints the body (dim on purpose, R6); a
+// hit flashes it. Under each: a soft shadow; round an elite: its affix's
+// ring and crown (R13); on the floor: the wind-up's ring growing to its
+// size (R6/R15).
+//
+//     fg = figures.figures(e)
+//     figures.draw(fg, f, t)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import dungeon.foes
+import dungeon.arena
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+// Solids.
+const SH_BOX = 0
+const SH_BALL = 1
+const SH_CYL = 2
+const SH_CONE = 3
+const SH_RING = 4
+const SH_GEM = 5
+const SOLIDS = 6
+// Glows (unlit): the same solids, from SOLIDS up.
+const G_BALL = 8
+const G_CONE = 10
+const G_RING = 11
+const G_GEM = 12
+const BATCHES = 13
+
+// Limbs.
+const L_BODY = 0
+const L_WING_L = 1
+const L_WING_R = 2
+const L_WEAPON = 3
+const L_LID = 4
+const L_SHIELD = 5
+const L_ORBIT = 6
+const L_SQUASH = 7
+
+const CAP = 900             // copies a solid, the whole horde
+const FLATS = 160
+
+struct Part {
+    batch: int
+    limb: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    q: Quat
+    r: float
+    g: float
+    b: float
+    glow: bool
+}
+
+struct Figure {
+    kind: int
+    parts: ptr              // list of *Part
+    px: float               // the limb's pivot, per limb (L_* up to 8)
+    pivots: ptr             // float[8 * 3]
+    size: float             // the whole figure's scale
+}
+
+struct Scope {
+    fig: ptr                // *Figure
+    limb: int
+}
+
+struct Batch {
+    m: ptr
+    n: int
+}
+
+struct Figures {
+    figs: ptr               // list of *Figure by kind
+    batches: ptr            // list of *Batch
+    shadow: ptr             // *Batch: soft dark discs (unlit, mixed)
+    rings: ptr              // *Batch: floor rings (unlit, added)
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+euler(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qz, core.quat_mul(qy, qx))
+}
+
+// ── The figure's block ─────────────────────────────────────────────────
+
+fig_new() -> ptr {
+    fg = heap.new(Figure)
+    fg.parts = list.new()
+    fg.pivots = calloc(24, 4)
+    fg.size = 1.0
+    s = heap.new(Scope)
+    s.fig = fg as ptr
+    s.limb = L_BODY
+    return s as ptr
+}
+
+fig_of(_ctx: ptr) -> *Figure { return (_ctx as *Scope).fig as *Figure }
+
+add(_ctx: ptr, batch: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    p = heap.new(Part)
+    p.batch = batch
+    p.limb = (_ctx as *Scope).limb
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.q = q
+    p.r = lin(hex, 16)
+    p.g = lin(hex, 8)
+    p.b = lin(hex, 0)
+    p.glow = batch > SOLIDS
+    list.add_raw(fig_of(_ctx).parts, p as ptr)
+}
+
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) { add(_ctx, SH_BOX, x, y, z, w, h, d, euler(0.0, 0.0, 0.0), hex) }
+box_t(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, SH_BOX, x, y, z, w, h, d, euler(rx, ry, rz), hex) }
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) { add(_ctx, SH_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+blob(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) { add(_ctx, SH_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, euler(0.0, 0.0, 0.0), hex) }
+cyl(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) { add(_ctx, SH_CYL, x, y, z, r * 2.0, h, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+cyl_t(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, SH_CYL, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex) }
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) { add(_ctx, SH_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+cone_t(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, SH_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex) }
+torus(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, rx: float) { add(_ctx, SH_RING, x, y, z, r, r, r, euler(rx, 0.0, 0.0), hex) }
+crystal(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, hex: int) { add(_ctx, SH_GEM, x, y, z, w, h, w, euler(0.0, 0.0, 0.0), hex) }
+eye(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) { add(_ctx, G_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+flare(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) { add(_ctx, G_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+halo(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, rx: float) { add(_ctx, G_RING, x, y, z, r, r, r, euler(rx, 0.0, 0.0), hex) }
+glowgem(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, hex: int) { add(_ctx, G_GEM, x, y, z, w, h, w, euler(0.0, 0.0, 0.0), hex) }
+
+// A limb: its parts turn about (x, y, z) with the foe's state.
+limb(_ctx: @into ptr, which: int, x: float, y: float, z: float) -> ptr {
+    fg = fig_of(_ctx)
+    pv = fg.pivots as float[]
+    pv[which * 3] = x
+    pv[which * 3 + 1] = y
+    pv[which * 3 + 2] = z
+    s = heap.new(Scope)
+    s.fig = fg as ptr
+    s.limb = which
+    return s as ptr
+}
+
+builder figure(kind: int) with fig_new -> *Figure {
+    fg = fig_of(_builder)
+    fg.kind = kind
+    return fg
+}
+
+// ── The roster's figures (the original's buildEnemyMesh, simplified to
+// the shapes that read from the play camera) ───────────────────────────
+
+ooze(kind: int, s: float, c: int) -> *Figure {
+    return figure(kind) {
+        limb(L_SQUASH, 0.0, 0.0, 0.0) {
+            blob(0.0, 0.42 * s, 0.0, 0.55 * s, 0.42 * s, 0.55 * s, c)
+            blob(0.0, 0.40 * s, 0.0, 0.30 * s, 0.26 * s, 0.30 * s, 0x1a3a10)
+            blob(0.18 * s, 0.66 * s, 0.22 * s, 0.10 * s, 0.06 * s, 0.10 * s, 0xe8ffd8)
+            eye(-0.16 * s, 0.56 * s, 0.42 * s, 0.07 * s, 0xf8ffe0)
+            eye(0.16 * s, 0.56 * s, 0.42 * s, 0.07 * s, 0xf8ffe0)
+            ball(-0.16 * s, 0.56 * s, 0.47 * s, 0.035 * s, 0x081004)
+            ball(0.16 * s, 0.56 * s, 0.47 * s, 0.035 * s, 0x081004)
+        }
+    }
+}
+
+build_all() -> ptr {
+    t = list.new()
+    // SLIME
+    list.add_raw(t, ooze(foes.SLIME, 1.0, 0x58c83c) as ptr)
+    // BAT: a body, two beating wings, ears, red eyes
+    list.add_raw(t, figure(foes.BAT) {
+        blob(0.0, 0.0, 0.0, 0.26, 0.24, 0.28, 0x3a2650)
+        cone(-0.12, 0.26, 0.02, 0.06, 0.18, 0x2a1a3a)
+        cone(0.12, 0.26, 0.02, 0.06, 0.18, 0x2a1a3a)
+        eye(-0.08, 0.06, 0.24, 0.05, 0xff3a3a)
+        eye(0.08, 0.06, 0.24, 0.05, 0xff3a3a)
+        limb(L_WING_L, -0.18, 0.04, 0.0) { box_t(-0.42, 0.0, 0.0, 0.75, 0.04, 0.42, 0x8a5ad8, 0.0, 0.0, 0.2) }
+        limb(L_WING_R, 0.18, 0.04, 0.0) { box_t(0.42, 0.0, 0.0, 0.75, 0.04, 0.42, 0x8a5ad8, 0.0, 0.0, -0.2) }
+    } as ptr)
+    // SKELETON: bone, darker than fresh (R17), a rusted blade
+    list.add_raw(t, figure(foes.SKELETON) {
+        cyl(-0.12, 0.30, 0.0, 0.05, 0.6, 0x7d7359)
+        cyl(0.12, 0.30, 0.0, 0.05, 0.6, 0x7d7359)
+        box(0.0, 0.66, 0.0, 0.34, 0.12, 0.2, 0x6a624c)
+        box(0.0, 0.95, 0.0, 0.38, 0.42, 0.22, 0x7d7359)
+        box(0.0, 0.95, 0.12, 0.30, 0.04, 0.02, 0x2a261e)
+        box(0.0, 1.05, 0.12, 0.30, 0.04, 0.02, 0x2a261e)
+        ball(0.0, 1.38, 0.02, 0.17, 0x9a8f72)
+        box(0.0, 1.27, 0.08, 0.16, 0.06, 0.14, 0x7d7359)
+        eye(-0.06, 1.40, 0.16, 0.035, 0xff7a3a)
+        eye(0.06, 1.40, 0.16, 0.035, 0xff7a3a)
+        cyl_t(-0.26, 0.95, 0.06, 0.04, 0.5, 0x7d7359, 0.4, 0.0, 0.2)
+        limb(L_WEAPON, 0.26, 1.12, 0.0) {
+            cyl_t(0.0, -0.2, 0.06, 0.04, 0.45, 0x7d7359, 0.4, 0.0, -0.2)
+            box(0.05, -0.38, 0.5, 0.05, 0.05, 0.75, 0x6e6a66)
+        }
+    } as ptr)
+    // ARCHER: a hooded skeleton with a bow and a quiver
+    list.add_raw(t, figure(foes.ARCHER) {
+        cyl(-0.12, 0.30, 0.0, 0.05, 0.6, 0x6d6650)
+        cyl(0.12, 0.30, 0.0, 0.05, 0.6, 0x6d6650)
+        cone(0.0, 0.85, 0.0, 0.32, 0.8, 0x2f6a40)
+        ball(0.0, 1.32, 0.02, 0.15, 0x8f8670)
+        cone(0.0, 1.42, -0.02, 0.2, 0.36, 0x2a5a36)
+        eye(-0.05, 1.33, 0.14, 0.03, 0x9affb0)
+        eye(0.05, 1.33, 0.14, 0.03, 0x9affb0)
+        cyl_t(0.12, 1.0, -0.2, 0.08, 0.5, 0x4a3420, 0.3, 0.0, 0.0)
+        torus(-0.3, 1.0, 0.3, 0.42, 0x6b4a26, 0.0)
+    } as ptr)
+    // KNIGHT: red plate, a helm with a crest, a kite shield, a spear
+    list.add_raw(t, figure(foes.KNIGHT) {
+        cyl(-0.14, 0.32, 0.0, 0.08, 0.64, 0x3a3436)
+        cyl(0.14, 0.32, 0.0, 0.08, 0.64, 0x3a3436)
+        box(0.0, 0.98, 0.0, 0.52, 0.6, 0.34, 0xb8452e)
+        box(0.0, 0.70, 0.0, 0.5, 0.12, 0.36, 0x2a2224)
+        cyl(0.0, 1.45, 0.0, 0.17, 0.34, 0x5a5458)
+        box(0.0, 1.46, 0.16, 0.24, 0.05, 0.04, 0x0a0808)
+        eye(0.0, 1.46, 0.18, 0.035, 0xff4a2a)
+        box_t(0.0, 1.72, -0.02, 0.05, 0.2, 0.34, 0x8a2e20, 0.3, 0.0, 0.0)
+        box(-0.36, 1.0, 0.22, 0.08, 0.6, 0.42, 0x5a2a22)
+        limb(L_WEAPON, 0.32, 1.15, 0.0) { cyl_t(0.0, 0.0, 0.5, 0.035, 1.8, 0x6a5a4a, 1.5707963, 0.0, 0.0)  cone_t(0.0, 0.0, 1.45, 0.07, 0.25, 0xb0b0b8, 1.5707963, 0.0, 0.0) }
+    } as ptr)
+    // SLIME KING
+    list.add_raw(t, figure(foes.SLIMEKING) {
+        limb(L_SQUASH, 0.0, 0.0, 0.0) {
+            blob(0.0, 0.42 * 1.6, 0.0, 0.88, 0.67, 0.88, 0x38a8d8)
+            blob(0.0, 0.40 * 1.6, 0.0, 0.48, 0.42, 0.48, 0x0a2a3a)
+            eye(-0.26, 0.9, 0.66, 0.11, 0xf0faff)
+            eye(0.26, 0.9, 0.66, 0.11, 0xf0faff)
+            cyl(0.0, 1.38, 0.0, 0.34, 0.16, 0xf0c75e)
+            cone(0.25, 1.56, 0.0, 0.07, 0.24, 0xf0c75e)
+            cone(-0.25, 1.56, 0.0, 0.07, 0.24, 0xf0c75e)
+            cone(0.0, 1.56, 0.25, 0.07, 0.24, 0xf0c75e)
+            cone(0.0, 1.56, -0.25, 0.07, 0.24, 0xf0c75e)
+            glowgem(0.0, 1.4, 0.33, 0.1, 0.16, 0xff3a5a)
+        }
+    } as ptr)
+    // GOLEM: a heap of boulders with a burning face
+    list.add_raw(t, figure(foes.GOLEM) {
+        blob(-0.4, 0.5, 0.0, 0.32, 0.5, 0.32, 0x6a5a48)
+        blob(0.4, 0.5, 0.0, 0.32, 0.5, 0.32, 0x6a5a48)
+        blob(0.0, 1.5, 0.0, 0.9, 0.75, 0.6, 0x9a8468)
+        blob(0.0, 2.35, 0.1, 0.42, 0.36, 0.38, 0x857158)
+        eye(-0.15, 2.38, 0.44, 0.08, 0xff8a2a)
+        eye(0.15, 2.38, 0.44, 0.08, 0xff8a2a)
+        glowgem(0.0, 1.6, 0.58, 0.18, 0.28, 0xff7a2a)
+        blob(-1.05, 1.3, 0.1, 0.36, 0.6, 0.36, 0x7a6850)
+        blob(1.05, 1.3, 0.1, 0.36, 0.6, 0.36, 0x7a6850)
+        blob(-1.1, 0.65, 0.2, 0.32, 0.3, 0.32, 0x6a5a48)
+        blob(1.1, 0.65, 0.2, 0.32, 0.3, 0.32, 0x6a5a48)
+    } as ptr)
+    // WRAITH: a pale robe that dissolves, a hood, cold eyes
+    list.add_raw(t, figure(foes.WRAITH) {
+        cone(0.0, 0.75, 0.0, 0.42, 1.5, 0x6a86b0)
+        cone(0.0, 0.55, 0.0, 0.5, 0.9, 0x4a6080)
+        ball(0.0, 1.45, 0.0, 0.22, 0x8aa8d0)
+        blob(0.0, 1.43, 0.1, 0.15, 0.17, 0.1, 0x0a0e18)
+        eye(-0.07, 1.46, 0.2, 0.04, 0xbfe8ff)
+        eye(0.07, 1.46, 0.2, 0.04, 0xbfe8ff)
+        cone_t(-0.36, 1.05, 0.1, 0.08, 0.6, 0x6a86b0, 0.4, 0.0, 0.6)
+        cone_t(0.36, 1.05, 0.1, 0.08, 0.6, 0x6a86b0, 0.4, 0.0, -0.6)
+    } as ptr)
+    // BOMBER: a swollen bloat with a lit fuse
+    list.add_raw(t, figure(foes.BOMBER) {
+        limb(L_SQUASH, 0.0, 0.0, 0.0) {
+            ball(0.0, 0.62, 0.0, 0.58, 0xe08a2a)
+            blob(0.0, 0.62, 0.0, 0.6, 0.2, 0.6, 0x7a3a10)
+            eye(-0.16, 0.8, 0.5, 0.06, 0xffe07a)
+            eye(0.16, 0.8, 0.5, 0.06, 0xffe07a)
+            cyl(0.0, 1.28, 0.0, 0.04, 0.2, 0x3a3028)
+            eye(0.0, 1.42, 0.0, 0.08, 0xffd05a)
+        }
+        cyl(-0.22, 0.12, 0.0, 0.1, 0.24, 0x5a3a20)
+        cyl(0.22, 0.12, 0.0, 0.1, 0.24, 0x5a3a20)
+    } as ptr)
+    // CULTIST: a violet robe, a tall hood, a hex orb that circles
+    list.add_raw(t, figure(foes.CULTIST) {
+        cone(0.0, 0.7, 0.0, 0.42, 1.4, 0x5a2a7a)
+        cone(0.0, 1.55, 0.0, 0.2, 0.6, 0x4a2068)
+        blob(0.0, 1.38, 0.12, 0.12, 0.13, 0.08, 0x0a0610)
+        eye(-0.05, 1.4, 0.18, 0.03, 0xd08aff)
+        eye(0.05, 1.4, 0.18, 0.03, 0xd08aff)
+        limb(L_ORBIT, 0.0, 1.15, 0.0) { eye(0.48, 0.0, 0.0, 0.13, 0xc060ff) }
+    } as ptr)
+    // COLOSSUS: a giant of bone, horned, burning eyes
+    list.add_raw(t, figure(foes.COLOSSUS) {
+        cyl(-0.4, 0.7, 0.0, 0.16, 1.4, 0xb8ae94)
+        cyl(0.4, 0.7, 0.0, 0.16, 1.4, 0xb8ae94)
+        box(0.0, 1.55, 0.0, 0.9, 0.3, 0.5, 0xa8a088)
+        box(0.0, 2.2, 0.0, 1.1, 1.0, 0.6, 0xc8bea4)
+        box(0.0, 2.1, 0.31, 0.9, 0.06, 0.04, 0x2a261e)
+        box(0.0, 2.35, 0.31, 0.9, 0.06, 0.04, 0x2a261e)
+        ball(0.0, 3.05, 0.05, 0.38, 0xe6dcc0)
+        eye(-0.13, 3.08, 0.34, 0.07, 0xff7a2a)
+        eye(0.13, 3.08, 0.34, 0.07, 0xff7a2a)
+        cone_t(-0.35, 3.35, 0.0, 0.09, 0.55, 0xd8cfb0, 0.0, 0.0, 0.6)
+        cone_t(0.35, 3.35, 0.0, 0.09, 0.55, 0xd8cfb0, 0.0, 0.0, -0.6)
+        cyl_t(-0.8, 2.0, 0.1, 0.12, 1.3, 0xb8ae94, 0.3, 0.0, 0.3)
+        cyl_t(0.8, 2.0, 0.1, 0.12, 1.3, 0xb8ae94, 0.3, 0.0, -0.3)
+    } as ptr)
+    // BULWARK: an iron wall on legs, a slab shield in front
+    list.add_raw(t, figure(foes.BULWARK) {
+        cyl(-0.16, 0.32, 0.0, 0.1, 0.64, 0x3e4450)
+        cyl(0.16, 0.32, 0.0, 0.1, 0.64, 0x3e4450)
+        box(0.0, 1.0, 0.0, 0.62, 0.66, 0.44, 0x8b98a8)
+        cyl(0.0, 1.5, 0.0, 0.2, 0.36, 0x5a6270)
+        box(0.0, 1.5, 0.19, 0.28, 0.05, 0.04, 0x0a0a0c)
+        eye(0.0, 1.5, 0.21, 0.04, 0xffb04a)
+        limb(L_SHIELD, 0.0, 0.92, 0.46) {
+            box(0.0, 0.0, 0.0, 0.92, 1.3, 0.1, 0x53493c)
+            box(0.0, 0.0, 0.06, 0.1, 1.1, 0.04, 0x8a4a2a)
+            box(0.0, 0.2, 0.06, 0.7, 0.1, 0.04, 0x8a4a2a)
+            ball(0.0, 0.0, 0.08, 0.12, 0x6a5a48)
+        }
+        limb(L_ORBIT, 0.0, 1.95, 0.0) { eye(0.3, 0.0, 0.0, 0.06, 0xffe07a) eye(-0.3, 0.0, 0.0, 0.06, 0xffe07a) }
+    } as ptr)
+    // SPLITTER: a bloated ooze with a spinning seed inside
+    list.add_raw(t, figure(foes.SPLITTER) {
+        limb(L_SQUASH, 0.0, 0.0, 0.0) {
+            blob(0.0, 0.6, 0.0, 0.8, 0.6, 0.78, 0x9fe04a)
+            blob(0.0, 0.6, 0.0, 0.5, 0.4, 0.5, 0x3a6a10)
+            eye(-0.2, 0.86, 0.62, 0.08, 0xf8ffd8)
+            eye(0.2, 0.86, 0.62, 0.08, 0xf8ffd8)
+        }
+        limb(L_ORBIT, 0.0, 0.62, 0.0) { glowgem(0.0, 0.0, 0.0, 0.22, 0.32, 0xd8ff6a) }
+    } as ptr)
+    // NECRO: the bonewright: a dark robe, a staff, a floating skull
+    list.add_raw(t, figure(foes.NECRO) {
+        cone(0.0, 0.7, 0.0, 0.44, 1.4, 0x1e3a30)
+        cone(0.0, 1.5, 0.0, 0.22, 0.55, 0x183028)
+        eye(-0.05, 1.36, 0.16, 0.035, 0x7bffc0)
+        eye(0.05, 1.36, 0.16, 0.035, 0x7bffc0)
+        cyl(0.42, 0.9, 0.1, 0.035, 1.8, 0x4a3a2a)
+        glowgem(0.42, 1.85, 0.1, 0.12, 0.2, 0x6fffc0)
+        limb(L_ORBIT, 0.0, 1.9, 0.0) { ball(0.0, 0.25, 0.0, 0.15, 0xa9e8c0) eye(0.0, 0.25, 0.14, 0.04, 0x6fffc0) }
+    } as ptr)
+    // SPITTER: a squat bile toad with a swelling throat
+    list.add_raw(t, figure(foes.SPITTER) {
+        blob(0.0, 0.38, 0.0, 0.58, 0.36, 0.55, 0x9ec832)
+        blob(0.0, 0.3, 0.3, 0.34, 0.2, 0.28, 0x6a8a1e)
+        eye(-0.22, 0.7, 0.25, 0.09, 0xe4ff5a)
+        eye(0.22, 0.7, 0.25, 0.09, 0xe4ff5a)
+        blob(-0.4, 0.15, 0.25, 0.16, 0.12, 0.2, 0x7a9a28)
+        blob(0.4, 0.15, 0.25, 0.16, 0.12, 0.2, 0x7a9a28)
+        limb(L_SQUASH, 0.0, 0.28, 0.5) { eye(0.0, 0.0, 0.0, 0.16, 0x86c030) }
+    } as ptr)
+    // MIMIC: a chest; its lid gapes on teeth
+    list.add_raw(t, figure(foes.MIMIC) {
+        box(0.0, 0.3, 0.0, 0.95, 0.6, 0.66, 0xb07838)
+        box(0.0, 0.3, 0.0, 0.99, 0.08, 0.7, 0x3a2a18)
+        box(-0.4, 0.3, 0.0, 0.08, 0.62, 0.7, 0xffd86a)
+        box(0.4, 0.3, 0.0, 0.08, 0.62, 0.7, 0xffd86a)
+        limb(L_LID, 0.0, 0.6, -0.33) {
+            box(0.0, 0.1, 0.33, 0.97, 0.2, 0.68, 0x9a6a30)
+            box(0.0, 0.1, 0.33, 1.0, 0.04, 0.7, 0xffd86a)
+            cone_t(-0.25, -0.05, 0.62, 0.05, 0.14, 0xf0e6cc, 3.14159, 0.0, 0.0)
+            cone_t(0.0, -0.05, 0.62, 0.05, 0.14, 0xf0e6cc, 3.14159, 0.0, 0.0)
+            cone_t(0.25, -0.05, 0.62, 0.05, 0.14, 0xf0e6cc, 3.14159, 0.0, 0.0)
+        }
+        cone(-0.25, 0.65, 0.3, 0.05, 0.14, 0xf0e6cc)
+        cone(0.25, 0.65, 0.3, 0.05, 0.14, 0xf0e6cc)
+    } as ptr)
+    // BURROWER: a ridged crawler with a drill snout
+    list.add_raw(t, figure(foes.BURROWER) {
+        blob(0.0, 0.38, -0.35, 0.36, 0.32, 0.36, 0x6a5038)
+        blob(0.0, 0.42, 0.0, 0.42, 0.38, 0.4, 0x8a6a4a)
+        blob(0.0, 0.42, 0.35, 0.36, 0.34, 0.34, 0x8a6a4a)
+        torus(0.0, 0.42, 0.0, 0.42, 0x3a2c18, 1.5707963)
+        torus(0.0, 0.42, -0.3, 0.38, 0x3a2c18, 1.5707963)
+        cone_t(0.0, 0.42, 0.85, 0.2, 0.5, 0xe0d0a8, 1.5707963, 0.0, 0.0)
+        eye(-0.18, 0.58, 0.55, 0.05, 0xffc040)
+        eye(0.18, 0.58, 0.55, 0.05, 0xffc040)
+        cone_t(-0.4, 0.2, 0.4, 0.05, 0.3, 0x3a2c18, 0.6, 0.0, 0.6)
+        cone_t(0.4, 0.2, 0.4, 0.05, 0.3, 0x3a2c18, 0.6, 0.0, -0.6)
+    } as ptr)
+    // TOTEM: a stack of bone slabs, a skull, a lit ember over it
+    list.add_raw(t, figure(foes.TOTEM) {
+        box(0.0, 0.25, 0.0, 0.9, 0.5, 0.9, 0x8c8368)
+        box(0.0, 0.75, 0.0, 0.75, 0.5, 0.75, 0x7a7258)
+        box(0.0, 1.22, 0.0, 0.6, 0.44, 0.6, 0x8c8368)
+        ball(0.0, 1.7, 0.0, 0.3, 0xcfc7ac)
+        eye(-0.1, 1.72, 0.26, 0.05, 0x7bffc0)
+        eye(0.1, 1.72, 0.26, 0.05, 0x7bffc0)
+        limb(L_ORBIT, 0.0, 2.25, 0.0) { glowgem(0.0, 0.0, 0.0, 0.22, 0.34, 0x6fdc9e) }
+    } as ptr)
+    // BALLISTA: a prod on a wheeled bed, a bolt laid along it
+    list.add_raw(t, figure(foes.BALLISTA) {
+        box(0.0, 0.45, 0.0, 0.6, 0.18, 1.3, 0x6b4526)
+        cyl_t(-0.36, 0.3, -0.35, 0.28, 0.1, 0x3e2a16, 0.0, 0.0, 1.5707963)
+        cyl_t(0.36, 0.3, -0.35, 0.28, 0.1, 0x3e2a16, 0.0, 0.0, 1.5707963)
+        cyl_t(-0.36, 0.3, 0.35, 0.28, 0.1, 0x3e2a16, 0.0, 0.0, 1.5707963)
+        cyl_t(0.36, 0.3, 0.35, 0.28, 0.1, 0x3e2a16, 0.0, 0.0, 1.5707963)
+        box_t(-0.55, 0.75, 0.45, 1.1, 0.08, 0.1, 0x4a3018, 0.0, 0.5, 0.0)
+        box_t(0.55, 0.75, 0.45, 1.1, 0.08, 0.1, 0x4a3018, 0.0, -0.5, 0.0)
+        box(0.0, 0.75, 0.05, 0.12, 0.3, 0.12, 0x6b4526)
+        limb(L_WEAPON, 0.0, 0.7, 0.0) { cyl_t(0.0, 0.0, 0.35, 0.04, 1.3, 0xc8ccd8, 1.5707963, 0.0, 0.0) cone_t(0.0, 0.0, 1.05, 0.08, 0.2, 0xd8dce8, 1.5707963, 0.0, 0.0) }
+    } as ptr)
+    // CHAINMAUL: a hulk in a horned helm, a spiked maul
+    list.add_raw(t, figure(foes.CHAINMAUL) {
+        cyl(-0.2, 0.35, 0.0, 0.13, 0.7, 0x3a3640)
+        cyl(0.2, 0.35, 0.0, 0.13, 0.7, 0x3a3640)
+        blob(0.0, 1.15, 0.0, 0.55, 0.5, 0.42, 0x8874b8)
+        ball(0.0, 1.72, 0.05, 0.24, 0x5d5a68)
+        box(0.0, 1.7, 0.24, 0.3, 0.06, 0.04, 0xffa03c)
+        cone_t(-0.25, 1.92, 0.0, 0.07, 0.36, 0xcfc3a2, 0.0, 0.0, 0.7)
+        cone_t(0.25, 1.92, 0.0, 0.07, 0.36, 0xcfc3a2, 0.0, 0.0, -0.7)
+        cyl_t(-0.5, 1.1, 0.25, 0.04, 0.8, 0x8a8494, 0.8, 0.0, 0.0)
+        limb(L_WEAPON, 0.55, 1.2, 0.1) {
+            cyl(0.0, 0.3, 0.0, 0.04, 0.9, 0x4a3420)
+            ball(0.0, 0.8, 0.0, 0.24, 0x8a8494)
+            cone(0.0, 1.05, 0.0, 0.06, 0.2, 0xb0aab8)
+            cone_t(0.24, 0.8, 0.0, 0.06, 0.2, 0xb0aab8, 0.0, 0.0, -1.5707963)
+            cone_t(-0.24, 0.8, 0.0, 0.06, 0.2, 0xb0aab8, 0.0, 0.0, 1.5707963)
+        }
+    } as ptr)
+    return t
+}
+
+// ── The models ─────────────────────────────────────────────────────────
+
+solid_mesh(k: int) -> *Model {
+    match k {
+        SH_BOX -> { return loader.cube(1.0) }
+        SH_BALL -> { return loader.sphere(0.5, 12, 8) }
+        SH_CYL -> { return shapes.frustum(0.5, 0.5, 1.0, 10) }
+        SH_CONE -> { return shapes.cone(0.5, 1.0, 8) }
+        SH_RING -> { return shapes.torus(1.0, 0.1, 20, 6) }
+        _ -> { return shapes.octahedron(0.5) }
+    }
+}
+
+batch(e: *Engine, m: *Model, cap: int, name: string, shadow: bool) -> ptr {
+    b = heap.new(Batch)
+    core.model_set_name(m, name)
+    if !shadow { core.model_set_casts_shadow(m, false) }
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(e, m)
+    core.model_set_instance_draw_count(m, 0)
+    b.m = m as ptr
+    return b as ptr
+}
+
+glowing(m: *Model, bright: float, mode: int) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, mode)
+    core.model_set_alpha(m, 1.0)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), mode)
+    return m
+}
+
+figures(e: *Engine) -> *Figures {
+    fg = heap.new(Figures)
+    fg.figs = build_all()
+    fg.batches = list.new()
+    k = 0
+    while k < BATCHES {
+        if k == SOLIDS {
+            list.add_raw(fg.batches, null)
+        } else if k < SOLIDS {
+            m = solid_mesh(k)
+            core.model_matte(m, 1.0, 1.0, 1.0)
+            core.model_set_pbr(m, 0.1, 0.8)
+            core.model_set_texture(m, "dungeon://grime")
+            core.model_set_triplanar(m, 0.9)
+            list.add_raw(fg.batches, batch(e, m, CAP, "foes ${k}", true))
+        } else {
+            m = glowing(solid_mesh(k - SOLIDS - 1), 1.6, core.BLEND_ADD)
+            list.add_raw(fg.batches, batch(e, m, 240, "foe glows ${k}", false))
+        }
+        k = k + 1
+    }
+    sh = loader.quad(1.0, 1.0)
+    core.model_set_texture(sh, "dungeon://glow")
+    fg.shadow = batch(e, glowing(sh, 1.0, core.BLEND_ALPHA), FLATS, "foe shadows", false)
+    rg = loader.quad(1.0, 1.0)
+    core.model_set_texture(rg, "dungeon://tell")
+    fg.rings = batch(e, glowing(rg, 1.0, core.BLEND_ADD), FLATS, "foe rings", false)
+    return fg
+}
+
+fig_at(fg: *Figures, kind: int) -> *Figure { return list.get_raw(fg.figs, kind) as *Figure }
+batch_at(fg: *Figures, k: int) -> *Batch { return list.get_raw(fg.batches, k) as *Batch }
+
+put(b: *Batch, at: Vec3, size: Vec3, q: Quat, r: float, g: float, bl: float, cap: int) {
+    if b.n >= cap { return }
+    m = b.m as *Model
+    core.model_set_instance_transform(m, b.n, at, size, q)
+    core.model_set_instance_color(m, b.n, r, g, bl)
+    b.n = b.n + 1
+}
+
+flat(b: *Batch, x: float, y: float, z: float, size: float, hex: int, op: float, spin: float) {
+    put(b, core.vec3(x, y, z), core.vec3(size, 1.0, size), core.quat_rotate(spin, core.vec3(0.0, 1.0, 0.0)), lin(hex, 16) * op, lin(hex, 8) * op, lin(hex, 0) * op, FLATS)
+}
+
+// The turn of a limb for a foe in its state.
+limb_turn(e: *Foe, limb: int, t: float) -> Quat {
+    match limb {
+        L_WING_L -> { return core.quat_rotate(sin(t * 30.0 + e.hop) * 0.8, core.vec3(0.0, 0.0, 1.0)) }
+        L_WING_R -> { return core.quat_rotate(0.0 - sin(t * 30.0 + e.hop) * 0.8, core.vec3(0.0, 0.0, 1.0)) }
+        L_WEAPON -> {
+            a = 0.0
+            if e.state == arena.ST_WINDUP || e.tel > 0.0 { a = -1.2 }
+            if e.state == arena.ST_LUNGE || e.state == arena.ST_CHARGE { a = 0.3 }
+            if e.kind == foes.CHAINMAUL { a = sin(t * 0.4 + e.hop) * 0.3 + a * 0.6 }
+            return core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0))
+        }
+        L_LID -> {
+            a = -1.5
+            if e.disguised { a = 0.0 }
+            if e.state == arena.ST_SCREECH { a = -2.0 + sin(t * 30.0) * 0.12 }
+            return core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0))
+        }
+        L_SHIELD -> {
+            if e.state == arena.ST_STUN || e.broken { return core.quat_rotate(1.2, core.vec3(1.0, 0.0, 0.0)) }
+            return core.quat_rotate(0.0, core.vec3(1.0, 0.0, 0.0))
+        }
+        L_ORBIT -> { return core.quat_rotate(t * 3.0 + e.hop, core.vec3(0.0, 1.0, 0.0)) }
+        _ -> { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+    }
+}
+
+// The squash of a hopping body.
+squash(e: *Foe) -> Vec3 {
+    if e.kind == foes.SLIME || e.kind == foes.SLIMEKING || e.kind == foes.SPLITTER {
+        sq = 1.0 + sin(e.hop) * 0.12
+        return core.vec3(1.0 / sq, sq, 1.0 / sq)
+    }
+    if e.kind == foes.BOMBER {
+        p = 1.0 + e.pulse
+        return core.vec3(p, p, p)
+    }
+    if e.kind == foes.SPITTER {
+        k = 0.35
+        if e.tel > 0.0 { k = 0.35 + 0.7 * (1.0 - e.tel / e.tel_max) }
+        return core.vec3(k * 2.0, k * 2.0, k * 2.0)
+    }
+    return core.vec3(1.0, 1.0, 1.0)
+}
+
+mix(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// Every live foe, drawn.
+draw(fg: *Figures, f: *Fight, t: float) {
+    k = 0
+    while k < BATCHES {
+        b = batch_at(fg, k)
+        if b != null { b.n = 0 }
+        k = k + 1
+    }
+    sb = fg.shadow as *Batch
+    rb = fg.rings as *Batch
+    sb.n = 0
+    rb.n = 0
+    i = 0
+    while i < arena.foe_count(f) {
+        e = arena.foe_at(f, i)
+        if !e.dead { draw_foe(fg, f, e, t) }
+        i = i + 1
+    }
+    // telegraph rings: growing to their size as the wind-up runs out
+    i = 0
+    while i < arena.foe_count(f) {
+        e = arena.foe_at(f, i)
+        if !e.dead && e.tel > 0.0 && e.mark_r > 0.0 {
+            kk = 1.0 - arena.maxf(0.0, e.tel) / e.tel_max
+            op = 0.30 + 0.34 * arena.absf(sin(e.tel * 22.0))
+            flat(rb, e.mark_x, 0.035, e.mark_z, e.mark_r * 2.0 * (0.45 + 0.55 * kk), e.mark_colour, op, 0.0)
+        }
+        i = i + 1
+    }
+    k = 0
+    while k < BATCHES {
+        b = batch_at(fg, k)
+        if b != null { core.model_set_instance_draw_count(b.m as *Model, b.n) }
+        k = k + 1
+    }
+    core.model_set_instance_draw_count(sb.m as *Model, sb.n)
+    core.model_set_instance_draw_count(rb.m as *Model, rb.n)
+}
+
+draw_foe(fg: *Figures, f: *Fight, e: *Foe, t: float) {
+    fam = e.fam as *Family
+    fig = fig_at(fg, e.kind)
+    grow = 1.0
+    if e.spawn_t > 0.0 { grow = arena.maxf(0.01, 1.0 - e.spawn_t / 0.9) }
+    sc = e.scale * grow
+    if e.kind == foes.WRAITH { sc = sc * (0.2 + 0.8 * e.fade) }
+    sb = fg.shadow as *Batch
+    rb = fg.rings as *Batch
+    if e.state == arena.ST_BURIED {
+        // a mound of torn earth, not a target
+        b = batch_at(fg, SH_BALL)
+        put(b, core.vec3(e.x, 0.0, e.z), core.vec3(1.1, 0.35, 1.1), core.quat_rotate(e.yaw, core.vec3(0.0, 1.0, 0.0)), lin(0x4a3a28, 16), lin(0x4a3a28, 8), lin(0x4a3a28, 0), CAP)
+        return
+    }
+    flat(sb, e.x, 0.028, e.z, fam.r * 2.4 * sc, 0x000000, 0.55, 0.0)
+    if e.spawn_t > 0.0 {
+        // something clawing up through the stone
+        flat(rb, e.x, 0.03, e.z, fam.r * 4.0, 0xff7a34, 0.4 * (1.0 - grow), 0.0)
+    }
+    face = core.quat_rotate(e.yaw, core.vec3(0.0, 1.0, 0.0))
+    at = core.vec3(e.x, e.y, e.z)
+    // the tint: a hit's flash over a wind-up's colour over a mend's green
+    tint = -1
+    tk = 0.0
+    if e.tint >= 0 {
+        tint = e.tint
+        tk = 0.5
+    }
+    if e.tel > 0.0 {
+        tint = e.tel_colour
+        tk = 0.45
+    }
+    if e.flash > 0.0 {
+        tint = 0xffe8c0
+        tk = 0.75
+    }
+    if e.burn > 0.0 && tint < 0 {
+        tint = 0xff6020
+        tk = 0.25 + 0.1 * sin(t * 20.0)
+    }
+    if e.chill > 0.0 && tint < 0 {
+        tint = 0x7ac8ff
+        tk = 0.3
+    }
+    sq = squash(e)
+    pv = fig.pivots as float[]
+    n = list.size(fig.parts)
+    j = 0
+    while j < n {
+        p = list.get_raw(fig.parts, j) as *Part
+        local = core.vec3(p.x, p.y, p.z)
+        q = p.q
+        size = core.vec3(p.sx, p.sy, p.sz)
+        if p.limb != L_BODY {
+            pivot = core.vec3(pv[p.limb * 3], pv[p.limb * 3 + 1], pv[p.limb * 3 + 2])
+            if p.limb == L_SQUASH {
+                local = core.v3_add(pivot, core.vec3(p.x * sq.x, p.y * sq.y, p.z * sq.z))
+                size = core.vec3(p.sx * sq.x, p.sy * sq.y, p.sz * sq.z)
+            } else {
+                lq = limb_turn(e, p.limb, t)
+                local = core.v3_add(pivot, core.quat_apply(lq, local))
+                q = core.quat_mul(lq, q)
+            }
+        }
+        world = core.v3_add(at, core.quat_apply(face, core.v3_mul(local, sc)))
+        r = p.r
+        g = p.g
+        bl = p.b
+        if tint >= 0 && !p.glow {
+            r = mix(r, lin(tint, 16), tk)
+            g = mix(g, lin(tint, 8), tk)
+            bl = mix(bl, lin(tint, 0), tk)
+        }
+        if p.glow && e.kind == foes.BOMBER && e.state == arena.ST_FUSE {
+            r = r * (1.0 + e.pulse * 6.0)
+            g = g * (1.0 + e.pulse * 3.0)
+        }
+        put(batch_at(fg, p.batch), world, core.v3_mul(size, sc), core.quat_mul(face, q), r, g, bl, CAP)
+        j = j + 1
+    }
+    // the mimic's teeth and glow are hidden while it is furniture
+    if e.affix != foes.NO_AFFIX {
+        a = foes.affix_at(e.affix)
+        op = 0.26 + 0.14 * sin(t * 6.0 + e.hop)
+        if e.tel > 0.0 { op = op * 1.5 }
+        flat(rb, e.x, 0.045, e.z, fam.r * 3.8 * sc, a.clr, op, t * 1.5)
+        flat(rb, e.x, 0.03, e.z, fam.r * 7.0 * sc, a.clr, 0.10, 0.0)
+        ch = 1.9
+        if fam.boss { ch = 2.4 }
+        put(batch_at(fg, G_RING), core.vec3(e.x, e.y + ch * sc, e.z), core.vec3(0.2, 0.2, 0.2), core.quat_rotate(t * 2.4, core.vec3(0.0, 1.0, 0.0)), lin(a.clr, 16), lin(a.clr, 8), lin(a.clr, 0), 240)
+    }
+}
+
+// How many copies were laid this frame (for a suite).
+drawn(fg: *Figures) -> int {
+    n = 0
+    k = 0
+    while k < BATCHES {
+        b = batch_at(fg, k)
+        if b != null { n = n + b.n }
+        k = k + 1
+    }
+    return n
+}

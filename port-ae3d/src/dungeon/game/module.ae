@@ -1,6 +1,10 @@
 // dungeon.game: the frame. The depth being fought (its numbers, its room),
-// the knight and the camera, joined; and what the keys, the mouse, the pad
-// or a demo asked for.
+// the knight, the horde and the light of what happens, the camera, the HUD,
+// the screens, the save and the sound, joined; and what the keys, the
+// mouse, the pad or a demo asked for. The flow is the original's: the title
+// over the lit crypt, the depth select (and the altar), a depth, its win
+// card with the boon draft (a boon taken is the way down, the run kept) or
+// its death card (go again), the pause card.
 
 import std.list
 import ae3d.core
@@ -9,6 +13,10 @@ import ae3d.input
 import ae3d.platform
 import kit.juice
 import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import kit.sparks
+import kit.sparks (KitSparks)
 import dungeon.foes
 import dungeon.depths
 import dungeon.boons
@@ -21,6 +29,15 @@ import dungeon.knight
 import dungeon.view
 import dungeon.controls
 import dungeon.paint
+import dungeon.figures
+import dungeon.debug
+import dungeon.fx
+import dungeon.bot
+import dungeon.chrome
+import dungeon.campaign
+import dungeon.screens
+import dungeon.sound
+import dungeon.demos
 
 extern calloc(count: int, size: int) -> ptr
 
@@ -38,29 +55,52 @@ struct Game {
     level: int
     fight: ptr              // *Fight
     run: ptr                // *Run
-    relics: ptr             // int[] relic levels
-    oath: int
+    camp: ptr               // *Campaign
     crypt: ptr              // *Crypt
     look: ptr               // *Look
     knight: ptr             // *Knight
     view: ptr               // *View
+    figures: ptr            // *Figures
+    fx: ptr                 // *Fx
+    chrome: ptr             // *Chrome
+    screens: ptr            // *Screens
+    sounds: ptr             // *Sounds
+    plan: ptr               // *Plan
+    setup: Setup
+    draft_rng: ptr          // *KitRng
     time: float
     real: float
     scripted: bool
+    ended: bool
+    end_t: float
     aim_x: float
     aim_z: float
     seed: int
+    all: bool
+    menu_diorama: bool
 }
 
 game_new() -> *Game {
     g = heap.new(Game)
-    g.level = core.env_int("DUNGEON_LEVEL", 1) - 1
-    if g.level < 0 { g.level = 0 }
+    g.level = debug.level()
     g.scripted = core.env_int("AE3D_FRAMES", 0) > 0
-    g.run = boons.run_new() as ptr
-    g.relics = calloc(16, 4)
-    g.oath = core.env_int("DUNGEON_OATH", 0)
-    g.seed = 1
+    g.all = debug.all_open()
+    g.seed = debug.seed()
+    g.plan = demos.plan(debug.demo()) as ptr
+    g.setup = debug.from_env()
+    p = g.plan as *Plan
+    if p.number > 0 {
+        if p.depth > 0 { g.level = p.depth - 1 }
+        if p.summon != "" { g.setup.summon = p.summon }
+        if p.elite != "" { g.setup.elite = p.elite }
+        if p.clear { g.setup.clear = true }
+        if p.god { g.setup.god = true }
+        if p.still { g.setup.still = true }
+        if p.fury { g.setup.fury = true }
+        if p.wave > 0 { g.setup.wave = p.wave }
+    }
+    if core.env_int("DUNGEON_NEEDS", 0) != 0 && p.number > 0 { println(demos.needs(p)) }
+    g.draft_rng = rng.seeded(g.seed * 31 + 5) as ptr
     return g
 }
 
@@ -72,70 +112,305 @@ setup(g: *Game, e: *Engine) {
     controls.bind(engine.engine_input(e))
 }
 
+oath(g: *Game) -> int { return (g.camp as *Campaign).oath }
+relics(g: *Game) -> ptr { return (g.camp as *Campaign).relics }
+
 start(g: *Game, e: *Engine) {
     paint.common()
     g.knight = knight.knight(e) as ptr
     g.view = view.view_new() as ptr
+    g.figures = figures.figures(e) as ptr
+    g.fx = fx.fx(e) as ptr
+    g.chrome = chrome.chrome() as ptr
+    g.sounds = sound.sounds(e) as ptr
+    c = campaign.load()
+    g.camp = c as ptr
+    p = g.plan as *Plan
+    if core.env_int("DUNGEON_OATH", -1) >= 0 { c.oath = debug.oath() }
+    if p.oath > 0 { c.oath = p.oath }
+    debug.relics_into(c.relics, debug.text("DUNGEON_RELICS"))
+    debug.relics_into(c.relics, p.relics)
+    g.run = boons.run_new() as ptr
+    g.screens = screens.screens(e, c, g.all) as ptr
+    if p.number > 0 { println("dungeon: demo ${p.number}: ${p.words}") }
+    first = debug.screen()
+    if p.screen != "" { first = p.screen }
+    if first == "" && !g.scripted && core.env_int("DUNGEON_LEVEL", 0) == 0 && p.number == 0 { first = "title" }
+    if first == "title" || first == "select" || first == "altar" {
+        title(g, e)
+        sc = g.screens as *Screens
+        if first == "select" || first == "altar" {
+            screens.open_select(sc, e)
+            g.screen = S_SELECT
+        }
+        if first == "altar" {
+            screens.open_altar(sc, e)
+            g.screen = S_ALTAR
+        }
+        return
+    }
     begin_depth(g, e, g.level, false)
+    f = g.fight as *Fight
+    if first == "win" {
+        fight.win(f)
+    }
+    if first == "lose" {
+        h = arena.hero_of(f)
+        h.inv = 0.0
+        h.hp = 1
+        arena.damage_hero(f, h.x + 1.0, h.z - 1.0)
+    }
+    if first == "pause" { pause(g, e) }
+}
+
+// The title: the lit crypt as a diorama, the knight standing in it.
+title(g: *Game, e: *Engine) {
+    if g.crypt != null { crypt.remove(g.crypt as *Crypt, e) }
+    f = arena.fight(0, boons.run_new(), relics(g), 0, 1)
+    list.clear(f.foes)
+    list.clear(f.pillars)
+    list.clear(f.lights)
+    f.dark = false
+    g.fight = f as ptr
+    look.depth(g.look as *Look, e, f)
+    look.menu(g.look as *Look, e)
+    g.crypt = crypt.build(e, f, true) as ptr
+    g.screen = S_TITLE
+    g.menu_diorama = true
+    screens.open_title(g.screens as *Screens, e)
 }
 
 // Depth n, from its first second; `keep` carries the run's boons.
 begin_depth(g: *Game, e: *Engine, n: int, keep: bool) {
     if g.crypt != null { crypt.remove(g.crypt as *Crypt, e) }
-    if !keep { g.run = boons.run_new() as ptr }
+    p = g.plan as *Plan
+    if !keep {
+        g.run = boons.run_new() as ptr
+        debug.boons_into(g.run as *Run, debug.text("DUNGEON_BOONS"))
+        debug.boons_into(g.run as *Run, p.boons)
+    }
     g.level = n
-    f = arena.fight(n, g.run as *Run, g.relics, g.oath, n * 7919 + g.seed)
+    f = arena.fight(n, g.run as *Run, relics(g), oath(g), n * 7919 + g.seed)
     g.fight = f as ptr
     traps.build(f)
+    debug.stock(f, g.setup)
     look.depth(g.look as *Look, e, f)
     g.crypt = crypt.build(e, f, false) as ptr
     g.real = 0.0
     g.screen = S_PLAY
+    g.ended = false
+    g.end_t = 0.0
+    g.menu_diorama = false
     (g.view as *View).snap = true
+    screens.close_all(g.screens as *Screens, e)
+    chrome.reset(g.chrome as *Chrome)
 }
 
-frame(g: *Game, e: *Engine, delta: float) {
-    f = g.fight as *Fight
+pause(g: *Game, e: *Engine) {
+    g.screen = S_PAUSE
+    screens.open_pause(g.screens as *Screens, e, g.fight as *Fight)
+}
+
+// What the keys, the mouse, the pad, the autopilot or a demo ask for.
+asked(g: *Game, e: *Engine, f: *Fight, rdt: float) -> Intent {
     keys = engine.engine_input(e)
-    rdt = delta
-    if rdt > 0.05 { rdt = 0.05 }
-    g.real = g.real + rdt
     cam = engine.engine_camera(e)
     win = engine.engine_window(e)
     it = fight.intent_none()
     h = arena.hero_of(f)
-    it.ax = h.x + 0.0
-    it.az = h.z - 4.0
+    it.ax = h.x + sin_(h.yaw) * 4.0
+    it.az = h.z + cos_(h.yaw) * 4.0
     if !g.scripted {
         it.mx = input.axis(keys, "walk_x")
         it.mz = input.axis(keys, "walk_z")
         gr = view.ground(cam, input.mouse_x(keys), input.mouse_y(keys), platform.window_width(win), platform.window_height(win))
         it.ax = gr.x
         it.az = gr.z
+        px = input.axis(keys, "aim_x")
+        pz = input.axis(keys, "aim_z")
+        if px != 0.0 || pz != 0.0 {
+            it.ax = h.x + px * 4.0
+            it.az = h.z + pz * 4.0
+        }
         it.attack = input.pressed(keys, "slash")
         it.held = input.held(keys, "slash")
         it.dash = input.pressed(keys, "roll")
     }
+    p = g.plan as *Plan
+    if p.bot || core.env_int("DUNGEON_BOT", 0) != 0 { it = bot.drive(f, it, true) }
+    it = demos.intent(p, f, g.real, rdt, it)
+    return it
+}
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+sin_(x: float) -> float { return sin(x) }
+cos_(x: float) -> float { return cos(x) }
+
+frame(g: *Game, e: *Engine, delta: float) {
+    rdt = delta
+    if rdt > 0.05 { rdt = 0.05 }
+    g.real = g.real + rdt
+    if !chosen(g, e) { return }
+    f = g.fight as *Fight
+    keys = engine.engine_input(e)
+    cam = engine.engine_camera(e)
+    sc = g.screens as *Screens
+    if !g.scripted {
+        if g.screen == S_PLAY && input.pressed(keys, "pause") { pause(g, e) } else if g.screen == S_PAUSE && input.pressed(keys, "pause") {
+            screens.close_all(sc, e)
+            g.screen = S_PLAY
+        }
+        if g.screen == S_WIN {
+            if input.pressed(keys, "boon1") { screens.take_boon(sc, 0) }
+            if input.pressed(keys, "boon2") { screens.take_boon(sc, 1) }
+            if input.pressed(keys, "boon3") { screens.take_boon(sc, 2) }
+        }
+        if (g.screen == S_WIN || g.screen == S_LOSE) && input.pressed(keys, "again") { sc.want = screens.WANT_RETRY }
+        if (g.screen == S_TITLE || g.screen == S_SELECT) && input.pressed(keys, "oath") {
+            c = g.camp as *Campaign
+            c.oath = 1 - c.oath
+            sc.oath = c.oath
+            sound.play(g.sounds as *Sounds, "ui")
+        }
+        if g.screen == S_SELECT && input.pressed(keys, "descend") {
+            sc.want = screens.WANT_DEPTH
+            sc.want_depth = screens.frontier(sc)
+        }
+        if sc.want != screens.WANT_NONE {
+            if !chosen_now(g, e) { return }
+            f = g.fight as *Fight
+        }
+    }
+    it = fight.intent_none()
+    if g.screen == S_PLAY { it = asked(g, e, f, rdt) }
     g.aim_x = it.ax
     g.aim_z = it.az
     dt = rdt
-    if g.screen == S_PLAY { dt = fight.step(f, rdt, it) }
-    g.time = g.time + dt
-    fx = arena.fx_of(f)
-    v = g.view as *View
-    view.follow(v, f, g.aim_x, g.aim_z, rdt, juice.sway(fx))
-    juice.settle(fx, rdt)
-    view.apply(v, cam)
-    knight.frame(g.knight as *Knight, f, g.time, rdt, g.aim_x, g.aim_z, arena.anyone_in_reach(f))
-    crypt.frame(g.crypt as *Crypt, f, g.time, v.px, v.pz, rdt)
-    if core.env_int("DUNGEON_LOG", 0) != 0 && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
-        println("  t=${g.real} hero ${h.x},${h.z} cam ${v.px},${v.py},${v.pz} look ${v.lx},${v.lz} dist ${v.dist} fov ${v.fov} foes ${arena.alive_count(f)}")
+    debug.hold(f, g.setup)
+    if g.screen == S_PLAY {
+        dt = fight.step(f, rdt, it)
+    } else if g.screen == S_WIN || g.screen == S_LOSE {
+        // the room keeps breathing behind the card
+        dt = fight.step(f, rdt, fight.intent_none())
     }
-    juice.clear(fx)
+    g.time = g.time + dt
+    ended(g, e, f, rdt)
+    jx = arena.fx_of(f)
+    v = g.view as *View
+    if g.menu_diorama {
+        view.orbit(v, rdt)
+        knight.menu_pose(g.knight as *Knight, 0.8, 2.6, v.menu_ang, g.time)
+    } else {
+        view.follow(v, f, g.aim_x, g.aim_z, rdt, juice.sway(jx))
+        knight.frame(g.knight as *Knight, f, g.time, rdt, g.aim_x, g.aim_z, arena.anyone_in_reach(f))
+        if g.screen != S_PLAY { knight.hide_aim(g.knight as *Knight) }
+    }
+    juice.settle(jx, rdt)
+    view.apply(v, cam)
+    crypt.frame(g.crypt as *Crypt, f, g.time, v.px, v.pz, rdt)
+    figures.draw(g.figures as *Figures, f, g.time)
+    fx.draw(g.fx as *Fx, f, g.time, rdt)
+    sparks.hear((g.fx as *Fx).sparks as *KitSparks, jx)
+    sound.frame(g.sounds as *Sounds, jx, f, g.screen == S_PLAY, rdt)
+    chrome.take(g.chrome as *Chrome, jx)
+    if g.screen == S_PLAY || g.screen == S_PAUSE { chrome.draw(g.chrome as *Chrome, e, f, g.run as *Run, relics(g), oath(g), rdt) }
+    if debug.log() && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
+        h = arena.hero_of(f)
+        println("  t=${g.real} depth ${f.idx + 1} wave ${f.wave + 1}/${f.wave_max} hero ${h.x},${h.z} hp ${h.hp} foes ${arena.alive_count(f)} kills ${f.kills} score ${f.score} gold ${f.gold} screen ${g.screen}")
+    }
+    juice.clear(jx)
+}
+
+// The depth's end, recorded once: the campaign told, the card up.
+ended(g: *Game, e: *Engine, f: *Fight, rdt: float) {
+    if g.ended || g.screen != S_PLAY { return }
+    if !f.won && !f.lost { return }
+    // the room answers a clear before the card (R20); the death beat has played
+    g.end_t = g.end_t + rdt
+    if f.won && g.end_t < 0.6 { return }
+    g.ended = true
+    c = g.camp as *Campaign
+    sc = g.screens as *Screens
+    if f.won {
+        r = campaign.record_win(c, f)
+        _s = campaign.save(c)
+        g.screen = S_WIN
+        draft = boons.draft(g.run as *Run, g.draft_rng as *KitRng)
+        screens.open_win(sc, e, f, r, draft)
+        p = g.plan as *Plan
+        k = demos.boon_choice(p)
+        if k >= 0 { screens.take_boon(sc, k) }
+    } else {
+        kept = fight.kept_on_loss(f)
+        campaign.record_loss(c, kept)
+        _t = campaign.save(c)
+        g.screen = S_LOSE
+        screens.open_lose(sc, e, f, kept)
+    }
+    if debug.log() { println("dungeon: depth ${f.idx + 1} ends: won ${f.won} score ${f.score} stars ${f.stars} gold ${f.gold} time ${f.time}") }
+}
+
+// What the screens asked for; false when the frame should stop here.
+chosen(g: *Game, e: *Engine) -> bool {
+    sc = g.screens as *Screens
+    screens.update(sc, e)
+    return chosen_now(g, e)
+}
+
+chosen_now(g: *Game, e: *Engine) -> bool {
+    sc = g.screens as *Screens
+    c = g.camp as *Campaign
+    want = sc.want
+    sc.want = screens.WANT_NONE
+    if screens.top_is(sc, e, 1) { g.screen = S_SELECT }
+    if screens.top_is(sc, e, 2) { g.screen = S_ALTAR }
+    match want {
+        screens.WANT_DEPTH -> {
+            _s = campaign.save(c)
+            begin_depth(g, e, sc.want_depth, false)
+            return false
+        }
+        screens.WANT_BOON -> {
+            r = g.run as *Run
+            if boons.take(r, sc.want_boon) { sound.play(g.sounds as *Sounds, "boon") }
+            begin_depth(g, e, g.level + 1, true)
+            return false
+        }
+        screens.WANT_NEXT -> {
+            begin_depth(g, e, g.level + 1, true)
+            return false
+        }
+        screens.WANT_RETRY -> {
+            begin_depth(g, e, g.level, g.screen != S_LOSE)
+            return false
+        }
+        screens.WANT_RESUME -> {
+            screens.close_all(sc, e)
+            g.screen = S_PLAY
+        }
+        screens.WANT_SELECT -> {
+            title(g, e)
+            screens.open_select(sc, e)
+            g.screen = S_SELECT
+            return false
+        }
+        screens.WANT_TITLE -> {
+            title(g, e)
+            return false
+        }
+        screens.WANT_QUIT -> {
+            _q = campaign.save(c)
+            engine.engine_stop(e)
+            return false
+        }
+        _ -> { }
+    }
+    return true
 }
 
 finish(g: *Game, e: *Engine) {
     f = g.fight as *Fight
-    if f != null && core.env_int("DUNGEON_LOG", 0) != 0 { println("dungeon: depth ${g.level + 1} score ${f.score} kills ${f.kills} hits ${f.hits}") }
+    if f != null && debug.log() { println("dungeon: depth ${f.idx + 1} score ${f.score} kills ${f.kills} hits ${f.hits} swings ${f.swings} won ${f.won}") }
     _e = e
 }

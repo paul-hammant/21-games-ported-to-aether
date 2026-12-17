@@ -1,0 +1,555 @@
+// dungeon.screens: the title over the lit crypt, the depth select, the
+// relic altar, the win card with its boon draft (R4/R10/R15: picking a boon
+// IS the way down, numbered 1 2 3), the death card, the pause card, as the
+// engine's menus (ae3d.menu) in brass on smoked glass. The depth select
+// (R9/R12/R15): twenty-four rows and the endless card, each its number and
+// name, its line of teaching, its biome, its stars and best (or its threat
+// in diamonds, its foes and plunder), a lock; the oath (R19) swapped with a
+// choice or Tab; DESCEND to the frontier in one click.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+import dungeon.campaign
+
+const WANT_NONE = 0
+const WANT_DESCEND = 1      // the frontier
+const WANT_DEPTH = 2        // a chosen depth (want_depth)
+const WANT_BOON = 3         // a boon taken (want_boon), then the next depth
+const WANT_NEXT = 4         // the next depth, no boon left
+const WANT_RETRY = 5
+const WANT_RESUME = 6
+const WANT_QUIT = 7
+const WANT_SELECT = 8
+const WANT_TITLE = 9
+
+struct Id {
+    id: int
+}
+
+struct Screens {
+    camp: ptr               // *Campaign
+    all: bool
+    title: ptr
+    t_play: int
+    t_oath: int
+    t_quit: int
+    select: ptr
+    s_list: ptr
+    s_head: int
+    s_descend: int
+    s_altar: int
+    s_back: int
+    s_oath: int
+    altar: ptr
+    a_list: ptr
+    a_purse: int
+    a_back: int
+    win: ptr
+    w_title: int
+    w_lines: ptr
+    w_boons: ptr            // three button ids
+    w_words: ptr            // three label ids under them
+    w_next: int
+    w_retry: int
+    w_select: int
+    draft: ptr              // list of *Boon offered
+    lose: ptr
+    l_lines: ptr
+    l_retry: int
+    l_select: int
+    pause: ptr
+    p_lines: ptr
+    p_resume: int
+    p_retry: int
+    p_select: int
+    p_quit: int
+    want: int
+    want_depth: int
+    want_boon: string
+    oath: int
+}
+
+crypt_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.02, 0.01, 0.02, 0.5),
+        panel: hud.rgba(0.07, 0.05, 0.05, 0.93),
+        panel_line: hud.rgba(0.80, 0.62, 0.30, 1.0),
+        face: hud.rgba(0.18, 0.11, 0.07, 1.0),
+        face_hover: hud.rgba(0.32, 0.19, 0.08, 1.0),
+        face_down: hud.rgba(0.10, 0.06, 0.04, 1.0),
+        text: hud.rgba(0.96, 0.90, 0.74, 1.0),
+        text_dim: hud.rgba(0.62, 0.56, 0.48, 1.0),
+        accent: hud.rgba(0.94, 0.78, 0.37, 1.0),
+        field: hud.rgba(0.04, 0.03, 0.03, 1.0)
+    }
+}
+
+cream() -> Vec4 { return hud.rgba(0.96, 0.90, 0.74, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.62, 0.56, 0.48, 1.0) }
+gold() -> Vec4 { return hud.rgba(0.94, 0.78, 0.37, 1.0) }
+ember() -> Vec4 { return hud.rgba(0.88, 0.57, 0.24, 1.0) }
+
+hexc(hex: int) -> Vec4 { return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, 1.0) }
+
+stars_text(n: int) -> string {
+    match n {
+        1 -> { return "* - -" }
+        2 -> { return "* * -" }
+        3 -> { return "* * *" }
+        _ -> { return "- - -" }
+    }
+}
+
+diamonds(n: int) -> string {
+    s = ""
+    k = 0
+    while k < 5 {
+        if k < n { s = "${s}<>" } else { s = "${s}.." }
+        k = k + 1
+    }
+    return s
+}
+
+// ── The depth select's rows ────────────────────────────────────────────
+
+draw_depth_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    c = sc.camp as *Campaign
+    s = hud.px(o, 1.0)
+    endless = row == depths.NDEPTH
+    b = depths.biome_for(row)
+    face = hud.rgba(0.12, 0.08, 0.06, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.24, 0.15, 0.08, 1.0) }
+    hud.round_rect(o, x, y, w, h, 6.0 * s, face)
+    hud.round_rect(o, x, y, 5.0 * s, h, 2.0 * s, hexc(b.gem_pool))
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 1.0 * s, gold()) }
+    open = campaign.unlocked(c, row, sc.all)
+    d = depths.at(row)
+    name = "DEPTH ${row + 1}  -  ${d.name}"
+    desc = d.desc
+    if endless {
+        name = "ENDLESS  -  Endless Depths"
+        desc = "Scaling hordes. How deep can you go?"
+    }
+    nc = cream()
+    if !open { nc = dim() }
+    _a = hud.text(o, x + 16.0 * s, y + 6.0 * s, 16.0 * s, name, nc)
+    line = desc
+    if !open {
+        line = "LOCKED - clear depth ${row} to open it"
+        if endless { line = "LOCKED - unlocks after depth ${depths.NDEPTH}" }
+    }
+    _b = hud.text(o, x + 16.0 * s, y + 28.0 * s, 11.5 * s, line, dim())
+    bn = string.to_upper(b.name)
+    if endless { bn = "DEEPER AND DEEPER" }
+    _c = hud.text(o, x + 16.0 * s, y + 44.0 * s, 11.0 * s, bn, hexc(b.gem_pool))
+    if open {
+        if endless {
+            eb = "no best yet"
+            if c.endless_best > 0 { eb = "best score ${c.endless_best}" }
+            _d = hud.text_box(o, x, y + 6.0 * s, w - 16.0 * s, 13.0 * s, eb, gold(), hud.ALIGN_RIGHT)
+        } else {
+            _e = hud.text_box(o, x, y + 6.0 * s, w - 16.0 * s, 16.0 * s, stars_text(campaign.stars_at(c, row)), gold(), hud.ALIGN_RIGHT)
+            best = campaign.best_at(c, row)
+            if best > 0 {
+                _f = hud.text_box(o, x, y + 30.0 * s, w - 16.0 * s, 11.0 * s, "best ${best}  -  plunder ${campaign.gold_at(c, row)}", gold(), hud.ALIGN_RIGHT)
+            } else {
+                _g = hud.text_box(o, x, y + 30.0 * s, w - 16.0 * s, 11.0 * s, "${diamonds(depths.threat(row))}  -  ${depths.roster_size(d)}f  -  ${depths.roster_gold(d)}", ember(), hud.ALIGN_RIGHT)
+            }
+            if (row == c.u && campaign.stars_at(c, row) == 0) { _h = hud.text_box(o, x, y + 45.0 * s, w - 16.0 * s, 10.0 * s, "NEW", hud.rgba(0.49, 1.0, 0.6, 1.0), hud.ALIGN_RIGHT) }
+        }
+    }
+}
+
+draw_relic_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    c = sc.camp as *Campaign
+    s = hud.px(o, 1.0)
+    r = boons.relic_at(row)
+    lv = (c.relics as int[])[row]
+    maxed = lv >= r.most
+    p = boons.price(r, lv)
+    can = !maxed && c.wallet >= p
+    face = hud.rgba(0.12, 0.08, 0.06, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 && can { face = hud.rgba(0.26, 0.17, 0.08, 1.0) }
+    hud.round_rect(o, x, y, w, h, 6.0 * s, face)
+    nc = cream()
+    if !can && !maxed { nc = dim() }
+    _a = hud.text(o, x + 14.0 * s, y + 6.0 * s, 15.0 * s, "${r.glyph}   ${r.name}", nc)
+    _b = hud.text(o, x + 14.0 * s, y + 27.0 * s, 11.0 * s, r.words, dim())
+    pips = ""
+    k = 0
+    while k < r.most {
+        if k < lv { pips = "${pips}(*)" } else { pips = "${pips}( )" }
+        k = k + 1
+    }
+    _c = hud.text_box(o, x, y + 6.0 * s, w - 14.0 * s, 13.0 * s, pips, gold(), hud.ALIGN_RIGHT)
+    price = "${p} plunder"
+    if maxed { price = "MASTERED" }
+    pc = gold()
+    if !can && !maxed { pc = hud.rgba(0.7, 0.4, 0.35, 1.0) }
+    _d = hud.text_box(o, x, y + 27.0 * s, w - 14.0 * s, 12.0 * s, price, pc, hud.ALIGN_RIGHT)
+}
+
+// ── Building them ──────────────────────────────────────────────────────
+
+lines(m: *Menu, n: int, y0: float, step: float, w: float) -> ptr {
+    out = list.new()
+    k = 0
+    while k < n {
+        idv = heap.new(Id)
+        idv.id = menu.label(m, "", hud.CENTRE, 0.0, y0 + (k as float) * step, w, step)
+        list.add_raw(out, idv as ptr)
+        k = k + 1
+    }
+    return out
+}
+
+line_id(l: ptr, k: int) -> int { return (list.get_raw(l, k) as *Id).id }
+
+set_lines(m: *Menu, l: ptr, words: ptr) {
+    k = 0
+    while k < list.size(l) {
+        t = ""
+        if k < list.size(words) {
+            got, _e = list.get_string(words, k)
+            t = got
+        }
+        menu.set_label(m, line_id(l, k), t)
+        k = k + 1
+    }
+}
+
+screens(e: *Engine, c: *Campaign, all: bool) -> *Screens {
+    sc = heap.new(Screens)
+    sc.camp = c as ptr
+    sc.all = all
+    sc.oath = c.oath
+    sc.want_boon = ""
+    menu.set_theme(engine.engine_menus(e), crypt_theme())
+
+    t = menu.menu_new("title")
+    menu.set_closable(t, false)
+    menu.set_panel(t, hud.CENTRE, 0.0, 238.0, 640.0, 236.0)
+    _t1 = menu.label(t, "CRYPT CLEAVER", hud.CENTRE, 0.0, 146.0, 600.0, 48.0)
+    _t2 = menu.label(t, "DESCEND  -  CLEAVE  -  PLUNDER", hud.CENTRE, 0.0, 180.0, 600.0, 22.0)
+    _t3 = menu.label(t, "WASD move - MOUSE aim - CLICK / SPACE slash - SHIFT / RMB roll - P pause", hud.CENTRE, 0.0, 204.0, 620.0, 20.0)
+    sc.t_oath = menu.choice(t, "Oath", hud.CENTRE, 0.0, 236.0, 420.0, 30.0, "NORMAL|NIGHTMARE", c.oath)
+    sc.t_play = menu.button(t, "DESCEND", hud.CENTRE, -90.0, 284.0, 160.0, 40.0)
+    sc.t_quit = menu.button(t, "Quit", hud.CENTRE, 90.0, 284.0, 160.0, 40.0)
+    _t4 = menu.label(t, "Clear every company, ride the portal down. Plunder buys relics.", hud.CENTRE, 0.0, 326.0, 600.0, 20.0)
+    sc.title = t as ptr
+
+    s = menu.menu_new("depths")
+    menu.set_panel(s, hud.CENTRE, 0.0, 0.0, 700.0, 660.0)
+    _s0 = menu.label(s, "THE DEPTHS OF THE CRYPT", hud.CENTRE, 0.0, -300.0, 660.0, 34.0)
+    sc.s_head = menu.label(s, "", hud.CENTRE, 0.0, -268.0, 660.0, 22.0)
+    sc.s_oath = menu.choice(s, "Oath", hud.CENTRE, 0.0, -236.0, 420.0, 30.0, "NORMAL|NIGHTMARE", c.oath)
+    sc.s_list = menu.scroll_list(s, hud.CENTRE, 0.0, 22.0, 660.0, 470.0) {
+        rows(depths.NDEPTH + 1, 62.0)
+        gap(3.0)
+        draw_rows(draw_depth_row, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+        start_row(0)
+    } as ptr
+    sc.s_descend = menu.button(s, "DESCEND", hud.CENTRE, -220.0, 292.0, 200.0, 40.0)
+    sc.s_altar = menu.button(s, "RELIC ALTAR", hud.CENTRE, 0.0, 292.0, 200.0, 40.0)
+    sc.s_back = menu.button(s, "Back", hud.CENTRE, 220.0, 292.0, 200.0, 40.0)
+    sc.select = s as ptr
+
+    a = menu.menu_new("altar")
+    menu.set_panel(a, hud.CENTRE, 0.0, 0.0, 640.0, 640.0)
+    _a0 = menu.label(a, "THE RELIC ALTAR", hud.CENTRE, 0.0, -292.0, 600.0, 34.0)
+    sc.a_purse = menu.label(a, "", hud.CENTRE, 0.0, -258.0, 600.0, 22.0)
+    sc.a_list = menu.scroll_list(a, hud.CENTRE, 0.0, 10.0, 600.0, 500.0) {
+        rows(boons.relic_count(), 52.0)
+        gap(3.0)
+        draw_rows(draw_relic_row, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+        start_row(0)
+    } as ptr
+    sc.a_back = menu.button(a, "Back", hud.CENTRE, 0.0, 286.0, 200.0, 38.0)
+    sc.altar = a as ptr
+
+    w = menu.menu_new("depth cleared")
+    menu.set_closable(w, false)
+    menu.set_panel(w, hud.CENTRE, 0.0, 0.0, 680.0, 600.0)
+    sc.w_title = menu.label(w, "DEPTH CLEARED", hud.CENTRE, 0.0, -262.0, 640.0, 40.0)
+    sc.w_lines = lines(w, 9, -216.0, 24.0, 640.0)
+    sc.w_boons = list.new()
+    sc.w_words = list.new()
+    k = 0
+    while k < 3 {
+        idv = heap.new(Id)
+        idv.id = menu.button(w, "", hud.CENTRE, 0.0, 10.0 + (k as float) * 66.0, 560.0, 38.0)
+        list.add_raw(sc.w_boons, idv as ptr)
+        wv = heap.new(Id)
+        wv.id = menu.label(w, "", hud.CENTRE, 0.0, 38.0 + (k as float) * 66.0, 600.0, 22.0)
+        list.add_raw(sc.w_words, wv as ptr)
+        k = k + 1
+    }
+    sc.w_next = menu.button(w, "NEXT DEPTH", hud.CENTRE, -180.0, 254.0, 160.0, 40.0)
+    sc.w_retry = menu.button(w, "Retry", hud.CENTRE, 0.0, 254.0, 160.0, 40.0)
+    sc.w_select = menu.button(w, "Depths", hud.CENTRE, 180.0, 254.0, 160.0, 40.0)
+    sc.win = w as ptr
+
+    l = menu.menu_new("you fell")
+    menu.set_closable(l, false)
+    menu.set_panel(l, hud.CENTRE, 0.0, 0.0, 600.0, 420.0)
+    _l0 = menu.label(l, "YOU FELL", hud.CENTRE, 0.0, -170.0, 560.0, 40.0)
+    sc.l_lines = lines(l, 8, -120.0, 24.0, 560.0)
+    sc.l_retry = menu.button(l, "GO AGAIN", hud.CENTRE, -90.0, 160.0, 160.0, 40.0)
+    sc.l_select = menu.button(l, "Depths", hud.CENTRE, 90.0, 160.0, 160.0, 40.0)
+    sc.lose = l as ptr
+
+    p = menu.menu_new("paused")
+    menu.set_panel(p, hud.CENTRE, 0.0, 0.0, 560.0, 460.0)
+    _p0 = menu.label(p, "PAUSED", hud.CENTRE, 0.0, -200.0, 520.0, 34.0)
+    sc.p_lines = lines(p, 8, -156.0, 24.0, 520.0)
+    sc.p_resume = menu.button(p, "Resume", hud.CENTRE, -180.0, 176.0, 160.0, 38.0)
+    sc.p_retry = menu.button(p, "Restart", hud.CENTRE, 0.0, 176.0, 160.0, 38.0)
+    sc.p_select = menu.button(p, "Depths", hud.CENTRE, 180.0, 176.0, 160.0, 38.0)
+    sc.p_quit = menu.button(p, "Quit", hud.CENTRE, 0.0, 128.0, 160.0, 32.0)
+    sc.pause = p as ptr
+    return sc
+}
+
+// ── Opening them ───────────────────────────────────────────────────────
+
+close_all(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    while menu.is_open(menus) { _m = menu.pop(menus) }
+}
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+
+open_title(sc: *Screens, e: *Engine) {
+    close_all(sc, e)
+    menu.push(engine.engine_menus(e), sc.title as *Menu)
+    menu.set_focus(sc.title as *Menu, sc.t_play)
+}
+
+frontier(sc: *Screens) -> int {
+    c = sc.camp as *Campaign
+    f = c.u
+    if f > depths.NDEPTH - 1 { f = depths.NDEPTH - 1 }
+    return f
+}
+
+open_select(sc: *Screens, e: *Engine) {
+    c = sc.camp as *Campaign
+    close_all(sc, e)
+    m = sc.select as *Menu
+    open_words = "depth ${frontier(sc) + 1} unlocked"
+    if sc.all { open_words = "every depth unlocked" }
+    menu.set_label(m, sc.s_head, "${campaign.total_stars(c)} / ${depths.NDEPTH * 3} stars  -  ${c.wallet} plunder  -  ${open_words}")
+    menu.set_label(m, sc.s_descend, "DESCEND - DEPTH ${frontier(sc) + 1}")
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.s_descend)
+}
+
+open_altar(sc: *Screens, e: *Engine) {
+    c = sc.camp as *Campaign
+    m = sc.altar as *Menu
+    menu.set_label(m, sc.a_purse, "${c.wallet} plunder to spend on power - relics last for every depth")
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, menu.list_widget(sc.a_list as *Scroll))
+}
+
+// The win card and its draft of up to three boons.
+open_win(sc: *Screens, e: *Engine, f: *Fight, r: WinRecord, draft: ptr) {
+    c = sc.camp as *Campaign
+    m = sc.win as *Menu
+    sc.draft = list.new()
+    q = 0
+    while q < list.size(draft) {
+        list.add_raw(sc.draft, list.get_raw(draft, q))
+        q = q + 1
+    }
+    d = f.depth as *Depth
+    if d.boss { menu.set_label(m, sc.w_title, "BOSS SLAIN   ${stars_text(f.stars)}") } else { menu.set_label(m, sc.w_title, "DEPTH CLEARED   ${stars_text(f.stars)}") }
+    w = list.new()
+    best = "best ${r.prev_best}"
+    if r.new_best { best = "NEW BEST (was ${r.prev_best})" }
+    _a = list.add(w, "SCORE ${f.score}   -   ${best}")
+    _b = list.add(w, "Plunder ${f.gold} (waves +${f.wave_gold}, speed +${f.time_bonus})   -   purse ${r.purse}")
+    _c = list.add(w, "${f.wave_max} waves - ${f.foes_all} foes - ${tenths(f.time)}s - hits ${f.hits} - best chain ${f.best}x")
+    if f.kills_elite > 0 { _d = list.add(w, "ELITES SLAIN ${f.kills_elite}") }
+    done = 0
+    missed = ""
+    k = 0
+    while k < list.size(f.bounties) {
+        b = list.get_raw(f.bounties, k) as *BountyState
+        if b.done { done = done + 1 } else if !b.lost { missed = "${missed}  -  MISSED: ${b.label}" }
+        k = k + 1
+    }
+    _e = list.add(w, "BOUNTIES ${done} / ${list.size(f.bounties)}${missed}")
+    if f.hits == 0 { _f = list.add(w, "FLAWLESS - SCORE x1.55") } else { _g = list.add(w, "Take 0 hits for 3 stars and a x1.55 score") }
+    if c.wallet >= 60 { _h = list.add(w, "SPEND ${c.wallet} AT THE RELIC ALTAR") }
+    nd = f.idx + 2
+    if nd > depths.NDEPTH + 1 { nd = depths.NDEPTH + 1 }
+    if list.size(draft) > 0 { _i = list.add(w, "CHOOSE A BOON TO DESCEND INTO DEPTH ${nd}  ->") } else { _j = list.add(w, "NO BOONS LEFT - PRESS NEXT DEPTH") }
+    set_lines(m, sc.w_lines, w)
+    list.free(w)
+    k = 0
+    while k < 3 {
+        bid = line_id(sc.w_boons, k)
+        if k < list.size(draft) {
+            bn = list.get_raw(draft, k) as *Boon
+            menu.set_label(m, bid, "${k + 1}   ${bn.glyph}  ${bn.name}")
+            menu.set_label(m, line_id(sc.w_words, k), bn.words)
+        } else {
+            menu.set_label(m, bid, "")
+            menu.set_label(m, line_id(sc.w_words, k), "")
+        }
+        k = k + 1
+    }
+    nx = "NEXT DEPTH"
+    if f.idx + 1 >= depths.NDEPTH { nx = "ENDLESS ->" }
+    menu.set_label(m, sc.w_next, nx)
+    menu.push(engine.engine_menus(e), m)
+    if list.size(draft) > 0 { menu.set_focus(m, line_id(sc.w_boons, 0)) } else { menu.set_focus(m, sc.w_next) }
+}
+
+tenths(v: float) -> string {
+    t = ((v * 10.0) + 0.5) as int
+    return "${t / 10}.${t % 10}"
+}
+
+open_lose(sc: *Screens, e: *Engine, f: *Fight, kept: int) {
+    m = sc.lose as *Menu
+    w = list.new()
+    left = arena.alive_count(f)
+    s = "s"
+    if left == 1 { s = "" }
+    _a = list.add(w, "SCORE ${f.score}")
+    _b = list.add(w, "wave ${f.wave + 1} of ${f.wave_max}  -  best chain ${f.best}x")
+    _c = list.add(w, "Depth ${f.idx + 1}  -  ${left} foe${s} still standing")
+    _d = list.add(w, "carried ${f.gold - kept} home lost, ${kept} recovered")
+    _e = list.add(w, "")
+    _f = list.add(w, "Dash THROUGH the wind-up - the red circle is your warning.")
+    _g = list.add(w, "PRESS R TO GO AGAIN")
+    set_lines(m, sc.l_lines, w)
+    list.free(w)
+    menu.push(engine.engine_menus(e), m)
+    menu.set_focus(m, sc.l_retry)
+}
+
+open_pause(sc: *Screens, e: *Engine, f: *Fight) {
+    menus = engine.engine_menus(e)
+    if menu.is_open(menus) { return }
+    m = sc.pause as *Menu
+    d = f.depth as *Depth
+    w = list.new()
+    _a = list.add(w, "DEPTH ${f.idx + 1} - ${d.name}")
+    _b = list.add(w, d.desc)
+    _c = list.add(w, "wave ${f.wave + 1} / ${f.wave_max}   score ${f.score}   plunder ${f.gold}   ${tenths(f.time)}s")
+    _d = list.add(w, "")
+    k = 0
+    while k < list.size(f.bounties) {
+        b = list.get_raw(f.bounties, k) as *BountyState
+        mark = "-"
+        if b.done { mark = "v" }
+        if b.lost { mark = "x" }
+        _e = list.add(w, "${mark}  ${b.label}")
+        k = k + 1
+    }
+    set_lines(m, sc.p_lines, w)
+    list.free(w)
+    menu.push(menus, m)
+    menu.set_focus(m, sc.p_resume)
+}
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+
+// Take boon k of the draft (the 1 2 3 keys).
+take_boon(sc: *Screens, k: int) {
+    if sc.draft == null || k >= list.size(sc.draft) { return }
+    b = list.get_raw(sc.draft, k) as *Boon
+    sc.want = WANT_BOON
+    sc.want_boon = b.id
+}
+
+// The frame's clicks: what the screens want.
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    c = sc.camp as *Campaign
+    sc.want = WANT_NONE
+    t = sc.title as *Menu
+    s = sc.select as *Menu
+    if menu.top(menus) == t { sc.oath = menu.choice_index(t, sc.t_oath) }
+    if menu.top(menus) == s { sc.oath = menu.choice_index(s, sc.s_oath) }
+    if sc.oath != c.oath {
+        c.oath = sc.oath
+        menu.set_value(t, sc.t_oath, sc.oath as float)
+    }
+    if clicked(menus, t, sc.t_play) { open_select(sc, e) }
+    if clicked(menus, t, sc.t_quit) { sc.want = WANT_QUIT }
+    if clicked(menus, s, sc.s_descend) {
+        sc.want = WANT_DEPTH
+        sc.want_depth = frontier(sc)
+    }
+    if clicked(menus, s, sc.s_altar) { open_altar(sc, e) }
+    if clicked(menus, s, sc.s_back) { sc.want = WANT_TITLE }
+    if menu.top(menus) == s {
+        picked = menu.picked(sc.s_list as *Scroll)
+        if picked >= 0 && campaign.unlocked(c, picked, sc.all) {
+            sc.want = WANT_DEPTH
+            sc.want_depth = picked
+        }
+    }
+    a = sc.altar as *Menu
+    if clicked(menus, a, sc.a_back) {
+        _p = menu.pop(menus)
+        open_select(sc, e)
+    }
+    if menu.top(menus) == a {
+        picked = menu.picked(sc.a_list as *Scroll)
+        if picked >= 0 && campaign.buy(c, picked) {
+            _sv = campaign.save(c)
+            menu.set_label(a, sc.a_purse, "${c.wallet} plunder to spend on power - relics last for every depth")
+        }
+    }
+    w = sc.win as *Menu
+    k = 0
+    while k < 3 {
+        if clicked(menus, w, line_id(sc.w_boons, k)) { take_boon(sc, k) }
+        k = k + 1
+    }
+    if clicked(menus, w, sc.w_next) { sc.want = WANT_NEXT }
+    if clicked(menus, w, sc.w_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, w, sc.w_select) { sc.want = WANT_SELECT }
+    l = sc.lose as *Menu
+    if clicked(menus, l, sc.l_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, l, sc.l_select) { sc.want = WANT_SELECT }
+    p = sc.pause as *Menu
+    if clicked(menus, p, sc.p_resume) { sc.want = WANT_RESUME }
+    if clicked(menus, p, sc.p_retry) { sc.want = WANT_RETRY }
+    if clicked(menus, p, sc.p_select) { sc.want = WANT_SELECT }
+    if clicked(menus, p, sc.p_quit) { sc.want = WANT_QUIT }
+}
+
+top_is(sc: *Screens, e: *Engine, which: int) -> bool {
+    menus = engine.engine_menus(e)
+    m = sc.title
+    match which {
+        1 -> { m = sc.select }
+        2 -> { m = sc.altar }
+        3 -> { m = sc.win }
+        4 -> { m = sc.lose }
+        5 -> { m = sc.pause }
+        _ -> { }
+    }
+    return (menu.top(menus) as ptr) == m
+}

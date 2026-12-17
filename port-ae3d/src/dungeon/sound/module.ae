@@ -1,0 +1,154 @@
+// dungeon.sound: every sound of the crypt made as it is heard (ae3d.synth
+// through kit.sfx), none from a file, as the original made its own with
+// Web Audio oscillators and noise through a compressor and a code-built
+// stone-chamber reverb (R9). Every family and every action has its own
+// voice (R4/R9/R13/R18/R19): the swing, the whiff, a hit climbing with the
+// chain, the clang of a blocked blow, the squish, the bone clack, the boom,
+// the spike, the burn, the mist, the runes, a kill, a coin, the hurt, the
+// heartbeat, the dash, the tell, the portal's arpeggio, the boon, the phase,
+// the win, the loss, the summon, a new company, the chain's chord, the
+// shield breaking, the mill, the star, the mimic's screech, the spit, the
+// dig, the elite's call, the menu tick, fury and its end. Under them the
+// crypt's drone that swells with the horde, a slow bell, and a heartbeat on
+// the last heart (the original's ambience).
+//
+// A hidden run (AE3D_HIDDEN) opens no sound device unless AE3D_AUDIO says
+// so, and shoot.sh's AE3D_AUDIO=headless keeps it silent (kit.sfx).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.synth
+import ae3d.audio
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import dungeon.arena
+
+struct Sounds {
+    sfx: ptr                // *KitSfx
+    drone: ptr              // *SynthVoice
+    bell: ptr
+    heart_t: float
+    bell_t: float
+    level: float
+    r: ptr                  // *KitRng
+}
+
+sounds(e: *Engine) -> *Sounds {
+    s = heap.new(Sounds)
+    // kit.sfx's table, but its mixer made here and played only once every
+    // voice is in it (kit.sfx.start plays at once, and voices added to a
+    // mixer already playing raced the audio thread: a crash one run in
+    // three; ENGINE_GAPS, Crypt Cleaver)
+    x = heap.new(KitSfx)
+    x.sounds = list.new()
+    m = synth.mixer(48000) {
+        bus("ambience") { reverb(0.85, 0.5, 0.3) }
+        bus("world") {
+            compressor(-16.0, 9.0)
+            reverb(0.7, 0.5, 0.3)
+        }
+        bus("ui") { reverb(0.5, 0.4, 0.18) }
+        master() { limiter(-1.0) }
+    }
+    x.mixer = m as ptr
+    s.sfx = x as ptr
+    sfx.add(x, "swing", 0.1, 1.0, 0.0, synth.voice(m, "world") { white(1.0) bandpass(2600.0, 1.0) sweep(0.2, 0.13) adsr(0.004, 0.13, 0.0, 0.05) gain(0.22) })
+    sfx.add(x, "whiff", 0.06, 1.0, 0.0, synth.voice(m, "world") { white(1.0) lowpass(900.0) adsr(0.004, 0.09, 0.0, 0.04) gain(0.08) })
+    sfx.add(x, "hit", 0.06, 1.0, 0.06, synth.voice(m, "world") { square(300.0, 1.0, 0.5) sweep(0.3, 0.09) white(0.6) bandpass(1400.0, 1.0) adsr(0.002, 0.09, 0.0, 0.05) gain(0.2) })
+    sfx.add(x, "clang", 0.08, 1.0, 0.0, synth.voice(m, "world") { square(760.0, 1.0, 0.5) sweep(0.32, 0.12) sine(1500.0, 0.4) white(0.5) highpass(900.0) adsr(0.001, 0.14, 0.0, 0.08) gain(0.16) })
+    sfx.add(x, "squish", 0.15, 1.0, 0.0, synth.voice(m, "world") { sine(260.0) sweep(0.27, 0.2) brown(0.6) lowpass(700.0) adsr(0.004, 0.2, 0.0, 0.08) gain(0.22) })
+    sfx.add(x, "clack", 0.04, 1.0, 0.0, synth.voice(m, "world") { white(1.0) bandpass(2400.0, 2.0) square(420.0, 0.5, 0.5) sweep(0.43, 0.07) adsr(0.001, 0.06, 0.0, 0.03) gain(0.2) })
+    sfx.add(x, "boom", 0.5, 1.0, 0.0, synth.voice(m, "world") { sine(120.0) sweep(0.27, 0.6) brown(1.0) lowpass(900.0) adsr(0.002, 0.6, 0.0, 0.4) drive(2.0, 0.6) gain(0.36) })
+    sfx.add(x, "spike", 0.1, 1.0, 0.0, synth.voice(m, "world") { white(1.0) bandpass(3200.0, 1.0) sweep(2.8, 0.14) square(900.0, 0.4, 0.5) adsr(0.001, 0.14, 0.0, 0.05) gain(0.22) })
+    sfx.add(x, "burn", 0.3, 1.0, 0.0, synth.voice(m, "world") { brown(1.0) lowpass(500.0) adsr(0.02, 0.35, 0.0, 0.1) gain(0.15) })
+    sfx.add(x, "mist", 0.3, 1.0, 0.0, synth.voice(m, "world") { white(1.0) bandpass(3000.0, 1.0) sweep(0.2, 0.4) sine(900.0, 0.4) adsr(0.02, 0.4, 0.0, 0.2) gain(0.12) })
+    sfx.add(x, "runes", 0.2, 1.0, 0.0, synth.voice(m, "ui") { triangle(880.0) sweep(1.5, 0.22) triangle(1180.0, 0.6) triangle(1560.0, 0.4) adsr(0.003, 0.22, 0.0, 0.15) gain(0.1) })
+    sfx.add(x, "kill", 0.18, 1.0, 0.05, synth.voice(m, "world") { triangle(520.0) sweep(0.27, 0.22) white(0.4) bandpass(900.0, 1.0) adsr(0.003, 0.22, 0.0, 0.1) gain(0.22) })
+    sfx.add(x, "coin", 0.1, 1.0, 0.0, synth.voice(m, "ui") { fm(880.0) { op(1.0, 1.0) op(1.5, 0.5) } adsr(0.002, 0.16, 0.0, 0.1) gain(0.14) })
+    sfx.add(x, "hurt", 0.25, 1.0, 0.0, synth.voice(m, "world") { saw(180.0) sweep(0.33, 0.28) brown(0.6) lowpass(600.0) adsr(0.003, 0.28, 0.0, 0.15) drive(1.8, 0.6) gain(0.28) })
+    sfx.add(x, "heart", 0.14, 1.0, 0.0, synth.voice(m, "world") { sine(110.0) sweep(0.64, 0.16) adsr(0.004, 0.16, 0.0, 0.08) gain(0.26) })
+    sfx.add(x, "dash", 0.18, 1.0, 0.0, synth.voice(m, "world") { white(1.0) bandpass(900.0, 1.0) sweep(3.3, 0.2) adsr(0.01, 0.2, 0.0, 0.08) gain(0.2) })
+    sfx.add(x, "tele", 0.05, 1.0, 0.0, synth.voice(m, "ui") { sine(700.0) adsr(0.002, 0.06, 0.0, 0.03) gain(0.08) })
+    sfx.add(x, "portal", 0.5, 1.0, 0.0, synth.voice(m, "ui") { sine(523.0) sine(659.0, 0.7) sine(784.0, 0.6) sine(1046.0, 0.4) adsr(0.05, 0.6, 0.0, 0.5) gain(0.12) })
+    sfx.add(x, "boon", 0.4, 1.0, 0.0, synth.voice(m, "ui") { triangle(660.0) triangle(880.0, 0.8) triangle(1320.0, 0.6) adsr(0.02, 0.4, 0.0, 0.3) gain(0.14) })
+    sfx.add(x, "phase", 0.8, 1.0, 0.0, synth.voice(m, "world") { saw(90.0) sweep(2.6, 0.9) white(0.6) bandpass(800.0, 0.8) adsr(0.02, 0.9, 0.0, 0.4) gain(0.24) })
+    sfx.add(x, "win", 0.6, 1.0, 0.0, synth.voice(m, "ui") { triangle(523.0) triangle(659.0, 0.8) triangle(784.0, 0.7) triangle(1046.0, 0.5) triangle(1318.0, 0.4) adsr(0.02, 0.7, 0.0, 0.5) gain(0.16) })
+    sfx.add(x, "lose", 0.7, 1.0, 0.0, synth.voice(m, "world") { saw(392.0) sweep(0.5, 0.8) saw(262.0, 0.6) lowpass(1200.0) adsr(0.02, 0.8, 0.0, 0.5) gain(0.14) })
+    sfx.add(x, "summon", 0.3, 1.0, 0.0, synth.voice(m, "world") { triangle(220.0) sweep(2.0, 0.3) white(0.4) bandpass(800.0, 1.0) adsr(0.02, 0.3, 0.0, 0.15) gain(0.18) })
+    sfx.add(x, "wave", 0.6, 1.0, 0.0, synth.voice(m, "world") { saw(70.0) sweep(2.0, 0.7) sine(330.0, 0.4) brown(0.5) lowpass(900.0) adsr(0.03, 0.7, 0.0, 0.4) gain(0.2) })
+    sfx.add(x, "chain", 0.22, 1.0, 0.06, synth.voice(m, "ui") { triangle(440.0) triangle(660.0, 0.8) triangle(880.0, 0.6) adsr(0.004, 0.22, 0.0, 0.15) gain(0.12) })
+    sfx.add(x, "shield", 0.3, 1.0, 0.0, synth.voice(m, "world") { square(1200.0, 1.0, 0.5) sweep(0.25, 0.16) white(0.8) highpass(700.0) saw(180.0, 0.6) adsr(0.002, 0.3, 0.0, 0.15) gain(0.2) })
+    sfx.add(x, "mill", 0.5, 1.0, 0.0, synth.voice(m, "world") { saw(60.0) sweep(2.5, 0.55) brown(0.6) lowpass(1400.0) adsr(0.02, 0.55, 0.0, 0.2) gain(0.22) })
+    sfx.add(x, "star", 0.5, 1.0, 0.0, synth.voice(m, "ui") { sine(784.0) sine(1046.0, 0.8) sine(1568.0, 0.6) adsr(0.02, 0.5, 0.0, 0.4) gain(0.14) })
+    sfx.add(x, "screech", 0.3, 1.0, 0.0, synth.voice(m, "world") { saw(1400.0) sweep(0.13, 0.34) white(0.8) bandpass(3600.0, 1.0) square(90.0, 0.5, 0.5) adsr(0.002, 0.34, 0.0, 0.2) gain(0.22) })
+    sfx.add(x, "spit", 0.15, 1.0, 0.0, synth.voice(m, "world") { white(1.0) lowpass(1800.0) sine(420.0, 0.6) sweep(0.29, 0.2) adsr(0.003, 0.18, 0.0, 0.08) gain(0.2) })
+    sfx.add(x, "dig", 0.4, 1.0, 0.0, synth.voice(m, "world") { brown(1.0) lowpass(700.0) saw(70.0, 0.6) sweep(2.5, 0.4) adsr(0.01, 0.42, 0.0, 0.2) gain(0.22) })
+    sfx.add(x, "elite", 0.6, 1.0, 0.0, synth.voice(m, "world") { saw(196.0) saw(262.0, 0.6) brown(0.4) lowpass(1600.0) adsr(0.05, 0.7, 0.0, 0.4) gain(0.13) })
+    sfx.add(x, "ui", 0.04, 1.0, 0.0, synth.voice(m, "ui") { square(880.0, 1.0, 0.5) sweep(1.34, 0.05) adsr(0.001, 0.05, 0.0, 0.02) gain(0.06) })
+    sfx.add(x, "fury", 0.5, 1.0, 0.0, synth.voice(m, "world") { saw(110.0) sweep(1.5, 0.5) saw(164.0, 0.7) saw(220.0, 0.5) white(0.5) bandpass(1200.0, 0.8) adsr(0.02, 0.55, 0.0, 0.3) gain(0.16) })
+    sfx.add(x, "fury_end", 0.3, 1.0, 0.0, synth.voice(m, "world") { saw(300.0) sweep(0.3, 0.34) brown(0.4) lowpass(900.0) adsr(0.01, 0.34, 0.0, 0.15) gain(0.13) })
+    // the crypt's drone: three saws through a low filter, and the wind in it
+    s.drone = synth.voice(m, "ambience") {
+        saw(55.0)
+        saw(82.5, 0.9)
+        saw(110.3, 0.8)
+        lowpass(340.0, 2.0)
+        white(0.15)
+        held()
+        gain(0.02)  tag("loud")
+    } as ptr
+    s.bell = synth.voice(m, "ambience") { sine(110.0) tag("pitch") triangle(220.0, 0.3) adsr(0.01, 2.6, 0.0, 1.4) gain(0.05) } as ptr
+    synth.note_on(s.drone as *SynthVoice)
+    // a hidden run plays through the engine's headless mixer, never aloud
+    // (ENGINE_GAPS 14 and Ghosthunt's note); a seen one through the device
+    hidden = core.env_int("AE3D_HIDDEN", 0) != 0
+    if hidden && core.env_int("DUNGEON_SOUND", 0) == 0 {
+        if audio.of(e) == null { _a = audio.attach_headless(e, 48000) }
+    }
+    x.player = synth.play(e, m) as ptr
+    s.r = rng.seeded(73) as ptr
+    s.bell_t = 9.0
+    return s
+}
+
+// The frame's sounds (what the rules asked for), and the crypt under them:
+// the drone swells with the horde (R9), a slow bell, the last heart beating.
+frame(s: *Sounds, fx: *KitJuice, f: *Fight, playing: bool, dt: float) {
+    x = s.sfx as *KitSfx
+    sfx.hear(x, fx)
+    want = 0.16
+    if playing {
+        want = 0.20 + arena.minf(0.22, (arena.alive_count(f) as float) * 0.02)
+        if f.cleared { want = 0.12 }
+    }
+    s.level = s.level + (want - s.level) * arena.minf(1.0, dt * 1.5)
+    synth.set(s.drone as *SynthVoice, "loud", s.level * 0.13)
+    if playing {
+        s.bell_t = s.bell_t - dt
+        if s.bell_t < 0.0 {
+            r = s.r as *KitRng
+            s.bell_t = rng.between(r, 9.0, 17.0)
+            k = rng.below(r, 4)
+            ratio = 1.0
+            if k == 1 { ratio = 1.335 }
+            if k == 2 { ratio = 1.498 }
+            if k == 3 { ratio = 1.782 }
+            synth.set_pitch(s.bell as *SynthVoice, ratio)
+            synth.trigger(s.bell as *SynthVoice, 0.1)
+        }
+        if arena.hero_of(f).hp == 1 && !f.dead {
+            s.heart_t = s.heart_t - dt
+            if s.heart_t < 0.0 {
+                s.heart_t = 1.15
+                _p = sfx.play(x, "heart", 1.0)
+            }
+        }
+    }
+}
+
+play(s: *Sounds, name: string) { _p = sfx.play(s.sfx as *KitSfx, name, 1.0) }

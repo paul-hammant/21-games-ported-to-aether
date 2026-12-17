@@ -1,0 +1,100 @@
+// dungeon.bot: the original's DBG.bot, the crude autopilot that drives the
+// whole flow without a keyboard: the nearest live foe is the target (the
+// portal once the room is clear; a coin when nothing is near); walk to it
+// until it is within a stride, aim at it, hold the slash when it is close;
+// roll away (to the left, as the original's did) from a wind-up close by.
+// Pure: it writes an Intent.
+//
+//     it = bot.drive(f, it, dodge)
+
+import std.list
+import dungeon.arena
+import dungeon.fight
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+drive(f: *Fight, it_in: Intent, dodge: bool) -> Intent {
+    it = it_in
+    h = arena.hero_of(f)
+    tx = 0.0
+    tz = 0.0
+    bd = 1000000000.0
+    found = false
+    k = 0
+    while k < arena.foe_count(f) {
+        e = arena.foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 && e.state != arena.ST_BURIED {
+            d = arena.hypot(e.x - h.x, e.z - h.z)
+            if d < bd {
+                bd = d
+                tx = e.x
+                tz = e.z
+                found = true
+            }
+        }
+        k = k + 1
+    }
+    portal = false
+    if f.cleared {
+        d = arena.hypot(f.portal_x - h.x, f.portal_z - h.z)
+        if d < bd {
+            bd = d
+            tx = f.portal_x
+            tz = f.portal_z
+            found = true
+            portal = true
+        }
+    }
+    if !found {
+        cd = 6.0
+        k = 0
+        while k < list_size(f) {
+            p = pickup_at(f, k)
+            if !p.heart {
+                d = arena.hypot(p.x - h.x, p.z - h.z)
+                if d < cd {
+                    cd = d
+                    tx = p.x
+                    tz = p.z
+                    found = true
+                }
+            }
+            k = k + 1
+        }
+        if !found { return it }
+    }
+    it.ax = tx
+    it.az = tz
+    dx = tx - h.x
+    dz = tz - h.z
+    d = arena.hypot(dx, dz)
+    want = 1.5
+    if portal { want = 0.2 }
+    it.mx = 0.0
+    it.mz = 0.0
+    if d > want {
+        if dx > 0.35 { it.mx = 1.0 }
+        if dx < -0.35 { it.mx = -1.0 }
+        if dz > 0.35 { it.mz = 1.0 }
+        if dz < -0.35 { it.mz = -1.0 }
+    }
+    it.held = !portal && bd < 2.4
+    if dodge && h.dash_cd <= 0.0 {
+        danger = false
+        k = 0
+        while k < arena.foe_count(f) {
+            e = arena.foe_at(f, k)
+            if !e.dead && e.tel > 0.0 && arena.hypot(e.x - h.x, e.z - h.z) < 4.5 { danger = true }
+            k = k + 1
+        }
+        if danger && arena.chance(f, 0.35 * 0.25) {
+            it.mx = -1.0
+            it.dash = true
+        }
+    }
+    return it
+}
+
+list_size(f: *Fight) -> int { return list.size(f.pickups) }
+pickup_at(f: *Fight, k: int) -> *Pickup { return list.get_raw(f.pickups, k) as *Pickup }

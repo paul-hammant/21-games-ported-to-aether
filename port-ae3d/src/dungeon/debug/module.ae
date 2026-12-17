@@ -1,0 +1,199 @@
+// dungeon.debug: the debug start, the original's URL hashes (#all, #lvlN,
+// #win, #lose) and window.DBG hooks as environment variables:
+//
+//     DUNGEON_LEVEL=7            start on depth 7 (#lvl7); 25 and up are endless
+//     DUNGEON_ALL=1              every depth open (#all)
+//     DUNGEON_OATH=1             the nightmare oath (DBG.oath)
+//     DUNGEON_SCREEN=title       a screen up: title, select, altar, win, lose, pause
+//     DUNGEON_DEMO=n             a scripted demo (dungeon.demos)
+//     DUNGEON_SPAWN=bulwark      that family 3.4 m ahead (DBG.spawn); "all" the
+//                                roster in rows (a gallery); a list "a,b,c"
+//     DUNGEON_ELITE=warden       the spawned ones crowned (DBG.elites)
+//     DUNGEON_CLEAR=1            the depth's own foes taken away
+//     DUNGEON_STILL=1            nobody moves (foes hold for a portrait)
+//     DUNGEON_GOD=1              the knight cannot be hurt (DBG.god)
+//     DUNGEON_FURY=1             the knight alight (DBG.fury)
+//     DUNGEON_BOONS=cinder,whirl the run's boons;  DUNGEON_RELICS=heart:2,sunder:1
+//     DUNGEON_GOLD=n, _HP=n, _COMBO=n, _WAVE=n (the company to start at)
+//     DUNGEON_POS=x,z            where the knight starts
+//     DUNGEON_SEED=n             the depth's generator
+//     DUNGEON_LOG=1              what happens, printed
+//     DUNGEON_SAVE=path          the save file (build/dungeon.save by hand; none scripted)
+
+import std.os
+import std.string
+import std.list
+import ae3d.core
+import dungeon.foes
+import dungeon.boons
+import dungeon.arena
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+level() -> int {
+    n = core.env_int("DUNGEON_LEVEL", 1) - 1
+    if n < 0 { n = 0 }
+    return n
+}
+
+all_open() -> bool { return core.env_int("DUNGEON_ALL", 0) != 0 }
+oath() -> int { return core.env_int("DUNGEON_OATH", 0) }
+demo() -> int { return core.env_int("DUNGEON_DEMO", 0) }
+log() -> bool { return core.env_int("DUNGEON_LOG", 0) != 0 }
+god() -> bool { return core.env_int("DUNGEON_GOD", 0) != 0 }
+still() -> bool { return core.env_int("DUNGEON_STILL", 0) != 0 }
+seed() -> int { return core.env_int("DUNGEON_SEED", 1) }
+
+text(name: string) -> string {
+    s = os.getenv(name)
+    if s == null { return "" }
+    return s
+}
+
+screen() -> string { return text("DUNGEON_SCREEN") }
+
+// The run's boons from DUNGEON_BOONS (or a demo's list).
+boons_into(r: *Run, s: string) {
+    if s == "" { return }
+    ps = string.split(s, ",")
+    k = 0
+    while k < string.array_size(ps) {
+        _t = boons.take(r, string.array_get(ps, k))
+        k = k + 1
+    }
+    string.array_free(ps)
+}
+
+// Relic levels from DUNGEON_RELICS ("heart:2,sunder:1").
+relics_into(levels: ptr, s: string) {
+    if s == "" { return }
+    lv = levels as int[]
+    ps = string.split(s, ",")
+    k = 0
+    while k < string.array_size(ps) {
+        kv = string.split(string.array_get(ps, k), ":")
+        if string.array_size(kv) >= 1 {
+            i = boons.relic_index(string.array_get(kv, 0))
+            n = 1
+            if string.array_size(kv) >= 2 {
+                v, err = string.to_int(string.array_get(kv, 1))
+                if err == "" { n = v }
+            }
+            if i >= 0 { lv[i] = n }
+        }
+        string.array_free(kv)
+        k = k + 1
+    }
+    string.array_free(ps)
+}
+
+// What a start sets up: from the environment, or a demo's plan over it.
+struct Setup {
+    summon: string
+    elite: string
+    clear: bool
+    wave: int
+    god: bool
+    fury: bool
+    still: bool
+}
+
+from_env() -> Setup {
+    return Setup { summon: text("DUNGEON_SPAWN"), elite: text("DUNGEON_ELITE"), clear: core.env_int("DUNGEON_CLEAR", 0) != 0,
+                   wave: core.env_int("DUNGEON_WAVE", 1), god: god(), fury: core.env_int("DUNGEON_FURY", 0) != 0, still: still() }
+}
+
+// The depth as the environment (or a demo) wants it at its start.
+stock(f: *Fight, su: Setup) {
+    h = arena.hero_of(f)
+    pos = text("DUNGEON_POS")
+    if pos != "" {
+        ps = string.split(pos, ",")
+        if string.array_size(ps) == 2 {
+            x, ex = string.to_float(string.array_get(ps, 0))
+            z, ez = string.to_float(string.array_get(ps, 1))
+            if ex == "" && ez == "" {
+                h.x = x
+                h.z = z
+            }
+        }
+        string.array_free(ps)
+    }
+    if su.clear { list.clear(f.foes) }
+    wv = su.wave - 1
+    if wv > 0 && wv < f.wave_max {
+        list.clear(f.foes)
+        f.wave = wv
+        f.total = arena.spawn_company(f, wv, false)
+    }
+    affix = foes.affix_of(su.elite)
+    sp = su.summon
+    if sp == "all" {
+        list.clear(f.foes)
+        k = 0
+        while k < foes.KINDS {
+            row = k / 7
+            col = k % 7
+            x = ((col as float) - 3.0) * 2.6
+            z = 0.0 - 4.5 + (row as float) * 3.6
+            e = arena.spawn_foe(f, k, x, z, 1.0, 1.0, 0.0, affix)
+            e.spawn_t = 0.0
+            e.yaw = 0.0
+            if k == foes.MIMIC {
+                e.disguised = false
+                e.state = arena.ST_WALK
+            }
+            k = k + 1
+        }
+        h.x = 0.0
+        h.z = 6.2
+    } else if sp != "" {
+        ps = string.split(sp, ",")
+        n = string.array_size(ps)
+        k = 0
+        while k < n {
+            kind = foes.kind_of(string.array_get(ps, k))
+            if kind >= 0 {
+                side = ((k as float) - ((n - 1) as float) * 0.5) * 2.6
+                ax = sin(h.yaw)
+                az = cos(h.yaw)
+                e = arena.spawn_foe(f, kind, h.x + ax * 3.4 - az * side, h.z + az * 3.4 + ax * side, f.hp_mul, f.spd_mul, 0.0, affix)
+                e.spawn_t = 0.0
+                f.total = f.total + 1
+            }
+            k = k + 1
+        }
+        string.array_free(ps)
+    }
+    if su.god { h.inv = 1000000000.0 }
+    if su.fury { arena.fury_start(f) }
+    f.gold = core.env_int("DUNGEON_GOLD", f.gold)
+    h.hp = core.env_int("DUNGEON_HP", h.hp)
+    f.combo = core.env_int("DUNGEON_COMBO", f.combo)
+    if f.combo > f.best { f.best = f.combo }
+    if su.still {
+        f.grace = 1000000000.0
+        k = 0
+        while k < arena.foe_count(f) {
+            e = arena.foe_at(f, k)
+            e.atk_cd = 1000000000.0
+            e.calm = 0.0
+            k = k + 1
+        }
+    }
+}
+
+// Held still every frame (a portrait): no foe moves or attacks.
+hold(f: *Fight, su: Setup) {
+    if !su.still { return }
+    k = 0
+    while k < arena.foe_count(f) {
+        e = arena.foe_at(f, k)
+        e.atk_cd = 1000000000.0
+        e.spd0 = 0.0
+        e.hold_r = 0.0
+        e.press_t = 1000.0
+        k = k + 1
+    }
+}

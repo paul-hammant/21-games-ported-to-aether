@@ -1,0 +1,217 @@
+// dungeon.campaign: the crypt's save (the original's localStorage
+// 'cryptCleaverSave'): how deep the knight has reached, each depth's stars,
+// best plunder and best score, the purse of plunder carried home (the
+// wallet the altar spends), the relics bought, the oath sworn, the endless
+// best. Kept as text in a file: DUNGEON_SAVE names it (build/dungeon.save
+// when played by hand; none on a scripted run, so a shot never writes one).
+//
+//     c = campaign.load()
+//     campaign.record_win(c, f)          // a depth won: stars, bests, the purse
+//     campaign.buy(c, k)                 // relic k at the altar
+//     campaign.save(c)
+
+import std.fs
+import std.os
+import std.string
+import ae3d.core
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+
+extern calloc(count: int, size: int) -> ptr
+
+const SLOTS = 26            // 24 depths and room to spare
+
+struct Campaign {
+    path: string
+    u: int                  // the deepest depth open (an index)
+    stars: ptr              // int[SLOTS]
+    gold: ptr               // int[SLOTS]
+    best: ptr               // int[SLOTS]
+    wallet: int
+    relics: ptr             // int[16]
+    oath: int
+    endless_best: int
+}
+
+fresh() -> *Campaign {
+    c = heap.new(Campaign)
+    c.path = ""
+    c.stars = calloc(SLOTS, 4)
+    c.gold = calloc(SLOTS, 4)
+    c.best = calloc(SLOTS, 4)
+    c.relics = calloc(16, 4)
+    return c
+}
+
+save_path() -> string {
+    p = os.getenv("DUNGEON_SAVE")
+    if p != null && p != "" { return p }
+    if core.env_int("AE3D_FRAMES", 0) > 0 { return "" }
+    return "build/dungeon.save"
+}
+
+load() -> *Campaign {
+    c = fresh()
+    c.path = save_path()
+    if c.path != "" {
+        text, err = fs.read(c.path)
+        if err == "" { _r = read(c, text) }
+    }
+    return c
+}
+
+stars_at(c: *Campaign, i: int) -> int {
+    if i < 0 || i >= SLOTS { return 0 }
+    return (c.stars as int[])[i]
+}
+
+best_at(c: *Campaign, i: int) -> int {
+    if i < 0 || i >= SLOTS { return 0 }
+    return (c.best as int[])[i]
+}
+
+gold_at(c: *Campaign, i: int) -> int {
+    if i < 0 || i >= SLOTS { return 0 }
+    return (c.gold as int[])[i]
+}
+
+total_stars(c: *Campaign) -> int {
+    n = 0
+    k = 0
+    while k < depths.NDEPTH {
+        n = n + stars_at(c, k)
+        k = k + 1
+    }
+    return n
+}
+
+// Depth i open? (#all opens everything; the endless card wants a star.)
+unlocked(c: *Campaign, i: int, all: bool) -> bool {
+    if all { return true }
+    if i == depths.NDEPTH { return total_stars(c) > 0 && c.u >= depths.NDEPTH }
+    return i <= c.u
+}
+
+struct WinRecord {
+    new_best: bool
+    prev_best: int
+    purse: int
+}
+
+// A depth won: its stars, its bests, the next one opened, the plunder banked.
+record_win(c: *Campaign, f: *Fight) -> WinRecord {
+    i = f.idx
+    r = WinRecord { new_best: false, prev_best: 0, purse: 0 }
+    if i < SLOTS {
+        st = c.stars as int[]
+        if f.stars > st[i] { st[i] = f.stars }
+        gd = c.gold as int[]
+        if f.gold > gd[i] { gd[i] = f.gold }
+        bs = c.best as int[]
+        r.prev_best = bs[i]
+        if f.score > bs[i] {
+            bs[i] = f.score
+            r.new_best = true
+        }
+    }
+    if (f.depth as *Depth).endless > 0 && f.score > c.endless_best { c.endless_best = f.score }
+    if i + 1 > c.u { c.u = i + 1 }
+    c.wallet = c.wallet + f.gold
+    r.purse = c.wallet
+    return r
+}
+
+// A loss: half the plunder carried home.
+record_loss(c: *Campaign, kept: int) { c.wallet = c.wallet + kept }
+
+// Relic k bought (false if it is mastered or the purse is short).
+buy(c: *Campaign, k: int) -> bool {
+    lv = c.relics as int[]
+    r = boons.relic_at(k)
+    if lv[k] >= r.most { return false }
+    p = boons.price(r, lv[k])
+    if c.wallet < p { return false }
+    c.wallet = c.wallet - p
+    lv[k] = lv[k] + 1
+    return true
+}
+
+write(c: *Campaign) -> string {
+    out = "dungeon 1\nu ${c.u}\nw ${c.wallet}\nd ${c.oath}\neb ${c.endless_best}\n"
+    k = 0
+    while k < SLOTS {
+        if stars_at(c, k) > 0 || best_at(c, k) > 0 { out = "${out}s ${k} ${stars_at(c, k)} ${best_at(c, k)} ${gold_at(c, k)}\n" }
+        k = k + 1
+    }
+    k = 0
+    while k < 16 {
+        n = (c.relics as int[])[k]
+        if n > 0 { out = "${out}r ${k} ${n}\n" }
+        k = k + 1
+    }
+    return out
+}
+
+number(parts: ptr, k: int) -> int {
+    if k >= string.array_size(parts) { return 0 }
+    v, err = string.to_int(string.array_get(parts, k))
+    if err != "" { return 0 }
+    return v
+}
+
+// Progress read back; what does not belong is left out, never trusted.
+read(c: *Campaign, text: string) -> bool {
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    if n < 1 || string.array_get(lines, 0) != "dungeon 1" {
+        string.array_free(lines)
+        return false
+    }
+    k = 1
+    while k < n {
+        row = string.split(string.array_get(lines, k), " ")
+        if string.array_size(row) >= 2 {
+            key = string.array_get(row, 0)
+            match key {
+                "u" -> { c.u = number(row, 1) }
+                "w" -> { c.wallet = number(row, 1) }
+                "d" -> { c.oath = number(row, 1) }
+                "eb" -> { c.endless_best = number(row, 1) }
+                "s" -> {
+                    i = number(row, 1)
+                    if i >= 0 && i < SLOTS {
+                        s = number(row, 2)
+                        if s < 0 { s = 0 }
+                        if s > 3 { s = 3 }
+                        (c.stars as int[])[i] = s
+                        (c.best as int[])[i] = number(row, 3)
+                        (c.gold as int[])[i] = number(row, 4)
+                    }
+                }
+                "r" -> {
+                    i = number(row, 1)
+                    if i >= 0 && i < boons.relic_count() {
+                        v = number(row, 2)
+                        if v < 0 { v = 0 }
+                        if v > boons.relic_at(i).most { v = boons.relic_at(i).most }
+                        (c.relics as int[])[i] = v
+                    }
+                }
+                _ -> { }
+            }
+        }
+        string.array_free(row)
+        k = k + 1
+    }
+    string.array_free(lines)
+    if c.u < 0 { c.u = 0 }
+    if c.oath < 0 || c.oath > 1 { c.oath = 0 }
+    return true
+}
+
+save(c: *Campaign) -> bool {
+    if c.path == "" { return false }
+    err = fs.write(c.path, write(c))
+    return err == ""
+}

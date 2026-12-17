@@ -1,0 +1,414 @@
+// dungeon.fx: everything in the crypt that is not a wall, a foe or the
+// knight, drawn from the fight's numbers each frame. Sparks and puffs by
+// name (kit.sparks on ae3d.particles: the original's pooled additive sparks
+// and normal puffs); light on the floor (R15's small ember spawn tells,
+// R14's expanding flashes, splats of what died); the slash's wake sweeping
+// its arc (R21); arrows, hex orbs and rail bolts with their wakes; the
+// toads' globs and the acid pools; rail and hook lanes; shockwave rings;
+// coins spinning so an edge catches the torch (R13) and hearts; the traps
+// (R5's raised iron grate, its spikes idling proud of the plate, R17's soft
+// heat tell; the magma under its cracked crust with a rim of rock; the bone
+// mill with its forge-lit sockets and its lane of light before it charges;
+// the grave-spear groove and its lane); and the portal (R5: a landmark, a
+// spinning ring, a light column, a floor pool, a halo, a real light).
+//
+//     x = fx.fx(e)
+//     fx.draw(x, f, t, dt)          // and sparks.hear(x.sparks, juice)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.juice
+import kit.juice (KitJuice)
+import dungeon.arena
+import dungeon.knight
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+struct Batch {
+    m: ptr
+    n: int
+    cap: int
+}
+
+struct Fx {
+    sparks: ptr             // *KitSparks
+    marks: ptr              // floor tells (added)
+    rings: ptr              // expanding rings (added)
+    splats: ptr             // stains (mixed)
+    glows: ptr              // soft glows on the floor (added)
+    lanes: ptr              // rails, grooves, spear tells (added)
+    acid: ptr               // acid pools (mixed)
+    wake: ptr               // the slash's wake (added fans)
+    lit_cone: ptr           // arrows, spikes (lit)
+    lit_ball: ptr           // hearts, mill, rocks (lit)
+    lit_cyl: ptr            // coins, lips (lit)
+    lit_box: ptr            // spear lips, slots (lit)
+    grate: ptr              // the traps' plates (lit, the grate picture)
+    lava: ptr               // the magma (glowing)
+    glow_ball: ptr          // hex orbs, globs, eyes (added)
+    glow_ring: ptr          // the portal's ring and halo (added)
+    beam: ptr               // the portal's column (added)
+    portal_light: ptr       // *Light
+    portal_on: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+upq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+glowing(m: *Model, bright: float, mode: int) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, mode)
+    core.model_set_alpha(m, 1.0)
+    core.model_set_casts_shadow(m, false)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), mode)
+    return m
+}
+
+batch(e: *Engine, m: *Model, cap: int, name: string) -> ptr {
+    b = heap.new(Batch)
+    core.model_set_name(m, name)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(e, m)
+    core.model_set_instance_draw_count(m, 0)
+    b.m = m as ptr
+    b.cap = cap
+    return b as ptr
+}
+
+textured(m: *Model, picture: string) -> *Model {
+    core.model_set_texture(m, picture)
+    return m
+}
+
+lit(m: *Model, rough: float, metal: float) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_pbr(m, metal, rough)
+    return m
+}
+
+// A burst kind described once (kit.sparks).
+kinds(s: *KitSparks, e: *Engine) {
+    sparks.kind(s, e, "spark", 500) { colour(0xffc070)  size(0.13, 0.02)  speed(2.0, 6.0)  life(0.15, 0.45)  fall(8.0)  cone(85.0)  spread(0.2)  glow(2.6)  drag(1.5) }
+    sparks.kind(s, e, "puff", 400) { colour(0x5a5450)  size(0.34, 0.6)  speed(0.6, 2.6)  life(0.25, 0.6)  fall(-1.0)  cone(80.0)  spread(0.3)  drag(3.0) }
+    sparks.kind(s, e, "blood", 260) { colour(0xff4050)  size(0.14, 0.03)  speed(2.0, 6.0)  life(0.2, 0.5)  fall(8.0)  cone(80.0)  spread(0.2)  glow(2.2)  drag(1.5) }
+    sparks.kind(s, e, "ember", 500) { colour(0xff9030)  size(0.10, 0.02)  speed(0.6, 2.6)  life(0.5, 1.2)  fall(-1.2)  cone(50.0)  spread(0.3)  glow(3.0)  drag(1.0) }
+    sparks.kind(s, e, "fury", 300) { colour(0xffa030)  size(0.12, 0.02)  speed(0.4, 2.4)  life(0.3, 0.7)  fall(-1.5)  cone(60.0)  spread(0.5)  glow(3.2)  drag(1.0) }
+    sparks.kind(s, e, "frost", 300) { colour(0x8ac8ff)  size(0.11, 0.02)  speed(0.6, 4.0)  life(0.2, 0.6)  fall(1.0)  cone(80.0)  spread(0.3)  glow(2.4)  drag(1.5) }
+    sparks.kind(s, e, "acid", 400) { colour(0xa8f040)  size(0.12, 0.03)  speed(0.6, 4.0)  life(0.25, 0.6)  fall(5.0)  cone(70.0)  spread(0.3)  glow(2.2)  drag(1.5) }
+    sparks.kind(s, e, "violet", 300) { colour(0xc060ff)  size(0.11, 0.02)  speed(1.0, 4.0)  life(0.2, 0.5)  fall(2.0)  cone(80.0)  spread(0.3)  glow(2.6)  drag(1.5) }
+    sparks.kind(s, e, "bone", 260) { colour(0xb0a890)  size(0.16, 0.06)  speed(1.0, 3.5)  life(0.25, 0.5)  fall(6.0)  cone(70.0)  spread(0.3)  drag(2.0) }
+    sparks.kind(s, e, "gold", 400) { colour(0xffd060)  size(0.12, 0.03)  speed(1.0, 6.0)  life(0.3, 0.8)  fall(3.0)  cone(80.0)  spread(0.3)  glow(2.8)  drag(1.2) }
+    sparks.kind(s, e, "teal", 400) { colour(0x60f0c8)  size(0.12, 0.03)  speed(1.0, 5.0)  life(0.3, 0.8)  fall(2.0)  cone(80.0)  spread(0.3)  glow(2.6)  drag(1.2) }
+    sparks.kind(s, e, "dust", 300) { colour(0x6a5440)  size(0.36, 0.6)  speed(1.0, 4.0)  life(0.3, 0.7)  fall(4.0)  cone(70.0)  spread(0.4)  drag(2.4) }
+    sparks.kind(s, e, "mist", 200) { colour(0x6a88c0)  size(0.4, 0.8)  speed(0.3, 1.6)  life(0.5, 1.0)  fall(-0.8)  cone(60.0)  spread(0.4)  glow(0.6)  drag(1.5) }
+}
+
+fx(e: *Engine) -> *Fx {
+    x = heap.new(Fx)
+    s = sparks.new()
+    kinds(s, e)
+    x.sparks = s as ptr
+    x.marks = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://tell"), 1.0, core.BLEND_ADD), 120, "marks")
+    x.rings = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://ring"), 1.0, core.BLEND_ADD), 80, "rings")
+    x.splats = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://glow"), 1.0, core.BLEND_ALPHA), 120, "splats")
+    x.glows = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://glow"), 1.0, core.BLEND_ADD), 80, "floor glows")
+    x.lanes = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://lane"), 1.0, core.BLEND_ADD), 40, "lanes")
+    x.acid = batch(e, glowing(textured(loader.quad(1.0, 1.0), "dungeon://acid"), 1.0, core.BLEND_ALPHA), 12, "acid")
+    x.wake = batch(e, glowing(textured(knight.fan(1.05), "dungeon://glow"), 1.0, core.BLEND_ADD), 10, "wakes")
+    x.lit_cone = batch(e, lit(shapes.cone(0.5, 1.0, 6), 0.46, 0.6), 400, "cones")
+    x.lit_ball = batch(e, lit(loader.sphere(0.5, 12, 8), 0.5, 0.2), 120, "balls")
+    x.lit_cyl = batch(e, lit(shapes.frustum(0.5, 0.5, 1.0, 12), 0.3, 0.8), 80, "cylinders")
+    x.lit_box = batch(e, lit(loader.cube(1.0), 0.6, 0.5), 80, "boxes")
+    x.grate = batch(e, lit(textured(shapes.disc(1.0, 24), "dungeon://grate"), 0.72, 0.45), 12, "grates")
+    lv = textured(shapes.disc(1.0, 22), "dungeon://lava")
+    core.model_matte(lv, 1.0, 1.0, 1.0)
+    core.model_set_emissive(lv, 1.0, 0.5, 0.15, 2.0)
+    x.lava = batch(e, lv, 8, "lava")
+    x.glow_ball = batch(e, glowing(loader.sphere(0.5, 10, 8), 1.6, core.BLEND_ADD), 80, "glow balls")
+    x.glow_ring = batch(e, glowing(shapes.torus(1.0, 0.1, 32, 8), 1.6, core.BLEND_ADD), 8, "glow rings")
+    beam = glowing(shapes.frustum_open(0.42, 0.72, 9.0, 18), 1.0, core.BLEND_ADD)
+    core.model_set_double_sided(beam, true)
+    x.beam = batch(e, beam, 4, "beam")
+    l = core.light_point(core.vec3(0.0, -50.0, 0.0), core.vec3(0.28, 0.85, 0.9), 0.0, 16.0)
+    core.light_set_shadows(l, false)
+    core.light_set_reach(l, 16.0)
+    engine.engine_add_light(e, l)
+    x.portal_light = l as ptr
+    return x
+}
+
+reset(b: ptr) { (b as *Batch).n = 0 }
+
+put(bp: ptr, at: Vec3, size: Vec3, q: Quat, r: float, g: float, b: float) {
+    bt = bp as *Batch
+    if bt.n >= bt.cap { return }
+    m = bt.m as *Model
+    core.model_set_instance_transform(m, bt.n, at, size, q)
+    core.model_set_instance_color(m, bt.n, r, g, b)
+    bt.n = bt.n + 1
+}
+
+put_hex(bp: ptr, at: Vec3, size: Vec3, q: Quat, hex: int, op: float) {
+    put(bp, at, size, q, lin(hex, 16) * op, lin(hex, 8) * op, lin(hex, 0) * op)
+}
+
+flat(bp: ptr, x: float, y: float, z: float, size: float, hex: int, op: float, spin: float) {
+    put_hex(bp, core.vec3(x, y, z), core.vec3(size, 1.0, size), upq(spin), hex, op)
+}
+
+finish(bp: ptr) {
+    bt = bp as *Batch
+    core.model_set_instance_draw_count(bt.m as *Model, bt.n)
+}
+
+// A lane on the floor: from (x, z) along `ang`, `len` long, `w` wide.
+lane(bp: ptr, x: float, z: float, ang: float, len: float, w: float, hex: int, op: float) {
+    cx = x + sin(ang) * len * 0.5
+    cz = z + cos(ang) * len * 0.5
+    put_hex(bp, core.vec3(cx, 0.07, cz), core.vec3(w, 1.0, len), upq(ang), hex, op)
+}
+
+draw(x: *Fx, f: *Fight, t: float, dt: float) {
+    batches = list.new()
+    list.add_raw(batches, x.marks)
+    list.add_raw(batches, x.rings)
+    list.add_raw(batches, x.splats)
+    list.add_raw(batches, x.glows)
+    list.add_raw(batches, x.lanes)
+    list.add_raw(batches, x.acid)
+    list.add_raw(batches, x.wake)
+    list.add_raw(batches, x.lit_cone)
+    list.add_raw(batches, x.lit_ball)
+    list.add_raw(batches, x.lit_cyl)
+    list.add_raw(batches, x.lit_box)
+    list.add_raw(batches, x.grate)
+    list.add_raw(batches, x.lava)
+    list.add_raw(batches, x.glow_ball)
+    list.add_raw(batches, x.glow_ring)
+    list.add_raw(batches, x.beam)
+    k = 0
+    while k < list.size(batches) {
+        reset(list.get_raw(batches, k))
+        k = k + 1
+    }
+    dk = 1.0
+    if f.dark { dk = 0.34 }
+    // light on the floor
+    k = 0
+    while k < list.size(f.lights) {
+        l = list.get_raw(f.lights, k) as *Floorlight
+        kk = arena.maxf(0.0, l.t / l.dur)
+        if l.kind == arena.L_MARK {
+            op = arena.minf(0.85, kk * 1.6) * 0.55
+            flat(x.marks, l.x, 0.03, l.z, l.r * 2.0, l.colour, op, 0.0)
+        } else if l.kind == arena.L_FLASH {
+            // R14/R15: it grows to 1.15x and stays under bloom's reach
+            s = l.r * 2.0 * (1.15 - kk * 0.35)
+            flat(x.rings, l.x, 0.04, l.z, s, l.colour, kk * kk * 0.5, 0.0)
+            flat(x.glows, l.x, 0.035, l.z, s * 0.9, l.colour, kk * kk * 0.35, 0.0)
+        } else {
+            op = arena.minf(0.55, l.t * 0.3)
+            flat(x.splats, l.x, 0.018 + (k as float) * 0.0002, l.z, l.r * 2.0, scale_hex(l.colour, 0.35), op, (k as float) * 1.3)
+        }
+        k = k + 1
+    }
+    // the slash's wake sweeps its arc as it dies
+    k = 0
+    while k < list.size(f.trails) {
+        tr = list.get_raw(f.trails, k) as *Trail
+        kk = arena.clampf(tr.t / 0.26, 0.0, 1.0)
+        p = 1.0 - kk
+        op = pow(kk, 0.55) * 0.7
+        s = (0.94 + p * 0.20) * arena.REACH * f.mods.reach
+        hex = 0xd8e8ff
+        if arena.hero_of(f).fury > 0.0 { hex = 0xffa040 }
+        put_hex(x.wake, core.vec3(tr.x, 0.9, tr.z), core.vec3(s, 1.0, s), upq(tr.yaw + tr.dir * (0.55 - 1.10 * p)), hex, op)
+        k = k + 1
+    }
+    // bolts
+    k = 0
+    while k < list.size(f.bolts) {
+        b = list.get_raw(f.bolts, k) as *Bolt
+        ang = arena.angle_off(0.0, 0.0) + atan2_v(b.vx, b.vz)
+        q = core.quat_mul(upq(ang), core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+        if b.hex {
+            put_hex(x.glow_ball, core.vec3(b.x, b.y, b.z), core.vec3(0.4, 0.4, 0.4), upq(0.0), 0xe0b0ff, 1.0)
+            put_hex(x.glow_ball, core.vec3(b.x, b.y, b.z), core.vec3(0.9, 0.9, 0.9), upq(0.0), 0x9a3ce8, 0.35)
+        } else if b.big {
+            put_hex(x.lit_cone, core.vec3(b.x, b.y, b.z), core.vec3(0.22, 1.7, 0.22), q, 0xd8dce8, 1.0)
+            put_hex(x.glow_ball, core.vec3(b.x, b.y, b.z), core.vec3(0.7, 0.7, 0.7), upq(0.0), 0xff7a2a, 0.5)
+        } else {
+            put_hex(x.lit_cone, core.vec3(b.x, b.y, b.z), core.vec3(0.18, 0.7, 0.18), q, 0xffd23c, 1.0)
+        }
+        k = k + 1
+    }
+    // globs and acid
+    k = 0
+    while k < list.size(f.globs) {
+        g = list.get_raw(f.globs, k) as *Glob
+        s = 0.48 * (1.0 + sin(g.t * 22.0) * 0.12)
+        put_hex(x.glow_ball, core.vec3(g.x, g.y, g.z), core.vec3(s, s, s), upq(0.0), 0x9fdc3a, 1.0)
+        put_hex(x.glow_ball, core.vec3(g.x, g.y, g.z), core.vec3(1.2, 1.2, 1.2), upq(0.0), 0xa8f040, 0.3)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(f.acids) {
+        a = list.get_raw(f.acids, k) as *Acid
+        kk = arena.clampf(a.t / 3.4, 0.0, 1.0)
+        op = arena.minf(0.62, kk * 2.6) * (0.86 + 0.14 * sin(t * 8.0))
+        flat(x.acid, a.x, 0.06, a.z, a.r * 2.2 * (0.94 + 0.06 * sin(t * 4.0)), 0xffffff, op, t * 0.35 + (k as float))
+        k = k + 1
+    }
+    // lanes
+    k = 0
+    while k < list.size(f.rails) {
+        r = list.get_raw(f.rails, k) as *Rail
+        op = (0.30 + 0.34 * arena.absf(sin(t * 26.0))) * arena.minf(1.0, r.t / r.dur * 3.0)
+        lane(x.lanes, r.x, r.z, r.ang, r.len, r.w, r.colour, op)
+        k = k + 1
+    }
+    // shockwaves
+    k = 0
+    while k < list.size(f.shocks) {
+        sw = list.get_raw(f.shocks, k) as *Shock
+        flat(x.rings, sw.x, 0.15, sw.z, sw.r * 2.0, 0xffa040, arena.maxf(0.0, sw.t * 2.0) * 0.8, 0.0)
+        k = k + 1
+    }
+    // coins and hearts
+    k = 0
+    while k < list.size(f.pickups) {
+        pk = list.get_raw(f.pickups, k) as *Pickup
+        if pk.heart {
+            put_hex(x.lit_ball, core.vec3(pk.x, pk.y, pk.z), core.vec3(0.34, 0.34, 0.34), upq(0.0), 0xff4a5e, 1.0)
+            put_hex(x.glow_ball, core.vec3(pk.x, pk.y, pk.z), core.vec3(0.7, 0.7, 0.7), upq(0.0), 0xff2a40, 0.3)
+        } else {
+            q = core.quat_mul(upq(pk.spin * 2.4), core.quat_rotate(1.32, core.vec3(1.0, 0.0, 0.0)))
+            put_hex(x.lit_cyl, core.vec3(pk.x, pk.y, pk.z), core.vec3(0.38, 0.055, 0.38), q, 0xffcc44, 1.0)
+        }
+        k = k + 1
+    }
+    draw_hazards(x, f, t, dk)
+    draw_portal(x, f, t, dt)
+    k = 0
+    while k < list.size(batches) {
+        finish(list.get_raw(batches, k))
+        k = k + 1
+    }
+    list.free(batches)
+}
+
+extern atan2(y: float, x: float) -> float
+atan2_v(x: float, z: float) -> float { return atan2(x, z) }
+
+scale_hex(a: int, k: float) -> int {
+    r = (((a >> 16) & 255) as float) * k
+    g = (((a >> 8) & 255) as float) * k
+    b = ((a & 255) as float) * k
+    return ((r as int) << 16) | ((g as int) << 8) | (b as int)
+}
+
+draw_hazards(x: *Fx, f: *Fight, t: float, dk: float) {
+    k = 0
+    while k < list.size(f.hazards) {
+        h = list.get_raw(f.hazards, k) as *Hazard
+        if h.kind == arena.H_SPIKE {
+            s = 1.42 * 0.78
+            put_hex(x.grate, core.vec3(h.x, 0.045, h.z), core.vec3(s, 1.0, s), upq(0.0), 0x9c8b74, 1.0)
+            j = 0
+            while j < 7 {
+                a = (j as float) / 7.0 * 6.283
+                rr = 0.0
+                if j > 0 { rr = 0.55 + 0.4 * frac((j as float) * 0.37) }
+                rr = rr * 0.78
+                hh = 0.9 * 0.78 * h.rise
+                put_hex(x.lit_cone, core.vec3(h.x + cos(a) * rr, 0.02 + hh * 0.5, h.z + sin(a) * rr), core.vec3(0.27, hh, 0.27), upq(a), 0x6d7480, 1.0)
+                j = j + 1
+            }
+            flat(x.marks, h.x, 0.09, h.z, 4.0 * 0.78 * (0.6 + 0.4 * h.glow), 0xff8a3c, h.glow * dk, 0.0)
+        } else if h.kind == arena.H_LAVA {
+            put_hex(x.lava, core.vec3(h.x, 0.042, h.z), core.vec3(h.r, 1.0, h.r), upq(t * 0.15), 0xffffff, 1.0)
+            j = 0
+            while j < 13 {
+                a = (j as float) / 13.0 * 6.283
+                rr = h.r / 0.92 * (0.97 + 0.13 * frac((j as float) * 0.61))
+                put_hex(x.lit_ball, core.vec3(h.x + cos(a) * rr, 0.05, h.z + sin(a) * rr), core.vec3(0.6, 0.35, 0.6), upq(a), 0x3a2a24, 1.0)
+                j = j + 1
+            }
+            flat(x.glows, h.x, 0.03, h.z, h.r * 4.0, 0xff5a12, 0.20 * dk, 0.0)
+        } else if h.kind == arena.H_ROLLER {
+            y = 0.62 + sin(h.t * 9.0) * 0.04
+            q = core.quat_mul(core.quat_rotate(h.spin * h.vz * 0.16, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(0.0 - h.spin * h.vx * 0.16, core.vec3(0.0, 0.0, 1.0)))
+            put_hex(x.lit_ball, core.vec3(h.x, y, h.z), core.vec3(1.04, 1.04, 1.04), q, 0x9d9376, 1.0)
+            j = 0
+            while j < 9 {
+                th = acos_f(1.0 - 2.0 * ((j as float) + 0.5) / 9.0)
+                ph = 3.14159 * (3.0 - 2.236) * (j as float)
+                d = core.quat_apply(q, core.vec3(sin(th) * cos(ph), cos(th), sin(th) * sin(ph)))
+                sq = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), d)
+                put_hex(x.lit_cone, core.v3_add(core.vec3(h.x, y, h.z), core.v3_mul(d, 0.6)), core.vec3(0.48, 0.5, 0.48), sq, 0x8e8578, 1.0)
+                j = j + 1
+            }
+            fwd = atan2_v(h.vx, h.vz)
+            put_hex(x.glow_ball, core.vec3(h.x + sin(fwd - 0.4) * 0.45, y + 0.06, h.z + cos(fwd - 0.4) * 0.45), core.vec3(0.15, 0.15, 0.15), upq(0.0), 0xff6a2a, 1.0)
+            put_hex(x.glow_ball, core.vec3(h.x + sin(fwd + 0.4) * 0.45, y + 0.06, h.z + cos(fwd + 0.4) * 0.45), core.vec3(0.15, 0.15, 0.15), upq(0.0), 0xff6a2a, 1.0)
+            put_hex(x.glow_ball, core.vec3(h.x, y, h.z), core.vec3(2.6, 2.6, 2.6), upq(0.0), 0xff8a3a, (0.12 + 0.3 * h.glow))
+            if h.wind > 0.0 { lane(x.lanes, h.x, h.z, h.groove_ang, 14.0, 1.5, 0xff7a2a, h.wind * 0.62) }
+        } else {
+            // a grave-spear groove and its spikes
+            put_hex(x.lit_box, core.vec3(h.x, 0.035, h.z), core.vec3(0.62, 0.02, h.len), upq(h.ang), 0x2b2622, 1.0)
+            put_hex(x.lit_box, core.vec3(h.x + cos(h.ang) * 0.36, 0.05, h.z - sin(h.ang) * 0.36), core.vec3(0.12, 0.1, h.len), upq(h.ang), 0x5c5348, 1.0)
+            put_hex(x.lit_box, core.vec3(h.x - cos(h.ang) * 0.36, 0.05, h.z + sin(h.ang) * 0.36), core.vec3(0.12, 0.1, h.len), upq(h.ang), 0x5c5348, 1.0)
+            j = 0
+            while j < 9 {
+                s = ((j as float) / 8.0 - 0.5) * h.len * 0.94
+                hh = 0.9 * h.rise * 0.5
+                put_hex(x.lit_cone, core.vec3(h.x + sin(h.ang) * s, 0.02 + hh * 0.5, h.z + cos(h.ang) * s), core.vec3(0.4, hh, 0.4), upq((j as float) * 1.3), 0x6d7480, 1.0)
+                j = j + 1
+            }
+            lane(x.lanes, h.x - sin(h.ang) * h.len * 0.5, h.z - cos(h.ang) * h.len * 0.5, h.ang, h.len, 2.0 * (0.7 + 0.5 * h.glow), 0xff8a3c, h.glow * dk)
+        }
+        k = k + 1
+    }
+}
+
+frac(v: float) -> float {
+    i = v as int
+    return v - (i as float)
+}
+
+extern acos(x: float) -> float
+acos_f(v: float) -> float { return acos(v) }
+
+draw_portal(x: *Fx, f: *Fight, t: float, dt: float) {
+    want = 0.0
+    if f.cleared { want = 1.0 }
+    x.portal_on = x.portal_on + (want - x.portal_on) * arena.minf(1.0, dt * 3.0)
+    l = x.portal_light as *Light
+    if x.portal_on < 0.01 {
+        l.intensity = 0.0
+        return
+    }
+    on = x.portal_on
+    px = f.portal_x
+    pz = f.portal_z
+    pu = 0.86 + 0.14 * sin(t * 5.0)
+    ring_q = core.quat_mul(upq(t), core.quat_rotate(t * 2.0, core.vec3(0.0, 0.0, 1.0)))
+    put_hex(x.glow_ring, core.vec3(px, 1.3, pz), core.vec3(1.05 * on, 1.2 * on, 1.05 * on), ring_q, 0x39d8e8, 1.0)
+    put_hex(x.glow_ball, core.vec3(px, 1.3, pz), core.vec3(1.7 * on, 1.7 * on, 0.1), upq(0.0), 0x66e8f8, 0.35)
+    put_hex(x.beam, core.vec3(px, 4.5, pz), core.vec3(on, 1.0, on), upq(0.0), 0x54e0f0, 0.11 + 0.05 * pu)
+    put_hex(x.beam, core.vec3(px, 4.5, pz), core.vec3(0.26 * on, 1.0, 0.26 * on), upq(0.0), 0xd8fbff, 0.24 + 0.1 * pu)
+    flat(x.glows, px, 0.05, pz, 7.0 * on, 0x3fd0e8, 0.42, 0.0)
+    put_hex(x.glow_ring, core.vec3(px, 0.08, pz), core.vec3(1.7 * (0.9 + 0.16 * pu), 0.5, 1.7 * (0.9 + 0.16 * pu)), upq(t), 0x8af4ff, 0.55)
+    l.position = core.vec3(px, 1.5, pz)
+    l.intensity = (3.0 + 1.4 * pu) * on
+}
