@@ -1,0 +1,75 @@
+// The demo table (ghosthunt.demos) and two demos played headless through
+// the real rules, haunt, player and layout (no window): the foyer hunted
+// clear, and the hound salted and taken.
+
+import std.spec
+import ghosthunt.floors
+import ghosthunt.rules
+import ghosthunt.layout
+import ghosthunt.haunt
+import ghosthunt.player
+import ghosthunt.demos
+
+extern sqrt(x: float) -> float
+
+var g_walked = 0.0
+
+// A demo played for `seconds` at 60 a second, as the game's frame does it.
+played(n: int, seconds: float) -> *Hunt {
+    p = demos.plan(n)
+    level = demos.start_level(p, 0)
+    lay = layout.layout(level)
+    h = rules.hunt(level, p.vigil, p.reload)
+    hn = haunt.haunt(h, lay, level * 31 + 7)
+    pl = player.player(lay.spawn_x, lay.spawn_z)
+    hn.px = pl.x
+    hn.pz = pl.z
+    haunt.spawn_floor(hn)
+    demos.stock(p, h, hn, pl)
+    dt = 1.0 / 60.0
+    t = 0.0
+    while t < seconds && h.state == rules.PLAY {
+        it = demos.intent(p, t, player.intent_none())
+        demos.aim(p, t, dt, hn, pl)
+        player.step(pl, lay, it, dt, dt, 0.0, 0.0)
+        v = View { px: pl.x, pz: pl.z, yaw: pl.yaw, cx: player.eye_x(pl), cy: player.eye_y(pl), cz: player.eye_z(pl),
+                   lx: player.look_x(pl), ly: player.look_y(pl), lz: player.look_z(pl) }
+        if demos.snapping(p, t, dt, hn, v) { _s = haunt.snap(hn, v) }
+        if demos.at(p.salt_at, t, dt) { _x = haunt.throw_salt(hn, v) }
+        if demos.at(p.sense_at, t, dt) { _y = rules.use_sense(h) }
+        haunt.step(hn, v, dt, dt, t)
+        rules.step(h, dt, dt)
+        rules.drain_events(h)
+        t = t + dt
+    }
+    g_walked = sqrt((pl.x - lay.spawn_x) * (pl.x - lay.spawn_x) + (pl.z - lay.spawn_z) * (pl.z - lay.spawn_z))
+    return h
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "the table") {
+        spec.it("every demo has its words, none past the table") callback {
+            k = 1
+            while k <= 18 {
+                spec.assert_true(demos.plan(k).words != "")
+                k = k + 1
+            }
+            spec.assert_true(demos.plan(99).words == "")
+        }
+        spec.it("demo 8 is the reliquary") callback { spec.assert_eq(demos.start_level(demos.plan(8), 0), 13) }
+    }
+    spec.describe(fw, "played") {
+        spec.it("demo 1 hunts the foyer clear and wins it") callback {
+            h = played(1, 60.0)
+            spec.assert_eq(h.state, rules.WIN)
+            spec.assert_eq(h.captured, 4)
+            spec.assert_true(g_walked > 13.0)    // it walks at what it cannot see (10.7 m with only the side-steps)
+        }
+        spec.it("demo 3 salts the hound and takes it") callback {
+            h = played(3, 10.0)
+            spec.assert_eq(h.state, rules.WIN)
+        }
+    }
+    return spec.run_summary(fw)
+}
