@@ -1,0 +1,481 @@
+// hayrun.panels: what is drawn over the lane. In play: the contract's card
+// (clock, bales aboard against the quota, score, metres to the barn, gates
+// and their streak, windfalls, the two side jobs), the load row (a bale an
+// icon, amber when it slides), the instrument column (speed, gear, the
+// load's grip), the route bar with its gates, the next gate's pill, and
+// the warnings. And the three screens: the contracts' grid, pause, and the
+// end card. Drawn with kit.chrome over ae3d.hudvg, in points.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Bale)
+import hayrun.gates
+import hayrun.gates (Gate)
+import hayrun.sidejobs
+import hayrun.sidejobs (Job)
+import hayrun.sim
+import hayrun.load
+
+extern sin(x: float) -> float
+
+const COLUMNS = 6               // the menu's cards across
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+status(_ctx: ptr, y: float, label: string, value: string, colour: Vec4) -> float {
+    chrome.row(_ctx, y, 236.0, label, value, colour)
+    return y + 22.0
+}
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+// The warning across the top of the lane, the first that holds; "" none.
+warning(r: *Run) -> string {
+    l = run.level_of(r)
+    if r.wrong_way > 0.8 { return "WRONG WAY - turn round" }
+    if r.on_ice { return "BLACK ICE - grip is gone" }
+    if r.danger_count > 0 { return "BALES SLIDING!" }
+    if r.off_road && run.speed(r) > 3.0 { return "OFF ROAD - slow and rough" }
+    if r.loaded < l.quota && run.count_down(r) > 0 { return "BALE ON THE ROAD - drive over it to reload" }
+    if r.slide_count > 0 { return "load is shifting" }
+    return ""
+}
+
+// The next gate's pill: how far, and which side its line is; "" none.
+gate_words(r: *Run) -> string {
+    if gates.count(r) > 0 && r.gates_hit >= gates.count(r) { return "ALL GATES CLEARED" }
+    g = gates.ahead(r)
+    if g == null { return "" }
+    road = run.road_of(r)
+    m = num.round(route.metres(road, g.i) - route.metres(road, r.road_i))
+    if m > 400 || m < 0 { return "" }
+    if g.off > 0.9 { return "GATE ${m} m  -  LINE RIGHT >" }
+    if g.off < -0.9 { return "< LINE LEFT  -  GATE ${m} m" }
+    return "GATE ${m} m"
+}
+
+// The letter on the gear plate.
+gear(r: *Run, thr: float) -> string {
+    if r.v < -0.4 { return "R" }
+    if thr > 0.05 { return "D" }
+    if thr < -0.05 { return "B" }
+    return "N"
+}
+
+// The play HUD.
+play(e: *Engine, r: *Run) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    l = run.level_of(r)
+    road = run.road_of(r)
+    low = r.time_left < 15.0 && r.state == run.PLAY
+    time_colour = chrome.cream()
+    if low { time_colour = chrome.bad() }
+    aboard = "${r.loaded} / ${l.quota}"
+    aboard_label = "ON BOARD - NEED ${l.quota}"
+    if r.state != run.PLAY {
+        aboard = "${r.delivered} / ${run.full_load(r)}"
+        aboard_label = "DELIVERED - NEED ${l.quota}"
+    }
+    aboard_colour = chrome.bad()
+    if r.loaded >= l.quota || (r.state != run.PLAY && r.delivered >= l.quota) { aboard_colour = chrome.good() }
+    title = "${l.id + 1}. ${l.name}"
+    if l.rush { title = "HAY RUSH" }
+    gate_line = "${r.gates_hit}/${gates.count(r)}"
+    if r.gate_streak > 1 { gate_line = "${gate_line}  x${r.gate_streak} LINE" }
+    kmh = num.round(run.speed(r) * 3.6)
+    grip = num.clamp(r.load_force / (load.MU_S * run.G), 0.0, 1.0)
+    grip_colour = chrome.good()
+    if grip > 0.6 { grip_colour = chrome.gold() }
+    if grip > 0.85 { grip_colour = chrome.bad() }
+    warn = warning(r)
+    pill_words = gate_words(r)
+    extra = 0.0
+    if r.stray_total > 0 { extra = 22.0 }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(14.0, 14.0, 236.0, 206.0 + extra, chrome.wood()) {
+                text(12.0, 9.0, 13.0, title) { colour(chrome.gold()) }
+                text(12.0, 27.0, 10.5, l.words) { colour(chrome.dim()) }
+                y = 50.0
+                chrome.row(y, 236.0, "CLOCK", num.clock(num.most(0.0, r.time_left)), time_colour)
+                chrome.meter(12.0, y + 19.0, 212.0, 5.0, r.time_left / l.time, time_colour)
+                y = y + 32.0
+                y = status(y, aboard_label, aboard, aboard_colour)
+                y = status(y, "SCORE", num.thousands(r.score), chrome.cream())
+                y = status(y, "TO BARN", "${run.to_barn(r)} m", chrome.cream())
+                y = status(y, "GATES", gate_line, chrome.gold())
+                if r.stray_total > 0 { y = status(y, "WINDFALLS", "${r.stray_got}/${r.stray_total}", chrome.cream()) }
+                combo_colour = chrome.dim()
+                if r.combo > 1 { combo_colour = chrome.good() }
+                chrome.row(y, 236.0, "CLEAN x${r.combo}", "", combo_colour)
+                chrome.meter(110.0, y + 5.0, 114.0, 5.0, r.smooth_t / 6.0, combo_colour)
+            }
+            // the side jobs
+            chrome.card(14.0, 228.0 + extra, 236.0, 68.0, rgba(0.16, 0.10, 0.05, 0.86)) {
+                text(12.0, 7.0, 10.5, "SIDE JOBS") { colour(chrome.dim()) }
+                k = 0
+                while k < sidejobs.count(r) {
+                    j = sidejobs.job_at(r, k)
+                    ink = chrome.cream()
+                    if j.done { ink = chrome.good() }
+                    if j.broke { ink = chrome.bad() }
+                    chrome.row(24.0 + (k as float) * 20.0, 236.0, j.text, sidejobs.value(r, j), ink)
+                    k = k + 1
+                }
+            }
+            // the load: a bale an icon
+            n = 0
+            k2 = 0
+            while k2 < run.SLOTS {
+                if k2 < l.load || run.bale_at(r, k2).st != run.B_NONE { n = n + 1 }
+                k2 = k2 + 1
+            }
+            x0 = s.w * 0.5 - (n as float) * 15.0
+            shown = 0
+            k2 = 0
+            while k2 < run.SLOTS {
+                b = run.bale_at(r, k2)
+                if k2 < l.load || b.st != run.B_NONE {
+                    hue = rgba(0.86, 0.71, 0.35, 1.0)
+                    if b.prize { hue = rgba(1.0, 0.80, 0.22, 1.0) }
+                    if b.st == run.B_LOAD && b.warn > 0.45 { hue = chrome.bad() }
+                    if b.st != run.B_LOAD && b.st != run.B_WAIT && b.st != run.B_UNLOAD && b.st != run.B_DONE { hue = rgba(1.0, 1.0, 1.0, 0.16) }
+                    icon = circle(x0 + (shown as float) * 30.0 + 15.0, 30.0, 11.0)
+                    hudvg.fill(icon as ptr, hue)
+                    hudvg.stroke(icon as ptr, 1.5, rgba(0.2, 0.13, 0.06, 0.9))
+                    shown = shown + 1
+                }
+                k2 = k2 + 1
+            }
+            // the instrument column
+            chrome.card(s.w - 190.0, 14.0, 176.0, 118.0, chrome.wood()) {
+                text(88.0, 34.0, 44.0, "${kmh}") {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(88.0, 64.0, 11.0, "km/h   ${gear(r, r.acc)}") {
+                    centre()
+                    colour(chrome.dim())
+                }
+                chrome.row(82.0, 176.0, "LOAD GRIP", "", chrome.dim())
+                chrome.meter(12.0, 102.0, 152.0, 6.0, grip, grip_colour)
+            }
+            // the route: how far, and where the gates are
+            bar_w = s.w - 520.0
+            chrome.card(260.0, s.h - 36.0, bar_w, 22.0, rgba(0.16, 0.10, 0.05, 0.8)) {
+                chrome.meter(10.0, 8.0, bar_w - 20.0, 6.0, r.prog, chrome.gold())
+                g2 = 0
+                while g2 < gates.count(r) {
+                    gt = gates.gate_at(r, g2)
+                    tick = circle(10.0 + (bar_w - 20.0) * route.progress(road, gt.i), 11.0, 3.5)
+                    tone = chrome.cream()
+                    if gt.passed { tone = chrome.good() }
+                    if gt.missed { tone = chrome.bad() }
+                    hudvg.fill(tick as ptr, tone)
+                    g2 = g2 + 1
+                }
+            }
+            if pill_words != "" && r.state == run.PLAY && r.cd <= 0.0 {
+                chrome.pill(ui, s.k, s.w * 0.5, 58.0, 12.0, pill_words, rgba(0.16, 0.10, 0.05, 0.86), chrome.gold())
+            }
+            if warn != "" && r.state == run.PLAY {
+                chrome.pill(ui, s.k, s.w * 0.5, 92.0, 14.0, warn, rgba(0.45, 0.10, 0.06, 0.9), chrome.cream())
+            }
+            if r.load_warn > 0.06 && r.state == run.PLAY {
+                words = "LOAD SHIFTING"
+                back = rgba(0.50, 0.36, 0.08, 0.9)
+                if r.load_warn > 0.66 {
+                    words = "BALES AT THE EDGE!"
+                    back = rgba(0.62, 0.12, 0.08, 0.95)
+                }
+                if r.load_side > 0.0 { words = "< ${words}" }
+                if r.load_side < 0.0 { words = "${words} >" }
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 110.0, 13.0, words, back, chrome.cream())
+            }
+            over = num.abs(r.lat) - route.EDGE
+            if r.off_road && over > 1.6 && r.state == run.PLAY {
+                side = "STEER LEFT"
+                if r.lat < 0.0 { side = "STEER RIGHT" }
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 150.0, 15.0, "BACK ON THE LANE  ${num.round(over)} m  -  ${side}", rgba(0.62, 0.12, 0.08, 0.95), chrome.cream())
+            }
+            if r.cd > 0.0 && r.state == run.PLAY {
+                chrome.card(s.w * 0.5 - 110.0, s.h * 0.5 + 70.0, 220.0, 34.0, rgba(0.16, 0.10, 0.05, 0.86)) {
+                    text(110.0, 6.0, 10.5, "HOLD W FOR A LAUNCH") {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                    chrome.meter(12.0, 22.0, 196.0, 6.0, r.launch, chrome.gold())
+                }
+            }
+            if r.used < 7.0 && r.state == run.PLAY {
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 70.0, 11.0, "W/S drive   A/D steer   SPACE handbrake   H horn   ESC pause   R restart", rgba(0.16, 0.10, 0.05, 0.8), chrome.cream())
+            }
+        }
+    }
+}
+
+// The contracts' grid, the chosen one's brief, and how to start.
+menu(e: *Engine, camp: *KitCampaign, r: *Run, chosen: int, everything: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = levels.count()
+    l = levels.get(chosen)
+    total = 0
+    t = 0
+    while t < levels.CONTRACTS {
+        total = total + campaign.stars(camp, t)
+        t = t + 1
+    }
+    pw = 900.0
+    ph = 560.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    cw = 142.0
+    chh = 54.0
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, rgba(0.24, 0.15, 0.07, 0.93)) {
+                text(pw * 0.5, 30.0, 38.0, "HAY RUN") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(pw * 0.5, 62.0, 12.0, "ONE LANE TO THE BARN  -  22 CONTRACTS  -  KEEP THE BALES ABOARD        MEDALS ${total} / 66") {
+                    centre()
+                    colour(chrome.dim())
+                }
+                i = 0
+                while i < n {
+                    col = i % COLUMNS
+                    row = i / COLUMNS
+                    lv = levels.get(i)
+                    open = lv.rush || campaign.unlocked(camp, i, everything)
+                    back = rgba(0.36, 0.24, 0.12, 0.95)
+                    if lv.rush { back = rgba(0.45, 0.22, 0.10, 0.95) }
+                    if !open { back = rgba(0.20, 0.15, 0.10, 0.80) }
+                    cell = panel(14.0 + (col as float) * (cw + 4.0), 84.0 + (row as float) * (chh + 5.0), cw, chh)
+                    hudvg.radius(cell as ptr, 7.0)
+                    hudvg.fill(cell as ptr, back)
+                    if i == chosen { hudvg.stroke(cell as ptr, 2.5, chrome.gold()) }
+                    ink = chrome.cream()
+                    if !open { ink = rgba(0.60, 0.54, 0.44, 0.8) }
+                    head = "CONTRACT ${i + 1}"
+                    if lv.rush { head = "BONUS MODE" }
+                    top = hudvg.text(cell as ptr, 8.0, 5.0, 8.5, head)
+                    hudvg.colour(top as ptr, chrome.dim())
+                    name = hudvg.text(cell as ptr, 8.0, 17.0, 10.5, lv.name)
+                    hudvg.colour(name as ptr, ink)
+                    stars = hudvg.text(cell as ptr, 8.0, 35.0, 11.0, stars_text(campaign.stars(camp, i)))
+                    hudvg.colour(stars as ptr, chrome.gold())
+                    note = "${lv.load} bales  ${num.clock(lv.time)}"
+                    if campaign.best(camp, i) > 0 { note = "best ${num.thousands(campaign.best(camp, i))}" }
+                    if !open { note = "LOCKED" }
+                    info = hudvg.text(cell as ptr, cw - 8.0, 36.0, 9.0, note)
+                    hudvg.right(info as ptr)
+                    hudvg.colour(info as ptr, ink)
+                    i = i + 1
+                }
+                // the chosen contract
+                chrome.card(14.0, 326.0, pw - 28.0, 150.0, rgba(0.16, 0.10, 0.05, 0.9)) {
+                    head2 = "CONTRACT ${chosen + 1} - ${l.name}"
+                    if l.rush { head2 = "HAY RUSH  -  TIME ATTACK" }
+                    text((pw - 28.0) * 0.5, 20.0, 20.0, head2) {
+                        centre()
+                        colour(chrome.gold())
+                    }
+                    text((pw - 28.0) * 0.5, 44.0, 13.0, l.words) {
+                        centre()
+                        colour(chrome.cream())
+                    }
+                    brief = "Deliver ${l.quota} of ${l.load} bales in ${num.clock(l.time)}  -  ${levels.gate_count(l)} gates: through one +${num.fixed(l.gate_secs, 1)} s, on its line +${num.fixed(l.gate_perfect_secs, 1)} s"
+                    text((pw - 28.0) * 0.5, 68.0, 12.5, brief) {
+                        centre()
+                        colour(chrome.cream())
+                    }
+                    lane = "on the lane:"
+                    if l.prize > 0 { lane = "${lane}  ${l.prize} golden" }
+                    if l.mud > 0 { lane = "${lane}  mud" }
+                    if l.logs > 0 { lane = "${lane}  logs" }
+                    if l.cattle > 0 { lane = "${lane}  cattle" }
+                    if l.sheep > 0 { lane = "${lane}  sheep" }
+                    if l.ramps > 0 { lane = "${lane}  kickers" }
+                    if l.traffic > 0 { lane = "${lane}  lorries" }
+                    if l.stray > 0 { lane = "${lane}  ${l.stray} windfalls" }
+                    if l.bulls > 0 { lane = "${lane}  bulls" }
+                    if l.barriers > 0 { lane = "${lane}  barriers" }
+                    if l.ford > 0 { lane = "${lane}  fords" }
+                    if l.frost > 0 { lane = "${lane}  black ice" }
+                    if l.cross > 0 { lane = "${lane}  level crossings" }
+                    if lane == "on the lane:" { lane = "on the lane: nothing but the bends and the humps" }
+                    text((pw - 28.0) * 0.5, 90.0, 12.0, lane) {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                    side = "SIDE JOBS:"
+                    k = 0
+                    while k < sidejobs.count(r) {
+                        j = sidejobs.job_at(r, k)
+                        side = "${side}   ${j.text}"
+                        if j.goal > 1 { side = "${side} x${j.goal}" }
+                        k = k + 1
+                    }
+                    text((pw - 28.0) * 0.5, 110.0, 12.0, side) {
+                        centre()
+                        colour(chrome.good())
+                    }
+                    record = "never driven"
+                    if campaign.best(camp, chosen) > 0 { record = "best ${num.thousands(campaign.best(camp, chosen))}   ${stars_text(campaign.stars(camp, chosen))}" }
+                    text((pw - 28.0) * 0.5, 130.0, 11.5, record) {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                }
+                start = "START ${chosen + 1} - ${l.name}"
+                if l.rush { start = "START HAY RUSH - 8 BALES, 62 SECONDS" }
+                chrome.pill(ui, s.k, pw * 0.5, 488.0, 15.0, start, chrome.gold(), rgba(0.16, 0.10, 0.05, 1.0))
+                text(pw * 0.5, 530.0, 11.5, "ARROWS choose   ENTER or SPACE start   A watch the autopilot   ESC quit        W/S drive  A/D steer  SPACE handbrake  H horn") {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}
+
+// The end card: what was delivered, what it paid, the stars and the rank.
+finish(e: *Engine, r: *Run, record: KitRecord, has_next: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    l = run.level_of(r)
+    pw = 520.0
+    ph = 470.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    head_colour = chrome.bad()
+    if r.won { head_colour = chrome.gold() }
+    sub = "CONTRACT ${l.id + 1} - ${l.name}"
+    if l.rush { sub = "TIME ATTACK - HAY RUSH" }
+    if !r.won { sub = "${sub} - FAILED" }
+    line = "${r.delivered} / ${run.full_load(r)} bales delivered (quota ${l.quota})"
+    if !r.won && r.fail == run.FAIL_TIME { line = "out of time ${run.to_barn(r)} m from the barn - ${r.delivered} of ${l.quota} bales" }
+    if !r.won && r.fail == run.FAIL_BALES { line = "only ${r.delivered} of ${l.quota} bales made it" }
+    hint = sim.next_star(r)
+    lost = "none"
+    if r.lost > 0 { lost = "${r.lost}  (-${r.lost * 100})" }
+    clean = "+${r.clean_bonus}"
+    if r.combo > 1 { clean = "${clean}  (x${r.combo})" }
+    best = ""
+    if r.won && record.new_best { best = "NEW BEST SCORE!" }
+    if !r.won { best = "PRESS R TO RETRY" }
+    keys = "R again     M contracts"
+    if has_next { keys = "N next contract     R again     M contracts" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, rgba(0.24, 0.15, 0.07, 0.95)) {
+                text(pw * 0.5, 26.0, 24.0, sim.title(r)) {
+                    centre()
+                    colour(head_colour)
+                }
+                text(pw * 0.5, 54.0, 11.5, sub) {
+                    centre()
+                    colour(chrome.dim())
+                }
+                text(pw * 0.5, 82.0, 30.0, stars_text(r.stars)) {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(pw * 0.5, 116.0, 12.5, line) {
+                    centre()
+                    colour(chrome.cream())
+                }
+                if hint != "" {
+                    text(pw * 0.5, 136.0, 11.5, "NEXT STAR: ${hint}") {
+                        centre()
+                        colour(chrome.good())
+                    }
+                }
+                chrome.card(30.0, 158.0, pw - 60.0, 232.0, rgba(0.16, 0.10, 0.05, 0.9)) {
+                    w = pw - 60.0
+                    y = 12.0
+                    chrome.row(y, w, "Bales delivered", "${r.delivered} / ${l.quota} needed  (${run.full_load(r)} loaded)", chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Time used", "${num.clock(r.used)}  (limit ${num.clock(l.time)})", chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Time bonus", "+${r.time_bonus}", chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Clean driving bonus", clean, chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Bales lost", lost, chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Checkpoint gates", "${r.gates_hit} / ${gates.count(r)}  (${r.gates_perfect} perfect, best x${r.gate_best})  +${r.gate_bonus}", chrome.cream())
+                    y = y + 22.0
+                    if r.stray_total > 0 {
+                        chrome.row(y, w, "Windfall bales", "${r.stray_got} / ${r.stray_total}", chrome.cream())
+                        y = y + 22.0
+                    }
+                    chrome.row(y, w, "Side jobs", "${sidejobs.done(r)} / ${sidejobs.count(r)}  (+${r.job_pay + r.keep_pay})", chrome.cream())
+                    y = y + 22.0
+                    if r.perfect {
+                        chrome.row(y, w, "Perfect load", "+600", chrome.good())
+                        y = y + 22.0
+                    }
+                    chrome.row(y + 4.0, w, "SCORE", num.thousands(r.score), chrome.gold())
+                }
+                text(pw * 0.5, 404.0, 12.0, best) {
+                    centre()
+                    colour(chrome.good())
+                }
+                text(pw * 0.5, 434.0, 12.0, keys) {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}
+
+paused(e: *Engine, r: *Run) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    l = run.level_of(r)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(s.w * 0.5 - 190.0, s.h * 0.5 - 70.0, 380.0, 140.0, rgba(0.24, 0.15, 0.07, 0.95)) {
+                text(190.0, 26.0, 28.0, "PAUSED") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(190.0, 66.0, 12.0, "CONTRACT ${l.id + 1} - ${l.name}") {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(190.0, 100.0, 12.0, "ESC resume     R restart     M contracts") {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+// hayrun.tumble: a bale that has gone over the rail is the engine's: a
+// rigid drum on the land's height field (ae3d.physics), thrown with the
+// speed the rules gave it. Where it rolls to is written back into the
+// rules' bale, so driving over it reloads it where it really lies. A slot
+// has a body of its own, parked under the world until its bale falls.
+//
+// The rules can tumble a bale themselves (hayrun.load.fall) and do in the
+// suites; this is the engine's bodies doing what they are for.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.physics
+import kit.num
+import hayrun.run
+import hayrun.run (Run, Bale)
+import hayrun.cast
+import hayrun.cast (Cast)
+
+struct Tumble {
+    objects: ptr                // list of *GameObject, a slot each
+    out: ptr                    // int[SLOTS]: 1 while the slot's body is in the world
+    still: ptr                  // float[SLOTS]: seconds its body has been slow
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+parked(k: int) -> Vec3 { return core.vec3(-700.0 + (k as float) * 4.0, -400.0, 900.0) }
+
+build(e: *Engine) -> *Tumble {
+    t = heap.new(Tumble)
+    t.objects = list.new()
+    t.out = calloc(run.SLOTS, 4)
+    t.still = calloc(run.SLOTS, 8)
+    k = 0
+    while k < run.SLOTS {
+        o = engine.object(e, "Fallen bale", null)
+        behaviour.object_set_position(o, parked(k))
+        rb = physics.rigidbody(o, physics.KINEMATIC)
+        _s = physics.cylinder_collider(o, core.vec3(-0.5, 0.0, 0.0), core.vec3(0.5, 0.0, 0.0), 0.7, physics.material(0.9, 0.15), 0.25)
+        physics.rigidbody_set_damping(rb, 0.25, 0.9)
+        list.add_raw(t.objects, o as ptr)
+        k = k + 1
+    }
+    return t
+}
+
+object_at(t: *Tumble, k: int) -> *GameObject { return list.get_raw(t.objects, k) as *GameObject }
+
+park(t: *Tumble, k: int) {
+    out = t.out as int[]
+    if out[k] == 0 { return }
+    out[k] = 0
+    rb = physics.rigidbody_of(object_at(t, k))
+    physics.rigidbody_set_kind(rb, physics.KINEMATIC)
+    physics.rigidbody_place(rb, parked(k), core.quat_ident())
+}
+
+// Every body back under the world (a new run).
+clear(t: *Tumble) {
+    k = 0
+    while k < run.SLOTS {
+        park(t, k)
+        k = k + 1
+    }
+}
+
+// How many bodies are out on the land.
+count_out(t: *Tumble) -> int {
+    out = t.out as int[]
+    n = 0
+    k = 0
+    while k < run.SLOTS {
+        n = n + out[k]
+        k = k + 1
+    }
+    return n
+}
+
+// The frame: a bale just thrown gets its body; a body's place goes back
+// into its bale; a bale taken back aboard gives its body up.
+frame(t: *Tumble, c: *Cast, r: *Run) {
+    out = t.out as int[]
+    still = t.still as float[]
+    spins = c.spins as float[]
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        loose = b.st == run.B_AIR || b.st == run.B_GROUND
+        if loose && out[k] == 0 {
+            out[k] = 1
+            still[k] = 0.0
+            b.held = true
+            rb = physics.rigidbody_of(object_at(t, k))
+            physics.rigidbody_set_kind(rb, physics.DYNAMIC)
+            physics.rigidbody_place(rb, core.vec3(b.x, b.y + 0.2, b.z), core.quat_rotate(r.theta, core.vec3(0.0, 1.0, 0.0)))
+            physics.rigidbody_set_velocity(rb, core.vec3(b.vx, b.vy, b.vz))
+            physics.rigidbody_set_angular_velocity(rb, core.vec3(b.vz * 0.6, 0.0, 0.0 - b.vx * 0.6))
+        } else if loose {
+            o = object_at(t, k)
+            rb2 = physics.rigidbody_of(o)
+            at = behaviour.object_position(o)
+            q = behaviour.object_rotation(o)
+            b.x = at.x
+            b.y = at.y
+            b.z = at.z
+            spins[k * 4] = q.x
+            spins[k * 4 + 1] = q.y
+            spins[k * 4 + 2] = q.z
+            spins[k * 4 + 3] = q.w
+            v = physics.rigidbody_velocity(rb2)
+            slow = num.hypot(v.x, v.z) < 0.6 && num.abs(v.y) < 0.6
+            if slow { still[k] = still[k] + 0.016 } else { still[k] = 0.0 }
+            if b.st == run.B_AIR && (still[k] > 0.25 || !physics.rigidbody_is_awake(rb2)) {
+                b.st = run.B_GROUND
+                b.rest = 0.0
+            }
+            // a bale that left the land (the river, the world's edge) is where it is
+            if at.y < -30.0 {
+                b.st = run.B_GROUND
+                park(t, k)
+                b.y = -30.0
+            }
+        } else if out[k] == 1 {
+            park(t, k)
+        }
+        k = k + 1
+    }
+}

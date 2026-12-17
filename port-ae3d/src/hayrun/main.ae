@@ -1,0 +1,281 @@
+// Hay Run on ae3d. A tractor and a trailer of round bales, one 870 m lane
+// to the barn, 22 contracts and the Hay Rush.
+//
+//     ./build.sh hayrun
+//     AE3D_ROOT=ext/ae3d ./build/hayrun
+//
+// W/S drive (hold W through the countdown for a launch), A/D steer, Space
+// the handbrake, H the horn, Esc pauses, R restarts.
+// Debug starts: hayrun.debug (HAYRUN_LEVEL, _GO, _AUTO, _DEMO, _AT, ...).
+
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import ae3d.physics
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.sparks
+import kit.sparks (KitSparks)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.run
+import hayrun.run (Run, Controls)
+import hayrun.sim
+import hayrun.sim (AutoDrive)
+import hayrun.place
+import hayrun.place (Place)
+import hayrun.cast
+import hayrun.cast (Cast)
+import hayrun.view
+import hayrun.view (View)
+import hayrun.debug
+import hayrun.demos
+import hayrun.demos (DemoPlan)
+import hayrun.panels
+import hayrun.sound
+import hayrun.sound (Sounds)
+import hayrun.dust
+import hayrun.tumble
+import hayrun.tumble (Tumble)
+
+struct Game {
+    run: ptr                // *Run
+    auto: ptr               // *AutoDrive
+    place: ptr              // *Place
+    cast: ptr               // *Cast
+    view: ptr               // *View
+    keys: ptr               // *Controls
+    chrome: ptr             // *KitChrome
+    camp: ptr               // *KitCampaign
+    sounds: ptr             // *Sounds
+    dust: ptr               // *KitSparks
+    tumble: ptr             // *Tumble
+    chosen: int             // the contract chosen in the menu
+    paused: bool
+    recorded: bool          // this run's result is in the campaign
+    record: KitRecord
+    frames: int
+    said: float             // when the debug log last spoke
+}
+
+var g_game: ptr = null
+
+// A contract's run made and stood on the lane under its own light.
+open(g: *Game, e: *Engine, index: int) {
+    r = sim.open(index, debug.seed())
+    g.run = r as ptr
+    a = sim.auto_new()
+    a.on = debug.auto()
+    g.auto = a as ptr
+    g.chosen = index
+    g.recorded = false
+    g.paused = false
+    place.light(g.place as *Place, e, run.level_of(r))
+    cast.show(g.cast as *Cast, r)
+    tumble.clear(g.tumble as *Tumble)
+    chrome.reset(g.chrome as *KitChrome)
+}
+
+// The countdown begun on the contract that is open.
+begin(g: *Game, with_auto: bool) {
+    r = g.run as *Run
+    a = g.auto as *AutoDrive
+    if with_auto { a.on = true }
+    sim.begin(r)
+    debug.stage(r)
+    v = g.view as *View
+    if r.cd <= 0.0 {
+        v.was = -2
+        view.settle(v, r)
+    }
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    keys = engine.engine_input(e)
+    input.bind_axis(keys, "drive", platform.KEY_W, platform.KEY_S)
+    input.bind_axis(keys, "drive", platform.KEY_UP, platform.KEY_DOWN)
+    input.bind_axis(keys, "steer", platform.KEY_A, platform.KEY_D)
+    input.bind_axis(keys, "steer", platform.KEY_LEFT, platform.KEY_RIGHT)
+    input.bind_key(keys, "hand", platform.KEY_SPACE)
+    input.bind_key(keys, "horn", platform.KEY_H)
+    input.bind_key(keys, "pause", platform.KEY_ESCAPE)
+    input.bind_key(keys, "pause2", platform.KEY_P)
+    input.bind_key(keys, "restart", platform.KEY_R)
+    input.bind_key(keys, "contracts", platform.KEY_M)
+    input.bind_key(keys, "accept", platform.KEY_ENTER)
+    input.bind_key(keys, "accept2", platform.KEY_SPACE)
+    input.bind_key(keys, "watch", platform.KEY_A)
+    input.bind_key(keys, "next", platform.KEY_N)
+    input.bind_key(keys, "menu_left", platform.KEY_LEFT)
+    input.bind_key(keys, "menu_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "menu_up", platform.KEY_UP)
+    input.bind_key(keys, "menu_down", platform.KEY_DOWN)
+    g.place = place.build(e) as ptr
+    g.cast = cast.build(e) as ptr
+    g.view = view.new() as ptr
+    g.keys = heap.new(Controls) as ptr
+    g.chrome = chrome.new() as ptr
+    g.sounds = sound.build(e) as ptr
+    g.dust = dust.build(e) as ptr
+    g.tumble = tumble.build(e) as ptr
+    camp = campaign.open("hayrun", levels.count())
+    g.camp = camp as ptr
+    first = campaign.first_playable(camp, debug.all())
+    if first >= levels.CONTRACTS { first = levels.CONTRACTS - 1 }
+    if core.env_int("HAYRUN_LEVEL", 0) > 0 { first = debug.level() }
+    open(g, e, first)
+    if debug.go() || debug.demo() > 0 { begin(g, false) }
+    cam = engine.engine_camera(e)
+    core.camera_set_far(cam, 1700.0)
+}
+
+// Whether a contract may be started: the Hay Rush always, the others once
+// the one before has been won.
+playable(camp: *KitCampaign, i: int) -> bool {
+    return i == levels.rush_index() || campaign.unlocked(camp, i, debug.all())
+}
+
+// The menu's keys: the arrows move over the cards, Enter or Space starts,
+// A starts with the autopilot, Esc leaves.
+menu_keys(g: *Game, e: *Engine) {
+    keys = engine.engine_input(e)
+    camp = g.camp as *KitCampaign
+    n = levels.count()
+    want = g.chosen
+    if input.pressed(keys, "menu_right") { want = want + 1 }
+    if input.pressed(keys, "menu_left") { want = want - 1 }
+    if input.pressed(keys, "menu_down") { want = want + panels.COLUMNS }
+    if input.pressed(keys, "menu_up") { want = want - panels.COLUMNS }
+    want = num.clamp_int(want, 0, n - 1)
+    if want != g.chosen && playable(camp, want) { open(g, e, want) }
+    if input.pressed(keys, "accept") || input.pressed(keys, "accept2") {
+        begin(g, false)
+    } else if input.pressed(keys, "watch") {
+        begin(g, true)
+    } else if input.pressed(keys, "pause") {
+        engine.engine_stop(e)
+    }
+}
+
+// A run just ended: a win goes into the saved progress, once.
+settle(g: *Game) {
+    r = g.run as *Run
+    if g.recorded || r.state != run.OVER { return }
+    g.recorded = true
+    if !r.won { return }
+    camp = g.camp as *KitCampaign
+    g.record = campaign.record(camp, g.chosen, r.stars, r.score, r.time_left, r.gates_perfect)
+    if !debug.auto() && debug.demo() == 0 { _s = campaign.save(camp) }
+}
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    r = g.run as *Run
+    dt = num.least(delta, 0.05)
+    g.frames = g.frames + 1
+    keys = engine.engine_input(e)
+    ch = g.chrome as *KitChrome
+    camp = g.camp as *KitCampaign
+    c = g.keys as *Controls
+    if r.state == run.MENU {
+        menu_keys(g, e)
+        r = g.run as *Run
+    } else if r.state == run.OVER {
+        has_next = r.won && g.chosen + 1 < levels.CONTRACTS
+        if input.pressed(keys, "next") && has_next {
+            open(g, e, g.chosen + 1)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "restart") || input.pressed(keys, "accept") {
+            open(g, e, g.chosen)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "contracts") || input.pressed(keys, "pause") {
+            open(g, e, g.chosen)
+            return
+        }
+    } else {
+        if input.pressed(keys, "pause") || input.pressed(keys, "pause2") { g.paused = !g.paused }
+        if input.pressed(keys, "restart") {
+            open(g, e, g.chosen)
+            begin(g, false)
+            return
+        }
+        if g.paused && input.pressed(keys, "contracts") {
+            open(g, e, g.chosen)
+            return
+        }
+    }
+    fx = run.fx_of(r)
+    if !g.paused {
+        a = sim.auto_drive(g.auto as *AutoDrive, r, dt)
+        plan = demos.plan(debug.demo())
+        c.thr = num.clamp(input.axis(keys, "drive") + a.thr + demos.throttle(plan, r.used), -1.0, 1.0)
+        c.steer = num.clamp(input.axis(keys, "steer") + a.steer + demos.wheel(plan, r.used), -1.0, 1.0)
+        c.hand = input.held(keys, "hand") || a.hand || demos.brakes(plan, r.used)
+        c.horn = input.pressed(keys, "horn") || a.horn || demos.honks(plan, r.used, dt)
+        if debug.demo() > 0 && r.cd > 0.0 && plan.ahead_from == 0.0 { c.thr = 1.0 }
+        sim.step(r, c, dt)
+        settle(g)
+        tumble.frame(g.tumble as *Tumble, g.cast as *Cast, r)
+        cast.frame(g.cast as *Cast, r, dt * fx.time_scale)
+        dust.frame(g.dust as *KitSparks, r, dt)
+        chrome.hear(ch, fx)
+        sound.frame(g.sounds as *Sounds, r, c)
+        sparks.hear(g.dust as *KitSparks, fx)
+        chrome.step(ch, dt)
+        view.apply(g.view as *View, e, r, dt)
+        juice.settle(fx, dt)
+        juice.clear(fx)
+        if debug.log() && r.age - g.said >= 1.0 {
+            g.said = r.age
+            println("hayrun: t ${num.fixed(r.used, 1)} at ${num.fixed(r.x, 1)},${num.fixed(r.z, 1)} v ${num.fixed(r.v, 1)} prog ${num.fixed(r.prog, 3)} left ${num.fixed(r.time_left, 1)} aboard ${r.loaded} score ${r.score} combo ${r.combo}")
+        }
+    }
+    if r.state == run.MENU {
+        panels.menu(e, camp, r, g.chosen, debug.all())
+    } else {
+        if debug.hud() { panels.play(e, r) }
+        chrome.overlays(ch, e)
+        if r.state == run.OVER {
+            panels.finish(e, r, g.record, r.won && g.chosen + 1 < levels.CONTRACTS)
+        }
+        if g.paused { panels.paused(e, r) }
+    }
+}
+
+main() {
+    // HAYRUN_NEEDS=1: say what a demo wants beside HAYRUN_DEMO, and stop
+    if core.env_int("HAYRUN_NEEDS", 0) != 0 {
+        plan = demos.plan(debug.demo())
+        println("${plan.frames} ${plan.needs}")
+        return
+    }
+    if debug.demo() > 0 { println("hayrun: demo ${debug.demo()}: ${demos.plan(debug.demo()).words}") }
+    g = heap.new(Game)
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Hay Run")
+    engine.engine_set_camera_input(e, false)
+    _p = physics.attach(e)
+    holder = engine.object(e, "Hay Run", null)
+    engine.script(holder, "hayrun", null, start, update)
+    engine.engine_run(e)
+    if debug.auto() || debug.demo() > 0 {
+        r = g.run as *Run
+        println("hayrun: contract ${r.index + 1} state ${r.state} won ${r.won} stars ${r.stars} score ${r.score} left ${num.fixed(r.time_left, 1)} delivered ${r.delivered} lost ${r.lost} gates ${r.gates_hit} prog ${num.fixed(r.prog, 3)}")
+    }
+    engine.engine_free(e)
+}

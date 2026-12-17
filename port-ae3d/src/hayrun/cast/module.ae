@@ -1,0 +1,638 @@
+// hayrun.cast: everything that is drawn and moves: the tractor and its
+// trailer, the eleven bales, and what a contract puts on the lane (mud,
+// logs, rocks, cattle, golden and windfall bales, sheep, lorries, kickers,
+// bulls, barriers, fords, ice, crossings and their trains) and the gates.
+// Models are kit.parts, built once for the most a contract can ask;
+// `show` stands a run's own on the lane, `frame` moves what moves.
+//
+// A model's forward is +z, so a heading turns it about y; a lane's
+// "lateral" (to the driver's right) is the model's -x.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.paint
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+import hayrun.gates
+import hayrun.gates (Gate)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fmod(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const HAY = 0xd9b65a
+const GOLD = 0xffc93a
+const COWS = 4
+const SHEEP = 8
+const TRUCKS = 2
+const RAMPS = 5
+const BULLS = 3
+const BARRIERS = 3
+const CROSSINGS = 3
+const GATES = 8
+
+struct Cast {
+    tractor: ptr                // *KitModel
+    trailer: ptr
+    bales: ptr                  // *KitPool, a slot each
+    spin: float                 // the wheels' turn
+    mud: ptr                    // pools
+    logs: ptr
+    rocks: ptr
+    pickups: ptr                // golden and windfall bales on the lane
+    wool: ptr
+    faces: ptr
+    water: ptr
+    ice: ptr
+    cows: ptr                   // lists of *KitModel
+    trucks: ptr
+    ramps: ptr
+    bulls: ptr
+    barriers: ptr
+    crossings: ptr
+    trains: ptr
+    gates: ptr
+    night: bool
+    spins: ptr                  // float[4 a slot]: a fallen bale's turn, when the engine holds it
+}
+
+yq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+model_at(l: ptr, k: int) -> *KitModel { return list.get_raw(l, k) as *KitModel }
+
+// ── The rig ────────────────────────────────────────────────────────────
+
+tractor(e: *Engine) -> *KitModel {
+    red = 0xc23a2b
+    dark = 0x2b2f33
+    return parts.model(e, "Tractor") {
+        // the frame, the bonnet, the grille and its lamps
+        box(0.0, 1.25, 0.3, 1.5, 0.6, 4.6, dark)
+        box(0.0, 2.0, 1.45, 1.7, 1.1, 2.5, red)
+        box(0.0, 2.0, 2.74, 1.5, 0.95, 0.12, 0x1c1f22)
+        box(-0.55, 2.3, 2.82, 0.3, 0.26, 0.08, 0xfff0c0)
+        box(0.55, 2.3, 2.82, 0.3, 0.26, 0.08, 0xfff0c0)
+        cyl(0.62, 3.2, 1.3, 0.09, 1.5, 0x3a3f44)
+        // the cab: posts, glass, a roof
+        box(0.0, 2.05, -0.75, 2.2, 1.2, 1.9, red)
+        box(-1.0, 3.3, 0.1, 0.12, 1.4, 0.12, dark)
+        box(1.0, 3.3, 0.1, 0.12, 1.4, 0.12, dark)
+        box(-1.0, 3.3, -1.6, 0.12, 1.4, 0.12, dark)
+        box(1.0, 3.3, -1.6, 0.12, 1.4, 0.12, dark)
+        box(0.0, 3.3, -0.75, 1.9, 1.3, 1.6, 0x9fc4d6)
+        box(0.0, 4.08, -0.75, 2.4, 0.18, 2.1, 0xe9e2cc)
+        box(0.0, 4.25, -0.75, 0.3, 0.16, 0.3, 0xffb02e)
+        // the big rear wheels under their guards, the tail lamps
+        box(-1.34, 2.5, -1.15, 0.9, 0.14, 2.3, red)
+        box(1.34, 2.5, -1.15, 0.9, 0.14, 2.3, red)
+        box(-0.9, 2.0, -1.78, 0.24, 0.2, 0.08, 0xd8351a)
+        box(0.9, 2.0, -1.78, 0.24, 0.2, 0.08, 0xd8351a)
+        box(0.0, 0.9, -2.2, 0.2, 0.2, 1.0, dark)
+        group("rear_l", -1.34, 1.2, -1.15) {
+            cyl_x(0.0, 0.0, 0.0, 1.2, 0.84, 0x1c1c1e)
+            cyl_x(-0.44, 0.0, 0.0, 0.55, 0.06, 0xe8d9a8)
+            box(-0.45, 0.0, 0.0, 0.05, 0.16, 1.7, 0x8a8478)
+        }
+        group("rear_r", 1.34, 1.2, -1.15) {
+            cyl_x(0.0, 0.0, 0.0, 1.2, 0.84, 0x1c1c1e)
+            cyl_x(0.44, 0.0, 0.0, 0.55, 0.06, 0xe8d9a8)
+            box(0.45, 0.0, 0.0, 0.05, 0.16, 1.7, 0x8a8478)
+        }
+        group("front_l", -1.26, 0.74, 1.75) {
+            cyl_x(0.0, 0.0, 0.0, 0.74, 0.6, 0x1c1c1e)
+            cyl_x(-0.32, 0.0, 0.0, 0.34, 0.06, 0xe8d9a8)
+            box(-0.33, 0.0, 0.0, 0.05, 0.12, 1.0, 0x8a8478)
+        }
+        group("front_r", 1.26, 0.74, 1.75) {
+            cyl_x(0.0, 0.0, 0.0, 0.74, 0.6, 0x1c1c1e)
+            cyl_x(0.32, 0.0, 0.0, 0.34, 0.06, 0xe8d9a8)
+            box(0.33, 0.0, 0.0, 0.05, 0.12, 1.0, 0x8a8478)
+        }
+        box(0.0, 0.74, 1.75, 2.3, 0.16, 0.16, dark)
+    }
+}
+
+// The trailer, its origin at the hitch and its deck running back (-z).
+trailer(e: *Engine) -> *KitModel {
+    wood = 0x8e6a41
+    plank = 0xa27c4e
+    iron = 0x33373b
+    return parts.model(e, "Trailer") {
+        box(0.0, 0.8, -0.85, 0.2, 0.2, 1.8, iron)
+        box(0.0, 0.86, -4.8, 4.2, 0.24, 6.4, iron)
+        k = 0
+        while k < 8 {
+            box(0.0, 1.06, -2.0 - (k as float) * 0.8, 4.84, 0.14, 0.74, plank)
+            k = k + 1
+        }
+        // the head board, the tail board, the stake rails
+        box(0.0, 1.75, -1.66, 4.84, 1.3, 0.14, wood)
+        box(0.0, 1.38, -7.95, 4.84, 0.5, 0.12, wood)
+        s = 0
+        while s < 5 {
+            z = -1.9 - (s as float) * 1.5
+            box(-2.36, 1.45, z, 0.12, 0.7, 0.12, wood)
+            box(2.36, 1.45, z, 0.12, 0.7, 0.12, wood)
+            s = s + 1
+        }
+        box(-2.36, 1.72, -4.8, 0.1, 0.12, 6.3, wood)
+        box(2.36, 1.72, -4.8, 0.1, 0.12, 6.3, wood)
+        box(-0.9, 1.1, -8.02, 0.24, 0.2, 0.06, 0xd8351a)
+        box(0.9, 1.1, -8.02, 0.24, 0.2, 0.06, 0xd8351a)
+        group("wheel_l", -2.2, 0.86, -6.3) {
+            cyl_x(0.0, 0.0, 0.0, 0.86, 0.5, 0x1c1c1e)
+            box(-0.27, 0.0, 0.0, 0.05, 0.14, 1.1, 0x8a8478)
+        }
+        group("wheel_r", 2.2, 0.86, -6.3) {
+            cyl_x(0.0, 0.0, 0.0, 0.86, 0.5, 0x1c1c1e)
+            box(0.27, 0.0, 0.0, 0.05, 0.14, 1.1, 0x8a8478)
+        }
+        box(0.0, 0.86, -6.3, 4.2, 0.14, 0.14, iron)
+    }
+}
+
+// ── What stands on the lane ────────────────────────────────────────────
+
+cow(e: *Engine) -> *KitModel {
+    return parts.model(e, "Cow") {
+        box(0.0, 1.35, 0.0, 1.0, 1.0, 2.2, 0xf2efe6)
+        box(0.1, 1.5, 0.3, 1.02, 0.6, 0.8, 0x26221f)
+        box(-0.1, 1.3, -0.7, 1.02, 0.5, 0.5, 0x26221f)
+        box(0.0, 1.7, 1.4, 0.6, 0.6, 0.8, 0xf2efe6)
+        box(0.0, 1.55, 1.85, 0.5, 0.36, 0.2, 0xe2a9a0)
+        box(-0.35, 0.45, 0.8, 0.22, 0.9, 0.22, 0xf2efe6)
+        box(0.35, 0.45, 0.8, 0.22, 0.9, 0.22, 0xf2efe6)
+        box(-0.35, 0.45, -0.8, 0.22, 0.9, 0.22, 0x26221f)
+        box(0.35, 0.45, -0.8, 0.22, 0.9, 0.22, 0xf2efe6)
+    }
+}
+
+bull(e: *Engine) -> *KitModel {
+    return parts.model(e, "Bull") {
+        box(0.0, 1.45, 0.0, 1.3, 1.25, 2.5, 0x4b3a2b)
+        box(0.0, 1.85, 0.8, 1.4, 0.7, 1.0, 0x6a5138)
+        box(0.0, 1.6, 1.6, 0.8, 0.8, 0.9, 0x4b3a2b)
+        cone_turned(-0.55, 2.05, 1.7, 0.12, 0.6, 0xe6dcc0, 0.0, 0.0, 1.1)
+        cone_turned(0.55, 2.05, 1.7, 0.12, 0.6, 0xe6dcc0, 0.0, 0.0, -1.1)
+        box(-0.42, 0.45, 0.9, 0.26, 0.9, 0.26, 0x3a2c20)
+        box(0.42, 0.45, 0.9, 0.26, 0.9, 0.26, 0x3a2c20)
+        box(-0.42, 0.45, -0.9, 0.26, 0.9, 0.26, 0x3a2c20)
+        box(0.42, 0.45, -0.9, 0.26, 0.9, 0.26, 0x3a2c20)
+    }
+}
+
+lorry(e: *Engine) -> *KitModel {
+    return parts.model(e, "Lorry") {
+        box(0.0, 0.9, -0.6, 2.3, 0.4, 7.4, 0x2c3238)
+        box(0.0, 2.1, 2.2, 2.4, 2.0, 1.9, 0x2f6fb0)
+        box(0.0, 2.6, 3.17, 2.1, 0.8, 0.06, 0x9fd0e6)
+        box(-0.8, 1.35, 3.18, 0.34, 0.26, 0.06, 0xfff0c0)
+        box(0.8, 1.35, 3.18, 0.34, 0.26, 0.06, 0xfff0c0)
+        box(0.0, 2.3, -1.6, 2.5, 2.4, 5.2, 0xe9e2cc)
+        cyl_x(0.0, 0.55, 2.2, 0.55, 2.5, 0x1c1c1e)
+        cyl_x(0.0, 0.55, -2.4, 0.55, 2.5, 0x1c1c1e)
+        cyl_x(0.0, 0.55, -3.5, 0.55, 2.5, 0x1c1c1e)
+    }
+}
+
+// A kicker: a timber deck tilted up toward the way the lane runs.
+kicker(e: *Engine) -> *KitModel {
+    return parts.model(e, "Kicker") {
+        box_turned(0.0, 0.52, 0.0, 4.6, 0.16, 5.6, 0xa27c4e, -0.2, 0.0, 0.0)
+        box(-2.2, 0.45, 2.0, 0.2, 0.9, 0.2, 0x6b4a29)
+        box(2.2, 0.45, 2.0, 0.2, 0.9, 0.2, 0x6b4a29)
+        box(0.0, 0.5, 2.6, 4.6, 1.0, 0.16, 0x8e6a41)
+        box_turned(-2.3, 0.72, 0.0, 0.1, 0.3, 5.6, 0xf2c14a, -0.2, 0.0, 0.0)
+        box_turned(2.3, 0.72, 0.0, 0.1, 0.3, 5.6, 0xf2c14a, -0.2, 0.0, 0.0)
+    }
+}
+
+barrier(e: *Engine) -> *KitModel {
+    return parts.model(e, "Barrier") {
+        box(0.0, 0.8, 0.0, 0.5, 1.6, 0.5, 0xe9e2cc)
+        box(0.0, 1.9, 0.0, 0.34, 0.34, 0.34, 0xffb02e)
+        group("arm", 0.0, 1.25, 0.0) {
+            box(-6.7, 0.0, 0.0, 13.4, 0.22, 0.16, 0xe9e2cc)
+            box(-2.0, 0.0, 0.0, 1.2, 0.24, 0.18, 0xc23a2b)
+            box(-5.0, 0.0, 0.0, 1.2, 0.24, 0.18, 0xc23a2b)
+            box(-8.0, 0.0, 0.0, 1.2, 0.24, 0.18, 0xc23a2b)
+            box(-11.0, 0.0, 0.0, 1.2, 0.24, 0.18, 0xc23a2b)
+        }
+    }
+}
+
+// A level crossing: the track across the lane (along the model's x), a
+// boom each side, the lamps.
+crossing(e: *Engine) -> *KitModel {
+    return parts.model(e, "Crossing") {
+        box(0.0, 0.1, 0.0, 190.0, 0.14, 4.2, 0x5a5148)
+        box(0.0, 0.26, -0.75, 190.0, 0.14, 0.12, 0x8a8f96)
+        box(0.0, 0.26, 0.75, 190.0, 0.14, 0.12, 0x8a8f96)
+        box(0.0, 0.2, 0.0, 14.0, 0.16, 4.4, 0x6b4a29)
+        box(-8.6, 1.6, -2.6, 0.3, 3.2, 0.3, 0xe9e2cc)
+        box(8.6, 1.6, 2.6, 0.3, 3.2, 0.3, 0xe9e2cc)
+        box(-8.6, 3.3, -2.6, 1.3, 0.5, 0.2, 0x26221f)
+        box(8.6, 3.3, 2.6, 1.3, 0.5, 0.2, 0x26221f)
+        group("boom_a", -8.6, 1.2, -2.6) {
+            box(4.3, 0.0, 0.0, 8.6, 0.2, 0.16, 0xc23a2b)
+            box(2.0, 0.0, 0.0, 1.2, 0.22, 0.18, 0xe9e2cc)
+            box(5.6, 0.0, 0.0, 1.2, 0.22, 0.18, 0xe9e2cc)
+        }
+        group("boom_b", 8.6, 1.2, 2.6) {
+            box(-4.3, 0.0, 0.0, 8.6, 0.2, 0.16, 0xc23a2b)
+            box(-2.0, 0.0, 0.0, 1.2, 0.22, 0.18, 0xe9e2cc)
+            box(-5.6, 0.0, 0.0, 1.2, 0.22, 0.18, 0xe9e2cc)
+        }
+    }
+}
+
+// The freight train: its nose at the model's origin, the wagons behind (-x).
+train(e: *Engine) -> *KitModel {
+    return parts.model(e, "Train") {
+        box(-2.0, 2.3, 0.0, 12.0, 3.4, 2.9, 0x2f5d3a)
+        box(-6.0, 4.3, 0.0, 3.4, 0.8, 2.6, 0x26221f)
+        box(3.9, 2.4, 0.0, 0.2, 1.0, 1.6, 0xfff0c0)
+        box(-2.0, 0.6, 0.0, 12.0, 0.5, 2.2, 0x26221f)
+        w = 0
+        while w < 3 {
+            x = -15.0 - (w as float) * 11.5
+            hue = 0x8a4a2a
+            if w == 1 { hue = 0x4a5f74 }
+            box(x, 2.2, 0.0, 10.6, 3.0, 2.8, hue)
+            box(x, 0.6, 0.0, 10.6, 0.5, 2.2, 0x26221f)
+            w = w + 1
+        }
+    }
+}
+
+// A gate: a timber arch over the lane, and the two gold pylons that mark
+// its line (moved to the line's side when the gate is stood).
+gate(e: *Engine) -> *KitModel {
+    return parts.model(e, "Gate") {
+        group("posts", 0.0, 0.0, 0.0) {
+            box(-7.6, 3.4, 0.0, 0.5, 6.8, 0.5, 0x6b4a29)
+            box(7.6, 3.4, 0.0, 0.5, 6.8, 0.5, 0x6b4a29)
+            box(0.0, 6.6, 0.0, 15.8, 0.5, 0.5, 0x8e6a41)
+            box(0.0, 5.7, 0.0, 6.0, 1.1, 0.16, 0xf2c14a)
+            box_turned(-6.7, 5.8, 0.0, 0.3, 2.4, 0.3, 0x6b4a29, 0.0, 0.0, -0.8)
+            box_turned(6.7, 5.8, 0.0, 0.3, 2.4, 0.3, 0x6b4a29, 0.0, 0.0, 0.8)
+        }
+        group("line", 0.0, 0.0, 0.0) {
+            cone(-2.7, 0.9, 0.0, 0.42, 1.8, 0xffc93a)
+            cone(2.7, 0.9, 0.0, 0.42, 1.8, 0xffc93a)
+            box(-2.7, 0.08, 0.0, 0.9, 0.16, 0.9, 0x33373b)
+            box(2.7, 0.08, 0.0, 0.9, 0.16, 0.9, 0x33373b)
+        }
+    }
+}
+
+several(e: *Engine, n: int, kind: int) -> ptr {
+    l = list.new()
+    k = 0
+    while k < n {
+        m = cow(e)
+        if kind == 1 { m = bull(e) }
+        if kind == 2 { m = lorry(e) }
+        if kind == 3 { m = kicker(e) }
+        if kind == 4 { m = barrier(e) }
+        if kind == 5 { m = crossing(e) }
+        if kind == 6 { m = train(e) }
+        if kind == 7 { m = gate(e) }
+        parts.show(m, false)
+        list.add_raw(l, m as ptr)
+        k = k + 1
+    }
+    return l
+}
+
+// A sheet seen through: a ford's water, a sheet of ice.
+see_through(p: *KitPool, alpha: float) {
+    mesh = parts.pool_mesh(p)
+    core.model_set_alpha(mesh, alpha)
+    core.model_set_blend(mesh, core.BLEND_ALPHA)
+    core.material_set_blend(core.model_material_at(mesh, 0), core.BLEND_ALPHA)
+    core.model_set_casts_shadow(mesh, false)
+}
+
+build(e: *Engine) -> *Cast {
+    c = heap.new(Cast)
+    c.spins = calloc(run.SLOTS * 4, 8)
+    c.tractor = tractor(e) as ptr
+    c.trailer = trailer(e) as ptr
+    hay = paint.picture("hayrun://hay", 128, 128) {
+        fill(0xffffff)
+        stripes(9, 0.12, 0x9a8a5a, 0.5)
+        speckle(0.16, 3)
+    }
+    bales = parts.pool(e, "Bales", loader.cylinder(0.5, 1.0, 18), run.SLOTS)
+    core.model_set_texture(parts.pool_mesh(bales), hay)
+    c.bales = bales as ptr
+    pickups = parts.pool(e, "Bales on the lane", loader.cylinder(0.5, 1.0, 18), 9)
+    core.model_set_texture(parts.pool_mesh(pickups), hay)
+    c.pickups = pickups as ptr
+    mud = parts.pool(e, "Mud", shapes.disc(1.0, 18), 8)
+    core.model_set_casts_shadow(parts.pool_mesh(mud), false)
+    core.model_set_pbr(parts.pool_mesh(mud), 0.0, 0.25)
+    c.mud = mud as ptr
+    c.logs = parts.pool(e, "Logs", loader.cylinder(0.5, 1.0, 12), 6) as ptr
+    c.rocks = parts.pool(e, "Rocks", shapes.icosahedron(0.5), 3) as ptr
+    c.wool = parts.pool(e, "Wool", shapes.icosahedron(0.5), SHEEP) as ptr
+    c.faces = parts.pool(e, "Sheep faces", shapes.icosahedron(0.5), SHEEP) as ptr
+    water = parts.pool(e, "Fords", shapes.slab(1.0, 1.0, 1.0, 1.0), 5)
+    see_through(water, 0.62)
+    core.model_set_pbr(parts.pool_mesh(water), 0.0, 0.08)
+    c.water = water as ptr
+    ice = parts.pool(e, "Ice", shapes.disc(1.0, 20), 5)
+    see_through(ice, 0.6)
+    core.model_set_pbr(parts.pool_mesh(ice), 0.0, 0.05)
+    c.ice = ice as ptr
+    c.cows = several(e, COWS, 0)
+    c.bulls = several(e, BULLS, 1)
+    c.trucks = several(e, TRUCKS, 2)
+    c.ramps = several(e, RAMPS, 3)
+    c.barriers = several(e, BARRIERS, 4)
+    c.crossings = several(e, CROSSINGS, 5)
+    c.trains = several(e, CROSSINGS, 6)
+    c.gates = several(e, GATES, 7)
+    return c
+}
+
+// A thing's place on the ground, a little above it.
+ground_at(h: *Thing, lift: float) -> Vec3 { return core.vec3(h.x, h.y + lift, h.z) }
+
+// A run's lane stood up: what does not move is placed here, once.
+show(c: *Cast, r: *Run) {
+    road = run.road_of(r)
+    c.night = run.level_of(r).night
+    parts.drop_from(c.mud as *KitPool, 0)
+    parts.drop_from(c.logs as *KitPool, 0)
+    parts.drop_from(c.rocks as *KitPool, 0)
+    parts.drop_from(c.pickups as *KitPool, 0)
+    parts.drop_from(c.wool as *KitPool, 0)
+    parts.drop_from(c.faces as *KitPool, 0)
+    parts.drop_from(c.water as *KitPool, 0)
+    parts.drop_from(c.ice as *KitPool, 0)
+    k = 0
+    while k < COWS {
+        parts.show(model_at(c.cows, k), false)
+        k = k + 1
+    }
+    k = 0
+    while k < CROSSINGS {
+        parts.show(model_at(c.bulls, k), false)
+        parts.show(model_at(c.barriers, k), false)
+        parts.show(model_at(c.crossings, k), false)
+        parts.show(model_at(c.trains, k), false)
+        k = k + 1
+    }
+    k = 0
+    while k < TRUCKS {
+        parts.show(model_at(c.trucks, k), false)
+        k = k + 1
+    }
+    k = 0
+    while k < RAMPS {
+        parts.show(model_at(c.ramps, k), false)
+        k = k + 1
+    }
+    k = 0
+    while k < 8 {
+        h = things.nth(r, things.MUD, k)
+        if h != null {
+            parts.put(c.mud as *KitPool, k, core.vec3(h.x, route.y_at(road, h.i) + 0.07, h.z), core.vec3(h.r, 1.0, h.r * h.size), yq(h.yaw), 0x4a3524)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 6 {
+        h = things.nth(r, things.LOG, k)
+        if h != null { parts.put(c.logs as *KitPool, k, ground_at(h, 0.75), core.vec3(7.4, 1.6, 1.6), yq(h.yaw), 0x6b4a29) }
+        k = k + 1
+    }
+    k = 0
+    while k < 3 {
+        h = things.nth(r, things.ROCK, k)
+        if h != null { parts.put(c.rocks as *KitPool, k, ground_at(h, 0.7), core.vec3(3.3, 2.3, 3.0), yq(h.yaw), 0x8a8a84) }
+        k = k + 1
+    }
+    k = 0
+    while k < RAMPS {
+        h = things.nth(r, things.RAMP, k)
+        if h != null { parts.place(model_at(c.ramps, k), ground_at(h, 0.0), yq(h.yaw)) }
+        k = k + 1
+    }
+    k = 0
+    while k < 5 {
+        h = things.nth(r, things.FORD, k)
+        if h != null { parts.put(c.water as *KitPool, k, ground_at(h, 0.2), core.vec3(17.5, 1.0, 12.4), yq(h.yaw), 0x74a9bd) }
+        h2 = things.nth(r, things.FROST, k)
+        if h2 != null {
+            parts.put(c.ice as *KitPool, k, core.vec3(h2.x, route.y_at(road, h2.i) + 0.09, h2.z), core.vec3(route.ROAD_HALF + 1.4, 1.0, h2.dd), yq(route.heading(road, h2.i)), 0xe6f2fa)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < CROSSINGS {
+        h = things.nth(r, things.CROSS, k)
+        if h != null { parts.place(model_at(c.crossings, k), ground_at(h, 0.0), yq(h.yaw)) }
+        k = k + 1
+    }
+    k = 0
+    while k < GATES {
+        m = model_at(c.gates, k)
+        if k < gates.count(r) {
+            g = gates.gate_at(r, k)
+            parts.conceal(m, "posts", false)
+            parts.conceal(m, "line", false)
+            parts.shift(m, "line", 0.0 - g.off, 0.0, 0.0)
+            parts.place(m, core.vec3(g.x, g.y, g.z), yq(route.heading(road, g.i)))
+        } else {
+            parts.show(m, false)
+        }
+        k = k + 1
+    }
+    frame(c, r, 0.0)
+}
+
+// A cow, a bull or a lorry stood where its thing is, or hidden with it.
+stand(m: *KitModel, h: *Thing, lift: float, lean: float) {
+    if h == null { return }
+    if !h.on {
+        parts.show(m, false)
+        return
+    }
+    q = yq(h.yaw)
+    if lean != 0.0 { q = core.quat_mul(q, core.quat_rotate(lean, core.vec3(1.0, 0.0, 0.0))) }
+    parts.place(m, ground_at(h, lift), q)
+}
+
+// The frame: the rig, the load, and whatever on the lane moves.
+frame(c: *Cast, r: *Run, dt: float) {
+    road = run.road_of(r)
+    // the tractor on its springs, its wheels turning and steering
+    c.spin = c.spin + r.v * dt
+    roll = core.quat_rotate(c.spin / 1.2, core.vec3(1.0, 0.0, 0.0))
+    front = core.quat_mul(yq(r.steer), core.quat_rotate(c.spin / 0.74, core.vec3(1.0, 0.0, 0.0)))
+    t = c.tractor as *KitModel
+    parts.turn(t, "rear_l", roll)
+    parts.turn(t, "rear_r", roll)
+    parts.turn(t, "front_l", front)
+    parts.turn(t, "front_r", front)
+    pitch = num.clamp(0.0 - r.acc * 0.006, -0.06, 0.06) - num.clamp(r.hop_v * 0.02, -0.1, 0.1)
+    parts.place(t, core.vec3(r.x, r.y + r.hop, r.z), core.quat_mul(yq(r.a), core.quat_rotate(pitch, core.vec3(1.0, 0.0, 0.0))))
+    tr = c.trailer as *KitModel
+    spin_t = core.quat_rotate(c.spin / 0.86, core.vec3(1.0, 0.0, 0.0))
+    parts.turn(tr, "wheel_l", spin_t)
+    parts.turn(tr, "wheel_r", spin_t)
+    lean = num.clamp(0.0 - r.omega * r.v * 0.007, -0.08, 0.08)
+    tq = core.quat_mul(yq(r.theta), core.quat_rotate(lean, core.vec3(0.0, 0.0, 1.0)))
+    parts.place(tr, core.vec3(run.hitch_x(r), run.deck_y(r), run.hitch_z(r)), tq)
+    // the bales
+    bales = c.bales as *KitPool
+    size = core.vec3(run.BALE_SX, run.BALE_D, run.BALE_D)
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        hue = HAY
+        if b.prize { hue = GOLD }
+        if b.st == run.B_NONE || b.st == run.B_DONE {
+            parts.drop(bales, k)
+        } else if b.st == run.B_LOAD || b.st == run.B_WAIT {
+            at = core.vec3(run.deck_x(r, b.lx, b.lz), load.aboard_y(r, b), run.deck_z(r, b.lx, b.lz))
+            parts.put(bales, k, at, size, tq, hue)
+        } else {
+            q = yq(b.x * 0.7 + b.z * 0.4)
+            if b.st != run.B_GROUND { q = core.quat_mul(q, core.quat_rotate(b.y * 1.3, core.vec3(1.0, 0.0, 0.0))) }
+            if b.held {
+                sp = c.spins as float[]
+                q = core.quat(sp[k * 4], sp[k * 4 + 1], sp[k * 4 + 2], sp[k * 4 + 3])
+            }
+            parts.put(bales, k, core.vec3(b.x, b.y, b.z), size, q, hue)
+        }
+        k = k + 1
+    }
+    // golden and windfall bales waiting on the lane
+    pickups = c.pickups as *KitPool
+    k = 0
+    while k < 9 {
+        h = things.nth(r, things.PRIZE, k)
+        hue2 = GOLD
+        if k >= 3 {
+            h = things.nth(r, things.STRAY, k - 3)
+            hue2 = HAY
+        }
+        if h != null && h.on {
+            bob = 0.0
+            if k < 3 { bob = 0.25 + 0.2 * sin(r.age * 3.0 + (k as float)) }
+            parts.put(pickups, k, ground_at(h, 0.72 + bob), size, yq(h.yaw + r.age * num.least(1.0, bob * 4.0)), hue2)
+        } else {
+            parts.drop(pickups, k)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < COWS {
+        stand(model_at(c.cows, k), things.nth(r, things.COW, k), 0.0, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < BULLS {
+        h = things.nth(r, things.BULL, k)
+        rear = 0.0
+        if h != null && h.state == things.ALERT { rear = -0.35 * sin(num.least(1.0, h.t / 0.85) * num.PI) }
+        stand(model_at(c.bulls, k), h, 0.0, rear)
+        k = k + 1
+    }
+    k = 0
+    while k < TRUCKS {
+        stand(model_at(c.trucks, k), things.nth(r, things.TRUCK, k), 0.0, 0.0)
+        k = k + 1
+    }
+    wool = c.wool as *KitPool
+    faces = c.faces as *KitPool
+    k = 0
+    while k < SHEEP {
+        h = things.nth(r, things.SHEEP, k)
+        if h != null && h.on {
+            y = route.ground(road, h.x, h.z)
+            if h.down {
+                parts.put(wool, k, core.vec3(h.x, y + 0.45, h.z), core.vec3(1.7, 0.8, 1.2), yq(h.yaw), 0xd9d4c8)
+                parts.put(faces, k, core.vec3(h.x + 0.8, y + 0.3, h.z), core.vec3(0.5, 0.45, 0.5), yq(h.yaw), 0x2a2622)
+            } else {
+                hopy = 0.0
+                if h.fled { hopy = num.abs(sin(h.t * 22.0)) * 0.35 }
+                parts.put(wool, k, core.vec3(h.x, y + 0.85 + hopy, h.z), core.vec3(1.2, 1.1, 1.7), yq(h.yaw), 0xf2efe6)
+                parts.put(faces, k, core.vec3(h.x + sin(h.yaw) * 0.85, y + 1.1 + hopy, h.z + cos(h.yaw) * 0.85), core.vec3(0.5, 0.55, 0.6), yq(h.yaw), 0x2a2622)
+            }
+        } else {
+            parts.drop(wool, k)
+            parts.drop(faces, k)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < BARRIERS {
+        h = things.nth(r, things.BARRIER, k)
+        if h != null {
+            m = model_at(c.barriers, k)
+            parts.turn(m, "arm", core.quat_rotate(0.0 - h.ang * 1.35, core.vec3(0.0, 0.0, 1.0)))
+            lamp = 0.0
+            if things.barrier_lamp(h) && fmod(r.age, 0.3) < 0.15 { lamp = 3.0 }
+            parts.glow(m, parts.KIND_BOX, 0xffb02e, lamp * 0.2)
+            parts.place(m, ground_at(h, 0.0), yq(h.yaw))
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < CROSSINGS {
+        h = things.nth(r, things.CROSS, k)
+        if h != null {
+            m = model_at(c.crossings, k)
+            parts.turn(m, "boom_a", core.quat_rotate(h.ang * 1.4, core.vec3(0.0, 0.0, 1.0)))
+            parts.turn(m, "boom_b", core.quat_rotate(0.0 - h.ang * 1.4, core.vec3(0.0, 0.0, 1.0)))
+            parts.place(m, ground_at(h, 0.0), yq(h.yaw))
+            tm = model_at(c.trains, k)
+            if h.state == things.PASS {
+                // the track is the crossing's x: across the lane, the lane's
+                // -lateral being the model's +x
+                nose = things.train_at(h)
+                tx = h.x + route.tz_at(road, h.i) * nose
+                tz = h.z - route.tx_at(road, h.i) * nose
+                face = yq(h.yaw)
+                if h.dir < 0.0 { face = yq(h.yaw + num.PI) }
+                parts.place(tm, core.vec3(tx, h.y + 0.3, tz), face)
+            } else {
+                parts.show(tm, false)
+            }
+        }
+        k = k + 1
+    }
+    // a gate's arch gets out of the camera's way once the rig is through
+    k = 0
+    while k < GATES && k < gates.count(r) {
+        g = gates.gate_at(r, k)
+        m = model_at(c.gates, k)
+        near = g.i - r.road_i
+        gone = near < 14 && near > -40
+        if gone != parts.group_of(m, "posts").hidden {
+            parts.conceal(m, "posts", gone)
+            parts.conceal(m, "line", g.passed || g.missed)
+            parts.place(m, m.at, m.facing)
+        }
+        k = k + 1
+    }
+}

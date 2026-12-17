@@ -1,0 +1,85 @@
+// hayrun.debug: the debug start. The original had `#all` and the hooks on
+// `window.__hr` (go, auto, warp, setTime, finish); here they are
+// environment variables:
+//
+//     HAYRUN_LEVEL=21         the contract to open (1 the first, 23 the Hay Rush)
+//     HAYRUN_GO=1             straight into it, no menu
+//     HAYRUN_ALL=1            every contract unlocked
+//     HAYRUN_AUTO=1           the autopilot on from the start
+//     HAYRUN_SEED=7           the seed of what is random while driving (1)
+//     HAYRUN_DEMO=3           a scripted demo (hayrun.demos)
+//     HAYRUN_AT=0.5           the rig warped to that share of the lane, on its line
+//     HAYRUN_SIDE=3           and that many metres to the right of the middle
+//     HAYRUN_SPEED=12         already moving at that speed (m/s), the countdown over
+//     HAYRUN_LEFT=6           seconds left on the clock at the start
+//     HAYRUN_BALES=3          only that many bales still aboard
+//     HAYRUN_TRAIN=1          every crossing's train already on its way
+//     HAYRUN_HUD=0            no HUD (a clean shot)
+//     HAYRUN_LOG=1            a line a second of where the rig is
+//     HAYRUN_NEEDS=1          print what HAYRUN_DEMO=n wants, and stop
+
+import std.list
+import ae3d.core
+import kit.num
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Bale)
+import hayrun.things
+import hayrun.things (Thing)
+
+level() -> int { return core.env_int("HAYRUN_LEVEL", 1) - 1 }
+go() -> bool { return core.env_int("HAYRUN_GO", 0) != 0 }
+all() -> bool { return core.env_int("HAYRUN_ALL", 0) != 0 }
+auto() -> bool { return core.env_int("HAYRUN_AUTO", 0) != 0 }
+seed() -> int { return core.env_int("HAYRUN_SEED", 1) }
+demo() -> int { return core.env_int("HAYRUN_DEMO", 0) }
+hud() -> bool { return core.env_int("HAYRUN_HUD", 1) != 0 }
+log() -> bool { return core.env_int("HAYRUN_LOG", 0) != 0 }
+
+// The rig set down on the lane at share `f`, `side` metres right of its
+// middle, facing along it, the trailer straight behind.
+warp(r: *Run, f: float, side: float) {
+    road = run.road_of(r)
+    i = num.clamp_int(num.round(f * (route.N as float)), 0, route.N)
+    r.x = route.side_x(road, i, side)
+    r.z = route.side_z(road, i, side)
+    r.a = route.heading(road, i)
+    r.theta = r.a
+    r.prev_theta = r.a
+    r.omega = 0.0
+    r.road_i = i
+    r.y = route.surface(road, r.x, r.z, i)
+    r.prog = route.progress(road, i)
+}
+
+// A run staged as the environment asks, once it has begun.
+stage(r: *Run) {
+    at = core.env_float("HAYRUN_AT", -1.0)
+    if at >= 0.0 { warp(r, at, core.env_float("HAYRUN_SIDE", 0.0)) }
+    sp = core.env_float("HAYRUN_SPEED", -1.0)
+    if sp >= 0.0 {
+        r.v = sp
+        r.cd = 0.0
+        r.launched = true
+    }
+    left = core.env_float("HAYRUN_LEFT", -1.0)
+    if left >= 0.0 { r.time_left = left }
+    keep = core.env_int("HAYRUN_BALES", -1)
+    if keep >= 0 {
+        k = keep
+        while k < run.SLOTS {
+            run.bale_at(r, k).st = run.B_NONE
+            k = k + 1
+        }
+        r.loaded = run.count_loaded(r)
+    }
+    if core.env_int("HAYRUN_TRAIN", 0) != 0 {
+        k2 = 0
+        while k2 < things.count(r) {
+            h = things.thing_at(r, k2)
+            if h.kind == things.CROSS { h.ph = 0.3 }
+            k2 = k2 + 1
+        }
+    }
+}

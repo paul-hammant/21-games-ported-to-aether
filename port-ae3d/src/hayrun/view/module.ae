@@ -1,0 +1,163 @@
+// hayrun.view: where the camera is, as numbers from the run's state: the
+// menu's slow orbit of the rig, the chase boom behind it (further back and
+// higher with speed and with the trailer's swing, craning down from above
+// at the start), and the delivery shot of the yard. `step` is pure; `apply`
+// hands the answer to the engine's camera.
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct View {
+    px: float                   // where the camera is
+    py: float
+    pz: float
+    lx: float                   // what it looks at
+    ly: float
+    lz: float
+    yaw: float                  // the boom's own heading, eased after the rig's
+    back: float
+    up_k: float
+    fov: float
+    roll: float
+    menu_t: float
+    was: int                    // the run's state last frame
+    dice: ptr                   // *KitRng: the shake's
+}
+
+new() -> *View {
+    v = heap.new(View)
+    v.py = 8.0
+    v.pz = 20.0
+    v.yaw = num.PI
+    v.back = 16.0
+    v.up_k = 1.0
+    v.fov = 60.0
+    v.was = -1
+    v.dice = rng.seeded(5) as ptr
+    return v
+}
+
+// The run begins: the camera high and far behind, to crane down.
+crane(v: *View, r: *Run) {
+    v.yaw = r.a
+    v.back = 33.0
+    v.up_k = 2.1
+    v.px = r.x - sin(r.a) * 33.0
+    v.py = r.y + 17.0
+    v.pz = r.z - cos(r.a) * 33.0
+    v.lx = r.x
+    v.ly = r.y + 2.0
+    v.lz = r.z
+}
+
+// The camera straight to its place behind the rig (a debug start).
+settle(v: *View, r: *Run) {
+    v.yaw = r.a
+    v.back = 23.4
+    v.up_k = 1.0
+    v.px = r.x - sin(r.a) * 23.4
+    v.py = r.y + 10.15
+    v.pz = r.z - cos(r.a) * 23.4
+    v.lx = r.x + sin(r.a) * 24.0
+    v.ly = r.y - 0.6
+    v.lz = r.z + cos(r.a) * 24.0
+}
+
+// Where the camera is for this frame.
+step(v: *View, r: *Run, dt: float) {
+    road = run.road_of(r)
+    if r.state == run.PLAY && v.was != run.PLAY && v.was != -2 { crane(v, r) }
+    v.was = r.state
+    vr = num.clamp(run.speed(r) / run.MAXV, 0.0, 1.0)
+    if r.state == run.MENU {
+        v.menu_t = v.menu_t + 0.16 * dt
+        ang = 0.62 + sin(v.menu_t) * 0.26
+        mx = r.x - sin(r.a) * 3.4
+        mz = r.z - cos(r.a) * 3.4
+        rx = cos(ang)
+        rz = 0.0 - sin(ang)
+        v.px = num.damp(v.px, mx + sin(ang) * 30.0 + rx * 2.0, 2.2, dt)
+        v.py = num.damp(v.py, r.y + 10.5 + sin(v.menu_t * 0.7) * 0.7, 2.2, dt)
+        v.pz = num.damp(v.pz, mz + cos(ang) * 30.0 + rz * 2.0, 2.2, dt)
+        v.lx = num.damp(v.lx, mx + rx * 10.5, 3.0, dt)
+        v.ly = num.damp(v.ly, r.y + 1.6, 3.0, dt)
+        v.lz = num.damp(v.lz, mz + rz * 10.5, 3.0, dt)
+        v.fov = num.damp(v.fov, 45.0, 3.0, dt)
+        v.roll = num.damp(v.roll, 0.0, 5.0, dt)
+        return
+    }
+    if r.state == run.DELIVER || (r.state == run.OVER && r.deliver_t > 0.0) {
+        t = r.deliver_t
+        ang2 = -0.95 + num.least(0.34, t * 0.07)
+        rad = 37.0 - num.least(6.0, t * 2.6)
+        v.px = num.damp(v.px, route.YARD_X + sin(ang2) * rad, 2.6, dt)
+        v.py = num.damp(v.py, r.y + 16.0 - num.least(t, 6.0) * 0.45, 2.6, dt)
+        v.pz = num.damp(v.pz, route.YARD_Z + cos(ang2) * rad, 2.6, dt)
+        bt = num.clamp(t / 1.2, 0.0, 1.0) * 0.42
+        v.lx = num.damp(v.lx, num.lerp(r.x, route.BARN_X, bt), 3.2, dt)
+        v.ly = num.damp(v.ly, r.y + 3.0 + num.least(t, 6.0) * 0.3, 3.2, dt)
+        v.lz = num.damp(v.lz, num.lerp(r.z, route.BARN_Z + 10.0, bt), 3.2, dt)
+        v.fov = num.damp(v.fov, 50.0, 3.0, dt)
+        v.roll = num.damp(v.roll, 0.0, 5.0, dt)
+        return
+    }
+    // the chase boom
+    v.yaw = v.yaw + num.wrap_angle(r.a - v.yaw) * (1.0 - num.damp(1.0, 0.0, 9.0, dt))
+    bend0 = num.abs(num.clamp(num.wrap_angle(r.theta - r.a), -0.9, 0.9))
+    want_back = 23.4 + vr * 1.6 + bend0 * 2.6 + r.drift * 1.2
+    up = 8.15 + vr * 0.8 + bend0
+    ahead_y = route.surface(road, r.x + sin(r.a) * 18.0, r.z + cos(r.a) * 18.0, r.road_i + 18)
+    lift = num.clamp((ahead_y - r.y) * 0.5, -1.4, 4.5)
+    v.back = num.damp(v.back, want_back, 3.5, dt)
+    v.up_k = num.damp(v.up_k, 1.0, 2.5, dt)
+    tx = r.x - sin(v.yaw) * v.back
+    tz = r.z - cos(v.yaw) * v.back
+    ty = r.y + 2.0 + up * v.up_k + lift + r.hop * 0.5
+    rate = 6.5 + vr * 3.0
+    v.px = num.damp(v.px, tx, rate, dt)
+    v.py = num.damp(v.py, ty, rate, dt)
+    v.pz = num.damp(v.pz, tz, rate, dt)
+    floor_y = num.most(route.ground(road, v.px, v.pz), route.WATER_Y) + 2.4
+    if v.py < floor_y { v.py = num.damp(v.py, floor_y, 14.0, dt) }
+    // the aim: ahead of the rig, into the bend, with the trailer kept in
+    bend = num.clamp(num.wrap_angle(r.theta - r.a), -0.8, 0.8)
+    d_road = num.clamp(num.wrap_angle(route.heading(road, r.road_i) - r.a), -0.75, 0.75)
+    side = num.clamp(d_road * 15.0, -8.5, 8.5) + num.clamp(bend * 4.0, -2.4, 2.4)
+    fwd = 24.0 + vr * 8.0
+    fx = r.x + sin(r.a) * fwd + cos(r.a) * side
+    fz = r.z + cos(r.a) * fwd - sin(r.a) * side
+    mx2 = (r.x + run.hitch_x(r) - sin(r.theta) * 5.0) * 0.5
+    mz2 = (r.z + run.hitch_z(r) - cos(r.theta) * 5.0) * 0.5
+    mix = 0.06 + num.clamp(num.abs(bend), 0.0, 0.9) * 0.32
+    v.lx = num.damp(v.lx, num.lerp(fx, mx2, mix), 9.0, dt)
+    v.ly = num.damp(v.ly, r.y - 0.6 + lift * 0.55 + r.hop * 0.4, 9.0, dt)
+    v.lz = num.damp(v.lz, num.lerp(fz, mz2, mix), 9.0, dt)
+    v.roll = num.damp(v.roll, num.clamp(0.0 - r.v * r.omega * 0.011, -0.08, 0.08), 5.0, dt)
+    want_fov = 56.0 + vr * 9.0 + r.drift * 4.0
+    if r.slip > 1.5 { want_fov = want_fov + 2.0 }
+    v.fov = num.damp(v.fov, want_fov, 4.0, dt)
+}
+
+// The camera moved for a frame, shaken by the run's knocks.
+apply(v: *View, e: *Engine, r: *Run, dt: float) {
+    step(v, r, dt)
+    fx = run.fx_of(r)
+    dice = v.dice as *KitRng
+    sway = juice.sway(fx)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, v.fov)
+    core.camera_set_position(cam, core.vec3(v.px + rng.between(dice, -sway, sway), v.py + rng.between(dice, -sway, sway) * 0.8, v.pz + rng.between(dice, -sway, sway)))
+    core.camera_look_at(cam, core.vec3(v.lx, v.ly, v.lz))
+    core.camera_set_roll(cam, v.roll)
+}
