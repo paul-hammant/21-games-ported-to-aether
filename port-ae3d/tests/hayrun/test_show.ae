@@ -1,0 +1,453 @@
+// The seams between Hay Run's rules and what shows and sounds them, with
+// no window: every sound and burst the rules ask for exists, the screen
+// takes up what the rules say, the camera's rigs, the demos' table, the
+// HUD's words, and the models standing where the rules have things.
+
+import std.spec
+import std.list
+import ae3d.core
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import hayrun.levels
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Controls, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+import hayrun.gates
+import hayrun.gates (Gate)
+import hayrun.sim
+import hayrun.sim (AutoDrive)
+import hayrun.sound
+import hayrun.sound (Sounds)
+import hayrun.dust
+import hayrun.view
+import hayrun.view (View)
+import hayrun.demos
+import hayrun.demos (DemoPlan)
+import hayrun.debug
+import hayrun.panels
+import hayrun.cast
+import hayrun.cast (Cast)
+
+const DT = 0.016666667
+
+going(index: int) -> *Run {
+    r = sim.open(index, 1)
+    sim.begin(r)
+    r.cd = 0.0
+    r.launched = true
+    juice.clear(run.fx_of(r))
+    return r
+}
+
+sounds(fw: @keep ptr) {
+    spec.describe(fw, "sounds and particles") {
+        s = sound.build(null)
+        k = sound.kit_of(s)
+        bits = dust.build(null)
+        spec.it("every sound and burst the rules ask for over seven contracts' play exists") callback {
+            n = 0
+            asked = 0
+            while n < 7 {
+                index = 0
+                match n {
+                    1 -> { index = 7 }
+                    2 -> { index = 9 }
+                    3 -> { index = 13 }
+                    4 -> { index = 15 }
+                    5 -> { index = 19 }
+                    6 -> { index = 21 }
+                    _ -> { index = 0 }
+                }
+                r = sim.open(index, 1)
+                a = sim.auto_new()
+                a.on = true
+                sim.begin(r)
+                t = 0.0
+                while r.state != run.OVER && t < 200.0 {
+                    sim.step(r, sim.auto_drive(a, r, DT), DT)
+                    fx = run.fx_of(r)
+                    asked = asked + juice.count(fx)
+                    sfx.hear(k, fx)
+                    sparks.hear(bits, fx)
+                    juice.settle(fx, DT)
+                    juice.clear(fx)
+                    t = t + DT
+                }
+                n = n + 1
+            }
+            spec.assert_true(asked > 200)
+            spec.assert_eq(k.unknown, 0)
+            spec.assert_eq(bits.unknown, 0)
+            spec.assert_true(sfx.played(k, "gate_perfect") > 10)
+            spec.assert_true(sfx.played(k, "horn") > 0)
+            spec.assert_true(sfx.played(k, "train_horn") > 0)
+            spec.assert_true(sparks.thrown(bits, "gold") > 0)
+        }
+        spec.it("and the ones only a mishap asks for exist too") callback {
+            spec.assert_true(sfx.find(k, "bale_lost") != null)
+            spec.assert_true(sfx.find(k, "sheep") != null)
+            spec.assert_true(sfx.find(k, "crunch") != null)
+            spec.assert_true(sfx.find(k, "winch") != null)
+            spec.assert_true(sfx.find(k, "drain") != null)
+            spec.assert_true(sfx.find(k, "job_lost") != null)
+            spec.assert_true(sfx.find(k, "fail") != null)
+            spec.assert_true(sfx.find(k, "moo") != null)
+            spec.assert_true(sfx.find(k, "bull") != null)
+            spec.assert_true(sfx.find(k, "splash") != null)
+            spec.assert_true(sfx.find(k, "mud") != null)
+            spec.assert_true(sfx.find(k, "ice") != null)
+            spec.assert_true(sfx.find(k, "lorry_horn") != null)
+            spec.assert_true(sfx.find(k, "near_miss") != null)
+            spec.assert_true(sfx.find(k, "reload") != null)
+            spec.assert_true(sparks.find(bits, "straw") != null)
+            spec.assert_true(sparks.find(bits, "mud") != null)
+            spec.assert_true(sparks.find(bits, "spray") != null)
+            spec.assert_true(sparks.find(bits, "chips") != null)
+            spec.assert_true(sparks.find(bits, "green") != null)
+            spec.assert_true(sparks.find(bits, "confetti") != null)
+            spec.assert_true(sparks.find(bits, "dust") != null)
+        }
+        spec.it("the diesel rises with the speed and under the throttle") callback {
+            spec.assert_near(sound.engine_pitch(0.0, false), 40.0 / 46.0, 0.0001)
+            spec.assert_near(sound.engine_pitch(16.5, true), 127.0 / 46.0, 0.0001)
+            spec.assert_true(sound.engine_gain(16.5, false) > sound.engine_gain(0.0, true))
+            spec.assert_near(sound.engine_gain(0.0, true), 0.038, 0.0001)
+        }
+    }
+}
+
+screen(fw: @keep ptr) {
+    spec.describe(fw, "the screen") {
+        spec.it("takes a gate's popup and toast from the rules") callback {
+            r = going(0)
+            ch = chrome.new()
+            g = gates.gate_at(r, 0)
+            road = run.road_of(r)
+            r.x = route.x_at(road, g.i)
+            r.z = route.z_at(road, g.i)
+            r.road_i = g.i
+            gates.update(r, DT)
+            chrome.hear(ch, run.fx_of(r))
+            spec.assert_true(chrome.toast_showing(ch))
+            spec.assert_eq(chrome.popups_showing(ch), 1)
+        }
+        spec.it("warns of the first thing wrong, the wrong way before all") callback {
+            r = going(3)
+            spec.assert_str_eq(panels.warning(r), "")
+            r.slide_count = 1
+            spec.assert_str_eq(panels.warning(r), "load is shifting")
+            r.danger_count = 1
+            spec.assert_str_eq(panels.warning(r), "BALES SLIDING!")
+            r.on_ice = true
+            spec.assert_str_eq(panels.warning(r), "BLACK ICE - grip is gone")
+            r.wrong_way = 1.0
+            spec.assert_str_eq(panels.warning(r), "WRONG WAY - turn round")
+        }
+        spec.it("says a bale is on the road only while the load is short of the quota") callback {
+            r = going(3)
+            b = run.bale_at(r, 0)
+            b.st = run.B_GROUND
+            r.loaded = 7
+            spec.assert_str_eq(panels.warning(r), "")
+            run.bale_at(r, 1).st = run.B_GROUND
+            r.loaded = 6
+            spec.assert_str_eq(panels.warning(r), "BALE ON THE ROAD - drive over it to reload")
+        }
+        spec.it("points to the next gate and the side its line is") callback {
+            r = going(0)
+            spec.assert_str_eq(panels.gate_words(r), "GATE 43 m")
+            gates.gate_at(r, 0).passed = true
+            g = gates.gate_at(r, 1)
+            words = panels.gate_words(r)
+            if g.off > 0.0 {
+                spec.assert_str_eq(words, "GATE 147 m  -  LINE RIGHT >")
+            } else {
+                spec.assert_str_eq(words, "< LINE LEFT  -  GATE 147 m")
+            }
+            r.gates_hit = 8
+            spec.assert_str_eq(panels.gate_words(r), "ALL GATES CLEARED")
+        }
+        spec.it("shows the stars a contract has") callback {
+            spec.assert_str_eq(panels.stars_text(0), "- - -")
+            spec.assert_str_eq(panels.stars_text(2), "* * -")
+            spec.assert_str_eq(panels.stars_text(3), "* * *")
+        }
+    }
+}
+
+camera(fw: @keep ptr) {
+    spec.describe(fw, "the camera") {
+        spec.it("orbits the rig in the menu, 30 m out and above it") callback {
+            r = sim.open(0, 1)
+            v = view.new()
+            k = 0
+            while k < 600 {
+                view.step(v, r, DT)
+                k = k + 1
+            }
+            d = num.hypot(v.px - r.x, v.pz - r.z)
+            spec.assert_true(d > 24.0 && d < 36.0)
+            spec.assert_true(v.py > r.y + 9.0)
+            spec.assert_near(v.fov, 45.0, 0.5)
+        }
+        spec.it("cranes down from 17 m up when the run begins") callback {
+            r = sim.open(0, 1)
+            v = view.new()
+            view.step(v, r, DT)
+            sim.begin(r)
+            view.step(v, r, DT)
+            spec.assert_true(v.py > r.y + 15.0)
+            spec.assert_near(v.back, 33.0, 0.7)
+            k = 0
+            while k < 480 {
+                view.step(v, r, DT)
+                k = k + 1
+            }
+            spec.assert_near(v.back, 23.4, 0.3)
+            spec.assert_near(v.py, r.y + 10.15, 0.4)
+        }
+        spec.it("sits behind the rig, looking ahead of it") callback {
+            r = going(0)
+            v = view.new()
+            view.settle(v, r)
+            v.was = run.PLAY
+            k = 0
+            while k < 240 {
+                view.step(v, r, DT)
+                k = k + 1
+            }
+            // the rig faces -z: the camera is at greater z, its aim at less
+            spec.assert_true(v.pz > r.z + 20.0)
+            spec.assert_true(v.lz < r.z - 15.0)
+        }
+        spec.it("pulls back and widens with speed") callback {
+            slow = going(0)
+            fast = going(0)
+            fast.v = 16.0
+            a = view.new()
+            b = view.new()
+            view.settle(a, slow)
+            view.settle(b, fast)
+            a.was = run.PLAY
+            b.was = run.PLAY
+            k = 0
+            while k < 240 {
+                view.step(a, slow, DT)
+                view.step(b, fast, DT)
+                k = k + 1
+            }
+            spec.assert_true(b.back > a.back + 1.0)
+            spec.assert_true(b.fov > a.fov + 6.0)
+        }
+        spec.it("never goes under the ground") callback {
+            r = going(0)
+            road = run.road_of(r)
+            v = view.new()
+            view.settle(v, r)
+            v.was = run.PLAY
+            v.py = -40.0
+            k = 0
+            while k < 120 {
+                view.step(v, r, DT)
+                k = k + 1
+            }
+            spec.assert_true(v.py >= route.ground(road, v.px, v.pz) + 2.0)
+        }
+        spec.it("takes the yard's shot for the delivery") callback {
+            r = going(0)
+            v = view.new()
+            r.state = run.DELIVER
+            r.x = route.YARD_X
+            r.z = route.YARD_Z
+            r.deliver_t = 2.0
+            k = 0
+            while k < 480 {
+                view.step(v, r, DT)
+                k = k + 1
+            }
+            d = num.hypot(v.px - route.YARD_X, v.pz - route.YARD_Z)
+            spec.assert_true(d > 28.0 && d < 38.0)
+            spec.assert_near(v.fov, 50.0, 0.5)
+        }
+    }
+}
+
+the_demos(fw: @keep ptr) {
+    spec.describe(fw, "the demos") {
+        spec.it("every demo of the table has its words, its contract and its length") callback {
+            n = 1
+            while n <= demos.count() {
+                p = demos.table(n)
+                spec.assert_true(p.words != "")
+                spec.assert_true(p.frames >= 240)
+                spec.assert_true(p.needs != "")
+                n = n + 1
+            }
+            spec.assert_str_eq(demos.table(demos.count() + 1).words, "")
+            spec.assert_str_eq(demos.table(0).words, "")
+        }
+        spec.it("a demo holds what it says for as long as it says") callback {
+            p = demos.table(4)
+            spec.assert_near(demos.throttle(p, 0.5), 1.0, 0.0)
+            spec.assert_near(demos.throttle(p, 1.0), 0.0, 0.0)
+            spec.assert_near(demos.wheel(p, 1.0), -1.0, 0.0)
+            spec.assert_near(demos.wheel(p, 3.0), 0.0, 0.0)
+            spec.assert_true(demos.brakes(p, 1.0))
+            spec.assert_true(!demos.brakes(p, 2.5))
+            blank = demos.table(0)
+            spec.assert_near(demos.throttle(blank, 1.0), 0.0, 0.0)
+            spec.assert_true(!demos.honks(blank, 1.0, DT))
+        }
+        spec.it("a horn is pressed once, in the frame its moment passes") callback {
+            p = demos.table(0)
+            p.horn_at = 1.0
+            spec.assert_true(!demos.honks(p, 0.99, DT))
+            spec.assert_true(demos.honks(p, 1.005, DT))
+            spec.assert_true(!demos.honks(p, 1.03, DT))
+        }
+        spec.it("demo 3's handbrake turn, played through the rules, puts the top bales over the rail") callback {
+            r = going(3)
+            debug.warp(r, 0.02, 0.0)
+            r.v = 15.0
+            p = demos.table(3)
+            c = heap.new(Controls)
+            t = 0.0
+            while t < 4.0 {
+                c.thr = demos.throttle(p, t)
+                c.steer = demos.wheel(p, t)
+                c.hand = demos.brakes(p, t)
+                sim.step(r, c, DT)
+                juice.clear(run.fx_of(r))
+                t = t + DT
+            }
+            spec.assert_true(r.lost >= 1)
+        }
+        spec.it("a warp sets the rig on the lane, facing along it") callback {
+            r = going(0)
+            road = run.road_of(r)
+            debug.warp(r, 0.5, 2.0)
+            spec.assert_eq(r.road_i, 450)
+            spec.assert_near(route.lateral(road, 450, r.x, r.z), 2.0, 0.01)
+            spec.assert_near(r.a, route.heading(road, 450), 0.0)
+            spec.assert_near(r.theta, r.a, 0.0)
+        }
+    }
+}
+
+models(fw: @keep ptr) {
+    spec.describe(fw, "the models") {
+        c = cast.build(null)
+        spec.it("the tractor has four wheels that turn and the trailer two") callback {
+            t = c.tractor as *KitModel
+            spec.assert_true(parts.group_index(t, "rear_l") >= 0)
+            spec.assert_true(parts.group_index(t, "rear_r") >= 0)
+            spec.assert_true(parts.group_index(t, "front_l") >= 0)
+            spec.assert_true(parts.group_index(t, "front_r") >= 0)
+            tr = c.trailer as *KitModel
+            spec.assert_true(parts.group_index(tr, "wheel_l") >= 0)
+            spec.assert_true(parts.group_index(tr, "wheel_r") >= 0)
+            spec.assert_true(parts.part_count(t) > 30)
+        }
+        spec.it("the headlights burn at night, dip in fog and rain, and are off on a clear day") callback {
+            spec.assert_near(cast.lamp_power(true, 0.0, 0.0), 9.0, 0.0)
+            spec.assert_near(cast.lamp_power(false, 0.5, 0.0), 2.2, 0.0)
+            spec.assert_near(cast.lamp_power(false, 0.0, 1.0), 2.2, 0.0)
+            spec.assert_near(cast.lamp_power(false, 0.3, 0.3), 0.0, 0.0)
+        }
+        spec.it("the rig stands where the run has it, the trailer at the hitch") callback {
+            r = going(0)
+            cast.show(c, r)
+            t = c.tractor as *KitModel
+            tr = c.trailer as *KitModel
+            spec.assert_near(t.at.x, r.x, 0.0)
+            spec.assert_near(t.at.z, r.z, 0.0)
+            spec.assert_near(tr.at.z, run.hitch_z(r), 0.0001)
+            r.hop = 0.5
+            cast.frame(c, r, DT)
+            spec.assert_near(t.at.y, r.y + 0.5, 0.0001)
+            spec.assert_near(tr.at.y, r.y + 0.4, 0.0001)
+        }
+        spec.it("the wheels roll with the metres driven") callback {
+            r = going(0)
+            cast.show(c, r)
+            before = c.spin
+            r.v = 6.0
+            cast.frame(c, r, 0.5)
+            spec.assert_near(c.spin - before, 3.0, 0.0001)
+        }
+        spec.it("a gate's posts get out of the camera's way as the rig goes through") callback {
+            r = going(0)
+            cast.show(c, r)
+            g = gates.gate_at(r, 0)
+            m = cast.model_at(c.gates, 0)
+            spec.assert_true(!parts.group_of(m, "posts").hidden)
+            r.road_i = g.i - 5
+            cast.frame(c, r, DT)
+            spec.assert_true(parts.group_of(m, "posts").hidden)
+            r.road_i = g.i + 60
+            cast.frame(c, r, DT)
+            spec.assert_true(!parts.group_of(m, "posts").hidden)
+        }
+        spec.it("a gate's pylons stand on its line") callback {
+            r = going(0)
+            cast.show(c, r)
+            g = gates.gate_at(r, 3)
+            m = cast.model_at(c.gates, 3)
+            spec.assert_near(parts.group_of(m, "line").offset.x, 0.0 - g.off, 0.0001)
+        }
+        spec.it("a barrier's arm lies across the lane when it is down") callback {
+            r = going(14)
+            cast.show(c, r)
+            h = things.nth(r, things.BARRIER, 0)
+            road = run.road_of(r)
+            h.ang = 0.0
+            cast.frame(c, r, DT)
+            m = cast.model_at(c.barriers, 0)
+            tip = parts.point(m, "arm", -13.4, 0.0, 0.0)
+            // the arm's tip is 13.4 m to the right of the post, over the far verge
+            spec.assert_near(route.lateral(road, h.i, tip.x, tip.z) - route.lateral(road, h.i, h.x, h.z), 13.4, 0.01)
+            h.ang = 1.0
+            cast.frame(c, r, DT)
+            up = parts.point(m, "arm", -13.4, 0.0, 0.0)
+            spec.assert_true(up.y > tip.y + 10.0)
+        }
+        spec.it("a train's nose is where the rules have it, across the lane") callback {
+            r = going(19)
+            cast.show(c, r)
+            h = things.nth(r, things.CROSS, 0)
+            road = run.road_of(r)
+            h.state = things.PASS
+            h.ph = things.TRAIN_PASS * 0.5
+            h.dir = 1.0
+            cast.frame(c, r, DT)
+            tm = cast.model_at(c.trains, 0)
+            across = 0.0 - route.lateral(road, h.i, tm.at.x, tm.at.z)
+            spec.assert_near(across, things.train_at(h), 0.01)
+            spec.assert_near(route.along(road, h.i, tm.at.x, tm.at.z), 0.0, 0.01)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("hayrun: sounds, particles, screen, camera, demos, models")
+    sounds(fw)
+    screen(fw)
+    camera(fw)
+    the_demos(fw)
+    models(fw)
+    return spec.run_summary(fw)
+}

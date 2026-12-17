@@ -67,12 +67,22 @@ struct Cast {
     trains: ptr
     gates: ptr
     night: bool
+    lamp_l: ptr                 // *Light: the headlights
+    lamp_r: ptr
     spins: ptr                  // float[4 a slot]: a fallen bale's turn, when the engine holds it
 }
 
 yq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
 
 model_at(l: ptr, k: int) -> *KitModel { return list.get_raw(l, k) as *KitModel }
+
+// How bright the headlights burn: full at night, dipped in fog or heavy
+// rain, off on a clear day.
+lamp_power(night: bool, fog: float, rain: float) -> float {
+    if night { return 9.0 }
+    if fog > 0.4 || rain > 0.5 { return 2.2 }
+    return 0.0
+}
 
 // ── The rig ────────────────────────────────────────────────────────────
 
@@ -368,6 +378,15 @@ build(e: *Engine) -> *Cast {
     c.crossings = several(e, CROSSINGS, 5)
     c.trains = several(e, CROSSINGS, 6)
     c.gates = several(e, GATES, 7)
+    if e != null {
+        warm = core.vec3(1.0, 0.92, 0.72)
+        left = core.light_spot(core.vec3(0.0, -500.0, 0.0), core.vec3(0.0, -0.2, 1.0), warm, 0.0, 70.0, 16.0, 34.0)
+        right = core.light_spot(core.vec3(0.0, -500.0, 0.0), core.vec3(0.0, -0.2, 1.0), warm, 0.0, 70.0, 16.0, 34.0)
+        engine.engine_add_light(e, left)
+        engine.engine_add_light(e, right)
+        c.lamp_l = left as ptr
+        c.lamp_r = right as ptr
+    }
     return c
 }
 
@@ -501,6 +520,20 @@ frame(c: *Cast, r: *Run, dt: float) {
     lean = num.clamp(0.0 - r.omega * r.v * 0.007, -0.08, 0.08)
     tq = core.quat_mul(yq(r.theta), core.quat_rotate(lean, core.vec3(0.0, 0.0, 1.0)))
     parts.place(tr, core.vec3(run.hitch_x(r), run.deck_y(r), run.hitch_z(r)), tq)
+    // the headlights: on at night, dipped in fog and heavy rain
+    if c.lamp_l != null {
+        lv = run.level_of(r)
+        power = lamp_power(lv.night, lv.fog, lv.rain)
+        ll = c.lamp_l as *Light
+        lr = c.lamp_r as *Light
+        aim = core.v3_normalize(core.vec3(sin(r.a), -0.16, cos(r.a)))
+        ll.position = parts.point(t, "", -0.55, 2.3, 2.9)
+        lr.position = parts.point(t, "", 0.55, 2.3, 2.9)
+        ll.direction = aim
+        lr.direction = aim
+        ll.intensity = power
+        lr.intensity = power
+    }
     // the bales
     bales = c.bales as *KitPool
     size = core.vec3(run.BALE_SX, run.BALE_D, run.BALE_D)
