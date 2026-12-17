@@ -1,0 +1,623 @@
+// sheep.levels: the 26 rounds of Sheepdog Round-Up as one table, a block a
+// round: its sky, its clock and par, the flock and the dog's start, the pen
+// (its place and the way its gate faces), the race walls, the mud, the creek
+// and its fords, the storm, and how many of each hazard it holds. Pure.
+//
+//     round("Mud Hollow", "Bog slows everything down", morning(), 155, 86) {
+//         sheep(8)
+//         pen(-26.0, 22.0, PI)
+//         flock(16.0, -12.0)   dog(28.0, -4.0)
+//         wall(-6.0, 2.0, 12.0, 2.0)
+//         mud(2.0, -4.0, 8.0)
+//         tip("Mud halves your speed.")
+//     }
+//
+// The original trimmed every clock after the table was written (R20): the
+// first round to 74 per cent, rounds two to four to 80, the rest to 86, and
+// the par to 80 or 84 per cent. The table here is the table as written and
+// `tune` applies that, so the numbers a round carries are the ones played.
+
+import std.list
+import kit.num
+
+const NOON = 0
+const MORNING = 1
+const GOLDEN = 2
+const DUSK = 3
+const NIGHT = 4
+
+struct Seg {
+    x1: float
+    z1: float
+    x2: float
+    z2: float
+}
+
+struct Disc {
+    x: float
+    z: float
+    r: float
+}
+
+struct Round {
+    id: int
+    name: string
+    sub: string
+    tod: int
+    time: int
+    par: int
+    sheep: int
+    pen_x: float
+    pen_z: float
+    pen_a: float
+    flock_x: float
+    flock_z: float
+    dog_x: float
+    dog_z: float
+    walls: ptr              // list of *Seg
+    mud: ptr                // list of *Disc
+    creek: ptr              // list of *Disc: the path's points (r unused)
+    creek_w: float
+    fords: ptr              // list of *Disc
+    storm: bool
+    wind: float
+    wind_a: float
+    lambs: int
+    rams: int
+    crows: int
+    wolves: int
+    prize: int
+    bulls: int
+    fleece: int
+    magpies: int
+    foxes: int
+    donkeys: int
+    scarecrows: int
+    bales: int
+    trough: bool
+    tip: string
+}
+
+var g_rounds: ptr = null
+
+// Every round, in order (a list of *Round), built once.
+all() -> ptr {
+    if g_rounds == null {
+        g_rounds = table()
+        tune(g_rounds)
+    }
+    return g_rounds
+}
+
+count() -> int { return list.size(all()) }
+
+get(i: int) -> *Round {
+    return list.get_raw(all(), num.clamp_int(i, 0, count() - 1)) as *Round
+}
+
+// The head a round has to pen: ewes, prize ewes and lambs.
+head(r: *Round) -> int { return r.sheep + r.prize + r.lambs }
+
+// How many kinds of hazard a round has, for its card.
+hazards(r: *Round) -> int {
+    n = 0
+    if r.rams > 0 { n = n + 1 }
+    if r.crows > 0 { n = n + 1 }
+    if r.wolves > 0 { n = n + 1 }
+    if r.bulls > 0 { n = n + 1 }
+    if r.magpies > 0 { n = n + 1 }
+    if r.foxes > 0 { n = n + 1 }
+    if r.donkeys > 0 { n = n + 1 }
+    if r.scarecrows > 0 { n = n + 1 }
+    if r.storm { n = n + 1 }
+    if r.creek_w > 0.0 { n = n + 1 }
+    return n
+}
+
+// R20's tuning pass, once the table is read.
+tune(rounds: ptr) {
+    k = 0
+    while k < list.size(rounds) {
+        r = list.get_raw(rounds, k) as *Round
+        kt = 0.86
+        if k == 0 { kt = 0.74 } else if k < 4 { kt = 0.80 }
+        kp = 0.84
+        if k < 4 { kp = 0.80 }
+        r.time = num.round((r.time as float) * kt)
+        r.par = num.round((r.par as float) * kp)
+        if k < 2 { r.fleece = 2 }
+        k = k + 1
+    }
+}
+
+// ── The table's words ──────────────────────────────────────────────────
+
+rounds() -> ptr { return list.new() }
+
+round(_ctx: @into ptr, name: string, sub: string, tod: int, time: int, par: int) -> ptr {
+    r = heap.new(Round)
+    r.id = list.size(_ctx)
+    r.name = name
+    r.sub = sub
+    r.tod = tod
+    r.time = time
+    r.par = par
+    r.walls = list.new()
+    r.mud = list.new()
+    r.creek = list.new()
+    r.fords = list.new()
+    r.tip = ""
+    list.add_raw(_ctx, r as ptr)
+    return r as ptr
+}
+
+noon() -> int { return NOON }
+morning() -> int { return MORNING }
+golden() -> int { return GOLDEN }
+dusk() -> int { return DUSK }
+night() -> int { return NIGHT }
+
+sheep(_ctx: ptr, n: int) { (_ctx as *Round).sheep = n }
+
+pen(_ctx: ptr, x: float, z: float, a: float) {
+    r = _ctx as *Round
+    r.pen_x = x
+    r.pen_z = z
+    r.pen_a = a
+}
+
+flock(_ctx: ptr, x: float, z: float) {
+    r = _ctx as *Round
+    r.flock_x = x
+    r.flock_z = z
+}
+
+dog(_ctx: ptr, x: float, z: float) {
+    r = _ctx as *Round
+    r.dog_x = x
+    r.dog_z = z
+}
+
+wall(_ctx: ptr, x1: float, z1: float, x2: float, z2: float) {
+    s = heap.new(Seg)
+    s.x1 = x1
+    s.z1 = z1
+    s.x2 = x2
+    s.z2 = z2
+    list.add_raw((_ctx as *Round).walls, s as ptr)
+}
+
+mud(_ctx: ptr, x: float, z: float, r: float) {
+    d = heap.new(Disc)
+    d.x = x
+    d.z = z
+    d.r = r
+    list.add_raw((_ctx as *Round).mud, d as ptr)
+}
+
+// A stream of this width through the points given by bend().
+creek(_ctx: ptr, width: float) { (_ctx as *Round).creek_w = width }
+
+bend(_ctx: ptr, x: float, z: float) {
+    d = heap.new(Disc)
+    d.x = x
+    d.z = z
+    list.add_raw((_ctx as *Round).creek, d as ptr)
+}
+
+ford(_ctx: ptr, x: float, z: float, r: float) {
+    d = heap.new(Disc)
+    d.x = x
+    d.z = z
+    d.r = r
+    list.add_raw((_ctx as *Round).fords, d as ptr)
+}
+
+storm(_ctx: ptr, wind: float, a: float) {
+    r = _ctx as *Round
+    r.storm = true
+    r.wind = wind
+    r.wind_a = a
+}
+
+lambs(_ctx: ptr, n: int) { (_ctx as *Round).lambs = n }
+rams(_ctx: ptr, n: int) { (_ctx as *Round).rams = n }
+crows(_ctx: ptr, n: int) { (_ctx as *Round).crows = n }
+wolves(_ctx: ptr, n: int) { (_ctx as *Round).wolves = n }
+prize(_ctx: ptr, n: int) { (_ctx as *Round).prize = n }
+bulls(_ctx: ptr, n: int) { (_ctx as *Round).bulls = n }
+fleece(_ctx: ptr, n: int) { (_ctx as *Round).fleece = n }
+magpies(_ctx: ptr, n: int) { (_ctx as *Round).magpies = n }
+foxes(_ctx: ptr, n: int) { (_ctx as *Round).foxes = n }
+donkeys(_ctx: ptr, n: int) { (_ctx as *Round).donkeys = n }
+scarecrows(_ctx: ptr, n: int) { (_ctx as *Round).scarecrows = n }
+bales(_ctx: ptr, n: int) { (_ctx as *Round).bales = n }
+trough(_ctx: ptr) { (_ctx as *Round).trough = true }
+tip(_ctx: ptr, words: string) { (_ctx as *Round).tip = words }
+
+// The hazards of a round at one go: lambs, rams, crows, wolves, prize ewes.
+beasts(_ctx: ptr, lambs: int, rams: int, crows: int, wolves: int, prize: int) {
+    r = _ctx as *Round
+    r.lambs = lambs
+    r.rams = rams
+    r.crows = crows
+    r.wolves = wolves
+    r.prize = prize
+}
+
+// ── The rounds ─────────────────────────────────────────────────────────
+
+table() -> ptr {
+    pi = num.PI
+    return rounds() {
+        round("Sunny Meadow", "Warm-up round-up", noon(), 140, 72) {
+            sheep(6)
+            pen(25.0, 0.0 - 2.0, 0.0)
+            flock(0.0 - 13.0, 4.0)
+            dog(0.0 - 25.0, 12.0)
+            tip("Run behind the flock and push them towards the golden gate.")
+        }
+        round("The Long Chute", "Race walls lead to the pen", morning(), 145, 78) {
+            sheep(8)
+            pen(27.0, 2.0, 0.0)
+            flock(0.0 - 16.0, 0.0 - 6.0)
+            dog(0.0 - 28.0, 4.0)
+            wall(0.0 - 4.0, 0.0 - 14.0, 18.0, 0.0 - 14.0)
+            wall(0.0 - 4.0, 12.0, 18.0, 12.0)
+            tip("The timber race funnels the flock east. Stay behind them, not beside them.")
+        }
+        round("Mud Hollow", "Bog slows everything down", morning(), 155, 86) {
+            sheep(8)
+            pen(0.0 - 26.0, 22.0, pi)
+            flock(16.0, 0.0 - 12.0)
+            dog(28.0, 0.0 - 4.0)
+            wall(0.0 - 6.0, 2.0, 12.0, 2.0)
+            mud(2.0, 0.0 - 4.0, 8.0)
+            mud(16.0, 6.0, 6.0)
+            mud(0.0 - 8.0, 12.0, 6.0)
+            tip("Mud halves your speed. Circle round it and cut the flock in from behind.")
+        }
+        round("Lambs Abroad", "Lead the lambs by walking", noon(), 155, 88) {
+            sheep(7)
+            pen(26.0, 0.0 - 20.0, 0.0 - pi / 2.0)
+            flock(0.0 - 14.0, 10.0)
+            dog(0.0 - 26.0, 18.0)
+            wall(6.0, 0.0 - 4.0, 6.0, 16.0)
+            lambs(3)
+            tip("Lambs follow the dog like ducklings. Walk slowly and they will trail you in.")
+        }
+        round("Ram Territory", "Horns and bad tempers", golden(), 165, 95) {
+            sheep(9)
+            pen(0.0 - 27.0, 0.0 - 6.0, 0.0)
+            flock(14.0, 6.0)
+            dog(26.0, 14.0)
+            wall(0.0, 0.0 - 16.0, 0.0, 0.0 - 2.0)
+            rams(2)
+            prize(1)
+            tip("Rams rear up (red !), then charge. Sidestep at the last moment: a hit stuns you.")
+        }
+        round("Crows Overhead", "They will panic the flock", golden(), 170, 100) {
+            sheep(10)
+            pen(24.0, 18.0, pi / 2.0)
+            flock(0.0 - 12.0, 0.0 - 14.0)
+            dog(0.0 - 24.0, 0.0 - 24.0)
+            wall(0.0 - 10.0, 0.0, 8.0, 0.0)
+            wall(8.0, 0.0 - 18.0, 8.0, 0.0 - 6.0)
+            mud(0.0, 14.0, 7.0)
+            crows(3)
+            tip("A diving crow scatters the sheep. Bark near a crow to drive it off (+100).")
+        }
+        round("Wolf at the Fence", "Use the wolf to push", dusk(), 180, 108) {
+            sheep(10)
+            pen(26.0, 0.0 - 4.0, 0.0)
+            flock(0.0 - 16.0, 0.0 - 8.0)
+            dog(0.0 - 28.0, 2.0)
+            wall(0.0 - 8.0, 10.0, 10.0, 10.0)
+            mud(6.0, 0.0 - 12.0, 7.0)
+            rams(1)
+            crows(2)
+            wolves(1)
+            tip("The wolf hunts your sheep but flees from you. Sheep run from wolves too: let it drive them.")
+        }
+        round("The Far Corner", "A long drive across the meadow", morning(), 195, 120) {
+            sheep(9)
+            pen(0.0 - 28.0, 26.0, pi)
+            flock(18.0, 0.0 - 18.0)
+            dog(30.0, 0.0 - 26.0)
+            wall(2.0, 0.0 - 22.0, 2.0, 0.0 - 4.0)
+            wall(14.0, 4.0, 14.0, 22.0)
+            mud(0.0 - 6.0, 0.0 - 8.0, 7.0)
+            mud(8.0, 14.0, 6.0)
+            beasts(2, 1, 2, 1, 1)
+            tip("Twelve head, one long drive. Bank the flock early and keep the pressure on.")
+        }
+        round("Dusk Round-Up", "Light is going, so are the sheep", dusk(), 200, 125) {
+            sheep(10)
+            pen(27.0, 20.0, pi / 2.0)
+            flock(0.0 - 18.0, 0.0 - 16.0)
+            dog(0.0 - 30.0, 0.0 - 24.0)
+            wall(0.0 - 6.0, 0.0 - 6.0, 0.0 - 6.0, 14.0)
+            wall(10.0, 0.0 - 20.0, 10.0, 0.0 - 2.0)
+            mud(0.0 - 2.0, 2.0, 8.0)
+            beasts(2, 2, 2, 1, 1)
+            tip("Everything at once. Sprint in short bursts: stamina is your real limit.")
+        }
+        round("Grand Final", "Night round-up, full farm", night(), 220, 140) {
+            sheep(10)
+            pen(0.0 - 26.0, 0.0 - 22.0, 0.0 - pi / 2.0)
+            flock(16.0, 16.0)
+            dog(28.0, 24.0)
+            wall(0.0 - 14.0, 0.0, 0.0 - 14.0, 20.0)
+            wall(6.0, 0.0 - 14.0, 6.0, 4.0)
+            wall(18.0, 6.0, 18.0, 24.0)
+            mud(0.0, 8.0, 8.0)
+            mud(0.0 - 8.0, 0.0 - 12.0, 6.0)
+            mud(10.0, 0.0 - 4.0, 6.0)
+            beasts(3, 2, 3, 2, 2)
+            tip("Champions only: two wolves, two rams, crows, mud and twelve head. Good luck.")
+        }
+        round("Wind Over the Hill", "A gale pushes the flock sideways", golden(), 180, 104) {
+            sheep(9)
+            pen(0.0 - 26.0, 14.0, pi)
+            flock(14.0, 0.0 - 10.0)
+            dog(26.0, 0.0 - 20.0)
+            wall(0.0 - 8.0, 0.0 - 6.0, 6.0, 0.0 - 6.0)
+            mud(4.0, 8.0, 7.0)
+            storm(1.0, 2.2)
+            beasts(2, 0, 2, 0, 1)
+            fleece(3)
+            tip("The rain comes in from the north-east. Every sheep you push drifts downwind: aim uphill of your target.")
+        }
+        round("Bull Pasture", "Nobody owns this field", morning(), 185, 110) {
+            sheep(10)
+            pen(26.0, 0.0 - 16.0, 0.0 - pi / 2.0)
+            flock(0.0 - 14.0, 8.0)
+            dog(0.0 - 26.0, 18.0)
+            wall(0.0 - 6.0, 0.0 - 2.0, 8.0, 0.0 - 2.0)
+            wall(8.0, 10.0, 8.0, 24.0)
+            mud(0.0 - 2.0, 16.0, 6.0)
+            beasts(2, 1, 0, 0, 1)
+            bulls(2)
+            fleece(3)
+            tip("A bull charges anything that comes close. Bark at one mid-charge to swerve it (+150), and let it drive the flock for you.")
+        }
+        round("The Blackout", "Storm, night and every hazard at once", night(), 255, 165) {
+            sheep(11)
+            pen(27.0, 22.0, pi / 2.0)
+            flock(0.0 - 18.0, 0.0 - 14.0)
+            dog(0.0 - 30.0, 0.0 - 24.0)
+            wall(0.0 - 8.0, 0.0 - 8.0, 0.0 - 8.0, 12.0)
+            wall(10.0, 0.0 - 22.0, 10.0, 0.0 - 4.0)
+            wall(16.0, 8.0, 16.0, 26.0)
+            mud(0.0 - 2.0, 4.0, 8.0)
+            mud(8.0, 0.0 - 12.0, 6.0)
+            storm(1.35, 0.7)
+            beasts(3, 2, 3, 2, 2)
+            bulls(2)
+            fleece(4)
+            magpies(2)
+            tip("The last round of the show: lightning, a gale, two bulls, two wolves and thirteen head. Take the golden fleeces for time.")
+        }
+        round("Thieves at Noon", "Magpies are after your flock", noon(), 175, 102) {
+            sheep(10)
+            pen(26.0, 10.0, pi / 2.0)
+            flock(0.0 - 14.0, 0.0 - 8.0)
+            dog(0.0 - 26.0, 0.0 - 18.0)
+            wall(0.0 - 8.0, 0.0 - 2.0, 6.0, 0.0 - 2.0)
+            wall(10.0, 8.0, 10.0, 22.0)
+            mud(2.0, 12.0, 6.0)
+            beasts(2, 0, 2, 0, 1)
+            fleece(3)
+            magpies(2)
+            tip("A magpie dives, grabs a sheep and flies for the fence. BARK while it is carrying (within 19 m) and it drops the sheep: +250.")
+        }
+        round("The Thieving Dusk", "Three thieves, one long drive", dusk(), 210, 128) {
+            sheep(11)
+            pen(0.0 - 27.0, 16.0, pi)
+            flock(16.0, 0.0 - 12.0)
+            dog(28.0, 0.0 - 22.0)
+            wall(0.0 - 10.0, 0.0 - 8.0, 4.0, 0.0 - 8.0)
+            wall(12.0, 0.0 - 18.0, 12.0, 0.0 - 2.0)
+            wall(0.0 - 2.0, 6.0, 14.0, 6.0)
+            mud(4.0, 0.0 - 2.0, 7.0)
+            beasts(3, 2, 2, 1, 2)
+            bulls(1)
+            fleece(4)
+            magpies(3)
+            tip("Three magpies. Keep a spare bark in reserve: the cooldown is 1.5 s and a steal costs you the sheep.")
+        }
+        round("The Long Night Watch", "Every hazard, every thief", night(), 270, 178) {
+            sheep(12)
+            pen(27.0, 0.0 - 20.0, 0.0 - pi / 2.0)
+            flock(0.0 - 18.0, 14.0)
+            dog(0.0 - 30.0, 24.0)
+            wall(0.0 - 12.0, 0.0 - 4.0, 0.0 - 12.0, 18.0)
+            wall(8.0, 0.0 - 20.0, 8.0, 0.0 - 2.0)
+            wall(16.0, 6.0, 16.0, 24.0)
+            wall(0.0 - 4.0, 8.0, 10.0, 8.0)
+            mud(0.0, 0.0 - 6.0, 8.0)
+            mud(0.0 - 8.0, 16.0, 6.0)
+            mud(10.0, 14.0, 6.0)
+            storm(1.2, 3.4)
+            beasts(3, 2, 3, 2, 3)
+            bulls(2)
+            fleece(5)
+            magpies(3)
+            tip("The final round of the shearing show: sixteen head, a gale, two bulls, two wolves and three magpies. Nothing left to learn.")
+        }
+        // R18: the creek rounds. A stream is a wall for the flock and a slow
+        // wade for the dog, and the only way across is the ford.
+        round("The Crossing", "Water is a fence, unless there is a ford", morning(), 175, 100) {
+            sheep(9)
+            pen(26.0, 4.0, 0.0)
+            flock(0.0 - 18.0, 0.0 - 12.0)
+            dog(0.0 - 28.0, 0.0 - 20.0)
+            wall(0.0 - 8.0, 14.0, 6.0, 14.0)
+            mud(0.0 - 2.0, 0.0 - 16.0, 6.0)
+            creek(4.6)
+            bend(0.0 - 6.0, 0.0 - 34.0)
+            bend(0.0 - 4.0, 0.0 - 20.0)
+            bend(0.0 - 8.0, 0.0 - 4.0)
+            bend(0.0 - 2.0, 12.0)
+            bend(0.0 - 4.0, 34.0)
+            ford(0.0 - 3.0, 17.0, 3.6)
+            beasts(2, 1, 2, 0, 1)
+            fleece(3)
+            tip("A sheep will not cross moving water: the creek is a fence. Drive the flock to the GRAVEL FORD to get them over.")
+        }
+        round("Two Branches", "The creek forks and so must your plan", golden(), 205, 124) {
+            sheep(11)
+            pen(0.0 - 26.0, 0.0 - 18.0, 0.0 - pi / 2.0)
+            flock(16.0, 14.0)
+            dog(28.0, 24.0)
+            wall(8.0, 6.0, 8.0, 22.0)
+            wall(0.0 - 4.0, 0.0 - 6.0, 10.0, 0.0 - 6.0)
+            mud(18.0, 0.0 - 8.0, 6.0)
+            creek(5.0)
+            bend(34.0, 0.0 - 14.0)
+            bend(20.0, 0.0 - 10.0)
+            bend(6.0, 0.0 - 2.0)
+            bend(0.0 - 6.0, 8.0)
+            bend(0.0 - 14.0, 22.0)
+            bend(0.0 - 17.0, 34.0)
+            ford(6.0, 0.0 - 2.0, 3.4)
+            ford(0.0 - 14.0, 22.0, 3.2)
+            beasts(3, 2, 2, 1, 2)
+            bulls(1)
+            fleece(4)
+            magpies(2)
+            tip("Two fords, one bull and a wolf. Push the flock uphill to the upper ford, or walk them round to the lower one.")
+        }
+        // R23: the hedgerow rounds. Hay bales you can build a pen out of, and a
+        // fox that steals from the far side.
+        round("Bales in the Way", "Hay bales are solid: use them", morning(), 170, 98) {
+            sheep(9)
+            pen(26.0, 12.0, pi / 2.0)
+            flock(0.0 - 16.0, 0.0 - 10.0)
+            dog(0.0 - 28.0, 0.0 - 20.0)
+            wall(0.0 - 6.0, 0.0 - 2.0, 6.0, 0.0 - 2.0)
+            bales(6)
+            trough()
+            beasts(2, 0, 2, 0, 1)
+            fleece(3)
+            tip("Six round bales are scattered over the field. Nothing walks through one: pin a ewe against a bale and she cannot run off.")
+        }
+        round("Fox at the Hedge", "Something is watching the flock", golden(), 180, 104) {
+            sheep(10)
+            pen(0.0 - 26.0, 8.0, pi)
+            flock(14.0, 0.0 - 8.0)
+            dog(26.0, 0.0 - 18.0)
+            wall(0.0 - 4.0, 0.0 - 10.0, 8.0, 0.0 - 10.0)
+            mud(4.0, 10.0, 6.0)
+            bales(4)
+            trough()
+            beasts(2, 1, 2, 0, 1)
+            fleece(3)
+            foxes(1)
+            tip("A FOX slips out of its den and takes the sheep furthest from you. Cut it off and BARK to make it drop: a sheep in the den is gone for good.")
+        }
+        round("The Long Hedge", "Fox, bull, bales and a gale", dusk(), 215, 132) {
+            sheep(11)
+            pen(27.0, 0.0 - 18.0, 0.0 - pi / 2.0)
+            flock(0.0 - 16.0, 12.0)
+            dog(0.0 - 28.0, 22.0)
+            wall(0.0 - 8.0, 0.0, 6.0, 0.0)
+            wall(10.0, 0.0 - 18.0, 10.0, 0.0 - 4.0)
+            mud(0.0, 8.0, 7.0)
+            storm(1.0, 2.6)
+            bales(7)
+            trough()
+            beasts(3, 2, 2, 1, 2)
+            bulls(1)
+            fleece(4)
+            foxes(2)
+            tip("Two foxes, a bull and a gale. Never let a fox reach cover with your worst-placed sheep, and use the bales as a windbreak.")
+        }
+        round("The Den Round", "Everything the farm has", night(), 260, 172) {
+            sheep(12)
+            pen(0.0 - 27.0, 0.0 - 14.0, 0.0 - pi / 2.0)
+            flock(16.0, 14.0)
+            dog(28.0, 24.0)
+            wall(0.0 - 12.0, 2.0, 0.0 - 12.0, 20.0)
+            wall(8.0, 0.0 - 18.0, 8.0, 0.0)
+            wall(16.0, 8.0, 16.0, 26.0)
+            mud(0.0, 0.0 - 6.0, 8.0)
+            mud(10.0, 16.0, 6.0)
+            storm(1.15, 1.2)
+            bales(8)
+            trough()
+            beasts(3, 2, 3, 2, 3)
+            bulls(2)
+            fleece(5)
+            magpies(2)
+            foxes(2)
+            tip("The last round of the show: sixteen head, two foxes, a bull, two wolves, magpies and a gale. Nothing left to learn.")
+        }
+        // R28: the calm rounds. A guard donkey calms the flock and BARK moves it;
+        // a scarecrow is a no-go patch the flock will not enter.
+        round("The Guard Donkey", "Something is keeping the flock still", noon(), 170, 98) {
+            sheep(9)
+            pen(26.0, 0.0 - 8.0, 0.0)
+            flock(0.0 - 18.0, 6.0)
+            dog(0.0 - 28.0, 16.0)
+            wall(0.0 - 4.0, 0.0 - 12.0, 10.0, 0.0 - 12.0)
+            donkeys(1)
+            beasts(2, 0, 2, 0, 1)
+            fleece(3)
+            tip("A GUARD DONKEY stands on the drive. Sheep beside it stop dead and graze. Walk up and BARK (within 15 m) to make it get up and move: +120.")
+        }
+        round("Straw Men", "The flock will not go near them", morning(), 180, 104) {
+            sheep(10)
+            pen(0.0 - 26.0, 10.0, pi)
+            flock(16.0, 0.0 - 10.0)
+            dog(28.0, 0.0 - 20.0)
+            wall(0.0 - 8.0, 0.0 - 6.0, 6.0, 0.0 - 6.0)
+            mud(2.0, 8.0, 6.0)
+            scarecrows(3)
+            bales(3)
+            trough()
+            beasts(2, 1, 2, 0, 1)
+            fleece(3)
+            tip("Three SCARECROWS are planted across the field. Sheep will not walk within 6 m of one: they are a fence you did not build. Bank the flock around them.")
+        }
+        round("Calm and Chaos", "A donkey, two crows and a wolf", dusk(), 205, 126) {
+            sheep(11)
+            pen(27.0, 16.0, pi / 2.0)
+            flock(0.0 - 16.0, 0.0 - 12.0)
+            dog(0.0 - 28.0, 0.0 - 22.0)
+            wall(0.0 - 6.0, 0.0 - 4.0, 8.0, 0.0 - 4.0)
+            wall(10.0, 0.0 - 16.0, 10.0, 0.0 - 2.0)
+            mud(4.0, 4.0, 7.0)
+            donkeys(2)
+            scarecrows(2)
+            bales(4)
+            trough()
+            beasts(3, 2, 2, 1, 2)
+            bulls(1)
+            fleece(4)
+            tip("Two guard donkeys hold the middle of the field while a wolf works the far side. Clear the donkeys first, then let the wolf do the driving for you.")
+        }
+        round("The Trial of Fields", "Everything the farm has, twice over", night(), 265, 176) {
+            sheep(12)
+            pen(0.0 - 27.0, 0.0 - 16.0, 0.0 - pi / 2.0)
+            flock(16.0, 14.0)
+            dog(28.0, 24.0)
+            wall(0.0 - 12.0, 0.0, 0.0 - 12.0, 18.0)
+            wall(8.0, 0.0 - 18.0, 8.0, 0.0)
+            wall(16.0, 8.0, 16.0, 26.0)
+            mud(0.0, 0.0 - 6.0, 8.0)
+            mud(10.0, 16.0, 6.0)
+            storm(1.2, 2.0)
+            donkeys(2)
+            scarecrows(3)
+            bales(6)
+            trough()
+            beasts(3, 2, 3, 2, 3)
+            bulls(2)
+            fleece(5)
+            magpies(2)
+            foxes(2)
+            tip("The last round of the show: two guard donkeys, three scarecrows, a gale, two bulls, two wolves and fourteen head. Move the donkeys early.")
+        }
+    }
+}

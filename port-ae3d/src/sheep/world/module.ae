@@ -1,0 +1,506 @@
+// sheep.state: what a round of Sheepdog Round-Up is made of: the dog, the
+// flock and every beast, the clock and the score, and the few things the
+// rules say to the screen and the speakers (through kit.juice). Pure data,
+// and the two things every other rule needs: a sheep penned and a sheep
+// lost.
+
+import std.list
+import std.string
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import sheep.levels
+import sheep.levels (Round)
+import sheep.field
+import sheep.field (Field)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+// Sheep kinds.
+const EWE = 0
+const PRIZE = 1
+const LAMB = 2
+
+// How a round ends.
+const PLAYING = 0
+const WON = 1
+const LOST_FLOCK = 2
+const LOST_TIME = 3
+
+// A beast's world.
+const WALK = 0
+const REAR = 1
+const CHARGE = 2
+const ORBIT = 3
+const DIVE = 4
+const FLEE = 5
+const CIRCLE = 6
+const CARRY = 7
+const HUNT = 8
+const GRAZE = 9
+const LURK = 10
+const STALK = 11
+const GUARD = 12
+const SPOOKED = 13
+
+// What the clock and the pen's feel are tuned to (R26's tilt, R23's sprint).
+const BARK_CD = 1.5
+const TILT = 6.0
+
+struct Dog {
+    x: float
+    z: float
+    y: float
+    yaw: float
+    phase: float
+    stamina: float
+    rest: float
+    bark_cd: float
+    stun: float
+    mud: float
+    wet: float
+    squash: float
+    bark_fx: float
+    follow: float
+    open: float             // 0..1 how far from every loose head: the long run
+    watch: float            // how far its head is turned toward the nearest ewe
+    spd: float              // the sprint's share, eased
+    speed: float            // m/s this frame
+    tired_run: bool
+    moving: bool
+    sprinting: bool
+    splash: float
+}
+
+struct Sheep {
+    id: int
+    kind: int
+    x: float
+    z: float
+    y: float
+    vx: float
+    vz: float
+    yaw: float
+    scale: float
+    scare: float
+    fright: float
+    tired: float
+    wander_t: float
+    wx: float
+    wz: float
+    grazing: bool
+    phase: float
+    head_down: float
+    penned: bool
+    lost: bool
+    carrier: ptr            // the magpie or fox with it, or null
+    quiet: float
+    homing: float
+    rally: float
+    rally_t: float
+    call: float
+    bolt: float
+    bolt_a: float
+    leash: float
+    hdx: float
+    hdz: float
+    side: float
+    baa: float
+    squash: float
+    pin: float
+    calm_t: float
+    bull_cd: float
+    splat: float
+    speed: float
+    mark: int               // a coloured mark on its fleece (0 none)
+}
+
+struct Ram {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    state: int
+    t: float
+    wander_t: float
+    wx: float
+    wz: float
+    phase: float
+    cd: float
+    cyaw: float
+}
+
+struct Crow {
+    x: float
+    y: float
+    z: float
+    a: float
+    r: float
+    state: int
+    t: float
+    tgt: ptr
+    phase: float
+}
+
+struct Magpie {
+    x: float
+    y: float
+    z: float
+    a: float
+    r: float
+    state: int
+    t: float
+    tgt: ptr
+    phase: float
+    esc_x: float
+    esc_z: float
+    cool: float
+    grab_t: float
+    mark_t: float
+}
+
+struct Wolf {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    state: int
+    t: float
+    tgt: ptr
+    phase: float
+    cd: float
+    rest: float
+    yelp: float
+}
+
+struct Bull {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    state: int
+    t: float
+    cd: float
+    wander_t: float
+    wx: float
+    wz: float
+    phase: float
+    cyaw: float
+    tx: float
+    tz: float
+    tgt: ptr
+    drum: float
+    head: float
+}
+
+struct Fox {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    a: float
+    state: int
+    t: float
+    tgt: ptr
+    phase: float
+    cool: float
+    grab_t: float
+    mark: float
+}
+
+struct Donkey {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    state: int
+    t: float
+    phase: float
+    r: float
+    cool: float
+    moved: int
+    walking: bool
+}
+
+struct Scarecrow {
+    x: float
+    z: float
+    r: float
+    ph: float
+    flap: float
+}
+
+struct Fleece {
+    x: float
+    y: float
+    z: float
+    taken: bool
+    ph: float
+}
+
+struct Den {
+    x: float
+    z: float
+}
+
+struct Weather {
+    on: bool
+    ax: float
+    az: float
+    pow: float
+    a: float
+    push: float
+    next: float
+    flash: float
+    gust: float
+}
+
+struct Goal {
+    kind: int
+    done: bool
+    dead: bool
+}
+
+struct Sim {
+    round: ptr              // *Round
+    index: int
+    field: ptr              // *Field
+    dice: ptr               // *KitRng
+    fx: ptr                 // *KitJuice
+    dog: ptr                // *Dog
+    sheep: ptr              // list of *Sheep
+    rams: ptr
+    crows: ptr
+    magpies: ptr
+    wolves: ptr
+    bulls: ptr
+    foxes: ptr
+    donkeys: ptr
+    scarecrows: ptr
+    fleeces: ptr
+    dens: ptr
+    weather: ptr            // *Weather
+    goals: ptr              // list of *Goal
+    cam_yaw: float          // what W means: set by the camera rig
+    t: float                // seconds of play
+    elapsed: float
+    time_left: float
+    penned: int
+    lost: int
+    score: int
+    total_head: int
+    result: int             // PLAYING, WON, LOST_FLOCK, LOST_TIME
+    running: bool
+    combo: int
+    combo_t: float
+    max_chain: int
+    half_done: bool
+    one_more: bool
+    rally_toast: bool
+    rally2: bool
+    bolt_timer: float
+    creek_toast: bool
+    fleeces_taken: int
+    driven_off: int
+    first_three: float
+    first_six: float
+    donkeys_moved: int
+    donkey_calm_t: float
+    stars: int
+    coat: int               // the coat worn: 0 trial, 1 working, 2 show, 3 champion
+    used: float             // seconds a win took
+    new_goals: int          // goals met this round
+    last_pen_x: float       // where the last sheep was penned, for the win shot
+    last_pen_z: float
+}
+
+// ── Seeing into it ─────────────────────────────────────────────────────
+
+fx_of(s: *Sim) -> *KitJuice { return s.fx as *KitJuice }
+field_of(s: *Sim) -> *Field { return s.field as *Field }
+round_of(s: *Sim) -> *Round { return s.round as *Round }
+dog_of(s: *Sim) -> *Dog { return s.dog as *Dog }
+dice_of(s: *Sim) -> *KitRng { return s.dice as *KitRng }
+
+sheep_at(s: *Sim, k: int) -> *Sheep { return list.get_raw(s.sheep, k) as *Sheep }
+sheep_count(s: *Sim) -> int { return list.size(s.sheep) }
+
+// Sheep not yet penned, not lost: still the dog's to find.
+loose(s: *Sim) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.sheep) {
+        h = sheep_at(s, k)
+        if !h.penned && !h.lost { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive(s: *Sim) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.sheep) {
+        if !sheep_at(s, k).lost { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// Whether a sheep is free to be herded: out of the pen, not lost, not carried.
+free(h: *Sheep) -> bool { return !h.penned && !h.lost && h.carrier == null }
+
+// What the coat does (R19): stamina recovery, bark cooldown, the long run.
+coat_stam(s: *Sim) -> float {
+    if s.coat == 1 { return 1.15 }
+    return 1.0
+}
+
+coat_bark(s: *Sim) -> float {
+    if s.coat == 2 { return 0.8 }
+    return 1.0
+}
+
+coat_run(s: *Sim) -> float {
+    if s.coat == 3 { return 1.10 }
+    return 1.0
+}
+
+bark_cooldown(s: *Sim) -> float { return BARK_CD * coat_bark(s) }
+
+// ── Saying ─────────────────────────────────────────────────────────────
+
+toast(s: *Sim, words: string, seconds: float) { juice.toast(fx_of(s), words, seconds) }
+
+// A caution: the shorter, redder line of the original's warn().
+warn(s: *Sim, words: string) { juice.toast(fx_of(s), words, 2.2) }
+
+pop(s: *Sim, words: string, x: float, y: float, z: float, tone: int) { juice.popup(fx_of(s), words, x, y, z, tone) }
+
+sound(s: *Sim, name: string, amount: float) { juice.sound(fx_of(s), name, amount) }
+
+burst(s: *Sim, name: string, x: float, y: float, z: float, count: float) { juice.burst(fx_of(s), name, x, y, z, count) }
+
+// A ring on the ground (colour by name: gold, white, red, green, orange).
+ring(s: *Sim, colour: string, x: float, y: float, z: float, size: float) { juice.burst(fx_of(s), "ring_${colour}", x, y, z, size) }
+
+shake(s: *Sim, amount: float) { juice.shake(fx_of(s), amount) }
+hit_stop(s: *Sim, seconds: float) { juice.hit_stop(fx_of(s), seconds) }
+
+// The red flash of a hurt (a burst of its own: kit.juice's flash is white).
+hurt(s: *Sim) { juice.burst(fx_of(s), "hurt", 0.0, 0.0, 0.0, 1.0) }
+
+gain(s: *Sim, points: int) { s.score = s.score + points }
+
+// ── A sheep penned, a sheep lost ───────────────────────────────────────
+
+// One more home. Scores it and says so; the round's win is judged by the
+// step (loose == 0).
+pen_sheep(s: *Sim, h: *Sheep) {
+    f = field_of(s)
+    r = round_of(s)
+    h.penned = true
+    h.scare = 0.0
+    h.fright = 0.0
+    h.vx = 0.0
+    h.vz = 0.0
+    if s.combo_t > 0.0 {
+        s.combo = num.least_int(5, s.combo + 1)
+    } else {
+        s.combo = 1
+    }
+    s.combo_t = 7.0
+    if s.combo > s.max_chain { s.max_chain = s.combo }
+    used_now = (r.time as float) - s.time_left
+    if s.penned == 3 { s.first_three = used_now }
+    if s.penned == 6 { s.first_six = used_now }
+    l = field.pen_local(f, h.x, h.z)
+    w = field.pen_world(f, num.clamp(l.x, 0.0 - field.HW + 1.6, field.HW - 1.6), num.clamp(l.z, 0.0 - field.HD + 1.6, field.HD - 1.6))
+    h.x = w.x
+    h.z = w.z
+    s.penned = s.penned + 1
+    s.last_pen_x = h.x
+    s.last_pen_z = h.z
+    pop(s, "BAA!", h.x, h.y + 4.1, h.z, juice.PLAIN)
+    burst(s, "heart", h.x, h.y + 2.9, h.z, 1.0)
+    ring(s, "gold", h.x, h.y + 0.3, h.z, 7.0)
+    burst(s, "confetti_small", h.x, h.y + 1.2, h.z, 10.0)
+    sound(s, "chime", (s.penned + s.combo - 1) as float)
+    sound(s, "baa", h.baa)
+    shake(s, 0.14 + (s.combo as float) * 0.06)
+    hit_stop(s, 0.03 + (s.combo as float) * 0.012)
+    burst(s, "dust", h.x, h.y + 0.1, h.z, 3.0)
+    juice.flash(fx_of(s))
+    g = 120 * s.combo
+    if h.kind == LAMB { g = g + 150 }
+    if h.kind == PRIZE { g = g + 250 }
+    gain(s, g)
+    pop(s, "+${g}", h.x, h.y + 5.3, h.z, juice.GOOD)
+    chain = ""
+    if s.combo > 1 { chain = "x${s.combo} chain  " }
+    toast(s, "${chain}Penned +${g}", 1.6)
+    // R29's milestones: the first 3 home, halfway, the last head
+    if s.penned == 3 {
+        gain(s, 100)
+        juice.banner(fx_of(s), "FIRST 3 HOME", "+100")
+        sound(s, "chime", 3.0)
+        shake(s, 0.25)
+        hit_stop(s, 0.05)
+        burst(s, "confetti", h.x, h.y + 3.0, h.z, 24.0)
+    }
+    if !s.half_done && s.penned >= (s.total_head + 1) / 2 {
+        s.half_done = true
+        gain(s, 150)
+        juice.banner(fx_of(s), "HALFWAY HOME", "+150")
+        sound(s, "chime", 2.0)
+        sound(s, "star", 1.0)
+        shake(s, 0.22)
+        burst(s, "confetti", f.pen_x, 3.5, f.pen_z, 20.0)
+    }
+    if loose(s) == 1 && !s.one_more {
+        s.one_more = true
+        juice.banner(fx_of(s), "ONE MORE HEAD!", "")
+        sound(s, "chime", 3.0)
+    }
+    if loose(s) > 1 { s.one_more = false }
+    if loose(s) == 0 && s.result == PLAYING { s.result = WON }
+}
+
+// A sheep gone for good (a wolf, a fox's den, over the fence in a magpie's
+// claws).
+lose_sheep(s: *Sim, h: *Sheep, by_wolf: bool) {
+    h.lost = true
+    h.penned = false
+    h.carrier = null
+    s.lost = s.lost + 1
+    burst(s, "wool_big", h.x, h.y + 1.2, h.z, 16.0)
+    pop(s, "LOST!", h.x, h.y + 3.6, h.z, juice.BAD)
+    hurt(s)
+    shake(s, 0.7)
+    hit_stop(s, 0.06)
+    sound(s, "lose", 1.0)
+    if by_wolf {
+        toast(s, "Sheep lost to the wolf", 1.8)
+    } else {
+        toast(s, "Sheep lost", 1.8)
+    }
+    if loose(s) == 0 && s.result == PLAYING { s.result = LOST_FLOCK }
+}
+
+// A hurry of points a chime: a score kept in step with the dog's work.
+add_driven(s: *Sim) { s.driven_off = s.driven_off + 1 }

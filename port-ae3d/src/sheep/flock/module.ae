@@ -1,0 +1,930 @@
+// sheep.flock: the dog and the sheep: the dog's run, sprint and stamina, its
+// bark, and the flock's rules (flocking, fleeing the dog, the leash that
+// keeps it one flock, the gateway funnel, the rally and the call of the last
+// three heads, bolting, lambs that follow). Pure; the numbers are the
+// original's.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import sheep.levels
+import sheep.field
+import sheep.field (Field, P2)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+import sheep.beasts
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+extern sqrt(x: float) -> float
+
+// One frame of what the player does: a direction on the screen, the sprint
+// key and the bark key.
+struct Pad {
+    ix: float               // right is +1
+    iz: float               // up the screen is +1
+    sprint: bool
+    bark: bool
+}
+
+pad() -> *Pad { return heap.new(Pad) }
+
+smooth(t: float) -> float { return t * t * (3.0 - 2.0 * t) }
+
+// ── The dog ────────────────────────────────────────────────────────────
+
+// The dog's step: the run over the field, the sprint and its stamina, the
+// stun after a bull.
+update_dog(s: *Sim, p: *Pad, dt: float) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    fx = world.fx_of(s)
+    dice = world.dice_of(s)
+    d.stun = num.most(0.0, d.stun - dt)
+    ix = p.ix
+    iz = p.iz
+    if d.stun > 0.0 {
+        ix = 0.0
+        iz = 0.0
+    }
+    d.moving = (ix != 0.0 || iz != 0.0) && s.running && s.result == world.PLAYING
+    d.mud = field.mud_at(f, d.x, d.z)
+    d.wet = field.water_at(f, d.x, d.z)
+    mud_mul = (1.0 - 0.55 * smooth(num.clamp(d.mud, 0.0, 1.0))) * (1.0 - 0.30 * d.wet)
+    wading = d.wet > 0.02 && d.moving
+    d.sprinting = p.sprint && d.moving && d.stamina > 1.0 && !d.tired_run
+    // open ground: with no loose sheep near, a long run (+26%)
+    nd = 1000000000.0
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if world.free(h) {
+            dd = num.hypot(h.x - d.x, h.z - d.z)
+            if dd < nd { nd = dd }
+        }
+        k = k + 1
+    }
+    d.open = smooth(num.clamp((nd - 15.0) / 9.0, 0.0, 1.0))
+    sp = 7.6
+    if d.sprinting { sp = 12.4 }
+    speed = sp * mud_mul * (1.0 + 0.26 * d.open * world.coat_run(s))
+    if wading {
+        d.splash = d.splash - dt
+        if d.splash <= 0.0 {
+            d.splash = 0.11
+            world.burst(s, "splash", d.x, d.y + 0.25, d.z, 3.0)
+            if rng.chance(dice, 0.5) { world.ring(s, "white", d.x, field.terrain_h(f, d.x, d.z) + 0.36, d.z, 3.4) }
+            world.sound(s, "splash", 1.0)
+        }
+    }
+    // R26's stamina: six seconds of tilt, a quick recovery, a short lock-out
+    if d.sprinting {
+        d.stamina = num.most(0.0, d.stamina - 16.0 * dt)
+        d.rest = 0.35
+    } else {
+        d.rest = num.most(0.0, d.rest - dt)
+        if d.rest == 0.0 { d.stamina = num.least(100.0, d.stamina + 22.0 * world.coat_stam(s) * dt) }
+        if d.stamina < 6.0 {
+            d.tired_run = true
+        } else if d.stamina > 26.0 {
+            d.tired_run = false
+        }
+    }
+    d.speed = 0.0
+    if d.moving {
+        l = num.hypot(ix, iz)
+        nx = ix / l
+        nz = iz / l
+        cy = s.cam_yaw
+        fwx = sin(cy)
+        fwz = cos(cy)
+        rx = 0.0 - cos(cy)
+        rz = sin(cy)
+        mx = fwx * nz + rx * nx
+        mz = fwz * nz + rz * nx
+        d.yaw = num.lerp_angle(d.yaw, atan2(mx, mz), 1.0 - exp(-15.0 * dt))
+        d.x = d.x + mx * speed * dt
+        d.z = d.z + mz * speed * dt
+        pace = 9.5
+        if d.sprinting { pace = 15.0 }
+        d.phase = d.phase + dt * pace
+        d.speed = speed
+        if d.mud > 0.15 {
+            if rng.chance(dice, 0.7) { world.burst(s, "mud", d.x, field.terrain_h(f, d.x, d.z) + 0.1, d.z, 2.0) }
+            if rng.chance(dice, 0.12) { world.sound(s, "splat", 1.0) }
+        } else if d.open > 0.35 && rng.chance(dice, 0.8) {
+            world.burst(s, "dust", d.x - mx * 1.2, d.y, d.z - mz * 1.2, 2.0)
+        } else if rng.chance(dice, 0.45) {
+            n = 1.0
+            if d.sprinting { n = 3.0 }
+            world.burst(s, "grass", d.x - mx * 0.8, d.y + 0.12, d.z - mz * 0.8, n)
+        }
+    }
+    c = field.collide(f, d.x, d.z, 0.85)
+    d.x = c.x
+    d.z = c.z
+    pd = field.prop_push(f, d.x, d.z, 0.8)
+    if pd.hit {
+        d.x = pd.x
+        d.z = pd.z
+    }
+    d.y = num.lerp(d.y, field.terrain_h(f, d.x, d.z), 1.0 - exp(-12.0 * dt))
+    d.squash = num.most(0.0, d.squash - dt * 4.2)
+    d.bark_cd = num.most(0.0, d.bark_cd - dt)
+    d.bark_fx = num.most(0.0, d.bark_fx - dt * 3.0)
+    d.spd = num.lerp(d.spd, boost(d), 1.0 - exp(-7.0 * dt))
+    // EYES ON THE JOB: the head follows the nearest loose ewe (R26)
+    nx = 0.0
+    nz = 0.0
+    n2 = 1000000000.0
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if world.free(h) {
+            d2 = (h.x - d.x) * (h.x - d.x) + (h.z - d.z) * (h.z - d.z)
+            if d2 < n2 {
+                n2 = d2
+                nx = h.x - d.x
+                nz = h.z - d.z
+            }
+        }
+        k = k + 1
+    }
+    if n2 < 900.0 {
+        rel = num.clamp(num.lerp_angle(d.yaw, atan2(nx, nz), 1.0) - d.yaw, 0.0 - 0.62, 0.62)
+        d.watch = num.lerp(d.watch, rel, 1.0 - exp(-4.5 * dt))
+    } else {
+        d.watch = num.lerp(d.watch, 0.0, 1.0 - exp(-3.0 * dt))
+    }
+}
+
+boost(d: *Dog) -> float {
+    if d.sprinting { return 1.0 }
+    return 0.0
+}
+
+// ── The bark ───────────────────────────────────────────────────────────
+
+// The core verb. A bark in reach scares the flock and drives it, answers a
+// crow, a thief, a fox, a wolf, a donkey, a bull; with three or fewer loose
+// it is a CALL, and they come to the dog.
+bark(s: *Sim) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    dice = world.dice_of(s)
+    if !s.running || s.result != world.PLAYING || d.bark_cd > 0.0 || d.stun > 0.0 { return }
+    d.bark_cd = world.bark_cooldown(s)
+    d.squash = 1.0
+    d.bark_fx = 1.0
+    gy = field.terrain_h(f, d.x, d.z)
+    world.pop(s, "WOOF!", d.x, d.y + 3.2, d.z, juice.PLAIN)
+    world.sound(s, "woof", 1.0)
+    world.shake(s, 0.55)
+    world.ring(s, "gold", d.x, gy + 0.14, d.z, 5.6)
+    world.ring(s, "orange", d.x, gy + 0.17, d.z, 3.2)
+    world.ring(s, "cream", d.x, gy + 0.1, d.z, 8.0)
+    world.burst(s, "dust", d.x, gy, d.z, 5.0)
+    world.burst(s, "grass", d.x, gy + 0.1, d.z, 12.0)
+    world.burst(s, "bark_flash", d.x, gy + 1.6, d.z, 1.0)
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if world.free(h) {
+            dd = num.hypot(h.x - d.x, h.z - d.z)
+            if dd <= 15.0 {
+                kk = 1.0 - dd / 15.0
+                h.scare = num.least(1.0, h.scare + 0.35 + 0.45 * kk)
+                h.squash = 0.85
+                h.tired = num.least(1.0, h.tired + 0.10)
+                h.grazing = false
+                world.burst(s, "wool", h.x, h.y + 0.9, h.z, 2.0 + kk * 3.0)
+            }
+        }
+        k = k + 1
+    }
+    // settling a bolting sheep (R14)
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if !h.penned && !h.lost && h.bolt > 0.0 {
+            if num.hypot(h.x - d.x, h.z - d.z) < 10.0 {
+                h.bolt = 0.0
+                h.scare = 0.25
+                h.tired = 0.45
+                h.fright = 0.0
+                world.gain(s, 50)
+                world.pop(s, "SETTLED +50", h.x, h.y + 3.2, h.z, juice.GOOD)
+                world.ring(s, "green", h.x, h.y + 0.15, h.z, 5.0)
+                world.sound(s, "chime", 1.0)
+                world.toast(s, "+50 sheep settled", 1.6)
+            }
+        }
+        k = k + 1
+    }
+    // the fox answers before the call returns early (R23)
+    k = 0
+    while k < list.size(s.foxes) {
+        x = list.get_raw(s.foxes, k) as *world.Fox
+        if num.hypot(x.x - d.x, x.z - d.z) < 16.0 && (x.state == world.CARRY || x.state == world.STALK) {
+            beasts.fox_drop(s, x, x.state == world.CARRY)
+            if x.state == world.FLEE { break }
+        }
+        k = k + 1
+    }
+    // R16: with three or fewer loose a bark is a CALL, not a scatter
+    if world.loose(s) <= 3 {
+        n = 0
+        near_i = -1
+        nd = 1000000000.0
+        k = 0
+        while k < world.sheep_count(s) {
+            h = world.sheep_at(s, k)
+            if world.free(h) {
+                h.call = 2.8
+                n = n + 1
+                world.ring(s, "gold", h.x, h.y + 0.2, h.z, 3.6)
+                world.burst(s, "sparkle", h.x, h.y + 1.4, h.z, 4.0)
+                dd = num.hypot(h.x - d.x, h.z - d.z)
+                if dd < nd {
+                    nd = dd
+                    near_i = k
+                }
+            }
+            k = k + 1
+        }
+        if n > 0 {
+            if near_i >= 0 {
+                nh = world.sheep_at(s, near_i)
+                world.pop(s, "COME ON!", nh.x, nh.y + 3.4, nh.z, juice.GOOD)
+            }
+            world.toast(s, "CALL: the last ${n} are coming to you", 2.0)
+            world.sound(s, "chime", 3.0)
+            world.ring(s, "gold", d.x, gy + 0.2, d.z, 4.4)
+            world.burst(s, "sparkle", d.x, gy + 0.4, d.z, 14.0)
+            return
+        }
+    }
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if !h.penned && !h.lost {
+            dx = h.x - d.x
+            dz = h.z - d.z
+            dd = num.hypot(dx, dz)
+            reach = 21.0
+            if h.kind == world.LAMB { reach = 15.0 }
+            if dd < reach {
+                h.scare = num.least(1.0, h.scare + 0.8)
+                h.fright = 1.5
+                kk = 6.2 * (1.0 - dd / reach + 0.35) / num.most(dd, 0.001)
+                h.vx = h.vx + dx * kk
+                h.vz = h.vz + dz * kk
+                world.burst(s, "dust", h.x, h.y, h.z, 3.0)
+                world.burst(s, "wool", h.x, h.y + 1.3, h.z, 5.0)
+                if dd < reach * 0.62 { world.pop(s, "!", h.x, h.y + 3.2, h.z, juice.PLAIN) }
+                h.squash = 1.0
+            }
+        }
+        k = k + 1
+    }
+    beasts.bark_at(s)
+}
+
+// ── The flock ──────────────────────────────────────────────────────────
+
+// Every sheep, a step. The ones in the pen mill about; the rest flock, flee
+// the dog and every beast, take the wall, the creek and the wind, and head
+// home when left alone.
+update_sheep(s: *Sim, dt: float) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    r = world.round_of(s)
+    dice = world.dice_of(s)
+    // the next bolter: rounds 5 on, never in the rally
+    s.bolt_timer = s.bolt_timer - dt
+    if s.bolt_timer <= 0.0 {
+        s.bolt_timer = rng.between(dice, 13.0, 22.0)
+        if s.index >= 4 && s.running && world.loose(s) > 3 {
+            pick_i = -1
+            n = 0
+            k = 0
+            while k < world.sheep_count(s) {
+                h = world.sheep_at(s, k)
+                if world.free(h) && !(h.rally > 0.0) && !(h.bolt > 0.0) {
+                    n = n + 1
+                    if rng.below(dice, n) == 0 { pick_i = k }
+                }
+                k = k + 1
+            }
+            if pick_i >= 0 {
+                pick = world.sheep_at(s, pick_i)
+                pick.bolt = 3.2
+                pick.bolt_a = atan2(pick.z - f.gate_z, pick.x - f.gate_x) + rng.between(dice, 0.0 - 0.9, 0.9)
+                world.pop(s, "!", pick.x, pick.y + 3.4, pick.z, juice.PLAIN)
+                world.ring(s, "gold", pick.x, pick.y + 0.15, pick.z, 5.0)
+                world.sound(s, "bolt", 1.0)
+                world.warn(s, "A sheep is bolting: close in and BARK to settle it")
+            }
+        }
+    }
+    count = world.sheep_count(s)
+    loose_now = world.loose(s)
+    rally_on = loose_now <= 3
+    if rally_on && loose_now > 0 && !s.rally_toast {
+        s.rally_toast = true
+        world.toast(s, "LAST ${loose_now}: follow the gold beacon, or BARK to CALL them", 2.4)
+    }
+    if !rally_on { s.rally_toast = false }
+    if loose_now == 2 && !s.rally2 {
+        s.rally2 = true
+        juice.banner(world.fx_of(s), "FINAL HEADS!", "they will follow you home")
+        world.sound(s, "chime", 3.0)
+        world.shake(s, 0.2)
+    }
+    if loose_now > 2 { s.rally2 = false }
+    i = 0
+    while i < count {
+        h = world.sheep_at(s, i)
+        i = i + 1
+        if h.lost { continue }
+        if h.carrier != null {
+            h.phase = h.phase + dt * 7.0
+            continue
+        }
+        h.wander_t = h.wander_t - dt
+        if h.wander_t <= 0.0 {
+            h.wander_t = 2.2 + rng.unit(dice) * 3.4
+            a = rng.unit(dice) * num.TAU
+            h.wx = cos(a)
+            h.wz = sin(a)
+            h.grazing = rng.chance(dice, 0.62)
+        }
+        if h.penned {
+            mill(s, h, dt)
+        } else {
+            roam(s, h, dt, rally_on)
+        }
+        // animate
+        h.y = num.lerp(h.y, field.terrain_h(f, h.x, h.z), 1.0 - exp(-12.0 * dt))
+        h.speed = num.hypot(h.vx, h.vz)
+        h.phase = h.phase + dt * (2.0 + h.speed * 2.3)
+        want_down = 0.0
+        if h.grazing && h.speed < 1.3 && h.scare < 0.15 { want_down = 1.0 }
+        h.head_down = num.lerp(h.head_down, want_down, 1.0 - exp(-6.0 * dt))
+        h.squash = num.most(0.0, h.squash - dt * 3.4)
+        h.bull_cd = h.bull_cd - dt
+        // R25: a rallied sheep pinned in the wedge behind the pen is slid free
+        if !h.penned && !h.lost && h.rally > 0.25 && !field.in_pen(f, h.x, h.z, 0.0) {
+            gl2 = field.pen_local(f, h.x, h.z)
+            near_wall = field.pen_dist(f, h.x, h.z) < 9.0 && (num.abs(gl2.x) > field.HW - 1.6 || num.abs(gl2.z) > field.HD - 1.6)
+            if h.speed < 0.55 && near_wall {
+                h.pin = h.pin + dt
+                if h.pin > 2.5 {
+                    dir = 1.0
+                    if gl2.z >= 0.0 { dir = -1.0 }
+                    h.x = h.x + (0.0 - sin(f.pen_a)) * dir * 2.6 * dt
+                    h.z = h.z + cos(f.pen_a) * dir * 2.6 * dt
+                    if rng.chance(dice, 0.3) { world.burst(s, "dust", h.x, h.y, h.z, 1.0) }
+                }
+            } else {
+                h.pin = 0.0
+            }
+        }
+        if h.speed > 3.4 && rng.chance(dice, 0.34) { world.burst(s, "dust", h.x, h.y, h.z, 2.0) }
+    }
+    d.follow = num.most(0.0, d.follow - dt)
+}
+
+// A sheep in the pen, milling about and keeping its space.
+mill(s: *Sim, h: *Sheep, dt: float) {
+    f = world.field_of(s)
+    sp = 1.0
+    if h.grazing { sp = 0.2 }
+    h.vx = h.wx * sp
+    h.vz = h.wz * sp
+    k = 0
+    while k < world.sheep_count(s) {
+        o = world.sheep_at(s, k)
+        k = k + 1
+        if o == h || !o.penned || o.lost { continue }
+        dx = h.x - o.x
+        dz = h.z - o.z
+        d2 = dx * dx + dz * dz
+        if d2 < 5.5 && d2 > 0.0001 {
+            dd = sqrt(d2)
+            ff = (2.35 - dd) * 1.6 / dd
+            h.vx = h.vx + dx * ff
+            h.vz = h.vz + dz * ff
+        }
+    }
+    h.x = h.x + h.vx * dt
+    h.z = h.z + h.vz * dt
+    l = field.pen_local(f, h.x, h.z)
+    lx = num.clamp(l.x, 0.0 - field.HW + 1.3, field.HW - 1.3)
+    lz = num.clamp(l.z, 0.0 - field.HD + 1.3, field.HD - 1.3)
+    if lx != l.x { h.wx = 0.0 - num.abs(h.wx) * boolsign(l.x) }
+    if lz != l.z { h.wz = 0.0 - num.abs(h.wz) * boolsign(l.z) }
+    w = field.pen_world(f, lx, lz)
+    h.x = w.x
+    h.z = w.z
+}
+
+// -1 for a negative number, +1 for the rest (as `Math.sign(v || 1)`).
+boolsign(v: float) -> float {
+    if v < 0.0 { return -1.0 }
+    return 1.0
+}
+
+// A loose sheep's step.
+roam(s: *Sim, h: *Sheep, dt: float, rally_on: bool) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    r = world.round_of(s)
+    dice = world.dice_of(s)
+    count = world.sheep_count(s)
+    ax = 0.0
+    az = 0.0
+    cx = 0.0
+    cz = 0.0
+    n = 0
+    sx = 0.0
+    sz = 0.0
+    gx = 0.0
+    gz = 0.0
+    gn = 0
+    near_r2 = 200.0 + num.least(180.0, ((count - 8) as float) * 26.0)
+    k = 0
+    while k < count {
+        o = world.sheep_at(s, k)
+        k = k + 1
+        if o == h || o.penned || o.lost { continue }
+        dx = h.x - o.x
+        dz = h.z - o.z
+        d2 = dx * dx + dz * dz
+        gx = gx + o.x
+        gz = gz + o.z
+        gn = gn + 1
+        if d2 < near_r2 {
+            n = n + 1
+            cx = cx + o.x
+            cz = cz + o.z
+            if d2 < 17.0 {
+                dd = num.most(sqrt(d2), 0.001)
+                ff = (4.1 - dd) / 4.1
+                sx = sx + (dx / dd) * ff * 20.0
+                sz = sz + (dz / dd) * ff * 20.0
+                if dd < 1.9 {
+                    q = (1.9 - dd) / dd * 0.5
+                    h.x = h.x + dx * q
+                    h.z = h.z + dz * q
+                }
+            }
+        }
+    }
+    // cohesion scales with the flock (R20)
+    extra = num.least(0.55, ((count - 8) as float) * 0.055)
+    if n > 0 {
+        kc = 0.45
+        if h.scare > 0.3 { kc = 0.85 }
+        kc = kc + extra
+        ax = ax + (cx / (n as float) - h.x) * kc
+        az = az + (cz / (n as float) - h.z) * kc
+    }
+    ax = ax + sx
+    az = az + sz
+    if h.scare > 0.3 {
+        h.quiet = num.clamp(h.quiet - 12.0 * dt, 0.0, 40.0)
+    } else {
+        h.quiet = num.clamp(h.quiet + dt, 0.0, 40.0)
+    }
+    if gn > 1 {
+        mx = gx / (gn as float) - h.x
+        mz = gz / (gn as float) - h.z
+        md = num.hypot(mx, mz)
+        if md > 7.0 {
+            g = 1.5 + num.least(1.4, ((count - 8) as float) * 0.16)
+            ax = ax + (mx / md) * g
+            az = az + (mz / md) * g
+        }
+        // R26: the flock is one animal: dragged back past 12 m, still past 17
+        leash = num.clamp((md - 11.0) / 7.0, 0.0, 1.0)
+        if leash > 0.0 {
+            ax = ax + (mx / md) * 3.0 * leash
+            az = az + (mz / md) * 3.0 * leash
+            h.leash = leash
+            h.hdx = mx / md
+            h.hdz = mz / md
+        } else {
+            h.leash = 0.0
+            h.hdx = 0.0
+            h.hdz = 0.0
+        }
+    }
+    h.scare = num.most(0.0, h.scare - dt * 0.5)
+    h.fright = num.most(0.0, h.fright - dt)
+    if h.scare > 0.4 {
+        h.tired = num.clamp(h.tired + dt * 0.8, 0.0, 1.0)
+    } else {
+        h.tired = num.clamp(h.tired - dt * 0.4, 0.0, 1.0)
+    }
+    desx = 0.0
+    desz = 0.0
+    acc = 1.2
+    dx = h.x - d.x
+    dz = h.z - d.z
+    dd = num.hypot(dx, dz)
+    flight = 13.0
+    if h.kind == world.PRIZE { flight = 18.0 }
+    if h.kind == world.LAMB { flight = 9.0 }
+    flight = flight * (1.0 - 0.4 * h.rally)
+    if h.bolt > 0.0 {
+        // R14: from round 5 a sheep periodically bolts on a fixed heading
+        h.bolt = h.bolt - dt
+        h.scare = num.most(h.scare, 0.55)
+        h.grazing = false
+        bk = 6.5 * num.least(1.0, 0.35 + h.bolt / 1.2)
+        desx = cos(h.bolt_a) * bk
+        desz = sin(h.bolt_a) * bk
+        acc = 3.0
+        if rng.chance(dice, 0.25) { world.burst(s, "dust", h.x, h.y, h.z, 1.0) }
+        if h.bolt <= 0.0 { h.tired = 0.5 }
+    } else if dd < flight && d.stun <= 0.0 {
+        ff = 1.0 - dd / flight
+        h.scare = num.least(1.0, h.scare + dt * (1.2 + 7.0 * ff))
+        h.grazing = false
+        bst = 3.4 + 2.8 * num.most(h.scare, ff)
+        if h.kind == world.LAMB { bst = 2.2 }
+        bst = bst * (1.0 - 0.45 * h.tired)
+        if dd < 4.5 { bst = bst * 1.4 }
+        fx2 = dx / num.most(dd, 0.001)
+        fz2 = dz / num.most(dd, 0.001)
+        // never pin yourself in a corner: slide along the fence
+        m = 7.5
+        edge = field.FENCE
+        if h.x > edge - m && fx2 > 0.0 {
+            fx2 = 0.0 - fx2 * 0.55
+        } else if h.x < 0.0 - edge + m && fx2 < 0.0 {
+            fx2 = 0.0 - fx2 * 0.55
+        }
+        if h.z > edge - m && fz2 > 0.0 {
+            fz2 = 0.0 - fz2 * 0.55
+        } else if h.z < 0.0 - edge + m && fz2 < 0.0 {
+            fz2 = 0.0 - fz2 * 0.55
+        }
+        fl = num.most(num.hypot(fx2, fz2), 0.0001)
+        desx = (fx2 / fl) * bst
+        desz = (fz2 / fl) * bst
+        acc = 2.6
+        // a leashed sheep steers home instead of crawling (R26)
+        if h.leash > 0.25 && (h.hdx != 0.0 || h.hdz != 0.0) {
+            w = (h.leash - 0.25) / 0.75
+            desx = desx * (1.0 - w * 0.85) + h.hdx * 4.6 * w
+            desz = desz * (1.0 - w * 0.85) + h.hdz * 4.6 * w
+        }
+    } else if h.kind == world.LAMB && d.follow > 0.0 {
+        // lambs trail the dog like ducklings
+        tx = d.x - sin(d.yaw) * (2.2 + h.scale)
+        tz = d.z - cos(d.yaw) * (2.2 + h.scale)
+        fx2 = tx - h.x
+        fz2 = tz - h.z
+        fd = num.hypot(fx2, fz2)
+        if fd < 13.0 { d.follow = num.most(d.follow, 0.4) }
+        if fd > 1.2 {
+            sp2 = num.least(6.6, 1.6 + fd * 1.4)
+            desx = (fx2 / fd) * sp2
+            desz = (fz2 / fd) * sp2
+            acc = 4.5
+            h.grazing = false
+        }
+    } else if h.grazing {
+        desx = h.wx * 0.3
+        desz = h.wz * 0.3
+    } else {
+        desx = h.wx * 1.6
+        desz = h.wz * 1.6
+    }
+    // the beasts push the flock too
+    k = 0
+    while k < list.size(s.wolves) {
+        wf = list.get_raw(s.wolves, k) as *world.Wolf
+        k = k + 1
+        if wf.state == world.FLEE { continue }
+        wx = h.x - wf.x
+        wz = h.z - wf.z
+        wd = num.hypot(wx, wz)
+        if wd < 15.0 {
+            ff = 1.0 - wd / 15.0
+            h.scare = num.least(1.0, h.scare + dt * 3.0 * ff)
+            h.grazing = false
+            desx = desx + (wx / num.most(wd, 0.0001)) * (5.0 + 6.0 * ff)
+            desz = desz + (wz / num.most(wd, 0.0001)) * (5.0 + 6.0 * ff)
+            acc = 4.5
+        }
+    }
+    k = 0
+    while k < list.size(s.bulls) {
+        b = list.get_raw(s.bulls, k) as *world.Bull
+        k = k + 1
+        bx2 = h.x - b.x
+        bz2 = h.z - b.z
+        bd = num.hypot(bx2, bz2)
+        reach = 12.0
+        if b.state == world.CHARGE { reach = 22.0 }
+        if bd < reach {
+            ff = 1.0 - bd / reach
+            rate = 2.5
+            push = 4.0
+            if b.state == world.CHARGE {
+                rate = 6.0
+                push = 18.0
+            }
+            h.scare = num.least(1.0, h.scare + dt * rate * ff)
+            h.grazing = false
+            desx = desx + (bx2 / num.most(bd, 0.0001)) * (4.0 + (push - 4.0) * ff)
+            desz = desz + (bz2 / num.most(bd, 0.0001)) * (4.0 + (push - 4.0) * ff)
+            acc = 4.5
+        }
+    }
+    // R28: the guard donkey calms the flock and draws it in
+    k = 0
+    while k < list.size(s.donkeys) {
+        dk = list.get_raw(s.donkeys, k) as *world.Donkey
+        k = k + 1
+        kx = h.x - dk.x
+        kz = h.z - dk.z
+        kd = num.hypot(kx, kz)
+        if kd < dk.r {
+            ff = 1.0 - kd / dk.r
+            p2 = 1.0
+            if dk.state == world.SPOOKED { p2 = 0.2 }
+            q = ff * p2
+            desx = desx * (1.0 - q * 0.72) - (kx / num.most(kd, 0.0001)) * 1.9 * q
+            desz = desz * (1.0 - q * 0.72) - (kz / num.most(kd, 0.0001)) * 1.9 * q
+            h.scare = num.most(0.0, h.scare - dt * 2.6 * q)
+            h.fright = 0.0
+            if ff > 0.4 && !(h.bolt > 0.0) && h.leash <= 0.2 {
+                h.grazing = true
+                h.tired = num.most(0.0, h.tired - dt)
+            }
+            if ff > 0.45 && dk.state == world.GUARD {
+                h.calm_t = h.calm_t - dt
+                if h.calm_t <= 0.0 {
+                    h.calm_t = 4.0
+                    world.pop(s, "calm...", h.x, h.y + 3.0, h.z, juice.PLAIN)
+                    s.donkey_calm_t = 2.2
+                }
+            }
+        }
+    }
+    // R28: a scarecrow is a fence you did not build
+    k = 0
+    while k < list.size(s.scarecrows) {
+        sc = list.get_raw(s.scarecrows, k) as *world.Scarecrow
+        k = k + 1
+        kx = h.x - sc.x
+        kz = h.z - sc.z
+        kd = num.hypot(kx, kz)
+        rr = sc.r + 1.4
+        if kd < rr && kd > 0.001 {
+            ff = ((rr - kd) * 3.0) / kd
+            desx = desx + kx * ff
+            desz = desz + kz * ff
+            h.grazing = false
+        }
+    }
+    // the gale pushes every loose sheep downwind
+    wea = s.weather as *world.Weather
+    if wea.on && wea.push != 0.0 {
+        kw = wea.push * 0.7
+        if h.scare > 0.2 { kw = wea.push * 1.5 }
+        desx = desx + wea.ax * kw * 3.2
+        desz = desz + wea.az * kw * 3.2
+        h.grazing = false
+    }
+    edge = field.FENCE - 5.0
+    if h.x > edge { desx = desx - (h.x - edge) * 1.4 }
+    if h.x < 0.0 - edge { desx = desx + (0.0 - edge - h.x) * 1.4 }
+    if h.z > edge { desz = desz - (h.z - edge) * 1.4 }
+    if h.z < 0.0 - edge { desz = desz + (0.0 - edge - h.z) * 1.4 }
+    k = 0
+    while k < list.size(f.walls) {
+        c = field.seg_closest(list.get_raw(f.walls, k) as *levels.Seg, h.x, h.z)
+        k = k + 1
+        wx2 = h.x - c.x
+        wz2 = h.z - c.z
+        wd = num.hypot(wx2, wz2)
+        if wd < 1.4 && wd > 0.001 {
+            ff = ((1.4 - wd) * 1.6) / wd
+            desx = desx + wx2 * ff
+            desz = desz + wz2 * ff
+        }
+    }
+    // bales and the trough are solid (R23)
+    k = 0
+    while k < list.size(f.props) {
+        pr = list.get_raw(f.props, k) as *field.Prop
+        k = k + 1
+        wx2 = h.x - pr.x
+        wz2 = h.z - pr.z
+        wd = num.hypot(wx2, wz2)
+        rr = pr.r + 1.1
+        if wd < rr && wd > 0.001 {
+            ff = ((rr - wd) * 1.9) / wd
+            desx = desx + wx2 * ff
+            desz = desz + wz2 * ff
+        }
+    }
+    // the gateway funnel: it has to work on both sides of the wall
+    gdx = f.gate_x - h.x
+    gdz = f.gate_z - h.z
+    gd = num.hypot(gdx, gdz)
+    gl = field.pen_local(f, h.x, h.z)
+    aimx = 0.0
+    aimz = 0.0
+    if num.abs(gl.x) < field.HW && num.abs(gl.z) < field.HD {
+        pw = field.pen_world(f, field.HW * 0.25, 0.0)
+        aimx = pw.x - h.x
+        aimz = pw.z - h.z
+    } else if gl.x < 0.0 - field.HW + 2.0 && num.abs(gl.z) < field.GATEW / 2.0 + 1.6 {
+        aimx = gdx
+        aimz = gdz
+    } else if field.pen_dist(f, h.x, h.z) < 12.0 {
+        a = field.gate_aim(f, h.x, h.z)
+        aimx = a.x - h.x
+        aimz = a.z - h.z
+    }
+    aimd = num.hypot(aimx, aimz)
+    if aimd < 20.0 && aimd > 0.01 {
+        pull = 2.1
+        if h.scare > 0.12 { pull = 4.6 * num.most(h.scare, 0.4) }
+        kp = ((1.0 - aimd / 20.0) * pull) / aimd
+        desx = desx + aimx * kp
+        desz = desz + aimz * kp
+    }
+    // anti-stall: left alone and far off, it heads home on its own
+    h.homing = 0.0
+    if gd > 18.0 && h.quiet > 3.5 {
+        few = 1.0
+        if world.loose(s) <= 3 { few = 2.0 }
+        far = 1.0
+        if gd > 40.0 { far = 1.5 }
+        home = num.clamp((h.quiet - 3.5) / 6.0, 0.0, 1.0) * few * far
+        a = field.gate_aim(f, h.x, h.z)
+        adx = a.x - h.x
+        adz = a.z - h.z
+        ad = num.most(num.hypot(adx, adz), 0.0001)
+        desx = desx + (adx / ad) * 3.0 * home
+        desz = desz + (adz / ad) * 3.0 * home
+        h.grazing = false
+        h.homing = home
+    }
+    // the rally of the last three heads
+    if rally_on {
+        h.rally = num.least(1.0, h.rally + dt * 1.4)
+    } else {
+        h.rally = 0.0
+    }
+    drag = 1.0
+    if rally_on && s.time_left < 45.0 { drag = 1.5 }
+    if h.rally > 0.0 && gd > 6.0 {
+        a = field.gate_aim(f, h.x, h.z)
+        adx = a.x - h.x
+        adz = a.z - h.z
+        ad = num.most(num.hypot(adx, adz), 0.0001)
+        rax = adx / ad
+        raz = adz / ad
+        // R20: bend around the dog instead of pressing into it
+        if h.rally > 0.35 {
+            ddx = d.x - h.x
+            ddz = d.z - h.z
+            dd2 = num.hypot(ddx, ddz)
+            if dd2 < 4.5 && dd2 > 0.01 {
+                along = (ddx * rax + ddz * raz) / dd2
+                if along > 0.55 {
+                    if h.side == 0.0 {
+                        h.side = 1.0
+                        if rng.chance(dice, 0.5) { h.side = 0.0 - 1.0 }
+                    }
+                    px = (0.0 - raz) * h.side
+                    pz = rax * h.side
+                    rax = rax * 0.6 + px * 0.7
+                    raz = raz * 0.6 + pz * 0.7
+                    rl = num.most(num.hypot(rax, raz), 0.0001)
+                    rax = rax / rl
+                    raz = raz / rl
+                }
+            }
+        }
+        kr = 9.6 * h.rally * drag
+        if world.loose(s) <= 2 { kr = kr * 1.4 }
+        desx = desx + rax * kr
+        desz = desz + raz * kr
+        h.grazing = false
+        h.homing = num.most(h.homing, h.rally)
+        h.rally_t = h.rally_t - dt
+        if h.rally_t <= 0.0 {
+            h.rally_t = 0.85
+            world.ring(s, "gold", h.x, h.y + 0.22, h.z, 7.0)
+        }
+        if rng.chance(dice, dt * 9.0) { world.burst(s, "sparkle", h.x, h.y + 0.9, h.z, 1.0) }
+    }
+    // R20: in the last 9 m a rallied sheep stops negotiating and walks in
+    if h.rally > 0.3 && gd < 9.0 && gd > 0.01 {
+        wgt = 1.0 - gd / 9.0
+        desx = desx * (1.0 - wgt) + (gdx / gd) * 4.2 * wgt
+        desz = desz * (1.0 - wgt) + (gdz / gd) * 4.2 * wgt
+        h.scare = num.least(h.scare, 0.35)
+        h.grazing = false
+    }
+    // R16: THE CALL overrides every steering force: they come to the dog
+    if h.call > 0.0 {
+        h.call = h.call - dt
+        cdx = d.x - h.x
+        cdz = d.z - h.z
+        cd = num.most(num.hypot(cdx, cdz), 0.0001)
+        kcall = 0.0
+        if cd > 2.6 { kcall = 11.0 / cd }
+        desx = cdx * kcall
+        desz = cdz * kcall
+        h.scare = 0.0
+        h.grazing = false
+        h.homing = 0.0
+    }
+    // R18: steer clear of the channel before it becomes a wall
+    if list.size(f.chans) > 0 && field.ford_at(f, h.x, h.z) < 0.02 {
+        cq = field.creek_near(f, h.x, h.z)
+        bd = num.hypot(h.x - cq.x, h.z - cq.z)
+        lim = field.creek_half(f, h.x, h.z) + 3.2
+        if bd < lim {
+            kk = (1.0 - bd / lim) * 9.5
+            desx = desx + (h.x - cq.x) / num.most(bd, 0.0001) * kk
+            desz = desz + (h.z - cq.z) / num.most(bd, 0.0001) * kk
+        }
+    }
+    ax = ax + (desx - h.vx) * acc
+    az = az + (desz - h.vz) * acc
+    h.vx = h.vx + ax * dt
+    h.vz = h.vz + az * dt
+    mud_mul = (1.0 - 0.5 * smooth(num.clamp(field.mud_at(f, h.x, h.z), 0.0, 1.0))) * (1.0 - 0.45 * field.ford_at(f, h.x, h.z))
+    base = 1.6 + 3.8 * num.most(h.scare, 0.0)
+    if h.fright > 0.0 { base = 1.6 + 3.8 * num.most(h.scare, 0.8) }
+    if h.kind == world.LAMB { base = 5.4 }
+    max_s = base * (1.0 - 0.58 * h.tired) * (1.0 - 0.4 * h.leash) * (1.0 + 0.9 * h.homing) * (1.0 + 0.55 * h.rally) * mud_mul
+    sp = num.hypot(h.vx, h.vz)
+    if sp > max_s {
+        h.vx = h.vx * max_s / sp
+        h.vz = h.vz * max_s / sp
+    }
+    np = field.collide(f, h.x + h.vx * dt, h.z + h.vz * dt, 0.78)
+    h.x = np.x
+    h.z = np.z
+    spp = field.prop_push(f, h.x, h.z, 1.0)
+    if spp.hit {
+        h.x = spp.x
+        h.z = spp.z
+    }
+    // a sheep will not step into moving water: the creek is a wall but at the ford
+    cp = field.creek_push(f, h.x, h.z, 0.85)
+    if cp.hit {
+        ox = h.x - cp.x
+        oz = h.z - cp.z
+        ol = num.most(num.hypot(ox, oz), 0.0001)
+        h.x = cp.x
+        h.z = cp.z
+        h.vx = h.vx * 0.2 + (ox / ol) * 0.9
+        h.vz = h.vz * 0.2 + (oz / ol) * 0.9
+        if !s.creek_toast {
+            s.creek_toast = true
+            world.toast(s, "THE FLOCK WON'T CROSS THE CREEK: drive them to the FORD", 3.0)
+            world.sound(s, "baa", 0.5)
+        }
+        if rng.chance(dice, 0.12) { world.burst(s, "splash", h.x, h.y + 0.2, h.z, 2.0) }
+    }
+    // the dog is a solid animal (R21, R26): a sheep slides past it
+    sdx = h.x - d.x
+    sdz = h.z - d.z
+    sd = num.hypot(sdx, sdz)
+    if sd < 1.95 && sd > 0.001 {
+        push = num.least((1.95 - sd) / sd, (4.2 * dt) / sd)
+        h.x = h.x + sdx * push
+        h.z = h.z + sdz * push
+        tx2 = (0.0 - sdz) / sd
+        tz2 = sdx / sd
+        sgn = h.side
+        if sgn == 0.0 { sgn = 1.0 }
+        h.vx = h.vx + (sdx / sd) * 1.6 + tx2 * sgn * 2.2
+        h.vz = h.vz + (sdz / sd) * 1.6 + tz2 * sgn * 2.2
+    }
+    if sp > 0.3 { h.yaw = num.lerp_angle(h.yaw, atan2(h.vx, h.vz), 1.0 - exp(-8.0 * dt)) }
+    if field.in_pen(f, h.x, h.z, 1.2) { world.pen_sheep(s, h) }
+    if field.mud_at(f, h.x, h.z) > 0.25 && sp > 1.4 && rng.chance(dice, 0.25) {
+        h.splat = h.splat - dt
+        if h.splat <= 0.0 {
+            h.splat = 0.18
+            world.burst(s, "mud", h.x, h.y + 0.2, h.z, 2.0)
+        }
+    }
+}

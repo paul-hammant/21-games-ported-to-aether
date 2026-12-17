@@ -1,0 +1,138 @@
+// The paddock (sheep.field): the pen's frame, the gate, the walls and what
+// pushes a body out of them, the creek and its fords, mud, the ground. No window.
+
+import std.spec
+import std.list
+import kit.num
+import sheep.levels
+import sheep.field
+import sheep.field (Field, P2)
+
+table(fw: @keep ptr) {
+    f = field.build(levels.get(0), 1)
+    spec.describe(fw, "the pen") {
+        spec.it("the gate is a pen half-width in front of its middle (round one faces +x)") callback {
+            spec.assert_true(num.abs(f.gate_x - (25.0 - field.HW)) < 0.001)
+            spec.assert_true(num.abs(f.gate_z - (0.0 - 2.0)) < 0.001)
+        }
+        spec.it("world and local are inverses, in a pen turned round") callback {
+            t = field.build(levels.get(2), 1)
+            w = field.pen_world(t, 3.0, 2.0)
+            l = field.pen_local(t, w.x, w.z)
+            spec.assert_true(num.abs(l.x - 3.0) < 0.001 && num.abs(l.z - 2.0) < 0.001)
+        }
+        spec.it("a turned pen puts its gate on the other side of its middle") callback {
+            t = field.build(levels.get(2), 1)
+            spec.assert_true(t.gate_x > t.pen_x)
+        }
+        spec.it("inside the pen is in, the gateway is not, a pad shrinks it") callback {
+            spec.assert_true(field.in_pen(f, 25.0, 0.0 - 2.0, 0.0))
+            spec.assert_true(!field.in_pen(f, 25.0 - 7.0, 0.0 - 2.0, 0.0))
+            spec.assert_true(!field.in_pen(f, 25.0 + 6.0, 0.0 - 2.0, 1.2))
+        }
+        spec.it("distance to the pen is 0 inside, the gap outside") callback {
+            spec.assert_true(field.pen_dist(f, 25.0, 0.0 - 2.0) == 0.0)
+            spec.assert_true(num.abs(field.pen_dist(f, 25.0 - field.HW - 5.0, 0.0 - 2.0) - 5.0) < 0.001)
+        }
+        spec.it("in front of the fence line a sheep aims at the gate, beside it at the corner") callback {
+            a = field.gate_aim(f, f.gate_x - 6.0, f.gate_z + 1.0)
+            spec.assert_true(a.x == f.gate_x && a.z == f.gate_z)
+            b = field.gate_aim(f, 25.0, 0.0 - 2.0 + 20.0)
+            spec.assert_true(num.abs(b.x - (25.0 - field.HW - 3.2)) < 0.001)
+            spec.assert_true(b.z > 0.0 - 2.0)
+        }
+    }
+    spec.describe(fw, "walls and bodies") {
+        spec.it("a pen has five walls and the race adds its own") callback {
+            spec.assert_eq(list.size(f.walls), 5)
+            c = field.build(levels.get(1), 1)
+            spec.assert_eq(list.size(c.walls), 7)
+        }
+        spec.it("the gate is open: a body walks through where the wall has a gap") callback {
+            p = field.collide(f, f.gate_x + 1.0, f.gate_z, 0.78)
+            spec.assert_true(num.abs(p.x - (f.gate_x + 1.0)) < 0.001)
+        }
+        spec.it("the pen's side wall pushes a body out of it") callback {
+            wz = 0.0 - 2.0 + 5.0
+            p = field.collide(f, f.gate_x + 0.3, wz, 0.78)
+            spec.assert_true(p.x > f.gate_x + 0.3 + 0.5)
+        }
+        spec.it("nothing leaves the paddock") callback {
+            p = field.collide(f, 100.0, 0.0 - 100.0, 0.85)
+            spec.assert_true(p.x < field.FENCE && p.z > 0.0 - field.FENCE)
+        }
+        spec.it("a bale is solid and pushes out along the line to its middle") callback {
+            b = field.build(levels.get(18), 3)
+            spec.assert_true(list.size(b.props) >= 5)
+            p = list.get_raw(b.props, 0) as *field.Prop
+            q = field.prop_push(b, p.x + 0.5, p.z, 0.8)
+            spec.assert_true(q.hit && q.x > p.x + 1.5)
+            spec.assert_true(!field.prop_push(b, p.x + 9.0, p.z, 0.8).hit)
+        }
+    }
+    spec.describe(fw, "mud, creek, ground") {
+        spec.it("mud is 1 at a patch's middle, 0 outside") callback {
+            m = field.build(levels.get(2), 1)
+            spec.assert_true(field.mud_at(m, 2.0, 0.0 - 4.0) > 0.99)
+            spec.assert_true(field.mud_at(m, 2.0 + 8.0, 0.0 - 4.0) == 0.0)
+            spec.assert_true(field.mud_at(m, 2.0 + 4.0, 0.0 - 4.0) > 0.45)
+        }
+        c = field.build(levels.get(16), 1)
+        spec.it("the creek is deep in its middle and dry well off it") callback {
+            spec.assert_true(field.water_at(c, 0.0 - 4.0, 0.0 - 20.0) > 0.4)
+            spec.assert_true(field.water_at(c, 20.0, 0.0 - 20.0) == 0.0)
+        }
+        spec.it("the creek pushes a sheep out, except at the ford") callback {
+            p = field.creek_push(c, 0.0 - 4.0, 0.0 - 20.0, 0.85)
+            spec.assert_true(p.hit)
+            spec.assert_true(num.hypot(p.x - (0.0 - 4.0), p.z - (0.0 - 20.0)) > 2.0)
+            spec.assert_true(!field.creek_push(c, 0.0 - 3.0, 17.0, 0.85).hit)
+            spec.assert_true(field.ford_at(c, 0.0 - 3.0, 17.0) > 0.99)
+        }
+        spec.it("a round with no creek has no water") callback {
+            spec.assert_true(field.water_at(f, 0.0, 0.0) == 0.0)
+            spec.assert_true(!field.creek_push(f, 0.0, 0.0, 1.0).hit)
+        }
+        spec.it("the ground rolls within a few metres, flat around the pen, dished in the mud") callback {
+            spec.assert_true(num.abs(field.terrain_h(f, 25.0, 0.0 - 2.0)) < 0.001)
+            hi = 0.0
+            lo = 0.0
+            k = 0
+            while k < 400 {
+                h = field.terrain_h(f, ((k % 20) as float) * 3.0 - 30.0, ((k / 20) as float) * 3.0 - 30.0)
+                hi = num.most(hi, h)
+                lo = num.least(lo, h)
+                k = k + 1
+            }
+            spec.assert_true(hi < 2.6 && lo > 0.0 - 2.6 && hi - lo > 0.8)
+            m = field.build(levels.get(2), 1)
+            spec.assert_true(field.terrain_h(m, 2.0, 0.0 - 4.0) < field.terrain_h(m, 2.0, 0.0 - 4.0 + 12.0) + 0.3)
+        }
+        spec.it("the same seed puts the trees and bales in the same places") callback {
+            a = field.build(levels.get(18), 7)
+            b = field.build(levels.get(18), 7)
+            t1 = list.get_raw(a.trees, 3) as *field.Tree
+            t2 = list.get_raw(b.trees, 3) as *field.Tree
+            spec.assert_true(t1.x == t2.x && t1.z == t2.z)
+            spec.assert_eq(list.size(a.trees), list.size(b.trees))
+        }
+        spec.it("fourteen trees at the edge and up to six low ones, kept off the pen") callback {
+            spec.assert_true(list.size(f.trees) >= 14 && list.size(f.trees) <= 20)
+            ok = true
+            k = 0
+            while k < list.size(f.trees) {
+                t = list.get_raw(f.trees, k) as *field.Tree
+                if field.pen_dist(f, t.x, t.z) < 11.0 { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("the paddock")
+    table(fw)
+    return spec.run_summary(fw)
+}

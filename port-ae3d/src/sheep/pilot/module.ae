@@ -1,0 +1,183 @@
+// sheep.pilot: a dog that plays the round by itself: for the scripted demos,
+// and for the suites that need a round won by something other than the code
+// under test. It runs round the flock to the far side of the head furthest
+// from the gate and drives it home, sprints on open ground, calls the last
+// three, and barks at a thief.
+
+import std.list
+import kit.num
+import sheep.field
+import sheep.field (Field)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog)
+import sheep.flock
+import sheep.flock (Pad)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+struct Pilot {
+    bark_wait: float
+    stuck: float
+    last_x: float
+    last_z: float
+    drive: bool
+}
+
+pilot() -> *Pilot { return heap.new(Pilot) }
+
+// The pad for this frame: the dog's wish as the screen's directions.
+steer(p: *Pad, s: *Sim, wx: float, wz: float) {
+    l = num.hypot(wx, wz)
+    if l < 0.001 {
+        p.ix = 0.0
+        p.iz = 0.0
+        return
+    }
+    wx = wx / l
+    wz = wz / l
+    cy = s.cam_yaw
+    p.iz = wx * sin(cy) + wz * cos(cy)
+    p.ix = wx * (0.0 - cos(cy)) + wz * sin(cy)
+}
+
+// One frame of the autopilot: what to hold down.
+fly(a: *Pilot, s: *Sim, p: *Pad, dt: float) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    p.bark = false
+    p.sprint = false
+    a.bark_wait = a.bark_wait - dt
+    n = world.loose(s)
+    if n == 0 {
+        steer(p, s, 0.0, 0.0)
+        return
+    }
+    // the loose head furthest from the gate, and the flock's middle
+    tx = 0.0
+    tz = 0.0
+    far = -1.0
+    cx = 0.0
+    cz = 0.0
+    c = 0
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        k = k + 1
+        if !world.free(h) { continue }
+        cx = cx + h.x
+        cz = cz + h.z
+        c = c + 1
+        gd = num.hypot(h.x - f.gate_x, h.z - f.gate_z)
+        if gd > far {
+            far = gd
+            tx = h.x
+            tz = h.z
+        }
+    }
+    if c == 0 {
+        steer(p, s, 0.0, 0.0)
+        return
+    }
+    cx = cx / (c as float)
+    cz = cz / (c as float)
+    // a point behind the furthest head, on the line from the gate through it
+    gx = f.gate_x
+    gz = f.gate_z
+    if n <= 3 {
+        // the last three: call them to the dog and walk them home by the gate
+        mean = 0.0
+        k = 0
+        while k < world.sheep_count(s) {
+            h = world.sheep_at(s, k)
+            k = k + 1
+            if world.free(h) { mean = mean + num.hypot(h.x - d.x, h.z - d.z) }
+        }
+        mean = mean / (c as float)
+        if a.bark_wait <= 0.0 && mean > 7.0 && mean < 40.0 {
+            p.bark = true
+            a.bark_wait = 3.2
+        }
+        // walk them home: to a point before the gate, then through it
+        dl = field.pen_local(f, d.x, d.z)
+        aim = field.pen_world(f, 0.0 - field.HW - 4.5, 0.0)
+        if dl.x > 0.0 - field.HW - 5.0 && num.abs(dl.z) < 3.5 { aim = field.pen_world(f, 0.0, 0.0) }
+        if mean > 12.0 {
+            // too far to follow: go to them first
+            steer(p, s, cx - d.x, cz - d.z)
+            p.sprint = mean > 25.0 && d.stamina > 30.0
+        } else {
+            steer(p, s, aim.x - d.x, aim.z - d.z)
+        }
+        return
+    }
+    ux = tx - gx
+    uz = tz - gz
+    ul = num.most(num.hypot(ux, uz), 0.001)
+    ux = ux / ul
+    uz = uz / ul
+    back = 9.0
+    bx = tx + ux * back
+    bz = tz + uz * back
+    // a flock this spread: work on its middle, from the far side
+    dist_back = num.hypot(bx - d.x, bz - d.z)
+    // is the dog already behind the head (on the far side from the gate)?
+    along = (d.x - tx) * ux + (d.z - tz) * uz
+    off = num.abs((d.x - tx) * (0.0 - uz) + (d.z - tz) * ux)
+    if along > 3.0 && off < 7.0 {
+        // push: toward the gate, through the sheep
+        steer(p, s, 0.0 - ux, 0.0 - uz)
+        p.sprint = false
+    } else {
+        // go round to the back, sprinting the long way
+        mx = bx - d.x
+        mz = bz - d.z
+        // keep clear of the head on the way round: bend away from it
+        dh = num.hypot(tx - d.x, tz - d.z)
+        if dh < 12.0 && along < 3.0 {
+            sx = d.x - tx
+            sz = d.z - tz
+            sl = num.most(num.hypot(sx, sz), 0.001)
+            mx = mx / num.most(dist_back, 0.001) + (sx / sl) * 0.8
+            mz = mz / num.most(dist_back, 0.001) + (sz / sl) * 0.8
+        }
+        steer(p, s, mx, mz)
+        p.sprint = dh > 22.0 && d.stamina > 30.0
+    }
+    // a bark in reach of a thief, a fox, a wolf, a bull
+    if a.bark_wait <= 0.0 && threat_near(s) {
+        p.bark = true
+        a.bark_wait = 1.8
+    }
+}
+
+// Whether a beast is in reach of a bark that would do some good.
+threat_near(s: *Sim) -> bool {
+    d = world.dog_of(s)
+    k = 0
+    while k < list.size(s.magpies) {
+        m = list.get_raw(s.magpies, k) as *world.Magpie
+        k = k + 1
+        if m.state == world.CARRY && num.hypot(m.x - d.x, m.z - d.z) < 18.0 { return true }
+    }
+    k = 0
+    while k < list.size(s.foxes) {
+        x = list.get_raw(s.foxes, k) as *world.Fox
+        k = k + 1
+        if (x.state == world.CARRY || x.state == world.STALK) && num.hypot(x.x - d.x, x.z - d.z) < 15.0 { return true }
+    }
+    k = 0
+    while k < list.size(s.wolves) {
+        w = list.get_raw(s.wolves, k) as *world.Wolf
+        k = k + 1
+        if w.state == world.HUNT && num.hypot(w.x - d.x, w.z - d.z) < 10.0 { return true }
+    }
+    k = 0
+    while k < list.size(s.bulls) {
+        b = list.get_raw(s.bulls, k) as *world.Bull
+        k = k + 1
+        if b.state == world.CHARGE && num.hypot(b.x - d.x, b.z - d.z) < 14.0 { return true }
+    }
+    return false
+}

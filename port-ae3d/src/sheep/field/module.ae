@@ -1,0 +1,627 @@
+// sheep.field: the paddock of one round as numbers: the pen and the way its
+// gate faces, the walls (the pen's and the race's), the mud, the creek and
+// its fords, the hay bales and the trunks, the rolling ground, and the
+// questions the rules ask of them (how far from the pen, is this wet, what
+// pushes me out). Pure; the original's globals PEN, GATEC, walls, mud,
+// CREEK and FORDS with a name.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import sheep.levels
+import sheep.levels (Round, Seg, Disc)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+const TERR = 150.0              // the drawn ground's half-size
+const FENCE = 38.0              // half-size of the paddock
+const GATEW = 5.4               // the gate's opening
+const HW = 6.6                  // the pen's half width and half depth, in its own axes
+const HD = 7.2
+
+const BALE = 0
+const TROUGH = 1
+
+struct P2 {
+    x: float
+    z: float
+    hit: bool
+}
+
+struct Chan {
+    x1: float
+    z1: float
+    x2: float
+    z2: float
+    w: float
+}
+
+struct Prop {
+    x: float
+    z: float
+    r: float
+    kind: int
+    seed: int
+}
+
+struct Tree {
+    x: float
+    z: float
+    kind: int               // 0 shade, 1 poplar, 2 oak, 3 fir, 4 bramble
+    h: float                // the trunk's height
+    seed: int
+    trunk: bool             // solid to walk into
+}
+
+struct Field {
+    round: ptr              // *Round
+    pen_x: float
+    pen_z: float
+    pen_a: float
+    gate_x: float
+    gate_z: float
+    walls: ptr              // list of *Seg: the pen's, then the race's
+    race: ptr               // list of *Seg: the round's own
+    mud: ptr                // list of *Disc
+    chans: ptr              // list of *Chan
+    fords: ptr              // list of *Disc
+    props: ptr              // list of *Prop
+    trees: ptr              // list of *Tree
+    trail: ptr              // list of *Disc: a path from the flock to the gate
+}
+
+p2(x: float, z: float) -> P2 { return P2 { x: x, z: z, hit: true } }
+miss() -> P2 { return P2 { x: 0.0, z: 0.0, hit: false } }
+
+// ── Coherent noise: the ground colours and heights follow it ───────────
+
+h2(x: float, y: float) -> float {
+    n = sin(x * 127.1 + y * 311.7) * 43758.5453
+    return n - floor(n)
+}
+
+vnoise(x: float, y: float) -> float {
+    xi = floor(x)
+    yi = floor(y)
+    xf = x - xi
+    yf = y - yi
+    u = smooth(xf)
+    v = smooth(yf)
+    a = h2(xi, yi)
+    b = h2(xi + 1.0, yi)
+    c = h2(xi, yi + 1.0)
+    d = h2(xi + 1.0, yi + 1.0)
+    return num.lerp(num.lerp(a, b, u), num.lerp(c, d, u), v)
+}
+
+fbm(x: float, y: float) -> float {
+    return vnoise(x, y) * 0.58 + vnoise(x * 2.4, y * 2.4) * 0.29 + vnoise(x * 5.1, y * 5.1) * 0.13
+}
+
+smooth(t: float) -> float { return t * t * (3.0 - 2.0 * t) }
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+seg(x1: float, z1: float, x2: float, z2: float) -> *Seg {
+    s = heap.new(Seg)
+    s.x1 = x1
+    s.z1 = z1
+    s.x2 = x2
+    s.z2 = z2
+    return s
+}
+
+// A pen wall from (ax, az) to (bx, bz) in the pen's own axes.
+pen_seg(f: *Field, ax: float, az: float, bx: float, bz: float) {
+    a = pen_world(f, ax, az)
+    b = pen_world(f, bx, bz)
+    list.add_raw(f.walls, seg(a.x, a.z, b.x, b.z) as ptr)
+}
+
+// The paddock of a round. The trees, the bales and the trough are placed
+// from `seed`, so a test or a demo sees the same field twice.
+build(r: *Round, seed: int) -> *Field {
+    f = heap.new(Field)
+    f.round = r as ptr
+    f.pen_x = r.pen_x
+    f.pen_z = r.pen_z
+    f.pen_a = r.pen_a
+    gp = pen_world(f, 0.0 - HW, 0.0)
+    f.gate_x = gp.x
+    f.gate_z = gp.z
+    f.walls = list.new()
+    f.race = r.walls
+    f.mud = r.mud
+    f.chans = list.new()
+    f.fords = r.fords
+    f.props = list.new()
+    f.trees = list.new()
+    f.trail = list.new()
+    g0 = 0.0 - GATEW * 0.5
+    g1 = GATEW * 0.5
+    pen_seg(f, 0.0 - HW, 0.0 - HD, 0.0 - HW, g0)
+    pen_seg(f, 0.0 - HW, g1, 0.0 - HW, HD)
+    pen_seg(f, HW, 0.0 - HD, HW, HD)
+    pen_seg(f, 0.0 - HW, 0.0 - HD, HW, 0.0 - HD)
+    pen_seg(f, 0.0 - HW, HD, HW, HD)
+    k = 0
+    while k < list.size(r.walls) {
+        s = list.get_raw(r.walls, k) as *Seg
+        list.add_raw(f.walls, seg(s.x1, s.z1, s.x2, s.z2) as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k + 1 < list.size(r.creek) {
+        a = list.get_raw(r.creek, k) as *Disc
+        b = list.get_raw(r.creek, k + 1) as *Disc
+        c = heap.new(Chan)
+        c.x1 = a.x
+        c.z1 = a.z
+        c.x2 = b.x
+        c.z2 = b.z
+        c.w = r.creek_w
+        list.add_raw(f.chans, c as ptr)
+        k = k + 1
+    }
+    // the trodden path from the flock to the gate, for the ground colour
+    k = 0
+    while k <= 6 {
+        t = (k as float) / 6.0
+        d = heap.new(Disc)
+        d.x = num.lerp(r.flock_x, f.gate_x, t) + sin(t * 3.1) * 5.0
+        d.z = num.lerp(r.flock_z, f.gate_z, t) + cos(t * 2.3) * 4.0
+        list.add_raw(f.trail, d as ptr)
+        k = k + 1
+    }
+    dice = rng.seeded(seed)
+    place_props(f, r, dice)
+    place_trees(f, r, dice)
+    return f
+}
+
+// The bales and the trough, as the original scattered them: between the
+// flock and the gate, off the walls, the mud, the creek and the starts.
+place_props(f: *Field, r: *Round, dice: *KitRng) {
+    mx = (r.flock_x + f.gate_x) * 0.5
+    mz = (r.flock_z + f.gate_z) * 0.5
+    i = 0
+    while i < r.bales {
+        found = false
+        px = 0.0
+        pz = 0.0
+        k = 0
+        while k < 60 && !found {
+            a = rng.unit(dice) * num.TAU
+            rr = rng.between(dice, 4.0, 30.0)
+            x = num.clamp(mx + cos(a) * rr, 0.0 - FENCE + 6.0, FENCE - 6.0)
+            z = num.clamp(mz + sin(a) * rr, 0.0 - FENCE + 6.0, FENCE - 6.0)
+            ok = pen_dist(f, x, z) >= 11.0 && !near_wall(f, x, z, 3.2) && mud_at(f, x, z) <= 0.3 && water_at(f, x, z) <= 0.0
+            if ok {
+                m = 0
+                while m < list.size(f.props) {
+                    q = list.get_raw(f.props, m) as *Prop
+                    if num.hypot(q.x - x, q.z - z) < 6.0 { ok = false }
+                    m = m + 1
+                }
+            }
+            if ok && num.hypot(x - r.flock_x, z - r.flock_z) < 7.0 { ok = false }
+            if ok && num.hypot(x - r.dog_x, z - r.dog_z) < 7.0 { ok = false }
+            if ok {
+                found = true
+                px = x
+                pz = z
+            }
+            k = k + 1
+        }
+        if found { add_prop(f, px, pz, 1.5, BALE, i + 1) }
+        i = i + 1
+    }
+    if r.trough {
+        a = rng.unit(dice) * num.TAU
+        x = num.clamp(mx + cos(a) * 14.0, 0.0 - FENCE + 8.0, FENCE - 8.0)
+        z = num.clamp(mz + sin(a) * 14.0, 0.0 - FENCE + 8.0, FENCE - 8.0)
+        if pen_dist(f, x, z) > 12.0 && !near_wall(f, x, z, 4.0) && water_at(f, x, z) <= 0.0 { add_prop(f, x, z, 2.3, TROUGH, 0) }
+    }
+}
+
+add_prop(f: *Field, x: float, z: float, r: float, kind: int, seed: int) {
+    p = heap.new(Prop)
+    p.x = x
+    p.z = z
+    p.r = r
+    p.kind = kind
+    p.seed = seed
+    list.add_raw(f.props, p as ptr)
+}
+
+// Fourteen trees in the band inside the fence, six low ones in the middle.
+place_trees(f: *Field, r: *Round, dice: *KitRng) {
+    guard = 0
+    while list.size(f.trees) < 14 && guard < 4000 {
+        guard = guard + 1
+        x = (rng.unit(dice) * 2.0 - 1.0) * (FENCE - 5.0)
+        z = (rng.unit(dice) * 2.0 - 1.0) * (FENCE - 5.0)
+        edge = num.most(num.abs(x), num.abs(z))
+        if edge < FENCE - 13.0 { continue }
+        if near_wall(f, x, z, 6.0) || pen_dist(f, x, z) < 12.0 || trail_dist(f, x, z) < 6.0 || mud_at(f, x, z) > 0.0 || near_creek(f, x, z, 4.5) { continue }
+        if !spawn_far(r, x, z, 16.0) { continue }
+        if tree_near(f, x, z, 12.0) { continue }
+        add_tree(f, x, z, rng.below(dice, 3), rng.between(dice, 2.9, 4.1), true, rng.below(dice, 100000))
+    }
+    guard = 0
+    mid = 0
+    while mid < 6 && guard < 3000 {
+        guard = guard + 1
+        x = (rng.unit(dice) * 2.0 - 1.0) * (FENCE - 8.0)
+        z = (rng.unit(dice) * 2.0 - 1.0) * (FENCE - 8.0)
+        if num.most(num.abs(x), num.abs(z)) > FENCE - 15.0 { continue }
+        if pen_dist(f, x, z) < 11.0 || trail_dist(f, x, z) < 4.0 || mud_at(f, x, z) > 0.0 || near_creek(f, x, z, 4.5) { continue }
+        if !spawn_far(r, x, z, 13.0) { continue }
+        if tree_near(f, x, z, 9.0) { continue }
+        kind = 4
+        h = rng.between(dice, 0.5, 0.8)
+        trunk = false
+        if rng.chance(dice, 0.5) {
+            kind = 3
+            h = rng.between(dice, 2.0, 2.7)
+            trunk = true
+        }
+        add_tree(f, x, z, kind, h, trunk, rng.below(dice, 100000))
+        mid = mid + 1
+    }
+}
+
+spawn_far(r: *Round, x: float, z: float, d: float) -> bool {
+    return num.hypot(x - r.flock_x, z - r.flock_z) > d && num.hypot(x - r.dog_x, z - r.dog_z) > d * 0.8
+}
+
+tree_near(f: *Field, x: float, z: float, d: float) -> bool {
+    k = 0
+    while k < list.size(f.trees) {
+        t = list.get_raw(f.trees, k) as *Tree
+        if num.hypot(t.x - x, t.z - z) < d { return true }
+        k = k + 1
+    }
+    return false
+}
+
+add_tree(f: *Field, x: float, z: float, kind: int, h: float, trunk: bool, seed: int) {
+    t = heap.new(Tree)
+    t.x = x
+    t.z = z
+    t.kind = kind
+    t.h = h
+    t.trunk = trunk
+    t.seed = seed
+    list.add_raw(f.trees, t as ptr)
+}
+
+// ── The pen ────────────────────────────────────────────────────────────
+
+// A place in the pen's own axes (its gate faces -x) in the world.
+pen_world(f: *Field, lx: float, lz: float) -> P2 {
+    c = cos(f.pen_a)
+    s = sin(f.pen_a)
+    return p2(f.pen_x + lx * c - lz * s, f.pen_z + lx * s + lz * c)
+}
+
+pen_local(f: *Field, x: float, z: float) -> P2 {
+    dx = x - f.pen_x
+    dz = z - f.pen_z
+    c = cos(0.0 - f.pen_a)
+    s = sin(0.0 - f.pen_a)
+    return p2(dx * c - dz * s, dx * s + dz * c)
+}
+
+// Where a sheep heading home should aim: the gate when it is in front of
+// the fence line, else the pen's near corner, so the flock walks round the
+// yard and not into it (R19).
+gate_aim(f: *Field, x: float, z: float) -> P2 {
+    l = pen_local(f, x, z)
+    if l.x < 0.0 - HW - 0.5 { return p2(f.gate_x, f.gate_z) }
+    sz = 1.0
+    if l.z < 0.0 { sz = -1.0 }
+    return pen_world(f, 0.0 - HW - 3.2, sz * (HD + 3.2))
+}
+
+pen_dist(f: *Field, x: float, z: float) -> float {
+    l = pen_local(f, x, z)
+    dx = num.most(num.most(0.0 - HW - l.x, 0.0), l.x - HW)
+    dz = num.most(num.most(0.0 - HD - l.z, 0.0), l.z - HD)
+    return num.hypot(dx, dz)
+}
+
+in_pen(f: *Field, x: float, z: float, pad: float) -> bool {
+    l = pen_local(f, x, z)
+    return num.abs(l.x) < HW - pad && num.abs(l.z) < HD - pad
+}
+
+// ── Mud, the creek ─────────────────────────────────────────────────────
+
+// 0 off the mud, to 1 in the middle of a patch.
+mud_at(f: *Field, x: float, z: float) -> float {
+    k = 0
+    while k < list.size(f.mud) {
+        m = list.get_raw(f.mud, k) as *Disc
+        d = num.hypot(x - m.x, z - m.z)
+        if d < m.r { return 1.0 - d / m.r }
+        k = k + 1
+    }
+    return 0.0
+}
+
+chan_closest(c: *Chan, x: float, z: float) -> P2 {
+    dx = c.x2 - c.x1
+    dz = c.z2 - c.z1
+    l2 = dx * dx + dz * dz
+    t = 0.0
+    if l2 > 0.0 { t = num.clamp(((x - c.x1) * dx + (z - c.z1) * dz) / l2, 0.0, 1.0) }
+    return p2(c.x1 + dx * t, c.z1 + dz * t)
+}
+
+// 0 dry, to 1 deep in the middle of the channel.
+water_at(f: *Field, x: float, z: float) -> float {
+    n = list.size(f.chans)
+    if n == 0 { return 0.0 }
+    best = 1000000000.0
+    w = 3.0
+    k = 0
+    while k < n {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        if d / (c.w * 0.5) < best / w {
+            best = d
+            w = c.w
+        }
+        k = k + 1
+    }
+    d = best / (w * 0.5)
+    if d < 1.0 { return 1.0 - d * d * 0.55 }
+    return 0.0
+}
+
+near_creek(f: *Field, x: float, z: float, m: float) -> bool {
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        if num.hypot(x - q.x, z - q.z) < c.w * 0.5 + m { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// 0 off the ford, to 1 in its middle.
+ford_at(f: *Field, x: float, z: float) -> float {
+    k = 0
+    while k < list.size(f.fords) {
+        d = list.get_raw(f.fords, k) as *Disc
+        dd = num.hypot(x - d.x, z - d.z)
+        if dd < d.r { return 1.0 - dd / d.r }
+        k = k + 1
+    }
+    return 0.0
+}
+
+// The soft wall for the flock: where a body of radius r is put out of the
+// channel (a miss when it is clear, or on the ford).
+creek_push(f: *Field, x: float, z: float, r: float) -> P2 {
+    if list.size(f.chans) == 0 { return miss() }
+    if ford_at(f, x, z) > 0.02 { return miss() }
+    best = 1000000000.0
+    bx = 0.0
+    bz = 0.0
+    hw = 3.0
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        if d < best {
+            best = d
+            bx = q.x
+            bz = q.z
+            hw = c.w * 0.5
+        }
+        k = k + 1
+    }
+    lim = hw + r
+    if best >= lim { return miss() }
+    ux = x - bx
+    uz = z - bz
+    l = num.hypot(ux, uz)
+    if l < 0.0001 {
+        ux = 0.0
+        uz = 1.0
+    } else {
+        ux = ux / l
+        uz = uz / l
+    }
+    return p2(bx + ux * lim, bz + uz * lim)
+}
+
+// Distance to the nearest channel's middle line, and that point.
+creek_near(f: *Field, x: float, z: float) -> P2 {
+    best = 1000000000.0
+    bx = 0.0
+    bz = 0.0
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        if d < best {
+            best = d
+            bx = q.x
+            bz = q.z
+        }
+        k = k + 1
+    }
+    return P2 { x: bx, z: bz, hit: list.size(f.chans) > 0 }
+}
+
+// The width of the channel nearest, for the flock's steering clear of it.
+creek_half(f: *Field, x: float, z: float) -> float {
+    best = 1000000000.0
+    hw = 3.0
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        if d < best {
+            best = d
+            hw = c.w * 0.5
+        }
+        k = k + 1
+    }
+    return hw
+}
+
+// ── The ground ─────────────────────────────────────────────────────────
+
+// Rolling meadow, flattened around the pen, dished where there is mud and
+// cut where the creek runs.
+terrain_h(f: *Field, x: float, z: float) -> float {
+    h = 1.05 * sin(x * 0.055) * cos(z * 0.049) + 0.60 * sin((x * 0.9 + z * 1.1) * 0.038) + 0.32 * cos(x * 0.13 - z * 0.10) + 0.22 * (vnoise(x * 0.16, z * 0.16) - 0.5)
+    m = 0.0
+    k = 0
+    while k < list.size(f.mud) {
+        p = list.get_raw(f.mud, k) as *Disc
+        d = num.hypot(x - p.x, z - p.z)
+        if d < p.r + 2.0 { m = num.most(m, smooth(num.clamp(1.0 - d / (p.r + 2.0), 0.0, 1.0))) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(f.chans) {
+        c = list.get_raw(f.chans, k) as *Chan
+        q = chan_closest(c, x, z)
+        d = num.hypot(x - q.x, z - q.z)
+        lim = c.w * 0.5 + 2.4
+        if d < lim { m = num.most(m, smooth(num.clamp(1.0 - d / lim, 0.0, 1.0))) }
+        k = k + 1
+    }
+    t = smooth(num.clamp(pen_dist(f, x, z) / 11.0, 0.0, 1.0))
+    return h * t - m * 0.42
+}
+
+// ── Walls and solid things ─────────────────────────────────────────────
+
+seg_closest(s: *Seg, x: float, z: float) -> P2 {
+    dx = s.x2 - s.x1
+    dz = s.z2 - s.z1
+    l2 = dx * dx + dz * dz
+    t = 0.0
+    if l2 > 0.0 { t = num.clamp(((x - s.x1) * dx + (z - s.z1) * dz) / l2, 0.0, 1.0) }
+    return p2(s.x1 + dx * t, s.z1 + dz * t)
+}
+
+near_wall(f: *Field, x: float, z: float, r: float) -> bool {
+    k = 0
+    while k < list.size(f.walls) {
+        c = seg_closest(list.get_raw(f.walls, k) as *Seg, x, z)
+        if num.hypot(c.x - x, c.z - z) < r { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// How far from the trodden path (flock to gate).
+trail_dist(f: *Field, x: float, z: float) -> float {
+    best = 1000000000.0
+    k = 0
+    while k + 1 < list.size(f.trail) {
+        a = list.get_raw(f.trail, k) as *Disc
+        b = list.get_raw(f.trail, k + 1) as *Disc
+        dx = b.x - a.x
+        dz = b.z - a.z
+        l2 = dx * dx + dz * dz
+        t = num.clamp(((x - a.x) * dx + (z - a.z) * dz) / l2, 0.0, 1.0)
+        best = num.least(best, num.hypot(x - (a.x + dx * t), z - (a.z + dz * t)))
+        k = k + 1
+    }
+    return best
+}
+
+// A body of radius r put inside the paddock and out of the walls and the
+// trunks (the original's collideWalls).
+collide(f: *Field, px: float, pz: float, r: float) -> P2 {
+    lim = FENCE - 0.7 - r
+    x = num.clamp(px, 0.0 - lim, lim)
+    z = num.clamp(pz, 0.0 - lim, lim)
+    k = 0
+    while k < list.size(f.walls) {
+        c = seg_closest(list.get_raw(f.walls, k) as *Seg, x, z)
+        dx = x - c.x
+        dz = z - c.z
+        d = num.hypot(dx, dz)
+        mn = r + 0.3
+        if d < mn {
+            if d < 0.0001 {
+                dx = 0.0
+                dz = 1.0
+                d = 1.0
+            }
+            push = (mn - d) / d
+            x = x + dx * push
+            z = z + dz * push
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(f.trees) {
+        t = list.get_raw(f.trees, k) as *Tree
+        if t.trunk {
+            dx = x - t.x
+            dz = z - t.z
+            d = num.hypot(dx, dz)
+            mn = 0.8 + r
+            if d < mn && d > 0.0001 {
+                push = (mn - d) / d
+                x = x + dx * push
+                z = z + dz * push
+            }
+        }
+        k = k + 1
+    }
+    return p2(x, z)
+}
+
+// Out of a bale or the trough: a body of radius r moved clear (a miss when
+// it is not touching one).
+prop_push(f: *Field, x: float, z: float, r: float) -> P2 {
+    k = 0
+    while k < list.size(f.props) {
+        p = list.get_raw(f.props, k) as *Prop
+        dx = x - p.x
+        dz = z - p.z
+        d = num.hypot(dx, dz)
+        rr = p.r + r
+        if d < rr && d > 0.001 {
+            q = (rr - d) / d
+            return p2(x + dx * q, z + dz * q)
+        }
+        k = k + 1
+    }
+    return miss()
+}
+
+// A free place near (cx, cz), r from rmin to rmax, off the pen, the walls,
+// the mud and the water.
+free_spot(f: *Field, dice: *KitRng, cx: float, cz: float, rmin: float, rmax: float) -> P2 {
+    i = 0
+    while i < 60 {
+        a = rng.unit(dice) * num.TAU
+        r = rng.between(dice, rmin, rmax)
+        x = num.clamp(cx + cos(a) * r, 0.0 - FENCE + 5.0, FENCE - 5.0)
+        z = num.clamp(cz + sin(a) * r, 0.0 - FENCE + 5.0, FENCE - 5.0)
+        if !(pen_dist(f, x, z) < 6.0 || near_wall(f, x, z, 2.4) || mud_at(f, x, z) > 0.4 || water_at(f, x, z) > 0.0) { return p2(x, z) }
+        i = i + 1
+    }
+    return p2(num.clamp(cx, 0.0 - FENCE + 6.0, FENCE - 6.0), num.clamp(cz, 0.0 - FENCE + 6.0, FENCE - 6.0))
+}

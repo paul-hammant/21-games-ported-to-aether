@@ -1,0 +1,1302 @@
+// sheep.beasts: everything on the field that is not the dog or the flock:
+// rams that rear and charge, crows that dive, wolves that hunt, bulls that
+// pick a victim, magpies that steal a sheep, foxes that carry one to the den,
+// guard donkeys that calm the flock, scarecrows, golden fleeces and the gale.
+// What the bark does to each (the original's bark(), beast by beast) is
+// here too. Pure; the numbers are the original's.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import sheep.levels
+import sheep.levels (Round)
+import sheep.field
+import sheep.field (Field, P2)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog, Ram, Crow, Magpie, Wolf, Bull, Fox, Donkey, Scarecrow, Fleece, Den, Weather)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+// ── Putting them on the field ──────────────────────────────────────────
+
+// Every beast of the round, placed as the original placed it.
+populate(s: *Sim) {
+    r = world.round_of(s)
+    f = world.field_of(s)
+    dice = world.dice_of(s)
+    mx = (r.flock_x + r.flock_x * 0.0 + f.gate_x) * 0.5
+    mz = (r.flock_z + f.gate_z) * 0.5
+    i = 0
+    while i < r.rams {
+        p = field.free_spot(f, dice, mx, mz, 6.0, 22.0)
+        b = heap.new(Ram)
+        b.x = p.x
+        b.z = p.z
+        b.y = field.terrain_h(f, p.x, p.z)
+        b.yaw = rng.unit(dice) * num.TAU
+        b.state = world.WALK
+        b.t = rng.between(dice, 1.0, 3.0)
+        b.wx = 1.0
+        b.phase = rng.unit(dice) * num.TAU
+        b.cd = 2.0
+        list.add_raw(s.rams, b as ptr)
+        i = i + 1
+    }
+    i = 0
+    while i < r.crows {
+        c = heap.new(Crow)
+        c.y = 16.0
+        c.a = rng.unit(dice) * num.TAU
+        c.r = rng.between(dice, 7.0, 12.0)
+        c.state = world.ORBIT
+        c.t = rng.between(dice, 2.0, 6.0)
+        c.phase = rng.unit(dice) * num.TAU
+        c.x = r.flock_x
+        c.z = r.flock_z
+        list.add_raw(s.crows, c as ptr)
+        i = i + 1
+    }
+    i = 0
+    while i < r.bulls {
+        p = field.free_spot(f, dice, mx, mz, 10.0, 26.0)
+        bl = heap.new(Bull)
+        bl.x = p.x
+        bl.z = p.z
+        bl.y = field.terrain_h(f, p.x, p.z)
+        bl.yaw = rng.unit(dice) * num.TAU
+        bl.state = world.GRAZE
+        bl.t = rng.between(dice, 1.0, 3.0)
+        bl.wx = 1.0
+        bl.phase = rng.unit(dice) * num.TAU
+        bl.cd = 3.0
+        bl.head = 1.0
+        list.add_raw(s.bulls, bl as ptr)
+        i = i + 1
+    }
+    // golden fleeces, off the line from the flock to the gate
+    i = 0
+    while i < r.fleece {
+        found = false
+        px = 0.0
+        pz = 0.0
+        k = 0
+        while k < 40 && !found {
+            a = rng.unit(dice) * num.TAU
+            rr = rng.between(dice, 16.0, 32.0)
+            x = num.clamp(mx + cos(a) * rr, 0.0 - field.FENCE + 6.0, field.FENCE - 6.0)
+            z = num.clamp(mz + sin(a) * rr, 0.0 - field.FENCE + 6.0, field.FENCE - 6.0)
+            bad = field.pen_dist(f, x, z) < 9.0 || field.near_wall(f, x, z, 3.0) || field.mud_at(f, x, z) > 0.4 || field.water_at(f, x, z) > 0.0
+            if !bad && num.hypot(x - r.flock_x, z - r.flock_z) >= 8.0 {
+                found = true
+                px = x
+                pz = z
+            }
+            k = k + 1
+        }
+        if found {
+            fl = heap.new(Fleece)
+            fl.x = px
+            fl.z = pz
+            fl.y = field.terrain_h(f, px, pz)
+            fl.ph = rng.unit(dice) * num.TAU
+            list.add_raw(s.fleeces, fl as ptr)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < r.magpies {
+        mg = heap.new(Magpie)
+        mg.x = r.flock_x + rng.between(dice, 0.0 - 30.0, 30.0)
+        mg.z = r.flock_z + rng.between(dice, 0.0 - 30.0, 30.0)
+        mg.y = 24.0
+        mg.a = rng.unit(dice) * num.TAU
+        mg.r = rng.between(dice, 9.0, 15.0)
+        mg.state = world.CIRCLE
+        mg.t = rng.between(dice, 11.0, 20.0)
+        mg.phase = rng.unit(dice) * num.TAU
+        mg.cool = 8.0
+        list.add_raw(s.magpies, mg as ptr)
+        i = i + 1
+    }
+    i = 0
+    while i < r.wolves {
+        p = field.free_spot(f, dice, 0.0 - r.flock_x * 0.6, 0.0 - r.flock_z * 0.6, 8.0, 20.0)
+        w = heap.new(Wolf)
+        w.x = p.x
+        w.z = p.z
+        w.y = field.terrain_h(f, p.x, p.z)
+        w.state = world.HUNT
+        w.phase = rng.unit(dice) * num.TAU
+        w.cd = 3.0
+        list.add_raw(s.wolves, w as ptr)
+        i = i + 1
+    }
+    // the den on the far side of the field from the pen
+    if r.foxes > 0 {
+        a0 = atan2(0.0 - r.flock_z, 0.0 - r.flock_x) + rng.between(dice, 0.0 - 0.5, 0.5)
+        dx0 = num.clamp(cos(a0) * (field.FENCE - 9.0), 0.0 - field.FENCE + 7.0, field.FENCE - 7.0)
+        dz0 = num.clamp(sin(a0) * (field.FENCE - 9.0), 0.0 - field.FENCE + 7.0, field.FENCE - 7.0)
+        dn = heap.new(Den)
+        dn.x = dx0
+        dn.z = dz0
+        list.add_raw(s.dens, dn as ptr)
+        i = 0
+        while i < r.foxes {
+            a = rng.unit(dice) * num.TAU
+            x = num.clamp(dx0 + cos(a) * 4.0, 0.0 - field.FENCE + 5.0, field.FENCE - 5.0)
+            z = num.clamp(dz0 + sin(a) * 4.0, 0.0 - field.FENCE + 5.0, field.FENCE - 5.0)
+            fx = heap.new(Fox)
+            fx.x = x
+            fx.z = z
+            fx.y = field.terrain_h(f, x, z)
+            fx.yaw = rng.unit(dice) * num.TAU
+            fx.state = world.LURK
+            fx.t = 4.0 + (i as float) * 6.0
+            fx.phase = rng.unit(dice) * num.TAU
+            fx.cool = 13.0 + (i as float) * 9.0
+            list.add_raw(s.foxes, fx as ptr)
+            i = i + 1
+        }
+    }
+    // R28: the donkey stands between the flock and the pen, where its calm hurts most
+    i = 0
+    while i < r.donkeys {
+        m2x = num.lerp(r.flock_x, f.gate_x, 0.55)
+        m2z = num.lerp(r.flock_z, f.gate_z, 0.55)
+        p = field.free_spot(f, dice, m2x, m2z, 2.0, 12.0)
+        d = heap.new(Donkey)
+        d.x = p.x
+        d.z = p.z
+        d.y = field.terrain_h(f, p.x, p.z)
+        d.yaw = rng.unit(dice) * num.TAU
+        d.state = world.GUARD
+        d.t = rng.between(dice, 3.0, 7.0)
+        d.phase = rng.unit(dice) * num.TAU
+        d.r = 9.5
+        list.add_raw(s.donkeys, d as ptr)
+        i = i + 1
+    }
+    i = 0
+    while i < r.scarecrows {
+        t = rng.between(dice, 0.3, 0.7)
+        m3x = num.lerp(r.flock_x, f.gate_x, t)
+        m3z = num.lerp(r.flock_z, f.gate_z, rng.between(dice, 0.3, 0.7))
+        found = false
+        px = 0.0
+        pz = 0.0
+        k = 0
+        while k < 60 && !found {
+            a = rng.unit(dice) * num.TAU
+            rr = rng.between(dice, 3.0, 20.0)
+            x = num.clamp(m3x + cos(a) * rr, 0.0 - field.FENCE + 7.0, field.FENCE - 7.0)
+            z = num.clamp(m3z + sin(a) * rr, 0.0 - field.FENCE + 7.0, field.FENCE - 7.0)
+            ok = !(field.pen_dist(f, x, z) < 13.0 || field.near_wall(f, x, z, 3.4) || field.water_at(f, x, z) > 0.0)
+            if ok && num.hypot(x - f.gate_x, z - f.gate_z) < 14.0 { ok = false }
+            if ok && num.hypot(x - r.flock_x, z - r.flock_z) < 6.0 { ok = false }
+            m = 0
+            while ok && m < list.size(s.scarecrows) {
+                q = list.get_raw(s.scarecrows, m) as *Scarecrow
+                if num.hypot(q.x - x, q.z - z) < 11.0 { ok = false }
+                m = m + 1
+            }
+            if ok {
+                found = true
+                px = x
+                pz = z
+            }
+            k = k + 1
+        }
+        if found {
+            sc = heap.new(Scarecrow)
+            sc.x = px
+            sc.z = pz
+            sc.r = 6.2
+            sc.ph = rng.unit(dice) * num.TAU
+            list.add_raw(s.scarecrows, sc as ptr)
+        }
+        i = i + 1
+    }
+}
+
+// ── What the bark does to each ─────────────────────────────────────────
+
+// The beasts' answers to a bark that was a scatter, not a call.
+bark_at(s: *Sim) {
+    d = world.dog_of(s)
+    k = 0
+    while k < list.size(s.rams) {
+        r = list.get_raw(s.rams, k) as *Ram
+        if num.hypot(r.x - d.x, r.z - d.z) < 11.0 && r.state != world.CHARGE { r.t = num.least(r.t, 0.35) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.crows) {
+        c = list.get_raw(s.crows, k) as *Crow
+        k = k + 1
+        if c.state == world.FLEE { continue }
+        if num.hypot(c.x - d.x, c.z - d.z) < 9.0 {
+            c.state = world.FLEE
+            c.t = 6.0
+            world.add_driven(s)
+            world.toast(s, "+100 crow driven off", 1.6)
+            world.gain(s, 100)
+            world.burst(s, "feathers", c.x, c.y, c.z, 8.0)
+            world.sound(s, "caw", 1.0)
+        }
+    }
+    k = 0
+    while k < list.size(s.magpies) {
+        m = list.get_raw(s.magpies, k) as *Magpie
+        k = k + 1
+        dd = num.hypot(m.x - d.x, m.z - d.z)
+        if m.state == world.CARRY && dd < 19.0 {
+            magpie_drop(s, m, true)
+        } else if m.state != world.CARRY && m.cool <= 0.0 && dd < 12.0 {
+            m.state = world.FLEE
+            m.t = 5.0
+            m.cool = 7.0
+            m.tgt = null
+            world.burst(s, "feathers", m.x, m.y, m.z, 8.0)
+            world.sound(s, "caw", 1.0)
+        }
+    }
+    k = 0
+    while k < list.size(s.wolves) {
+        w = list.get_raw(s.wolves, k) as *Wolf
+        k = k + 1
+        if num.hypot(w.x - d.x, w.z - d.z) < 11.0 && w.state == world.HUNT { scare_wolf(s, w) }
+    }
+    k = 0
+    while k < list.size(s.donkeys) {
+        dk = list.get_raw(s.donkeys, k) as *Donkey
+        k = k + 1
+        if num.hypot(dk.x - d.x, dk.z - d.z) < 15.0 && dk.state == world.GUARD { spook_donkey(s, dk, true) }
+    }
+    k = 0
+    while k < list.size(s.bulls) {
+        b = list.get_raw(s.bulls, k) as *Bull
+        k = k + 1
+        dd = num.hypot(b.x - d.x, b.z - d.z)
+        if dd < 15.0 && b.state == world.CHARGE {
+            b.state = world.GRAZE
+            b.cd = 3.4
+            b.t = 0.4
+            b.vx = b.vx * (0.0 - 0.25)
+            b.vz = b.vz * (0.0 - 0.25)
+            world.gain(s, 150)
+            world.pop(s, "WHOAH!", b.x, b.y + 4.2, b.z, juice.GOOD)
+            world.burst(s, "dust_big", b.x, b.y + 1.6, b.z, 12.0)
+            world.ring(s, "gold", b.x, b.y + 0.1, b.z, 5.0)
+            world.sound(s, "snort", 1.0)
+            world.add_driven(s)
+            world.toast(s, "+150 bull swerved", 1.6)
+            world.shake(s, 0.35)
+        } else if dd < 10.0 && b.state == world.REAR {
+            b.state = world.GRAZE
+            b.cd = 2.6
+        }
+    }
+}
+
+scare_wolf(s: *Sim, w: *Wolf) {
+    w.state = world.FLEE
+    w.t = 7.0
+    w.yelp = 1.0
+    world.pop(s, "YELP!", w.x, w.y + 3.4, w.z, juice.PLAIN)
+    world.burst(s, "dust_big", w.x, w.y + 1.0, w.z, 8.0)
+    world.sound(s, "yelp", 1.0)
+    world.toast(s, "Wolf driven off", 1.6)
+    world.gain(s, 60)
+}
+
+// The thief lets go: of the sheep it holds, by a bark (a gift of points) or not.
+magpie_drop(s: *Sim, m: *Magpie, saved: bool) {
+    f = world.field_of(s)
+    if m.tgt != null {
+        h = m.tgt as *Sheep
+        h.carrier = null
+        h.y = field.terrain_h(f, h.x, h.z)
+        h.scare = 1.0
+        h.fright = 2.4
+        h.tired = 0.8
+        l = num.most(num.hypot(h.x - m.x, h.z - m.z), 0.001)
+        h.vx = ((h.x - m.x) / l) * 5.0
+        h.vz = ((h.z - m.z) / l) * 5.0
+        world.burst(s, "wool_big", h.x, h.y + 1.2, h.z, 12.0)
+    }
+    m.tgt = null
+    m.state = world.FLEE
+    m.t = 4.5
+    m.cool = 9.0
+    if saved {
+        world.gain(s, 250)
+        world.pop(s, "DROPPED IT!", m.x, m.y + 1.4, m.z, juice.GOOD)
+        world.ring(s, "gold", m.x, field.terrain_h(f, m.x, m.z) + 0.15, m.z, 8.0)
+        world.burst(s, "feathers", m.x, m.y, m.z, 14.0)
+        world.sound(s, "caw", 1.0)
+        world.sound(s, "chime", 3.0)
+        world.add_driven(s)
+        world.toast(s, "+250 sheep dropped: it is yours again", 2.0)
+        world.shake(s, 0.3)
+    }
+}
+
+fox_drop(s: *Sim, x: *Fox, by_bark: bool) {
+    f = world.field_of(s)
+    if x.tgt != null {
+        h = x.tgt as *Sheep
+        if h.carrier != null {
+            h.carrier = null
+            h.x = x.x + cos(x.yaw + 1.6) * 1.4
+            h.z = x.z + sin(x.yaw + 1.6) * 1.4
+            h.y = field.terrain_h(f, h.x, h.z)
+            h.scare = 1.0
+            h.fright = 2.6
+            h.tired = 0.9
+            h.grazing = false
+            h.quiet = 0.0
+            world.pop(s, "DROPPED!", h.x, h.y + 3.2, h.z, juice.GOOD)
+            world.ring(s, "gold", h.x, h.y + 0.2, h.z, 6.0)
+            world.burst(s, "wool_big", h.x, h.y + 1.2, h.z, 12.0)
+            world.sound(s, "chime", 2.0)
+        }
+    }
+    x.state = world.FLEE
+    x.t = 4.5
+    x.tgt = null
+    x.cool = 14.0
+    world.pop(s, "!", x.x, field.terrain_h(f, x.x, x.z) + 2.4, x.z, juice.PLAIN)
+    if by_bark {
+        world.gain(s, 250)
+        world.add_driven(s)
+        world.toast(s, "+250 fox driven off the fold", 2.0)
+        world.shake(s, 0.35)
+        world.hit_stop(s, 0.04)
+        world.burst(s, "dust", x.x, field.terrain_h(f, x.x, x.z), x.z, 5.0)
+    }
+}
+
+spook_donkey(s: *Sim, dk: *Donkey, by_bark: bool) -> bool {
+    d = world.dog_of(s)
+    dice = world.dice_of(s)
+    if dk.cool > 0.0 { return false }
+    dk.yaw = atan2(dk.x - d.x, dk.z - d.z) + rng.between(dice, 0.0 - 0.5, 0.5)
+    dk.state = world.SPOOKED
+    dk.t = 3.4
+    dk.cool = 7.0
+    world.pop(s, "BRAY!", dk.x, dk.y + 3.6, dk.z, juice.PLAIN)
+    world.ring(s, "cream", dk.x, dk.y + 0.12, dk.z, 7.0)
+    world.burst(s, "dust_big", dk.x, dk.y + 1.4, dk.z, 12.0)
+    world.sound(s, "bray", 1.0)
+    if by_bark {
+        dk.moved = dk.moved + 1
+        s.donkeys_moved = s.donkeys_moved + 1
+        world.gain(s, 120)
+        world.toast(s, "+120 the donkey moved on", 1.6)
+        world.shake(s, 0.25)
+    }
+    return true
+}
+
+// ── The step of each ───────────────────────────────────────────────────
+
+step(s: *Sim, dt: float) {
+    update_rams(s, dt)
+    update_bulls(s, dt)
+    update_crows(s, dt)
+    update_magpies(s, dt)
+    update_foxes(s, dt)
+    update_wolves(s, dt)
+    update_fleece(s, dt)
+    update_donkeys(s, dt)
+    update_weather(s, dt)
+}
+
+// Whoever is a loose sheep and a candidate for a bird or a wolf: chosen by
+// the dice, k-th of the n eligible.
+random_loose(s: *Sim) -> *Sheep {
+    dice = world.dice_of(s)
+    n = world.loose(s)
+    if n == 0 { return null }
+    want = rng.below(dice, n)
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if !h.penned && !h.lost {
+            if want == 0 { return h }
+            want = want - 1
+        }
+        k = k + 1
+    }
+    return null
+}
+
+// The sheep furthest from the dog, loose and free.
+furthest(s: *Sim) -> *Sheep {
+    d = world.dog_of(s)
+    best = null
+    bd = -1.0
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        if world.free(h) {
+            dd = num.hypot(h.x - d.x, h.z - d.z)
+            if dd > bd {
+                bd = dd
+                best = h
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+update_rams(s: *Sim, dt: float) {
+    d = world.dog_of(s)
+    f = world.field_of(s)
+    dice = world.dice_of(s)
+    k = 0
+    while k < list.size(s.rams) {
+        r = list.get_raw(s.rams, k) as *Ram
+        k = k + 1
+        r.t = r.t - dt
+        r.cd = num.most(0.0, r.cd - dt)
+        dx = d.x - r.x
+        dz = d.z - r.z
+        dd = num.hypot(dx, dz)
+        desx = 0.0
+        desz = 0.0
+        acc = 3.0
+        if r.state == world.WALK {
+            r.wander_t = r.wander_t - dt
+            if r.wander_t <= 0.0 {
+                r.wander_t = 2.0 + rng.unit(dice) * 3.0
+                a = rng.unit(dice) * num.TAU
+                r.wx = cos(a)
+                r.wz = sin(a)
+            }
+            desx = r.wx * 1.5
+            desz = r.wz * 1.5
+            if dd < 11.0 && r.cd <= 0.0 && r.t <= 0.0 {
+                r.state = world.REAR
+                r.t = 0.65
+                world.sound(s, "snort", 1.0)
+            }
+        } else if r.state == world.REAR {
+            if rng.chance(dice, 0.4) { world.burst(s, "dust", r.x, r.y, r.z, 1.0) }
+            if r.t <= 0.0 {
+                r.state = world.CHARGE
+                r.t = 1.25
+                l = num.most(num.hypot(dx, dz), 0.0001)
+                r.vx = (dx / l) * 17.0
+                r.vz = (dz / l) * 17.0
+                r.cyaw = atan2(dx, dz)
+                world.sound(s, "hit", 1.0)
+            }
+        } else if r.state == world.CHARGE {
+            desx = r.vx
+            desz = r.vz
+            acc = 8.0
+            if dd < 2.3 && d.stun <= 0.0 {
+                d.stun = 1.0
+                d.stamina = num.most(0.0, d.stamina - 30.0)
+                world.shake(s, 1.0)
+                world.hit_stop(s, 0.07)
+                world.hurt(s)
+                world.sound(s, "hit", 1.0)
+                world.pop(s, "BONK!", d.x, d.y + 3.4, d.z, juice.BAD)
+                world.burst(s, "dust_big", d.x, d.y + 1.0, d.z, 14.0)
+                l = num.most(num.hypot(dx, dz), 0.0001)
+                d.x = d.x - (dx / l) * 2.2
+                d.z = d.z - (dz / l) * 2.2
+                world.warn(s, "Stunned!")
+                scare_near(s, d.x, d.z, 14.0, 1.6)
+            }
+            if num.abs(r.x) > field.FENCE - 2.0 || num.abs(r.z) > field.FENCE - 2.0 || r.t <= 0.0 {
+                r.state = world.WALK
+                r.t = 0.4
+                r.cd = 4.5
+                r.vx = 0.0
+                r.vz = 0.0
+            }
+        }
+        r.vx = r.vx + (desx - r.vx) * acc * dt
+        r.vz = r.vz + (desz - r.vz) * acc * dt
+        p = field.collide(f, r.x + r.vx * dt, r.z + r.vz * dt, 0.85)
+        if r.state == world.CHARGE && (num.abs(p.x - (r.x + r.vx * dt)) > 0.05 || num.abs(p.z - (r.z + r.vz * dt)) > 0.05) {
+            r.state = world.WALK
+            r.cd = 4.0
+            r.t = 0.3
+            world.burst(s, "dust_big", r.x, r.y + 1.0, r.z, 8.0)
+        }
+        r.x = p.x
+        r.z = p.z
+        r.y = num.lerp(r.y, field.terrain_h(f, r.x, r.z), 1.0 - exp(-12.0 * dt))
+        sp = num.hypot(r.vx, r.vz)
+        if sp > 0.4 {
+            want = atan2(r.vx, r.vz)
+            if r.state == world.CHARGE { want = r.cyaw }
+            r.yaw = num.lerp_angle(r.yaw, want, 1.0 - exp(-9.0 * dt))
+        }
+        r.phase = r.phase + dt * (2.0 + sp * 1.8)
+    }
+}
+
+// Every loose sheep within r of (x, z) startled: scare 1, a fright of p seconds.
+scare_near(s: *Sim, x: float, z: float, r: float, p: float) {
+    k = 0
+    while k < world.sheep_count(s) {
+        h = world.sheep_at(s, k)
+        k = k + 1
+        if !h.penned && !h.lost && num.hypot(h.x - x, h.z - z) < r {
+            h.scare = 1.0
+            h.fright = p
+        }
+    }
+}
+
+update_crows(s: *Sim, dt: float) {
+    f = world.field_of(s)
+    dice = world.dice_of(s)
+    k = 0
+    while k < list.size(s.crows) {
+        c = list.get_raw(s.crows, k) as *Crow
+        k = k + 1
+        c.t = c.t - dt
+        if c.state == world.ORBIT {
+            ok = false
+            if c.tgt != null {
+                h = c.tgt as *Sheep
+                ok = !h.penned && !h.lost
+            }
+            if !ok {
+                c.tgt = random_loose(s) as ptr
+                c.t = rng.between(dice, 4.0, 8.0)
+            }
+            c.a = c.a + dt * 1.1
+            tx = 0.0
+            tz = 0.0
+            if c.tgt != null {
+                h = c.tgt as *Sheep
+                tx = h.x
+                tz = h.z
+            }
+            tx = tx + cos(c.a) * c.r
+            tz = tz + sin(c.a) * c.r
+            c.x = num.lerp(c.x, tx, 1.0 - exp(-2.4 * dt))
+            c.z = num.lerp(c.z, tz, 1.0 - exp(-2.4 * dt))
+            c.y = num.lerp(c.y, field.terrain_h(f, c.x, c.z) + 15.0, 1.0 - exp(-2.0 * dt))
+            if c.t <= 0.0 && c.tgt != null {
+                c.state = world.DIVE
+                c.t = 1.3
+                world.sound(s, "caw", 1.0)
+                world.warn(s, "Crow attack!")
+            }
+        } else if c.state == world.DIVE {
+            if c.tgt == null {
+                c.state = world.FLEE
+                c.t = 3.0
+            } else {
+                h = c.tgt as *Sheep
+                kk = 1.0 - exp(-3.4 * dt)
+                c.x = num.lerp(c.x, h.x, kk)
+                c.z = num.lerp(c.z, h.z, kk)
+                c.y = num.lerp(c.y, field.terrain_h(f, h.x, h.z) + 1.2, 1.0 - exp(-5.0 * dt))
+                if c.t <= 0.0 {
+                    m = 0
+                    while m < world.sheep_count(s) {
+                        o = world.sheep_at(s, m)
+                        m = m + 1
+                        if o.penned || o.lost { continue }
+                        dd = num.hypot(o.x - c.x, o.z - c.z)
+                        if dd < 7.0 {
+                            o.scare = 1.0
+                            o.fright = 1.8
+                            l = num.most(dd, 0.001)
+                            o.vx = o.vx + ((o.x - c.x) / l) * 9.0
+                            o.vz = o.vz + ((o.z - c.z) / l) * 9.0
+                        }
+                    }
+                    world.burst(s, "feathers", c.x, c.y + 0.5, c.z, 10.0)
+                    world.sound(s, "caw", 1.0)
+                    c.state = world.FLEE
+                    c.t = 5.0
+                }
+            }
+        } else {
+            c.y = num.lerp(c.y, field.terrain_h(f, c.x, c.z) + 22.0, 1.0 - exp(-1.6 * dt))
+            c.x = c.x + sin(s.t * 0.7 + c.phase) * dt * 4.0
+            if c.t <= 0.0 {
+                c.state = world.ORBIT
+                c.t = rng.between(dice, 3.0, 7.0)
+                c.tgt = null
+            }
+        }
+        c.phase = c.phase + dt * 13.0
+        if c.state == world.DIVE { c.phase = c.phase + dt * 13.0 }
+    }
+}
+
+update_magpies(s: *Sim, dt: float) {
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    dice = world.dice_of(s)
+    k = 0
+    while k < list.size(s.magpies) {
+        m = list.get_raw(s.magpies, k) as *Magpie
+        k = k + 1
+        m.t = m.t - dt
+        m.cool = num.most(0.0, m.cool - dt)
+        if m.state == world.CIRCLE {
+            ok = false
+            if m.tgt != null {
+                h = m.tgt as *Sheep
+                ok = free_sheep(h)
+            }
+            if !ok {
+                // a real thief takes the sheep furthest from the dog
+                m.tgt = furthest(s) as ptr
+                m.t = rng.between(dice, 2.5, 5.0) + m.cool
+            }
+            m.a = m.a + dt
+            tx = 0.0
+            tz = 0.0
+            if m.tgt != null {
+                h = m.tgt as *Sheep
+                tx = h.x
+                tz = h.z
+            }
+            tx = tx + cos(m.a) * m.r
+            tz = tz + sin(m.a) * m.r
+            m.x = num.lerp(m.x, tx, 1.0 - exp(-2.2 * dt))
+            m.z = num.lerp(m.z, tz, 1.0 - exp(-2.2 * dt))
+            m.y = num.lerp(m.y, field.terrain_h(f, m.x, m.z) + 19.0, 1.0 - exp(-2.0 * dt))
+            if m.t <= 0.0 && m.tgt != null {
+                m.state = world.DIVE
+                m.t = 2.2
+                world.warn(s, "MAGPIE diving: BARK it off!")
+                world.sound(s, "caw", 1.0)
+            }
+        } else if m.state == world.DIVE {
+            bad = m.tgt == null
+            if !bad {
+                h = m.tgt as *Sheep
+                bad = h.penned || h.lost
+            }
+            if bad {
+                m.state = world.CIRCLE
+                m.t = 3.0
+            } else {
+                h = m.tgt as *Sheep
+                m.mark_t = m.mark_t - dt
+                if m.mark_t <= 0.0 {
+                    m.mark_t = 0.4
+                    world.ring(s, "red", m.x, field.terrain_h(f, m.x, m.z) + 0.18, m.z, 5.0)
+                }
+                kk = 1.0 - exp(-4.0 * dt)
+                m.x = num.lerp(m.x, h.x, kk)
+                m.z = num.lerp(m.z, h.z, kk)
+                m.y = num.lerp(m.y, field.terrain_h(f, h.x, h.z) + 1.4, 1.0 - exp(-6.0 * dt))
+                if num.hypot(h.x - m.x, h.z - m.z) < 2.4 {
+                    // grabbed: it heads for the nearest stretch of fence
+                    h.carrier = m as ptr
+                    h.fright = 3.0
+                    h.scare = 1.0
+                    h.grazing = false
+                    if num.abs(h.x) > num.abs(h.z) {
+                        m.esc_x = num.sign(h.x) * (field.FENCE + 3.0)
+                        m.esc_z = h.z
+                    } else {
+                        m.esc_x = h.x
+                        m.esc_z = num.sign(h.z) * (field.FENCE + 3.0)
+                    }
+                    m.state = world.CARRY
+                    m.grab_t = 0.0
+                    world.warn(s, "STEAL! BARK to make it drop the sheep")
+                    world.pop(s, "SNATCH!", m.x, m.y + 2.0, m.z, juice.BAD)
+                    world.sound(s, "caw", 1.0)
+                    world.shake(s, 0.45)
+                    world.hit_stop(s, 0.05)
+                    world.hurt(s)
+                } else if m.t <= 0.0 {
+                    m.state = world.CIRCLE
+                    m.t = 2.0
+                }
+            }
+        } else if m.state == world.CARRY {
+            bad = m.tgt == null
+            if !bad {
+                h = m.tgt as *Sheep
+                bad = h.penned || h.lost || h.carrier == null
+            }
+            if bad {
+                m.state = world.FLEE
+                m.t = 4.0
+                m.tgt = null
+            } else {
+                h = m.tgt as *Sheep
+                m.grab_t = m.grab_t + dt
+                dx = m.esc_x - m.x
+                dz = m.esc_z - m.z
+                dd = num.most(num.hypot(dx, dz), 0.0001)
+                // the first three seconds are a struggle: the whole minigame
+                struggle = m.grab_t < 3.2
+                sp = 0.0
+                if !struggle { sp = 5.4 + num.least(3.4, (m.grab_t - 3.2) * 1.1) }
+                if !struggle {
+                    m.x = m.x + (dx / dd) * sp * dt
+                    m.z = m.z + (dz / dd) * sp * dt
+                } else {
+                    m.a = m.a + dt * 1.6
+                    m.x = m.x + cos(m.a) * 2.2 * dt
+                    m.z = m.z + sin(m.a) * 2.2 * dt
+                }
+                lift = 9.0
+                if struggle { lift = 6.0 + m.grab_t * 1.6 }
+                m.y = num.lerp(m.y, field.terrain_h(f, m.x, m.z) + lift, 1.0 - exp(-2.4 * dt))
+                h.x = m.x
+                h.z = m.z
+                h.y = m.y - 2.6
+                h.yaw = atan2(dx, dz) + num.PI
+                m.mark_t = m.mark_t - dt
+                if m.mark_t <= 0.0 {
+                    m.mark_t = 0.55
+                    world.ring(s, "red", h.x, field.terrain_h(f, h.x, h.z) + 0.2, h.z, 6.0)
+                }
+                if dd < 2.5 {
+                    world.lose_sheep(s, h, false)
+                    world.toast(s, "A magpie took your sheep over the fence", 2.2)
+                    m.state = world.FLEE
+                    m.t = 4.0
+                    m.tgt = null
+                    m.cool = 16.0
+                    world.sound(s, "caw", 1.0)
+                }
+            }
+        } else {
+            m.y = num.lerp(m.y, field.terrain_h(f, m.x, m.z) + 26.0, 1.0 - exp(-1.4 * dt))
+            m.x = m.x + sin(s.t * 0.6 + m.phase) * dt * 5.0
+            if m.t <= 0.0 {
+                m.state = world.CIRCLE
+                m.t = rng.between(dice, 1.0, 3.0)
+                m.tgt = null
+            }
+        }
+        // a dog right under a diving or carrying thief makes it let go
+        if (m.state == world.CARRY || m.state == world.DIVE) && m.cool <= 0.0 {
+            if num.hypot(d.x - m.x, d.z - m.z) < 6.5 { magpie_drop(s, m, m.state == world.CARRY) }
+        }
+        m.phase = m.phase + dt * 12.0
+        if m.state == world.DIVE || m.state == world.CARRY { m.phase = m.phase + dt * 10.0 }
+    }
+}
+
+free_sheep(h: *Sheep) -> bool { return !h.penned && !h.lost && h.carrier == null }
+
+update_foxes(s: *Sim, dt: float) {
+    if list.size(s.foxes) == 0 { return }
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    den = list.get_raw(s.dens, 0) as *Den
+    k = 0
+    while k < list.size(s.foxes) {
+        x = list.get_raw(s.foxes, k) as *Fox
+        k = k + 1
+        x.t = x.t - dt
+        x.cool = num.most(0.0, x.cool - dt)
+        dd = num.hypot(d.x - x.x, d.z - x.z)
+        sp = 0.0
+        tx = x.x
+        tz = x.z
+        if x.state == world.LURK {
+            // it waits at the den's edge, low and still, until it commits
+            x.a = x.a + dt * 0.5
+            tx = den.x + cos(x.a) * 3.6
+            tz = den.z + sin(x.a) * 3.6
+            sp = 1.1
+            if x.cool <= 0.0 {
+                best = furthest(s)
+                if best != null {
+                    x.tgt = best as ptr
+                    x.state = world.STALK
+                    x.t = 14.0
+                    world.warn(s, "FOX on the prowl: it is going for your furthest sheep")
+                    world.sound(s, "fox", 1.0)
+                } else {
+                    x.cool = 5.0
+                }
+            }
+        } else if x.state == world.STALK {
+            bad = x.tgt == null
+            if !bad {
+                h = x.tgt as *Sheep
+                bad = !free_sheep(h)
+            }
+            if bad {
+                x.state = world.LURK
+                x.cool = 7.0
+                x.tgt = null
+            } else {
+                h = x.tgt as *Sheep
+                tx = h.x
+                tz = h.z
+                sp = 5.4
+                x.mark = x.mark - dt
+                if x.mark <= 0.0 {
+                    x.mark = 0.5
+                    world.ring(s, "orange", x.x, field.terrain_h(f, x.x, x.z) + 0.16, x.z, 4.0)
+                }
+                if dd < 7.5 { sp = sp * 0.45 }
+                if num.hypot(h.x - x.x, h.z - x.z) < 1.9 {
+                    h.carrier = x as ptr
+                    h.fright = 3.0
+                    h.scare = 1.0
+                    h.grazing = false
+                    x.state = world.CARRY
+                    x.grab_t = 0.0
+                    world.pop(s, "SNATCHED!", x.x, field.terrain_h(f, x.x, x.z) + 2.6, x.z, juice.BAD)
+                    world.warn(s, "THE FOX HAS A SHEEP! Cut it off and BARK")
+                    world.shake(s, 0.5)
+                    world.hurt(s)
+                    world.hit_stop(s, 0.05)
+                    world.sound(s, "lose", 1.0)
+                } else if x.t <= 0.0 {
+                    x.state = world.LURK
+                    x.cool = 6.0
+                    x.tgt = null
+                }
+            }
+        } else if x.state == world.CARRY {
+            bad = x.tgt == null
+            if !bad {
+                h = x.tgt as *Sheep
+                bad = h.carrier == null
+            }
+            if bad {
+                x.state = world.LURK
+                x.cool = 8.0
+                x.tgt = null
+            } else {
+                h = x.tgt as *Sheep
+                x.grab_t = x.grab_t + dt
+                tx = den.x
+                tz = den.z
+                // quick, but not quicker than a sprinting dog: and it stops to look at one
+                sp = 5.2 + num.least(1.4, x.grab_t * 0.18)
+                if dd < 11.0 { sp = sp * num.clamp((dd - 3.5) / 7.5, 0.12, 1.0) }
+                x.mark = x.mark - dt
+                if x.mark <= 0.0 {
+                    x.mark = 0.42
+                    world.ring(s, "red", x.x, field.terrain_h(f, x.x, x.z) + 0.16, x.z, 5.0)
+                }
+                h.x = x.x - sin(x.yaw) * 1.1
+                h.z = x.z - cos(x.yaw) * 1.1
+                h.y = field.terrain_h(f, h.x, h.z)
+                if num.hypot(den.x - x.x, den.z - x.z) < 2.4 {
+                    world.lose_sheep(s, h, false)
+                    world.toast(s, "THE FOX GOT IT: that sheep is gone", 2.4)
+                    x.state = world.FLEE
+                    x.t = 3.0
+                    x.tgt = null
+                    x.cool = 18.0
+                    h.carrier = null
+                    world.burst(s, "dust_big", den.x, field.terrain_h(f, den.x, den.z) + 1.0, den.z, 14.0)
+                    continue
+                }
+            }
+        } else {
+            // fleeing: straight away from the dog, back toward cover
+            tx = x.x + (x.x - d.x)
+            tz = x.z + (x.z - d.z)
+            sp = 7.2
+            if x.t <= 0.0 {
+                x.state = world.LURK
+                x.cool = 12.0
+            }
+        }
+        dx = tx - x.x
+        dz = tz - x.z
+        dist = num.most(num.hypot(dx, dz), 0.0001)
+        if dist > 0.6 {
+            kk = 1.0 - exp(-7.0 * dt)
+            x.vx = num.lerp(x.vx, (dx / dist) * sp, kk)
+            x.vz = num.lerp(x.vz, (dz / dist) * sp, kk)
+            x.x = x.x + x.vx * dt
+            x.z = x.z + x.vz * dt
+        } else {
+            x.vx = 0.0
+            x.vz = 0.0
+        }
+        x.x = num.clamp(x.x, 0.0 - field.FENCE + 2.5, field.FENCE - 2.5)
+        x.z = num.clamp(x.z, 0.0 - field.FENCE + 2.5, field.FENCE - 2.5)
+        x.y = field.terrain_h(f, x.x, x.z)
+        pd = field.prop_push(f, x.x, x.z, 0.7)
+        if pd.hit {
+            x.x = pd.x
+            x.z = pd.z
+        }
+        spd = num.hypot(x.vx, x.vz)
+        if spd > 0.2 {
+            x.yaw = num.lerp_angle(x.yaw, atan2(x.vx, x.vz), 1.0 - exp(-9.0 * dt))
+            x.phase = x.phase + dt * (4.0 + spd * 1.5)
+        }
+        // sheep scent a fox and get nervous before it reaches them
+        m = 0
+        while m < world.sheep_count(s) {
+            h = world.sheep_at(s, m)
+            m = m + 1
+            if !free_sheep(h) { continue }
+            sdx = h.x - x.x
+            sdz = h.z - x.z
+            sd = num.hypot(sdx, sdz)
+            if sd < 9.0 && x.state != world.LURK {
+                h.scare = num.least(1.0, h.scare + dt * 1.4)
+                h.grazing = false
+                h.vx = h.vx + (sdx / num.most(sd, 0.001)) * 3.0 * dt * 6.0
+                h.vz = h.vz + (sdz / num.most(sd, 0.001)) * 3.0 * dt * 6.0
+            }
+        }
+    }
+}
+
+update_wolves(s: *Sim, dt: float) {
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    k = 0
+    while k < list.size(s.wolves) {
+        w = list.get_raw(s.wolves, k) as *Wolf
+        k = k + 1
+        w.t = w.t - dt
+        w.cd = num.most(0.0, w.cd - dt)
+        dd = num.hypot(d.x - w.x, d.z - w.z)
+        if w.state == world.HUNT {
+            if dd < 6.5 && w.cd <= 0.0 {
+                scare_wolf(s, w)
+            } else {
+                w.rest = num.most(0.0, w.rest - dt)
+                bad = w.tgt == null
+                if !bad {
+                    h = w.tgt as *Sheep
+                    bad = h.penned || h.lost
+                }
+                if bad { w.tgt = random_loose(s) as ptr }
+                if w.tgt != null && w.rest <= 0.0 {
+                    h = w.tgt as *Sheep
+                    dx = h.x - w.x
+                    dz = h.z - w.z
+                    dist = num.most(num.hypot(dx, dz), 0.0001)
+                    w.vx = num.lerp(w.vx, (dx / dist) * 5.6, 1.0 - exp(-3.0 * dt))
+                    w.vz = num.lerp(w.vz, (dz / dist) * 5.6, 1.0 - exp(-3.0 * dt))
+                    if dist < 1.8 {
+                        world.lose_sheep(s, h, true)
+                        w.rest = 4.0
+                        w.tgt = null
+                        world.warn(s, "The wolf is feeding: drive it off!")
+                    }
+                } else {
+                    w.vx = w.vx * 0.9
+                    w.vz = w.vz * 0.9
+                }
+            }
+        } else {
+            // run for the fence and off the field
+            l = num.most(num.hypot(w.x, w.z), 0.0001)
+            w.vx = num.lerp(w.vx, (w.x / l) * 9.0, 1.0 - exp(-3.0 * dt))
+            w.vz = num.lerp(w.vz, (w.z / l) * 9.0, 1.0 - exp(-3.0 * dt))
+            if num.abs(w.x) > field.FENCE - 1.2 { w.vx = 0.0 }
+            if num.abs(w.z) > field.FENCE - 1.2 { w.vz = 0.0 }
+            if w.t <= 0.0 {
+                w.state = world.HUNT
+                w.cd = 4.0
+                w.tgt = null
+            }
+        }
+        p = field.collide(f, w.x + w.vx * dt, w.z + w.vz * dt, 0.8)
+        w.x = p.x
+        w.z = p.z
+        w.y = num.lerp(w.y, field.terrain_h(f, w.x, w.z), 1.0 - exp(-12.0 * dt))
+        sp = num.hypot(w.vx, w.vz)
+        if sp > 0.4 { w.yaw = num.lerp_angle(w.yaw, atan2(w.vx, w.vz), 1.0 - exp(-9.0 * dt)) }
+        w.phase = w.phase + dt * (2.0 + sp * 2.2)
+        w.yelp = num.most(0.0, w.yelp - dt)
+    }
+}
+
+update_bulls(s: *Sim, dt: float) {
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    dice = world.dice_of(s)
+    k = 0
+    while k < list.size(s.bulls) {
+        b = list.get_raw(s.bulls, k) as *Bull
+        k = k + 1
+        b.t = b.t - dt
+        b.cd = num.most(0.0, b.cd - dt)
+        dx = d.x - b.x
+        dz = d.z - b.z
+        dd = num.hypot(dx, dz)
+        desx = 0.0
+        desz = 0.0
+        acc = 2.6
+        if b.state == world.GRAZE {
+            b.wander_t = b.wander_t - dt
+            if b.wander_t <= 0.0 {
+                b.wander_t = 2.4 + rng.unit(dice) * 3.0
+                a = rng.unit(dice) * num.TAU
+                b.wx = cos(a)
+                b.wz = sin(a)
+            }
+            desx = b.wx * 1.3
+            desz = b.wz * 1.3
+            b.head = 1.0
+            b.tgt = null
+            // it picks its victim: the dog if close, else the nearest loose sheep
+            if dd < 13.0 && b.cd <= 0.0 {
+                b.state = world.REAR
+                b.t = 0.8
+                world.sound(s, "snort", 1.0)
+            } else if b.cd <= 0.0 {
+                best = null
+                bd = 11.0
+                m = 0
+                while m < world.sheep_count(s) {
+                    h = world.sheep_at(s, m)
+                    m = m + 1
+                    if h.penned || h.lost { continue }
+                    q = num.hypot(h.x - b.x, h.z - b.z)
+                    if q < bd {
+                        bd = q
+                        best = h
+                    }
+                }
+                if best != null {
+                    b.tgt = best as ptr
+                    b.state = world.REAR
+                    b.t = 0.9
+                    world.sound(s, "snort", 1.0)
+                }
+            }
+        } else if b.state == world.REAR {
+            b.head = 0.0 - 0.5
+            bad = b.tgt == null
+            if !bad {
+                h = b.tgt as *Sheep
+                bad = h.penned || h.lost
+            }
+            if !bad {
+                h = b.tgt as *Sheep
+                b.tx = h.x
+                b.tz = h.z
+            } else if b.tgt == null {
+                b.tx = d.x
+                b.tz = d.z
+            }
+            if num.hypot(b.tx - b.x, b.tz - b.z) > 24.0 {
+                b.state = world.GRAZE
+                b.cd = 2.0
+                b.tgt = null
+            }
+            if rng.chance(dice, 0.5) { world.burst(s, "dust", b.x, b.y, b.z, 1.0) }
+            if b.t <= 0.0 {
+                b.state = world.CHARGE
+                b.t = 1.7
+                l = num.most(num.hypot(b.tx - b.x, b.tz - b.z), 0.0001)
+                b.cyaw = atan2(b.tx - b.x, b.tz - b.z)
+                b.vx = ((b.tx - b.x) / l) * 16.0
+                b.vz = ((b.tz - b.z) / l) * 16.0
+                world.sound(s, "hit", 1.0)
+                world.shake(s, 0.25)
+            }
+        } else if b.state == world.CHARGE {
+            desx = b.vx
+            desz = b.vz
+            acc = 7.0
+            b.head = 0.0
+            // thundering through the flock scatters it hard
+            m = 0
+            while m < world.sheep_count(s) {
+                h = world.sheep_at(s, m)
+                m = m + 1
+                if h.penned || h.lost { continue }
+                if num.hypot(h.x - b.x, h.z - b.z) < 4.5 && h.bull_cd <= 0.0 {
+                    h.bull_cd = 2.4
+                    h.scare = 1.0
+                    h.fright = 2.6
+                    world.burst(s, "wool", h.x, h.y + 1.0, h.z, 5.0)
+                }
+            }
+            b.drum = b.drum - dt
+            if b.drum <= 0.0 {
+                b.drum = 0.14
+                world.burst(s, "dust", b.x, b.y, b.z, 2.0)
+                world.shake(s, 0.12)
+            }
+            if dd < 2.6 && d.stun <= 0.0 {
+                d.stun = 1.15
+                d.stamina = num.most(0.0, d.stamina - 34.0)
+                world.shake(s, 1.25)
+                world.hit_stop(s, 0.09)
+                world.hurt(s)
+                world.sound(s, "hit", 1.0)
+                world.pop(s, "MOO-VE!", d.x, d.y + 3.6, d.z, juice.BAD)
+                world.burst(s, "dust_big", d.x, d.y + 1.0, d.z, 16.0)
+                l = num.most(num.hypot(dx, dz), 0.0001)
+                d.x = d.x - (dx / l) * 2.8
+                d.z = d.z - (dz / l) * 2.8
+                world.warn(s, "The bull caught you!")
+                scare_near(s, d.x, d.z, 16.0, 1.8)
+                b.state = world.GRAZE
+                b.cd = 5.0
+                b.t = 0.5
+                b.vx = 0.0
+                b.vz = 0.0
+            }
+            nx = b.x + b.vx * dt
+            nz = b.z + b.vz * dt
+            if num.abs(b.x) > field.FENCE - 2.4 || num.abs(b.z) > field.FENCE - 2.4 || b.t <= 0.0 {
+                b.state = world.GRAZE
+                b.cd = 4.5
+                b.t = 0.6
+                b.vx = 0.0
+                b.vz = 0.0
+                world.burst(s, "dust_big", b.x, b.y, b.z, 8.0)
+                b.x = nx
+                b.z = nz
+            }
+        }
+        b.vx = b.vx + (desx - b.vx) * acc * dt
+        b.vz = b.vz + (desz - b.vz) * acc * dt
+        p = field.collide(f, b.x + b.vx * dt, b.z + b.vz * dt, 0.95)
+        if b.state == world.CHARGE && (num.abs(p.x - (b.x + b.vx * dt)) > 0.06 || num.abs(p.z - (b.z + b.vz * dt)) > 0.06) {
+            b.state = world.GRAZE
+            b.cd = 4.0
+            b.t = 0.5
+            b.vx = b.vx * (0.0 - 0.2)
+            b.vz = b.vz * (0.0 - 0.2)
+            world.burst(s, "dust_big", b.x, b.y + 1.0, b.z, 10.0)
+            world.shake(s, 0.3)
+        }
+        b.x = p.x
+        b.z = p.z
+        b.y = num.lerp(b.y, field.terrain_h(f, b.x, b.z), 1.0 - exp(-12.0 * dt))
+        sp = num.hypot(b.vx, b.vz)
+        if sp > 0.4 {
+            want = atan2(b.vx, b.vz)
+            lam = 6.0
+            if b.state == world.CHARGE {
+                want = b.cyaw
+                lam = 12.0
+            }
+            b.yaw = num.lerp_angle(b.yaw, want, 1.0 - exp(-lam * dt))
+        }
+        b.phase = b.phase + dt * (2.0 + sp * 1.6)
+    }
+}
+
+update_fleece(s: *Sim, dt: float) {
+    d = world.dog_of(s)
+    r = world.round_of(s)
+    k = 0
+    while k < list.size(s.fleeces) {
+        fl = list.get_raw(s.fleeces, k) as *Fleece
+        k = k + 1
+        if fl.taken { continue }
+        if num.hypot(fl.x - d.x, fl.z - d.z) < 2.5 {
+            fl.taken = true
+            s.fleeces_taken = s.fleeces_taken + 1
+            world.gain(s, 250)
+            s.time_left = num.least(r.time as float, s.time_left + 6.0)
+            s.elapsed = num.most(0.0, (r.time as float) - s.time_left)
+            world.pop(s, "+250", fl.x, fl.y + 2.6, fl.z, juice.GOOD)
+            world.ring(s, "gold", fl.x, fl.y + 0.1, fl.z, 6.0)
+            world.burst(s, "sparkle", fl.x, fl.y + 1.4, fl.z, 20.0)
+            world.sound(s, "chime", 3.0)
+            world.sound(s, "star", 2.0)
+            world.toast(s, "+250 golden fleece, +6s", 1.8)
+            world.shake(s, 0.2)
+        }
+    }
+}
+
+update_donkeys(s: *Sim, dt: float) {
+    f = world.field_of(s)
+    d = world.dog_of(s)
+    dice = world.dice_of(s)
+    k = 0
+    while k < list.size(s.donkeys) {
+        dk = list.get_raw(s.donkeys, k) as *Donkey
+        k = k + 1
+        dk.t = dk.t - dt
+        dk.cool = num.most(0.0, dk.cool - dt)
+        if dk.state == world.SPOOKED {
+            // up and off: a straight trot away from the dog, then it settles
+            if dk.t <= 0.0 {
+                dk.state = world.GUARD
+                dk.t = rng.between(dice, 6.0, 12.0)
+            }
+            dk.vx = num.lerp(dk.vx, cos(dk.yaw) * 3.6, 1.0 - exp(-5.0 * dt))
+            dk.vz = num.lerp(dk.vz, sin(dk.yaw) * 3.6, 1.0 - exp(-5.0 * dt))
+        } else {
+            if dk.t <= 0.0 {
+                dk.t = rng.between(dice, 5.0, 11.0)
+                dk.yaw = dk.yaw + rng.between(dice, 0.0 - 1.6, 1.6)
+                dk.walking = rng.chance(dice, 0.55)
+            }
+            sp = 0.0
+            if dk.walking { sp = 0.85 }
+            dk.vx = num.lerp(dk.vx, cos(dk.yaw) * sp, 1.0 - exp(-2.5 * dt))
+            dk.vz = num.lerp(dk.vz, sin(dk.yaw) * sp, 1.0 - exp(-2.5 * dt))
+        }
+        nx = num.clamp(dk.x + dk.vx * dt, 0.0 - field.FENCE + 5.0, field.FENCE - 5.0)
+        nz = num.clamp(dk.z + dk.vz * dt, 0.0 - field.FENCE + 5.0, field.FENCE - 5.0)
+        if field.pen_dist(f, nx, nz) > 9.0 {
+            dk.yaw = dk.yaw + num.PI
+        } else {
+            dk.x = nx
+            dk.z = nz
+        }
+        dk.y = field.terrain_h(f, dk.x, dk.z)
+        spd = num.hypot(dk.vx, dk.vz)
+        if spd > 0.05 {
+            dk.phase = dk.phase + dt * (2.4 + spd * 2.2)
+        } else {
+            dk.phase = dk.phase + dt * 0.5
+        }
+        // a body: it shoves the dog out of it
+        dd = num.hypot(d.x - dk.x, d.z - dk.z)
+        if dd < 2.5 && dd > 0.001 {
+            kk = (2.5 - dd) / dd
+            d.x = d.x + (d.x - dk.x) * kk
+            d.z = d.z + (d.z - dk.z) * kk
+        }
+    }
+}
+
+// ── The weather ────────────────────────────────────────────────────────
+
+// A gale that breathes: a steady push with a stronger gust now and then, and
+// lightning every 7 to 16 seconds.
+update_weather(s: *Sim, dt: float) {
+    w = s.weather as *Weather
+    if !w.on { return }
+    dice = world.dice_of(s)
+    w.gust = num.most(0.0, w.gust - dt * 0.5)
+    if rng.chance(dice, dt * 0.12) { w.gust = 1.0 }
+    g = 0.65 + sin(s.t * 0.37) * 0.2 + w.gust * 0.6
+    w.ax = sin(w.a + sin(s.t * 0.21) * 0.3)
+    w.az = cos(w.a + sin(s.t * 0.21) * 0.3)
+    w.push = w.pow * g
+    w.next = w.next - dt
+    if w.next <= 0.0 {
+        w.next = rng.between(dice, 7.0, 16.0)
+        w.flash = 1.0
+        world.burst(s, "lightning", 0.0, 0.0, 0.0, 1.0)
+        world.sound(s, "thunder", 1.0)
+        world.warn(s, "Lightning!")
+    }
+    if w.flash > 0.0 { w.flash = num.most(0.0, w.flash - dt * 3.4) }
+}

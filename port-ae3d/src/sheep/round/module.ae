@@ -1,0 +1,379 @@
+// sheep.round: one round of Sheepdog Round-Up, made and stepped: the dog and
+// flock and beasts placed, the clock, the chain, the bonus goals, and how a
+// round is won (every head penned: stars by par, a time bonus) or lost (the
+// flock gone, the clock out). Pure; the original's startLevel, frame,
+// winLevel and failLevel without the screen.
+//
+//     s = round.new(index, seed, coat)
+//     round.step(s, pad, dt)          // dt already slowed by a hit-stop
+//     if s.result != world.PLAYING { ... }
+
+import std.list
+import kit.num
+import kit.rng
+import kit.juice
+import kit.juice (KitJuice)
+import sheep.levels
+import sheep.levels (Round)
+import sheep.field
+import sheep.field (Field)
+import sheep.world
+import sheep.world (Sim, Sheep, Dog, Weather, Goal)
+import sheep.flock
+import sheep.flock (Pad)
+import sheep.beasts
+
+extern atan2(y: float, x: float) -> float
+extern floor(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+// The bonus goals of a round (R24): three, tracked live.
+const G_CLEAN = 0
+const G_PAR = 1
+const G_SWIFT = 2
+const G_HALF = 3
+const G_FLEECE = 4
+const G_CHAIN = 5
+const G_DRIVEN = 6
+const G_SCORE = 7
+const G_FAST = 8
+const G_DONKEY = 9
+const GOALS = 10
+
+const GOAL_POINTS = 400
+
+// ── Making a round ─────────────────────────────────────────────────────
+
+// A round at index (0 the first), its randomness from `seed`, the dog in
+// coat `coat` (0 Trial Dog .. 3 Champion).
+new(index: int, seed: int, coat: int) -> *Sim {
+    r = levels.get(index)
+    f = field.build(r, seed)
+    s = heap.new(Sim)
+    s.round = r as ptr
+    s.index = index
+    s.field = f as ptr
+    s.dice = rng.seeded(seed * 31 + 7) as ptr
+    s.fx = juice.new() as ptr
+    s.sheep = list.new()
+    s.rams = list.new()
+    s.crows = list.new()
+    s.magpies = list.new()
+    s.wolves = list.new()
+    s.bulls = list.new()
+    s.foxes = list.new()
+    s.donkeys = list.new()
+    s.scarecrows = list.new()
+    s.fleeces = list.new()
+    s.dens = list.new()
+    s.goals = list.new()
+    s.coat = coat
+    s.time_left = r.time as float
+    s.bolt_timer = 10.0
+    d = heap.new(Dog)
+    d.x = r.dog_x
+    d.z = r.dog_z
+    d.y = field.terrain_h(f, d.x, d.z)
+    d.yaw = atan2(r.flock_x - r.dog_x, r.flock_z - r.dog_z)
+    d.stamina = 100.0
+    s.dog = d as ptr
+    s.cam_yaw = d.yaw
+    w = heap.new(Weather)
+    if r.storm {
+        w.on = true
+        w.pow = r.wind
+        w.a = r.wind_a
+        w.ax = sin(w.a)
+        w.az = cos(w.a)
+        w.next = 5.0 + rng.unit(world.dice_of(s)) * 6.0
+    }
+    s.weather = w as ptr
+    spawn_flock(s)
+    beasts.populate(s)
+    s.total_head = list.size(s.sheep)
+    build_goals(s)
+    s.running = true
+    return s
+}
+
+// The flock: ewes, prize ewes and lambs, shuffled, each near the flock's start.
+spawn_flock(s: *Sim) {
+    r = world.round_of(s)
+    f = world.field_of(s)
+    dice = world.dice_of(s)
+    total = r.sheep + r.prize + r.lambs
+    kinds = calloc(total, 4) as int[]
+    i = 0
+    while i < total {
+        kinds[i] = world.EWE
+        if i >= r.sheep { kinds[i] = world.PRIZE }
+        if i >= r.sheep + r.prize { kinds[i] = world.LAMB }
+        i = i + 1
+    }
+    i = total - 1
+    while i > 0 {
+        j = rng.below(dice, i + 1)
+        a = kinds[i]
+        kinds[i] = kinds[j]
+        kinds[j] = a
+        i = i - 1
+    }
+    k = 0
+    while k < total {
+        kind = kinds[k]
+        rmax = 9.0
+        if kind == world.LAMB { rmax = 5.0 }
+        p = field.free_spot(f, dice, r.flock_x, r.flock_z, 0.0, rmax)
+        h = heap.new(Sheep)
+        h.id = k
+        h.kind = kind
+        h.x = p.x
+        h.z = p.z
+        h.y = field.terrain_h(f, p.x, p.z)
+        h.yaw = rng.unit(dice) * num.TAU
+        if kind == world.LAMB {
+            h.scale = rng.between(dice, 0.56, 0.72) * 0.88
+        } else {
+            h.scale = rng.between(dice, 0.66, 1.10) * 0.88
+        }
+        h.wander_t = rng.unit(dice) * 3.0
+        h.wx = 1.0
+        h.grazing = true
+        h.phase = rng.unit(dice) * num.TAU
+        h.baa = rng.unit(dice)
+        h.quiet = 8.0
+        h.mark = 0
+        if kind != world.PRIZE && rng.chance(dice, 0.5) { h.mark = 1 + rng.below(dice, 5) }
+        list.add_raw(s.sheep, h as ptr)
+        k = k + 1
+    }
+    free(kinds as ptr)
+}
+
+// ── The goals ──────────────────────────────────────────────────────────
+
+goal_name(kind: int) -> string {
+    match kind {
+        0 -> { return "Lose no sheep" }
+        1 -> { return "Beat the par time" }
+        2 -> { return "First 3 in 40s" }
+        3 -> { return "Half penned with 40% left" }
+        4 -> { return "Grab every fleece" }
+        5 -> { return "Chain x4" }
+        6 -> { return "Drive off 3 pests" }
+        7 -> { return "Score 2500" }
+        8 -> { return "Pen 6 in the first half" }
+        _ -> { return "Move every guard donkey" }
+    }
+}
+
+// Whether goals are judged at the whistle only (lose no sheep, beat par).
+goal_at_end(kind: int) -> bool { return kind == G_CLEAN || kind == G_PAR }
+
+add_goal(s: *Sim, kind: int) {
+    if list.size(s.goals) >= 3 { return }
+    k = 0
+    while k < list.size(s.goals) {
+        if (list.get_raw(s.goals, k) as *Goal).kind == kind { return }
+        k = k + 1
+    }
+    g = heap.new(Goal)
+    g.kind = kind
+    list.add_raw(s.goals, g as ptr)
+}
+
+// Every round gets a care goal, then ones that suit its own hazards.
+build_goals(s: *Sim) {
+    c = world.round_of(s)
+    if c.foxes > 0 || c.wolves > 0 || c.magpies > 0 || c.lambs > 0 {
+        add_goal(s, G_CLEAN)
+    } else {
+        add_goal(s, G_SWIFT)
+    }
+    if c.donkeys > 0 { add_goal(s, G_DONKEY) }
+    if c.fleece > 0 { add_goal(s, G_FLEECE) }
+    if c.crows > 0 || c.foxes > 0 || c.magpies > 0 || c.bulls > 0 { add_goal(s, G_DRIVEN) }
+    if c.storm { add_goal(s, G_HALF) }
+    if c.rams > 0 || c.bulls > 0 { add_goal(s, G_SCORE) }
+    if c.lambs > 0 { add_goal(s, G_FAST) }
+    if c.donkeys > 0 { add_goal(s, G_DONKEY) }
+    add_goal(s, G_CHAIN)
+    add_goal(s, G_PAR)
+    add_goal(s, G_HALF)
+    add_goal(s, G_SCORE)
+    add_goal(s, G_SWIFT)
+    add_goal(s, G_FAST)
+}
+
+goal_at(s: *Sim, i: int) -> *Goal { return list.get_raw(s.goals, i) as *Goal }
+
+// How far a goal has got.
+goal_have(s: *Sim, kind: int) -> int {
+    if kind == G_SWIFT {
+        if s.first_three > 0.0 && s.first_three <= 40.0 { return 1 }
+        return 0
+    }
+    if kind == G_HALF {
+        if s.penned >= (s.total_head + 1) / 2 { return 1 }
+        return 0
+    }
+    if kind == G_FLEECE { return s.fleeces_taken }
+    if kind == G_CHAIN { return num.least_int(s.max_chain, 4) }
+    if kind == G_DRIVEN { return num.least_int(s.driven_off, 3) }
+    if kind == G_SCORE { return num.least_int(s.score, 2500) }
+    if kind == G_FAST {
+        if s.first_six > 0.0 { return 1 }
+        return 0
+    }
+    if kind == G_DONKEY { return num.least_int(s.donkeys_moved, list.size(s.donkeys)) }
+    return 0
+}
+
+// How far it has to get.
+goal_need(s: *Sim, kind: int) -> int {
+    if kind == G_FLEECE { return list.size(s.fleeces) }
+    if kind == G_CHAIN { return 4 }
+    if kind == G_DRIVEN { return 3 }
+    if kind == G_SCORE { return 2500 }
+    if kind == G_DONKEY { return num.most_int(1, list.size(s.donkeys)) }
+    return 1
+}
+
+// A goal that can no longer be met this round.
+goal_dead(s: *Sim, kind: int) -> bool {
+    r = world.round_of(s)
+    t = r.time as float
+    if kind == G_CLEAN { return s.lost > 0 }
+    if kind == G_SWIFT { return s.first_three > 40.0 }
+    if kind == G_HALF { return s.time_left < t * 0.4 }
+    if kind == G_FAST { return s.time_left < t * 0.5 }
+    return false
+}
+
+// The live goals: each, once met, is +400 and a cheer.
+update_goals(s: *Sim) {
+    k = 0
+    while k < list.size(s.goals) {
+        g = goal_at(s, k)
+        k = k + 1
+        if !g.done && !g.dead && !goal_at_end(g.kind) {
+            if goal_have(s, g.kind) >= goal_need(s, g.kind) {
+                g.done = true
+                world.gain(s, GOAL_POINTS)
+                world.toast(s, "GOAL ${goal_name(g.kind)} +${GOAL_POINTS}", 2.2)
+                world.sound(s, "chime", 2.0)
+                world.sound(s, "star", 1.0)
+                juice.flash(world.fx_of(s))
+                d = world.dog_of(s)
+                world.pop(s, "GOAL!", d.x, d.y + 3.6, d.z, juice.GOOD)
+                world.burst(s, "sparkle", d.x, d.y + 1.6, d.z, 18.0)
+            }
+        }
+        if !g.dead && goal_dead(s, g.kind) { g.dead = true }
+    }
+}
+
+goals_done(s: *Sim) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.goals) {
+        if goal_at(s, k).done { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── Stepping ───────────────────────────────────────────────────────────
+
+// A frame of the round: the clock, the dog, the flock, every beast, the goals.
+// The round ends itself (s.result) and settles its score once.
+step(s: *Sim, p: *Pad, dt: float) {
+    r = world.round_of(s)
+    d = world.dog_of(s)
+    playing = s.running && s.result == world.PLAYING
+    if playing {
+        s.t = s.t + dt
+        s.elapsed = s.elapsed + dt
+        s.time_left = num.most(0.0, (r.time as float) - s.elapsed)
+        if s.combo_t > 0.0 {
+            s.combo_t = s.combo_t - dt
+            if s.combo_t <= 0.0 { s.combo = 0 }
+        }
+        if s.donkey_calm_t > 0.0 {
+            s.donkey_calm_t = s.donkey_calm_t - dt
+            if s.donkey_calm_t <= 0.0 { world.warn(s, "CALM: a guard donkey is holding your flock. BARK it to move on!") }
+        }
+        if s.time_left <= 0.0 { s.result = world.LOST_TIME }
+    }
+    flock.update_dog(s, p, dt)
+    if playing {
+        if p.bark { flock.bark(s) }
+        if p.ix != 0.0 || p.iz != 0.0 { d.follow = 1.2 }
+        flock.update_sheep(s, dt)
+        beasts.step(s, dt)
+        update_goals(s)
+    }
+    if playing && s.result != world.PLAYING { settle(s) }
+}
+
+// The sheep alone, for a title screen's flock.
+idle(s: *Sim, dt: float) {
+    flock.update_sheep(s, dt)
+}
+
+// The round is over: stars, the time bonus, the end goals; the shake of the whistle.
+settle(s: *Sim) {
+    r = world.round_of(s)
+    s.running = false
+    s.used = (r.time as float) - s.time_left
+    if s.result == world.WON {
+        world.hit_stop(s, 0.22)
+        world.shake(s, 0.5)
+        if s.used <= (r.par as float) && s.lost == 0 {
+            s.stars = 3
+        } else if s.used <= (r.time as float) * 0.82 {
+            s.stars = 2
+        } else {
+            s.stars = 1
+        }
+        world.gain(s, (floor(s.time_left * 8.0)) as int)
+        if s.lost == 0 { world.gain(s, 200) }
+        k = 0
+        while k < list.size(s.goals) {
+            g = goal_at(s, k)
+            k = k + 1
+            if g.done || g.dead { continue }
+            ok = false
+            if g.kind == G_PAR { ok = s.used <= (r.par as float) }
+            if g.kind == G_CLEAN { ok = s.lost == 0 }
+            if ok {
+                g.done = true
+                world.gain(s, GOAL_POINTS)
+            }
+        }
+        s.new_goals = goals_done(s)
+        world.sound(s, "win", 1.0)
+        world.burst(s, "confetti", s.last_pen_x, 5.0, s.last_pen_z, 60.0)
+    } else {
+        s.stars = 0
+        world.sound(s, "fail", 1.0)
+        world.shake(s, 0.5)
+    }
+}
+
+// The par tick on the clock bar: where the third star dies, as a share.
+par_share(s: *Sim) -> float {
+    r = world.round_of(s)
+    return num.clamp(1.0 - (r.par as float) / (r.time as float), 0.0, 1.0)
+}
+
+// How a round reads to the player, one line a world.
+result_words(s: *Sim) -> string {
+    if s.result == world.WON { return "All penned!" }
+    if s.result == world.LOST_FLOCK { return "The flock is gone" }
+    if s.result == world.LOST_TIME { return "Time is up" }
+    return ""
+}
