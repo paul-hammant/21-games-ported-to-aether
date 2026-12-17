@@ -1,0 +1,3324 @@
+// bumper.sim: a brawl with no engine. Four or five toy bumper cars on a
+// round island over the sea; shove the others off the lip, last car rolling
+// wins the round, first to three rounds takes the cup.
+//
+// The cars' motion is the original's own (it is the game): the engine and
+// drift model of stepCar (14.5 thrust, 8 top speed, 13.6 boosted, side grip
+// 7.4, 1.55 coast drag), the TEETER at the lip (1.95 s to climb back with
+// any drive key), the fall, and collideCars' shove: restitution 0.6, the
+// aggressor's bonus scaled by the room left, tangential friction into
+// spin, the squish that eats energy. Every hazard on the floor is the
+// original's too: bumper posts, the spinning bar, the oil slick, launch
+// pads and the beach ball, gust fans, weak planks, the seagull, PINCH the
+// crab; the crates, the HOT POTATO bomb, the SURF, the HOT SEAT, the
+// bounty crown, HEAT and OVERDRIVE, the crowd surge. A suite holds the
+// motion against the original's own functions run in node
+// (tests/bumper/test_match.ae).
+//
+// What happened goes out through kit.juice (banners, toasts, popups,
+// sounds, bursts, the flash and the shake) and as ring pulses in s.rings,
+// for the picture and the speakers. Everything random is one seeded
+// generator (kit.rng), or, for the match suite, a fixed 0.5 (s.fixed).
+//
+// The frame itself (inputs, the order things step in, the sinking floor)
+// is bumper.bout's; the toys' driving is bumper.brain's.
+
+import std.list
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.cups (Cup, Diff, Role, Pow)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern fabs(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+
+// The original's constants.
+const CAR_R = 1.34
+const SEA_Y = 0.0 - 17.0
+const BOOST_CD = 1.9
+const TEETER_T = 1.95
+const SLAM_R = 7.4
+const BALL_R = 1.08
+const FAN_LEN = 7.2
+const FAN_W = 2.5
+const FAN_CHARGE = 0.95
+const FAN_BLOW = 1.15
+const GULL_Y = 5.6
+const GULL_DIVE = 25.0
+const GULL_AIM = 1.25
+const POT_FUSE = 5.0
+const POT_R = 6.2
+const SURGE_SPEED = 8.2
+const SURGE_BAND = 2.1
+const SURGE_PUSH = 17.0
+const SEAT_GOAL = 10.0
+const SEAT_R = 2.7
+const SEAT_MOVE = 6.5
+const HEAT_MAX = 100.0
+const OVER_T = 6.5
+const BOUNTY_PTS = 250
+const INTRO_T = 2.15
+
+// What the game is doing.
+const MENU = 0
+const INTRO = 1
+const PLAY = 2
+const PAUSED = 3
+const ROUND_END = 4
+const MATCH_END = 5
+
+// Its mode.
+const BRAWL = 0
+const ATTACK = 1
+const HOTSEAT = 2
+
+// A fan's, a plank's, a gull's, a crab's, the surf's and the seat's states.
+const IDLE = 0
+const CHARGE = 1
+const BLOW = 2
+const INTACT = 0
+const OPEN = 1
+const REFILL = 2
+const CIRCLE = 0
+const AIM = 1
+const DIVE = 2
+const AWAY = 3
+const WALK = 0
+const STUN = 1
+const WARN = 0
+const RUN = 1
+const DROP = 0
+const SIT = 1
+const HOP = 2
+
+const NOBODY = 0 - 1
+
+struct Car {
+    i: int
+    name: string
+    role: int
+    hex: int
+    active: bool
+    x: float
+    z: float
+    vx: float
+    vz: float
+    h: float                // heading: forward is (sin h, cos h)
+    av: float
+    spin: float
+    y: float
+    vy: float
+    alive: bool
+    falling: bool
+    in_sea: bool
+    wins: int
+    mass: float
+    rad: float
+    scl: float
+    on_ground: bool
+    boost_cd: float
+    boost_t: float
+    hop_t: float
+    shield: float
+    kos: int
+    air_t: float
+    teeter_t: float
+    teeter_hard: bool
+    saved_fall: bool
+    score: int
+    combo: int
+    combo_t: float
+    lives: int
+    // the crates' timers
+    p_big: float
+    p_mag: float
+    p_spr: float
+    p_shl: float
+    p_nit: float
+    p_slam: float
+    p_goo: float
+    ovr: float
+    cd_crab: float
+    // the look of it (springs the picture reads)
+    sq: float
+    sqv: float
+    tilt_x: float
+    tilt_z: float
+    tilt_vx: float
+    tilt_vz: float
+    hit_flash: float
+    eye_shake: float
+    honk_cd: float
+    edge: float
+    vr_slide: float
+    fall_rx: float          // the tumble while falling
+    fall_rz: float
+    fall_ry: float
+    last_hit: int           // who shoved it last (a car's index, or NOBODY)
+    revenge_of: int
+    r_kos: int
+    r_teeter: int
+    r_score0: int
+    want_boost: bool
+    // the toy's brain
+    ai_t: float
+    ai_tgt: int
+    ai_err: float
+    ai_panic: float
+    ai_side: float
+    ai_threat: int
+}
+
+struct Drive {
+    thr: float
+    steer: float
+    drift: bool
+    fight: bool             // the player holds a drive key (climbs back at the lip)
+}
+
+struct Post {
+    x: float
+    z: float
+    r: float
+    squash: float
+}
+
+struct Pad {
+    x: float
+    z: float
+    r: float
+    squash: float
+    cd: float
+    t: float
+    yaw: float
+}
+
+struct Fan {
+    x: float
+    z: float
+    a: float
+    st: int
+    t: float
+    spin: float
+    turn: float             // the blades' angle
+}
+
+struct Plank {
+    x: float
+    z: float
+    r: float
+    st: int
+    t: float
+    heat: float
+    yaw: float
+}
+
+struct Gull {
+    x: float
+    y: float
+    z: float
+    vy: float
+    a: float
+    orbit: float
+    st: int
+    t: float
+    tgt: int
+    flap: float
+    dx: float
+    dz: float
+    cd: float
+    started: bool
+}
+
+struct Crab {
+    x: float
+    z: float
+    h: float
+    tx: float
+    tz: float
+    st: int
+    t: float
+    cd: float
+    flip: float
+    spd: float
+    ph: float
+}
+
+struct Crate {
+    kind: int
+    x: float
+    z: float
+    y: float
+    vy: float
+    landed: bool
+    t: float
+    life: float
+}
+
+struct Ring {
+    x: float
+    z: float
+    hex: int
+    s0: float
+    s1: float
+    dur: float
+    y: float
+}
+
+struct Sim {
+    cars: ptr               // list of *Car, five (the inactive ones parked)
+    ncars: int
+    cup: int
+    diff: int
+    mode: int
+    st: int
+    round: int
+    state_t: float
+    round_time: float
+    time: float
+    // the island
+    r: float
+    r_from: float
+    r_to: float
+    r_t: float
+    r_dur: float
+    sinking: bool
+    sink_rate: float
+    sink_delay: float
+    sink_at: float
+    sink_min: float
+    centre_t: float
+    centre_shown: int
+    quiet: float
+    is_out: bool            // the player is in the sea and the round goes on
+    resume_st: int          // what a pause returns to
+    fast_fwd: bool
+    sudden: bool
+    sd_used: bool
+    intro_n: int
+    lost_rounds: int
+    stars_won: int
+    winner: int             // the round's (NOBODY: the sea)
+    match_winner: int
+    match_draw: bool
+    edge_hinted: bool
+    // the feel
+    hit_stop: float
+    slow_mo: float
+    // the hazards
+    posts: ptr              // list of *Post
+    bar_on: bool
+    bar_angle: float
+    bar_spin: float
+    bar_len: float
+    oil_on: bool
+    oil_x: float
+    oil_z: float
+    ball_on: bool
+    ball_x: float
+    ball_z: float
+    ball_y: float
+    bvx: float
+    bvz: float
+    bvy: float
+    b_roll: float
+    b_squash: float
+    b_hit_cd: float
+    pads: ptr               // list of *Pad
+    fans: ptr               // list of *Fan
+    planks: ptr             // list of *Plank
+    gulls: ptr              // list of *Gull
+    crabs: ptr              // list of *Crab
+    crates: ptr             // list of *Crate
+    pow_timer: float
+    // the bomb
+    pot_on: bool
+    pot_car: int
+    pot_t: float
+    pot_cool: float
+    pot_timer: float
+    pot_tick: float
+    // the surf
+    surge_on: bool
+    surge_st: int
+    surge_t: float
+    surge_p: float
+    surge_dx: float
+    surge_dz: float
+    surge_wait: float
+    // the hot seat
+    seat_on: bool
+    seat_x: float
+    seat_z: float
+    seat_y: float
+    seat_tx: float
+    seat_tz: float
+    seat_st: int
+    seat_t: float
+    seat_move: float
+    seat_hold: float
+    seat_holder: int
+    seat_empty: float
+    seat_tick: float
+    seat_warn: bool
+    seat_ph: float
+    // the crown
+    bounty: int
+    bounty_t: float
+    bounty_pulse: float
+    // the player's gauge
+    heat: float
+    heat_idle: float
+    ovr_t: float
+    ovr_auto: float
+    // the crowd, when you are out
+    surge_charges: int
+    crowd_cd: float
+    cheer: float
+    // score attack
+    atk_time: float
+    atk_end: bool
+    atk_wait: ptr           // float[5]: seconds until each car comes back (-1: none)
+    // what happened
+    fx: ptr                 // *KitJuice
+    rings: ptr              // list of *Ring, this frame's
+    dice: ptr               // *KitRng
+    fixed: bool             // every draw is 0.5 (the match suite)
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// ── Small things ───────────────────────────────────────────────────────
+
+clamp(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+hyp(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+cos_of(a: float) -> float { return cos(a) }
+sin_of(a: float) -> float { return sin(a) }
+
+least(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+most(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+wrap(a: float) -> float {
+    v = a
+    while v > PI { v = v - TAU }
+    while v < 0.0 - PI { v = v + TAU }
+    return v
+}
+
+sgn(v: float) -> float {
+    if v > 0.0 { return 1.0 }
+    if v < 0.0 { return 0.0 - 1.0 }
+    return 0.0
+}
+
+// A draw in 0..1 (0.5 when the sim is fixed).
+unit(s: *Sim) -> float {
+    if s.fixed { return 0.5 }
+    return rng.unit(s.dice as *KitRng)
+}
+
+rnd(s: *Sim, a: float, b: float) -> float { return a + unit(s) * (b - a) }
+
+chance(s: *Sim, p: float) -> bool { return unit(s) < p }
+
+fx(s: *Sim) -> *KitJuice { return s.fx as *KitJuice }
+
+car(s: *Sim, i: int) -> *Car { return list.get_raw(s.cars, i) as *Car }
+player(s: *Sim) -> *Car { return car(s, 0) }
+cup_of(s: *Sim) -> *Cup { return cups.get(s.cup) }
+diff_of(s: *Sim) -> *Diff { return cups.diff(s.diff) }
+
+post_at(s: *Sim, k: int) -> *Post { return list.get_raw(s.posts, k) as *Post }
+pad_at(s: *Sim, k: int) -> *Pad { return list.get_raw(s.pads, k) as *Pad }
+fan_at(s: *Sim, k: int) -> *Fan { return list.get_raw(s.fans, k) as *Fan }
+plank_at(s: *Sim, k: int) -> *Plank { return list.get_raw(s.planks, k) as *Plank }
+gull_at(s: *Sim, k: int) -> *Gull { return list.get_raw(s.gulls, k) as *Gull }
+crab_at(s: *Sim, k: int) -> *Crab { return list.get_raw(s.crabs, k) as *Crab }
+crate_at(s: *Sim, k: int) -> *Crate { return list.get_raw(s.crates, k) as *Crate }
+ring_at(s: *Sim, k: int) -> *Ring { return list.get_raw(s.rings, k) as *Ring }
+
+// A ring pulse on the floor: a colour, growing from s0 to s1 over dur.
+ring(s: *Sim, x: float, z: float, hex: int, s0: float, s1: float, dur: float, y: float) {
+    g = heap.new(Ring)
+    g.x = x
+    g.z = z
+    g.hex = hex
+    g.s0 = s0
+    g.s1 = s1
+    g.dur = dur
+    g.y = y
+    list.add_raw(s.rings, g as ptr)
+}
+
+rings_clear(s: *Sim) {
+    k = 0
+    while k < list.size(s.rings) {
+        heap.free(ring_at(s, k))
+        k = k + 1
+    }
+    list.clear(s.rings)
+}
+
+pop(s: *Sim, text: string, x: float, y: float, z: float, tone: int) { juice.popup(fx(s), text, x, y, z, tone) }
+sound(s: *Sim, name: string, amount: float) { juice.sound(fx(s), name, amount) }
+burst(s: *Sim, name: string, x: float, y: float, z: float, n: int) { juice.burst(fx(s), name, x, y, z, n as float) }
+toast(s: *Sim, text: string, seconds: float) { juice.toast(fx(s), text, seconds) }
+banner(s: *Sim, text: string, sub: string) { juice.banner(fx(s), text, sub) }
+
+shake(s: *Sim, add: float, top: float) {
+    j = fx(s)
+    v = j.shake + add
+    if v > top { v = top }
+    if v > j.shake { j.shake = v }
+}
+
+flash(s: *Sim) { juice.flash(fx(s)) }
+
+hit_stop(s: *Sim, seconds: float) {
+    if seconds > s.hit_stop { s.hit_stop = seconds }
+}
+
+cheer(s: *Sim, k: float) {
+    s.cheer = s.cheer + k
+    if s.cheer > 1.4 { s.cheer = 1.4 }
+}
+
+pick_word(s: *Sim, a: string, b: string, c: string, d: string, e: string, n: int) -> string {
+    k = (unit(s) * (n as float)) as int
+    if k == 0 { return a }
+    if k == 1 { return b }
+    if k == 2 { return c }
+    if k == 3 { return d }
+    return e
+}
+
+is_player(c: *Car) -> bool { return c.i == 0 }
+
+// ── Making one ─────────────────────────────────────────────────────────
+
+new_car(i: int) -> *Car {
+    r = cups.role(i)
+    c = heap.new(Car)
+    c.i = i
+    c.name = r.name
+    c.role = r.role
+    c.hex = r.hex
+    c.active = i < 4
+    c.mass = 1.0
+    c.rad = CAR_R
+    c.scl = 1.0
+    c.on_ground = true
+    c.lives = 3
+    c.sq = 1.0
+    c.last_hit = NOBODY
+    c.revenge_of = NOBODY
+    c.ai_tgt = NOBODY
+    c.ai_threat = NOBODY
+    c.ai_side = 1.0
+    return c
+}
+
+// A brawl of cup `cup_index` (0-based) on difficulty `diff_index`, on the
+// title (MENU), its random draws from `seed`.
+new_sim(cup_index: int, diff_index: int, seed: int) -> *Sim {
+    s = heap.new(Sim)
+    s.cars = list.new()
+    k = 0
+    while k < cups.TOYS {
+        list.add_raw(s.cars, new_car(k) as ptr)
+        k = k + 1
+    }
+    s.posts = list.new()
+    s.pads = list.new()
+    s.fans = list.new()
+    s.planks = list.new()
+    s.gulls = list.new()
+    s.crabs = list.new()
+    s.crates = list.new()
+    s.rings = list.new()
+    s.fx = juice.new() as ptr
+    s.dice = rng.seeded(seed) as ptr
+    s.atk_wait = calloc(cups.TOYS, 8)
+    s.cup = cup_index
+    s.diff = diff_index
+    s.bounty = NOBODY
+    s.pot_car = NOBODY
+    s.seat_holder = NOBODY
+    s.winner = NOBODY
+    s.match_winner = NOBODY
+    s.centre_t = 0.0 - 1.0
+    s.centre_shown = 0 - 1
+    s.sink_rate = 0.62
+    s.ncars = 4
+    show_menu(s)
+    return s
+}
+
+set_cars(s: *Sim) {
+    n = cup_of(s).cars
+    if n < 4 { n = 4 }
+    if n > cups.TOYS { n = cups.TOYS }
+    s.ncars = n
+    k = 0
+    while k < cups.TOYS {
+        car(s, k).active = k < n
+        k = k + 1
+    }
+}
+
+// Every car on the starting ring, half the floor out, facing the middle.
+reset_cars(s: *Sim, round_r: float) {
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        if !c.active {
+            c.alive = false
+            c.falling = false
+        } else {
+            a = PI / 2.0 + (k as float) / (s.ncars as float) * TAU
+            rad = round_r * 0.50
+            c.x = cos(a) * rad
+            c.z = sin(a) * rad
+            c.h = atan2(0.0 - c.x, 0.0 - c.z)
+            c.vx = 0.0
+            c.vz = 0.0
+            c.av = 0.0
+            c.spin = 0.0
+            c.y = 0.0
+            c.vy = 0.0
+            c.alive = true
+            c.falling = false
+            c.in_sea = false
+            c.mass = 1.0
+            c.rad = CAR_R
+            c.scl = 1.0
+            c.on_ground = true
+            c.boost_cd = 0.0
+            c.boost_t = 0.0
+            c.hop_t = 0.0
+            c.shield = 0.0
+            c.air_t = 0.0
+            c.teeter_t = 0.0
+            c.cd_crab = 0.0
+            clear_pows(c)
+            c.sq = 1.0
+            c.sqv = 0.0
+            c.tilt_x = 0.0
+            c.tilt_z = 0.0
+            c.tilt_vx = 0.0
+            c.tilt_vz = 0.0
+            c.fall_rx = 0.0
+            c.fall_rz = 0.0
+            c.fall_ry = 0.0
+            c.ai_t = 0.0
+            c.ai_err = 0.0
+            c.ai_panic = 0.0
+            c.ai_tgt = NOBODY
+            c.ai_threat = NOBODY
+            c.ai_side = 1.0
+        }
+        k = k + 1
+    }
+}
+
+clear_pows(c: *Car) {
+    c.p_big = 0.0
+    c.p_mag = 0.0
+    c.p_spr = 0.0
+    c.p_shl = 0.0
+    c.p_nit = 0.0
+    c.p_slam = 0.0
+    c.p_goo = 0.0
+}
+
+pow_left(c: *Car, kind: int) -> float {
+    match kind {
+        0 -> { return c.p_big }
+        1 -> { return c.p_mag }
+        2 -> { return c.p_spr }
+        3 -> { return c.p_shl }
+        4 -> { return c.p_nit }
+        5 -> { return c.p_slam }
+        _ -> { return c.p_goo }
+    }
+}
+
+alive_count(s: *Sim) -> int {
+    n = 0
+    k = 0
+    while k < cups.TOYS {
+        if car(s, k).alive { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+rolling_count(s: *Sim) -> int {
+    n = 0
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        if c.alive && !c.falling { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── Driving ────────────────────────────────────────────────────────────
+
+// CLUTCH SAVE: one boost while you hang over the lip pulls you back on;
+// a shield does it for free once.
+clutch_save(s: *Sim, c: *Car, blocked: bool) {
+    dc = hyp(c.x, c.z)
+    if dc == 0.0 { dc = 1.0 }
+    c.falling = false
+    c.saved_fall = true
+    rr = least(dc, s.r - 1.9)
+    c.x = c.x / dc * rr
+    c.z = c.z / dc * rr
+    c.y = 0.75
+    c.vy = 0.0
+    k = 11.0
+    q = rr
+    if q == 0.0 { q = 1.0 }
+    c.vx = 0.0 - c.x / q * k
+    c.vz = 0.0 - c.z / q * k
+    c.boost_cd = BOOST_CD
+    c.boost_t = 0.3
+    c.spin = 0.0
+    c.av = 0.0
+    c.fall_rx = 0.0
+    c.fall_rz = 0.0
+    c.fall_ry = 0.0
+    c.sq = 0.72
+    c.sqv = 0.0
+    if blocked {
+        ring(s, c.x, c.z, 0x7fe0ff, 1.2, 6.5, 0.55, 0.07)
+        pop(s, "BLOCKED!", c.x, 2.4, c.z, juice.GOOD)
+    } else {
+        ring(s, c.x, c.z, 0x8ef0b6, 1.2, 6.5, 0.55, 0.07)
+        pop(s, "SAVE!", c.x, 2.4, c.z, juice.GOOD)
+    }
+    burst(s, "spark", c.x, 0.6, c.z, 26)
+    sound(s, "boing", 1.2)
+    shake(s, 0.4, 1.2)
+    if is_player(c) {
+        hit_stop(s, 0.05)
+        cheer(s, 0.8)
+    }
+}
+
+// SPACE: a short boost forward (a clutch save while falling, for you).
+try_boost(s: *Sim, c: *Car) {
+    if (s.st != PLAY && s.st != MENU) || !c.alive { return }
+    if c.falling {
+        if is_player(c) && !c.saved_fall && c.boost_cd <= 0.0 && c.y > 0.0 - 7.0 && hyp(c.x, c.z) < s.r + 6.5 {
+            c.saved_fall = true
+            clutch_save(s, c, false)
+        }
+        return
+    }
+    if c.boost_cd > 0.0 { return }
+    c.boost_t = 0.45
+    c.boost_cd = BOOST_CD
+    if is_player(c) { c.boost_cd = BOOST_CD * diff_of(s).boost }
+    ring(s, c.x, c.z, 0xfff2b0, 1.0, 4.4, 0.42, 0.07)
+    fx0 = sin(c.h)
+    fz0 = cos(c.h)
+    c.vx = c.vx + fx0 * 7.6
+    c.vz = c.vz + fz0 * 7.6
+    if is_player(c) { shake(s, 0.14, 1.0) }
+    sound(s, "boost", 1.0)
+    burst(s, "flame", c.x - fx0 * 1.1, 0.6, c.z - fz0 * 1.1, 16)
+    c.tilt_vx = c.tilt_vx - 2.4
+}
+
+// One car's step (the original's stepCar).
+step_car(s: *Sim, c: *Car, dt: float, inp: Drive) {
+    if !c.alive { return }
+    if c.falling {
+        c.vy = c.vy - 23.0 * dt
+        c.x = c.x + c.vx * dt
+        c.z = c.z + c.vz * dt
+        c.y = c.y + c.vy * dt
+        c.fall_rx = c.fall_rx + 3.1 * dt
+        c.fall_rz = c.fall_rz + 2.2 * dt
+        c.fall_ry = c.fall_ry + c.spin * dt
+        if c.y < SEA_Y + 0.6 {
+            burst(s, "splash", c.x, SEA_Y + 0.6, c.z, 40)
+            pop(s, "SPLASH!", c.x, SEA_Y + 8.0, c.z, juice.PLAIN)
+            sound(s, "splash", 1.0)
+            cheer(s, 1.1)
+            if is_player(c) {
+                hit_stop(s, 0.16)
+                s.slow_mo = 0.55
+            }
+            shake(s, 0.5, 1.5)
+            c.alive = false
+            c.in_sea = true
+            on_car_down(s, c)
+        }
+        return
+    }
+
+    // the crates' timers
+    c.cd_crab = most(0.0, c.cd_crab - dt)
+    c.p_big = most(0.0, c.p_big - dt)
+    c.p_mag = most(0.0, c.p_mag - dt)
+    c.p_spr = most(0.0, c.p_spr - dt)
+    c.p_shl = most(0.0, c.p_shl - dt)
+    c.p_nit = most(0.0, c.p_nit - dt)
+    c.p_slam = most(0.0, c.p_slam - dt)
+    c.p_goo = most(0.0, c.p_goo - dt)
+    if c.p_shl <= 0.0 { c.shield = 0.0 }
+    c.ovr = most(0.0, c.ovr - dt)
+    ov = c.ovr > 0.0
+    big = c.p_big > 0.0
+    want_scl = 1.0
+    if big { want_scl = 1.45 }
+    c.scl = lerp(c.scl, want_scl, 1.0 - exp(0.0 - 8.0 * dt))
+    c.mass = c.scl * c.scl * c.scl
+    if big { c.mass = c.mass * 1.6 }
+    if ov { c.mass = c.mass * 1.5 }
+    c.rad = CAR_R * (c.scl * 0.72 + 0.28)
+    gooy = c.p_goo > 0.0
+
+    // the surface
+    on_oil = false
+    if oil_showing(s) { on_oil = hyp(c.x - s.oil_x, c.z - s.oil_z) < 2.5 * c.scl }
+
+    // the engine and the drift
+    fx0 = sin(c.h)
+    fz0 = cos(c.h)
+    rx = fz0
+    rz = 0.0 - fx0
+    vf = c.vx * fx0 + c.vz * fz0
+    vr = c.vx * rx + c.vz * rz
+    boosting = c.boost_t > 0.0
+    drifting = inp.drift
+    nitro = c.p_nit > 0.0
+    acc = 14.5
+    if boosting { acc = acc * 2.2 }
+    if on_oil { acc = acc * 0.8 }
+    if big { acc = acc * 0.9 }
+    if gooy { acc = acc * 0.55 }
+    if nitro { acc = acc * 1.25 }
+    if ov { acc = acc * 1.4 }
+    if inp.thr > 0.0 { vf = vf + acc * inp.thr * dt }
+    else if inp.thr < 0.0 { vf = vf + acc * 0.72 * inp.thr * dt }
+    vmax = 8.0
+    if boosting { vmax = 13.6 }
+    if big { vmax = vmax * 0.88 }
+    if nitro { vmax = vmax * 1.3 }
+    if gooy { vmax = vmax * 0.5 }
+    if ov { vmax = vmax * 1.22 }
+    vf = clamp(vf, 0.0 - 6.0, vmax)
+    if inp.thr != 0.0 { vf = vf - vf * 0.42 * dt } else { vf = vf - vf * 1.55 * dt }
+    if drifting { vf = vf - vf * 0.85 * dt }
+    grip = 7.4
+    if on_oil { grip = 0.85 } else if boosting { grip = 4.4 }
+    if drifting { grip = grip * 0.24 }
+    if gooy { grip = grip * 0.35 }
+    vr = vr - vr * grip * dt
+    c.vr_slide = vr
+
+    // the steering: a little on the spot, so you are never stuck facing the sea
+    spd = hyp(c.vx, c.vz)
+    rate = 3.5 * clamp(0.34 + spd / 3.6, 0.0, 1.35)
+    if on_oil { rate = rate * 0.5 }
+    if drifting { rate = rate * 1.42 }
+    if gooy { rate = rate * 0.3 }
+    c.av = lerp(c.av, inp.steer * rate, 1.0 - exp(0.0 - 14.0 * dt))
+    if gooy { c.spin = c.spin * exp(0.0 - 0.5 * dt) } else { c.spin = c.spin * exp(0.0 - 2.1 * dt) }
+    // goo keeps twisting you round until it wears off
+    if gooy { c.spin = c.spin + sin(s.time * 7.0 + (c.i as float)) * dt * 3.2 }
+    c.h = c.h + (c.av + c.spin) * dt
+
+    c.vx = fx0 * vf + rx * vr
+    c.vz = fz0 * vf + rz * vr
+    c.x = c.x + c.vx * dt
+    c.z = c.z + c.vz * dt
+    if c.boost_t > 0.0 { c.boost_t = c.boost_t - dt }
+    if c.boost_cd > 0.0 { c.boost_cd = c.boost_cd - dt }
+    if c.honk_cd > 0.0 { c.honk_cd = c.honk_cd - dt }
+
+    // springs hop; launch pads and slams throw
+    if c.p_spr > 0.0 {
+        c.hop_t = c.hop_t + dt
+        c.y = fabs(sin(c.hop_t * 5.4)) * 0.95
+        c.vy = 0.0
+    } else if c.y > 0.0005 || c.vy > 0.0005 {
+        c.vy = c.vy - 26.0 * dt
+        c.y = c.y + c.vy * dt
+        if c.y <= 0.0 {
+            c.y = 0.0
+            c.vy = 0.0
+            c.sq = 0.74
+            c.sqv = 0.0
+            ring(s, c.x, c.z, 0xffffff, 0.8, 3.2, 0.34, 0.06)
+            burst(s, "puff", c.x, 0.24, c.z, 9)
+            sound(s, "thud", 1.0)
+            if is_player(c) { shake(s, 0.12, 1.0) }
+        }
+        c.hop_t = 0.0
+    } else {
+        c.y = 0.0
+        c.hop_t = 0.0
+    }
+
+    // the squash spring and the lean
+    c.sqv = c.sqv + (1.0 - c.sq) * 95.0 * dt
+    c.sqv = c.sqv * exp(0.0 - 7.5 * dt)
+    c.sq = c.sq + c.sqv * dt
+    lean_z = clamp(0.0 - c.av * 0.11 - vr * 0.035, 0.0 - 0.35, 0.35)
+    lx = 0.0
+    if inp.thr > 0.0 { lx = 0.0 - 0.09 } else if inp.thr < 0.0 { lx = 0.1 }
+    if boosting { lx = lx - 0.16 }
+    lean_x = clamp(lx, 0.0 - 0.3, 0.3)
+    c.tilt_vx = c.tilt_vx + (lean_x - c.tilt_x) * 70.0 * dt
+    c.tilt_vx = c.tilt_vx * exp(0.0 - 9.0 * dt)
+    c.tilt_x = c.tilt_x + c.tilt_vx * dt
+    c.tilt_vz = c.tilt_vz + (lean_z - c.tilt_z) * 70.0 * dt
+    c.tilt_vz = c.tilt_vz * exp(0.0 - 9.0 * dt)
+    c.tilt_z = c.tilt_z + c.tilt_vz * dt
+
+    // the lip: TEETER, then fall
+    dc = hyp(c.x, c.z)
+    c.edge = s.r - dc
+    if c.y > 0.6 { c.air_t = c.air_t + dt } else { c.air_t = 0.0 }
+    if dc > s.r + 0.05 && c.y < 0.9 {
+        // SHIELD: the bubble eats the fall and throws you back on the floor
+        if c.shield > 0.0 && c.p_shl > 0.0 {
+            c.shield = 0.0
+            c.p_shl = 0.0
+            clutch_save(s, c, true)
+            return
+        }
+        q = dc
+        if q == 0.0 { q = 1.0 }
+        nx = c.x / q
+        nz = c.z / q
+        if c.teeter_t == 0.0 {
+            c.teeter_t = 0.001
+            // a hard launch off the lip cannot be climbed back onto; a toy
+            // fights for it unless it panics (24%); nobody is lost in the
+            // first 2.4 s of a round
+            hard = (c.vx * nx + c.vz * nz) > 7.6
+            if !is_player(c) && unit(s) < 0.24 { hard = true }
+            c.teeter_hard = s.round_time > 2.4 && hard
+            if is_player(c) { c.r_teeter = c.r_teeter + 1 }
+            if !is_player(c) && s.st == PLAY { pop(s, "WHOAH!", c.x, 2.7, c.z, juice.BAD) }
+            sound(s, "honk", 0.5)
+            burst(s, "spark", c.x - nx * 0.8, 0.4, c.z - nz * 0.8, 8)
+            if is_player(c) && s.st == PLAY {
+                s.slow_mo = most(s.slow_mo, 0.42)
+                shake(s, 0.18, 1.0)
+                ring(s, c.x - nx * 1.1, c.z - nz * 1.1, 0xff5a4d, 1.0, 4.2, 0.5, 0.30)
+            }
+        }
+        c.teeter_t = c.teeter_t + dt
+        // held out over the water, nose dipped to the sea
+        lim = s.r + 1.12
+        if dc > lim {
+            c.x = c.x / dc * lim
+            c.z = c.z / dc * lim
+        }
+        c.y = lerp(c.y, 0.0 - 0.34 - least(0.26, c.teeter_t * 0.5), 1.0 - exp(0.0 - 6.0 * dt))
+        outv = c.vx * nx + c.vz * nz
+        if outv > 0.0 {
+            c.vx = c.vx - nx * outv * 0.80
+            c.vz = c.vz - nz * outv * 0.80
+        }
+        c.vx = c.vx * 0.94
+        c.vz = c.vz * 0.94
+        c.spin = c.spin + sin(s.time * 22.0) * dt * 3.0
+        inward = 0.0 - (c.vx * nx + c.vz * nz)
+        fight = inward > 0.0 - 0.8
+        if is_player(c) { fight = inp.fight }
+        if !c.teeter_hard && (inward > 1.4 || (fight && inward > 0.0 - 0.4)) {
+            // SCRAMBLE BACK ON
+            rr = most(1.2, s.r - 1.7)
+            c.x = nx * rr
+            c.z = nz * rr
+            c.y = 0.30
+            c.vy = 0.0
+            c.vx = 0.0 - nx * 3.2
+            c.vz = 0.0 - nz * 3.2
+            c.spin = 0.0
+            c.av = 0.0
+            c.sq = 0.76
+            c.sqv = 0.0
+            c.teeter_t = 0.0
+            ring(s, c.x, c.z, 0x8ef0b6, 1.0, 5.0, 0.5, 0.07)
+            burst(s, "spark", c.x, 0.5, c.z, 16)
+            sound(s, "boing", 0.85)
+            if is_player(c) {
+                pop(s, "SCRAPE!", c.x, 2.5, c.z, juice.GOOD)
+                shake(s, 0.25, 1.0)
+                cheer(s, 0.6)
+                if !s.edge_hinted {
+                    s.edge_hinted = true
+                    toast(s, "nice save - the lip can be climbed back onto", 2.0)
+                }
+            }
+            return
+        }
+        if c.teeter_t > TEETER_T {
+            c.falling = true
+            c.vy = 1.2
+            c.saved_fall = false
+            c.vx = c.vx + nx * 2.2
+            c.vz = c.vz + nz * 2.2
+            c.spin = rnd(s, 0.0 - 4.0, 4.0)
+            if s.st == PLAY { pop(s, "AAAH!", c.x, 2.6, c.z, juice.PLAIN) }
+            sound(s, "honk", 1.0)
+        }
+    } else if dc < s.r - 0.5 && c.teeter_t != 0.0 {
+        c.teeter_t = 0.0
+    }
+}
+
+// ── Collisions ─────────────────────────────────────────────────────────
+
+// Car against car: separate, bounce at 0.6, the aggressor's shove, the
+// friction that spins them, the squish (the original's collideCars).
+collide_cars(s: *Sim) {
+    i = 0
+    while i < cups.TOYS {
+        j = i + 1
+        while j < cups.TOYS {
+            collide_pair(s, car(s, i), car(s, j))
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+collide_pair(s: *Sim, a: *Car, b: *Car) {
+    if !a.alive || !b.alive || a.falling || b.falling { return }
+    hop_a = a.p_spr > 0.0 && a.y > 0.3
+    hop_b = b.p_spr > 0.0 && b.y > 0.3
+    if hop_a || hop_b { return }
+    if a.air_t > 0.22 || b.air_t > 0.22 { return }
+    dx = b.x - a.x
+    dz = b.z - a.z
+    d = hyp(dx, dz)
+    rr = a.rad + b.rad
+    if d > rr || d < 0.0001 { return }
+    nx = dx / d
+    nz = dz / d
+    inv_a = 1.0 / a.mass
+    inv_b = 1.0 / b.mass
+    inv_s = inv_a + inv_b
+
+    pen = rr - d
+    a.x = a.x - nx * pen * (inv_a / inv_s)
+    a.z = a.z - nz * pen * (inv_a / inv_s)
+    b.x = b.x + nx * pen * (inv_b / inv_s)
+    b.z = b.z + nz * pen * (inv_b / inv_s)
+
+    rel = (b.vx - a.vx) * nx + (b.vz - a.vz) * nz
+    if rel > 0.0 { return }
+    e = 0.6
+    jn = 0.0 - (1.0 + e) * rel / inv_s
+
+    // the faster, better-angled car wins the shove
+    a_app = a.vx * nx + a.vz * nz
+    b_app = 0.0 - (b.vx * nx + b.vz * nz)
+    aggr = a
+    vic = b
+    if a_app < b_app {
+        aggr = b
+        vic = a
+    }
+    aggr_speed = fabs(b_app)
+    vic_speed = fabs(a_app)
+    if aggr.i == a.i {
+        aggr_speed = fabs(a_app)
+        vic_speed = fabs(b_app)
+    }
+    swing = most(0.0, aggr_speed - vic_speed)
+    if aggr.boost_t > 0.0 { swing = swing + 5.0 }
+
+    a.vx = a.vx - nx * jn * inv_a
+    a.vz = a.vz - nz * jn * inv_a
+    b.vx = b.vx + nx * jn * inv_b
+    b.vz = b.vz + nz * jn * inv_b
+    if swing > 0.6 {
+        // scaled by the room left: a 12 m/s launcher on a small island is a coin flip
+        kick = clamp(swing, 0.0, 12.0) * 0.44 * clamp(s.r / 10.5, 0.58, 1.02)
+        sg = 1.0
+        if aggr.i != a.i { sg = 0.0 - 1.0 }
+        // the difficulty shapes the shove you take, never the one you give
+        mercy = 1.0
+        if is_player(vic) && !is_player(aggr) { mercy = diff_of(s).p_imp }
+        vic.vx = vic.vx + nx * kick * sg * mercy
+        vic.vz = vic.vz + nz * kick * sg * mercy
+        aggr.vx = aggr.vx - nx * kick * 0.22 * sg
+        aggr.vz = aggr.vz - nz * kick * 0.22 * sg
+    }
+
+    // tangential friction: the spin-out
+    tx = 0.0 - nz
+    tz = nx
+    vt = (b.vx - a.vx) * tx + (b.vz - a.vz) * tz
+    jt = 0.0 - vt * 0.36 / inv_s
+    a.vx = a.vx - tx * jt * inv_a
+    a.vz = a.vz - tz * jt * inv_a
+    b.vx = b.vx + tx * jt * inv_b
+    b.vz = b.vz + tz * jt * inv_b
+    a.spin = a.spin + jt * inv_a * 1.35
+    b.spin = b.spin - jt * inv_b * 1.35
+
+    // the squish eats energy
+    damp = 1.0 - clamp(jn / 60.0, 0.0, 0.26)
+    a.vx = a.vx * damp
+    a.vz = a.vz * damp
+    b.vx = b.vx * damp
+    b.vz = b.vz * damp
+
+    power = clamp(jn / 5.6, 0.0, 3.0)
+    cx = a.x + nx * a.rad
+    cz = a.z + nz * a.rad
+    a.sq = clamp(1.0 - power * 0.22, 0.55, 1.0)
+    a.sqv = 0.0
+    b.sq = clamp(1.0 - power * 0.22, 0.55, 1.0)
+    b.sqv = 0.0
+    a.tilt_vx = a.tilt_vx - power * 0.5
+    b.tilt_vx = b.tilt_vx - power * 0.5
+    a.eye_shake = 1.0
+    b.eye_shake = 1.0
+    a.hit_flash = least(1.0, power)
+    b.hit_flash = least(1.0, power)
+    a.last_hit = aggr.i
+    b.last_hit = vic.i
+    if power > 0.20 {
+        burst(s, "spark", cx, 0.85, cz, (7.0 + power * 14.0 + 0.5) as int)
+        sound(s, "bonk", power)
+        if power > 0.40 {
+            hit_stop(s, 0.055 + power * 0.024)
+            shake(s, power * 0.52, 1.4)
+            if power > 1.2 { flash(s) }
+            ring(s, cx, cz, 0xffd23f, 0.7, 3.4 + power * 1.4, 0.42, 0.06)
+            pop(s, pick_word(s, "BONK!", "WHAM!", "POW!", "BONK!", "CLONK!", 5), cx, 1.9, cz, juice.PLAIN)
+            if is_player(aggr) {
+                cheer(s, 0.5)
+                award(s, aggr, (26.0 * power + 0.5) as int)
+                add_heat(s, 4.0 + power * 7.0)
+                sound(s, "heat", 1.0)
+            }
+            if is_player(vic) { add_heat(s, 2.0 + power * 4.0) }
+        } else {
+            if chance(s, 0.72) && s.st != MENU {
+                pop(s, pick_word(s, "THUMP!", "BOINK!", "NUDGE!", "CLONK!", "", 4), cx, 1.7, cz, juice.PLAIN)
+            }
+            if is_player(aggr) {
+                cheer(s, 0.25)
+                award(s, aggr, (9.0 + power * 14.0 + 0.5) as int)
+                add_heat(s, 2.0 + power * 3.0)
+            }
+            if is_player(vic) { add_heat(s, 1.0 + power * 2.0) }
+        }
+        if power > 0.24 { burst(s, "star", cx, 0.9, cz, (2.0 + power * 4.0 + 0.5) as int) }
+    }
+    // HOT POTATO passes on any contact; a boost ram always passes it
+    if s.pot_on && s.pot_cool <= 0.0 && (a.i == s.pot_car || b.i == s.pot_car) {
+        from = a
+        to = b
+        if b.i == s.pot_car {
+            from = b
+            to = a
+        }
+        rammed = aggr.i == from.i && (from.boost_t > 0.0 || power > 0.09)
+        if to.alive && !to.falling && !to.in_sea && (power > 0.035 || rammed) { pass_potato(s, from, to) }
+    }
+}
+
+// The posts (bouncy, 1.85) and the spinning bar (a whack).
+collide_posts(s: *Sim) {
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        k = k + 1
+        if !c.alive || c.falling { continue }
+        if c.p_spr > 0.0 && c.y > 0.3 { continue }
+        q = 0
+        while q < list.size(s.posts) {
+            p = post_at(s, q)
+            q = q + 1
+            dx = c.x - p.x
+            dz = c.z - p.z
+            d = hyp(dx, dz)
+            rr = c.rad + p.r
+            if d > rr || d < 0.0001 { continue }
+            nx = dx / d
+            nz = dz / d
+            c.x = p.x + nx * rr
+            c.z = p.z + nz * rr
+            vn = c.vx * nx + c.vz * nz
+            if vn < 0.0 {
+                c.vx = c.vx - nx * vn * 1.85
+                c.vz = c.vz - nz * vn * 1.85
+                c.spin = c.spin + rnd(s, 0.0 - 2.0, 2.0)
+                p.squash = 1.0
+                pw = clamp(0.0 - vn / 8.0, 0.0, 1.4)
+                c.sq = clamp(1.0 - pw * 0.3, 0.6, 1.0)
+                c.sqv = 0.0
+                burst(s, "spark", p.x + nx * p.r, 0.8, p.z + nz * p.r, (4.0 + pw * 8.0 + 0.5) as int)
+                sound(s, "boing", pw)
+                if pw > 0.5 {
+                    shake(s, pw * 0.2, 1.0)
+                    pop(s, "BOING!", c.x, 1.8, c.z, juice.GOOD)
+                }
+            }
+        }
+        if s.bar_on {
+            dx2 = cos(s.bar_angle)
+            dz2 = sin(s.bar_angle)
+            u = c.x * dx2 + c.z * dz2
+            u = clamp(u, 0.0 - s.bar_len * 0.5, s.bar_len * 0.5)
+            px = dx2 * u
+            pz = dz2 * u
+            ox = c.x - px
+            oz = c.z - pz
+            od = hyp(ox, oz)
+            rr2 = c.rad + 0.50
+            if od < rr2 && od > 0.0001 {
+                nx2 = ox / od
+                nz2 = oz / od
+                c.x = px + nx2 * rr2
+                c.z = pz + nz2 * rr2
+                tipv = fabs(s.bar_spin * u)
+                vn2 = c.vx * nx2 + c.vz * nz2
+                push = most(0.0, tipv - vn2) + 3.0
+                c.vx = c.vx + nx2 * push
+                c.vz = c.vz + nz2 * push
+                if u > 0.0 { c.spin = c.spin + 2.2 } else { c.spin = c.spin - 2.2 }
+                c.sq = 0.72
+                c.sqv = 0.0
+                burst(s, "spark", c.x, 0.9, c.z, 10)
+                sound(s, "bonk", 0.9)
+                shake(s, 0.35, 1.2)
+                pop(s, "WHACK!", c.x, 2.0, c.z, juice.BAD)
+            }
+        }
+    }
+}
+
+// A MAGNET drags every other car within 11 towards its holder.
+magnet_forces(s: *Sim, dt: float) {
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        k = k + 1
+        if !c.alive || c.p_mag <= 0.0 { continue }
+        q = 0
+        while q < cups.TOYS {
+            o = car(s, q)
+            q = q + 1
+            if o.i == c.i || !o.alive || o.falling { continue }
+            dx = c.x - o.x
+            dz = c.z - o.z
+            d = hyp(dx, dz)
+            if d > 11.0 || d < 0.01 { continue }
+            f = 11.0 * (1.0 - d / 11.0) * dt
+            o.vx = o.vx + dx / d * f
+            o.vz = o.vz + dz / d * f
+        }
+    }
+}
+
+// ── The floor's hazards, laid for a round ──────────────────────────────
+
+clear_hazards(s: *Sim) {
+    list.clear(s.posts)
+    list.clear(s.pads)
+    list.clear(s.fans)
+    list.clear(s.planks)
+    list.clear(s.gulls)
+    list.clear(s.crabs)
+    s.ball_on = false
+}
+
+// Round n's floor: the cup's tier for it (or the given one), laid on a
+// floor of radius r.
+setup_hazards(s: *Sim, n: int, r_fixed: float, hz_fixed: int) {
+    cp = cup_of(s)
+    r = r_fixed
+    if r <= 0.0 { r = cups.radius(cp, n) }
+    hz = hz_fixed
+    if hz < 0 { hz = cups.tier(cp, n) }
+    if hz >= 2 {
+        s.bar_on = true
+        s.bar_len = clamp(r * 0.92, 5.0, 9.6)
+        s.bar_angle = rnd(s, 0.0, 6.28)
+        sp = 0.95
+        if hz >= 3 { sp = 1.3 }
+        dir = 1.0
+        if chance(s, 0.5) { dir = 0.0 - 1.0 }
+        s.bar_spin = sp * dir * (0.85 + cp.ai * 0.15)
+    } else {
+        s.bar_on = false
+        s.bar_spin = 0.0
+    }
+    clear_hazards(s)
+    if hz >= 1 {
+        np = 3
+        if hz >= 6 { np = 2 }
+        build_posts(s, r, np)
+    }
+    if hz >= 4 && hz < 6 {
+        build_pads(s, r, 2)
+        setup_ball(s, r)
+    }
+    if hz >= 5 && hz < 7 {
+        nf = 2
+        if hz >= 6 { nf = 1 }
+        build_fans(s, r, nf)
+    }
+    if hz >= 6 && hz < 7 {
+        setup_ball(s, r)
+        build_planks(s, r, 2)
+    }
+    if hz >= 7 {
+        setup_ball(s, r)
+        ng = 1
+        if hz >= 8 { ng = 2 }
+        build_gulls(s, r, ng)
+    }
+    if hz >= 8 { build_crabs(s, r, 1) }
+    if hz >= 3 {
+        s.oil_on = true
+        a = rnd(s, 0.0, 6.28)
+        rr = r * 0.46
+        if hz >= 6 { rr = r * 0.62 }
+        s.oil_x = cos(a) * rr
+        s.oil_z = sin(a) * rr
+    } else {
+        s.oil_on = false
+    }
+}
+
+// The tier the floor was laid with (for the legend).
+tier_now(s: *Sim) -> int {
+    if s.mode == ATTACK || s.sudden { return 3 }
+    return cups.tier(cup_of(s), s.round)
+}
+
+oil_showing(s: *Sim) -> bool { return s.oil_on && hyp(s.oil_x, s.oil_z) < s.r - 1.7 }
+
+build_posts(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        a = (k as float) / (n as float) * TAU + 0.7
+        rad = r * 0.66
+        p = heap.new(Post)
+        p.x = cos(a) * rad
+        p.z = sin(a) * rad
+        p.r = 0.62
+        list.add_raw(s.posts, p as ptr)
+        k = k + 1
+    }
+}
+
+build_pads(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        // opposite pairs, well off the middle
+        a = (k as float) / (n as float) * TAU + 1.15
+        rad = r * 0.55
+        p = heap.new(Pad)
+        p.x = cos(a) * rad
+        p.z = sin(a) * rad
+        p.r = 1.3
+        p.yaw = rnd(s, 0.0, 6.28)
+        p.t = rnd(s, 0.0, 6.0)
+        list.add_raw(s.pads, p as ptr)
+        k = k + 1
+    }
+}
+
+build_fans(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        a = (k as float) / (n as float) * TAU + 0.55
+        rad = most(3.2, r - 1.5)
+        f = heap.new(Fan)
+        f.x = cos(a) * rad
+        f.z = sin(a) * rad
+        f.a = a
+        f.st = IDLE
+        f.t = rnd(s, 1.6, 4.2)
+        f.spin = 2.2
+        list.add_raw(s.fans, f as ptr)
+        k = k + 1
+    }
+}
+
+build_planks(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        a = (k as float) / (n as float) * TAU + rnd(s, 0.0 - 0.4, 0.4) + 1.9
+        rad = r * rnd(s, 0.34, 0.6)
+        size = rnd(s, 3.0, 3.8)
+        p = heap.new(Plank)
+        p.x = cos(a) * rad
+        p.z = sin(a) * rad
+        p.yaw = rnd(s, 0.0, 6.28)
+        p.r = size * 0.42
+        p.st = INTACT
+        list.add_raw(s.planks, p as ptr)
+        k = k + 1
+    }
+}
+
+build_gulls(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        g = heap.new(Gull)
+        g.y = GULL_Y
+        g.a = rnd(s, 0.0, 6.28)
+        g.orbit = r * 0.7
+        g.st = CIRCLE
+        g.t = rnd(s, 1.4, 3.4)
+        g.tgt = NOBODY
+        g.flap = rnd(s, 0.0, 6.28)
+        g.dz = 1.0
+        list.add_raw(s.gulls, g as ptr)
+        k = k + 1
+    }
+}
+
+build_crabs(s: *Sim, r: float, n: int) {
+    k = 0
+    while k < n {
+        c = heap.new(Crab)
+        c.x = rnd(s, 0.0 - 1.0, 1.0) * r * 0.4
+        c.z = rnd(s, 0.0 - 1.0, 1.0) * r * 0.4
+        c.h = rnd(s, 0.0, 6.28)
+        c.st = WALK
+        c.t = rnd(s, 1.0, 3.0)
+        c.spd = 2.5
+        c.ph = rnd(s, 0.0, 6.28)
+        list.add_raw(s.crabs, c as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.crabs) {
+        crab_to(s, crab_at(s, k))
+        k = k + 1
+    }
+}
+
+// ── The beach ball and the pads ────────────────────────────────────────
+
+setup_ball(s: *Sim, r: float) {
+    s.ball_on = true
+    a = rnd(s, 0.0, 6.28)
+    s.ball_x = cos(a) * r * 0.5
+    s.ball_z = sin(a) * r * 0.5
+    s.ball_y = BALL_R + 1.2
+    d = rnd(s, 0.0, 6.28)
+    s.bvx = cos(d) * 7.2
+    s.bvz = sin(d) * 7.2
+    s.bvy = 5.5
+    s.b_roll = 0.0
+    s.b_squash = 0.0
+    s.b_hit_cd = 0.0
+}
+
+update_ball(s: *Sim, dt: float) {
+    if !s.ball_on { return }
+    r = s.r
+    s.b_hit_cd = most(0.0, s.b_hit_cd - dt)
+    s.ball_x = s.ball_x + s.bvx * dt
+    s.ball_z = s.ball_z + s.bvz * dt
+    s.bvy = s.bvy - 26.0 * dt
+    s.ball_y = s.ball_y + s.bvy * dt
+    if s.ball_y < BALL_R {
+        s.ball_y = BALL_R
+        if s.bvy < 0.0 - 1.5 {
+            s.bvy = 0.0 - s.bvy * 0.72
+            s.b_squash = 1.0
+            if hyp(s.ball_x, s.ball_z) < r - 1.0 {
+                sound(s, "boing", 0.35)
+                burst(s, "puff", s.ball_x, 0.26, s.ball_z, 6)
+            }
+        } else {
+            s.bvy = 0.0
+        }
+    }
+    // the lip throws it back
+    dc = hyp(s.ball_x, s.ball_z)
+    if dc == 0.0 { dc = 0.001 }
+    if dc > r - BALL_R - 0.15 {
+        nx = s.ball_x / dc
+        nz = s.ball_z / dc
+        vn = s.bvx * nx + s.bvz * nz
+        if vn > 0.0 {
+            s.bvx = s.bvx - 1.92 * vn * nx
+            s.bvz = s.bvz - 1.92 * vn * nz
+            s.bvx = s.bvx * 0.96
+            s.bvz = s.bvz * 0.96
+            s.ball_x = nx * (r - BALL_R - 0.16)
+            s.ball_z = nz * (r - BALL_R - 0.16)
+            s.b_squash = 1.0
+            s.bvy = most(s.bvy, 4.2)
+            burst(s, "spark", s.ball_x + nx * BALL_R, 0.9, s.ball_z + nz * BALL_R, 12)
+            ring(s, s.ball_x, s.ball_z, 0xffd23f, 0.8, 3.6, 0.4, 0.06)
+            sound(s, "boing", 0.8)
+            shake(s, 0.22, 1.1)
+            if s.b_hit_cd <= 0.0 {
+                pop(s, "BOING!", s.ball_x, 2.4, s.ball_z, juice.PLAIN)
+                s.b_hit_cd = 0.4
+            }
+        }
+    }
+    // kept moving: nudged if it stalls
+    sp = hyp(s.bvx, s.bvz)
+    if sp < 4.2 {
+        q = sp
+        if q == 0.0 { q = 1.0 }
+        k = 4.2 / q
+        s.bvx = s.bvx * k
+        s.bvz = s.bvz * k
+    }
+    s.b_roll = s.b_roll + sp * dt / BALL_R
+    // it slams the cars
+    i = 0
+    while i < cups.TOYS {
+        c = car(s, i)
+        i = i + 1
+        if !c.alive || c.falling || c.y > 1.6 { continue }
+        dx = c.x - s.ball_x
+        dz = c.z - s.ball_z
+        d = hyp(dx, dz)
+        rr = c.rad + BALL_R
+        if d > rr || d < 0.0001 { continue }
+        nx2 = dx / d
+        nz2 = dz / d
+        c.x = s.ball_x + nx2 * rr
+        c.z = s.ball_z + nz2 * rr
+        bsp = hyp(s.bvx, s.bvz)
+        vn2 = c.vx * nx2 + c.vz * nz2
+        push = most(2.5, bsp * 0.85 - least(0.0, vn2) * 0.5)
+        if c.p_big > 0.0 { push = push * 0.62 }
+        if c.scl < 1.0 { push = push * 1.3 }
+        c.vx = c.vx + nx2 * push
+        c.vz = c.vz + nz2 * push
+        c.vy = most(c.vy, 3.4)
+        c.y = most(c.y, 0.12)
+        c.spin = c.spin + (nx2 * cos(c.h) - nz2 * sin(c.h)) * 2.4 + rnd(s, 0.0 - 1.2, 1.2)
+        c.sq = 0.66
+        c.sqv = 0.0
+        c.tilt_vx = c.tilt_vx - 1.6
+        c.hit_flash = most(c.hit_flash, 0.8)
+        if c.last_hit != NOBODY && !car(s, c.last_hit).alive { c.last_hit = NOBODY }
+        s.bvx = s.bvx - nx2 * bsp * 0.28
+        s.bvz = s.bvz - nz2 * bsp * 0.28
+        s.b_squash = 1.0
+        s.bvy = most(s.bvy, 3.2)
+        burst(s, "spark", s.ball_x + nx2 * BALL_R, 1.0, s.ball_z + nz2 * BALL_R, 16)
+        ring(s, c.x, c.z, 0x7fe0ff, 0.8, 4.0, 0.45, 0.06)
+        sound(s, "boing", 1.3)
+        shake(s, 0.34, 1.3)
+        hit_stop(s, 0.04)
+        pop(s, pick_word(s, "BOUNCE!", "BOING!", "BONK!", "", "", 3), c.x, 2.1, c.z, juice.PLAIN)
+        if is_player(c) { cheer(s, 0.6) }
+    }
+    s.b_squash = most(0.0, s.b_squash - dt * 5.0)
+}
+
+update_pads(s: *Sim, dt: float) {
+    r = s.r
+    k = 0
+    while k < list.size(s.pads) {
+        p = pad_at(s, k)
+        k = k + 1
+        p.t = p.t + dt
+        p.squash = most(0.0, p.squash - dt * 3.6)
+        p.cd = most(0.0, p.cd - dt)
+        if hyp(p.x, p.z) >= r - 1.2 { continue }
+        i = 0
+        while i < cups.TOYS {
+            c = car(s, i)
+            i = i + 1
+            if !c.alive || c.falling || c.y > 0.7 || p.cd > 0.0 { continue }
+            d = hyp(c.x - p.x, c.z - p.z)
+            if d > p.r + c.rad * 0.5 { continue }
+            p.cd = 0.45
+            p.squash = 1.0
+            fx0 = sin(c.h)
+            fz0 = cos(c.h)
+            out_ness = c.x * p.x + c.z * p.z
+            c.vy = 12.5
+            c.y = most(c.y, 0.2)
+            c.vx = c.vx + fx0 * 5.4
+            c.vz = c.vz + fz0 * 5.4
+            c.av = c.av * 0.3
+            c.spin = c.spin * 0.4
+            c.tilt_vx = c.tilt_vx + 2.6
+            c.sq = 1.22
+            c.sqv = 0.0
+            sound(s, "boing", 1.5)
+            burst(s, "spark", p.x, 0.5, p.z, 14)
+            ring(s, p.x, p.z, 0x7fe0ff, 1.2, 5.2, 0.5, 0.06)
+            burst(s, "drop", p.x, 0.3, p.z, 10)
+            if out_ness > 0.0 { pop(s, "YEET!", c.x, 2.4, c.z, juice.PLAIN) } else { pop(s, "BOING!", c.x, 2.4, c.z, juice.PLAIN) }
+            if is_player(c) {
+                shake(s, 0.2, 1.0)
+                cheer(s, 0.5)
+            }
+            i = cups.TOYS
+        }
+    }
+}
+
+// ── Gust fans ──────────────────────────────────────────────────────────
+
+update_fans(s: *Sim, dt: float) {
+    r = s.r
+    pl = player(s)
+    k = 0
+    while k < list.size(s.fans) {
+        f = fan_at(s, k)
+        k = k + 1
+        if hyp(f.x, f.z) >= r + 0.4 { continue }
+        f.t = f.t - dt
+        ca = cos(f.a)
+        sa = sin(f.a)
+        if f.st == IDLE {
+            f.spin = lerp(f.spin, 2.4, 1.0 - exp(0.0 - 3.0 * dt))
+            if f.t <= 0.0 {
+                f.st = CHARGE
+                f.t = FAN_CHARGE
+                sound(s, "beep", 0.0)
+                if hyp(pl.x - f.x, pl.z - f.z) < 9.0 { toast(s, "windmill charging!", 0.9) }
+            }
+        } else if f.st == CHARGE {
+            f.spin = lerp(f.spin, 34.0, 1.0 - exp(0.0 - 6.0 * dt))
+            if f.t <= 0.0 {
+                f.st = BLOW
+                f.t = FAN_BLOW
+                sound(s, "whoosh", 1.0)
+                if nearest_fan(s, pl) == k - 1 { shake(s, 0.16, 1.0) } else { shake(s, 0.08, 1.0) }
+                ring(s, f.x + ca * 1.4, f.z + sa * 1.4, 0xd8f6ff, 1.0, 4.6, 0.45, 0.06)
+            }
+        } else {
+            kk = clamp(f.t / FAN_BLOW, 0.0, 1.0)
+            f.spin = lerp(f.spin, 46.0, 1.0 - exp(0.0 - 5.0 * dt))
+            if chance(s, dt * 10.0) { burst(s, "wind", f.x + ca * 3.0, 0.8, f.z + sa * 3.0, 6) }
+            i = 0
+            while i < cups.TOYS {
+                c = car(s, i)
+                i = i + 1
+                if !c.alive || c.falling || c.y > 1.1 { continue }
+                dx = c.x - f.x
+                dz = c.z - f.z
+                along = dx * ca + dz * sa
+                lat = fabs(0.0 - dx * sa + dz * ca)
+                if along < 0.1 || along > FAN_LEN || lat > FAN_W + c.rad * 0.5 { continue }
+                fall = (1.0 - along / FAN_LEN * 0.55) * (1.0 - lat / (FAN_W + c.rad * 0.5) * 0.5)
+                k2 = 17.0 * fall * kk
+                if c.p_big > 0.0 { k2 = k2 * 0.55 }
+                if c.shield > 0.0 { k2 = k2 * 0.7 }
+                c.vx = c.vx + ca * k2 * dt
+                c.vz = c.vz + sa * k2 * dt
+            }
+            if s.ball_on {
+                dx = s.ball_x - f.x
+                dz = s.ball_z - f.z
+                along = dx * ca + dz * sa
+                lat = fabs(0.0 - dx * sa + dz * ca)
+                if along > 0.0 && along < FAN_LEN && lat < FAN_W + 0.9 {
+                    k2 = 16.0 * (1.0 - along / FAN_LEN * 0.5) * kk
+                    s.bvx = s.bvx + ca * k2 * dt * 4.0
+                    s.bvz = s.bvz + sa * k2 * dt * 4.0
+                }
+            }
+            if f.t <= 0.0 {
+                f.st = IDLE
+                f.t = rnd(s, 2.6, 4.6)
+            }
+        }
+        f.turn = f.turn + f.spin * dt
+    }
+}
+
+nearest_fan(s: *Sim, c: *Car) -> int {
+    best = 0 - 1
+    bd = 1.0e9
+    k = 0
+    while k < list.size(s.fans) {
+        f = fan_at(s, k)
+        d = hyp(f.x - c.x, f.z - c.z)
+        if d < bd {
+            bd = d
+            best = k
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// ── Weak planks ────────────────────────────────────────────────────────
+
+hole_at(s: *Sim, x: float, z: float) -> int {
+    k = 0
+    while k < list.size(s.planks) {
+        p = plank_at(s, k)
+        if p.st == OPEN && hyp(x - p.x, z - p.z) < p.r * 0.86 { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+crack_car_in(s: *Sim, c: *Car, p: *Plank) {
+    c.falling = true
+    c.y = 0.0 - 0.25
+    c.vy = 0.0 - 1.5
+    c.saved_fall = false
+    c.spin = rnd(s, 0.0 - 5.0, 5.0)
+    c.teeter_t = 0.0
+    p.st = REFILL
+    p.t = 3.2
+    pop(s, "CRACKED THROUGH!", c.x, 2.4, c.z, juice.BAD)
+    burst(s, "debris", c.x, 0.2, c.z, 10)
+    burst(s, "chips", c.x, 0.2, c.z, 16)
+    ring(s, c.x, c.z, 0xffd23f, 0.8, 4.4, 0.5, 0.05)
+    sound(s, "crumble", 1.0)
+    sound(s, "honk", 1.0)
+    shake(s, 0.3, 1.2)
+    if is_player(c) && s.st == PLAY { s.slow_mo = most(s.slow_mo, 0.4) }
+}
+
+update_planks(s: *Sim, dt: float) {
+    r = s.r
+    k = 0
+    while k < list.size(s.planks) {
+        p = plank_at(s, k)
+        k = k + 1
+        if hyp(p.x, p.z) > r - 1.0 {
+            if p.st == OPEN {
+                p.st = INTACT
+                p.heat = 0.0
+            }
+            continue
+        }
+        p.t = p.t - dt
+        if p.st == INTACT {
+            stepped = false
+            i = 0
+            while i < cups.TOYS {
+                c = car(s, i)
+                i = i + 1
+                if !c.alive || c.falling || c.y > 0.5 { continue }
+                if hyp(c.x - p.x, c.z - p.z) < p.r * 0.95 { stepped = true }
+            }
+            if stepped { p.heat = clamp(p.heat + dt * 1.15, 0.0, 1.0) } else { p.heat = clamp(p.heat - dt * 0.55, 0.0, 1.0) }
+            if p.heat >= 1.0 {
+                p.st = OPEN
+                p.t = 6.5
+                pop(s, "THE FLOOR GAVE!", p.x, 1.6, p.z, juice.BAD)
+                burst(s, "debris", p.x, 0.2, p.z, 14)
+                burst(s, "chips", p.x, 0.1, p.z, 12)
+                sound(s, "crumble", 1.0)
+            }
+        } else if p.st == OPEN {
+            i = 0
+            while i < cups.TOYS {
+                c = car(s, i)
+                i = i + 1
+                if !c.alive || c.falling || c.y > 0.45 || c.p_spr > 0.0 { continue }
+                if c.air_t > 0.2 { continue }
+                if hyp(c.x - p.x, c.z - p.z) < p.r * 0.86 {
+                    crack_car_in(s, c, p)
+                    i = cups.TOYS
+                }
+            }
+            if p.st == OPEN && p.t <= 0.0 {
+                p.st = REFILL
+                p.t = 1.0
+                pop(s, "PATCHED!", p.x, 1.6, p.z, juice.GOOD)
+                sound(s, "thud", 1.0)
+            }
+        } else {
+            p.heat = 0.0
+            if p.t <= 0.0 { p.st = INTACT }
+        }
+    }
+}
+
+// ── The seagull ────────────────────────────────────────────────────────
+
+gull_hit(s: *Sim, g: *Gull, c: *Car) {
+    dc = hyp(c.x, c.z)
+    if dc == 0.0 { dc = 1.0 }
+    nx = c.x / dc
+    nz = c.z / dc
+    pw = 1.0
+    if c.p_big > 0.0 { pw = 0.55 }
+    if c.shield > 0.0 { pw = pw * 0.6 }
+    c.vx = c.vx + nx * 11.5 * pw + g.dx * 4.5 * pw
+    c.vz = c.vz + nz * 11.5 * pw + g.dz * 4.5 * pw
+    c.vy = most(c.vy, 4.6)
+    c.y = most(c.y, 0.1)
+    c.spin = c.spin + rnd(s, 0.0 - 3.2, 3.2)
+    c.sq = 0.62
+    c.sqv = 0.0
+    c.hit_flash = most(c.hit_flash, 0.9)
+    c.last_hit = NOBODY
+    burst(s, "star", c.x, 1.6, c.z, 7)
+    burst(s, "feather", c.x, 1.0, c.z, 14)
+    ring(s, c.x, c.z, 0xffffff, 0.7, 3.4, 0.4, 0.06)
+    pop(s, pick_word(s, "SQUAWK!", "PECK!", "GULL ATTACK!", "", "", 3), c.x, 2.6, c.z, juice.BAD)
+    sound(s, "whoosh", 1.1)
+    sound(s, "bonk", 0.9)
+    shake(s, 0.3, 1.2)
+    hit_stop(s, 0.03)
+    if is_player(c) {
+        cheer(s, 0.5)
+        toast(s, "a seagull kicked you!", 1.4)
+    }
+}
+
+update_gulls(s: *Sim, dt: float) {
+    r = s.r
+    k = 0
+    while k < list.size(s.gulls) {
+        g = gull_at(s, k)
+        k = k + 1
+        g.cd = most(0.0, g.cd - dt)
+        if g.st == CIRCLE {
+            g.a = g.a + dt * 0.85
+            tx = cos(g.a) * g.orbit
+            tz = sin(g.a) * g.orbit
+            // the original's `g.x || tx`: from a standing start it is where it aims
+            if !g.started {
+                g.x = tx
+                g.z = tz
+                g.started = true
+            }
+            g.x = lerp(g.x, tx, 1.0 - exp(0.0 - 3.0 * dt))
+            g.z = lerp(g.z, tz, 1.0 - exp(0.0 - 3.0 * dt))
+            g.y = lerp(g.y, GULL_Y, 1.0 - exp(0.0 - 2.4 * dt))
+            g.flap = g.flap + dt * 7.5
+            g.t = g.t - dt
+            if g.t <= 0.0 && s.st == PLAY {
+                // the player is picked when it can be: a threat you can feel
+                tgt = NOBODY
+                i = 0
+                while i < cups.TOYS {
+                    c = car(s, i)
+                    if c.alive && !c.falling && c.y < 1.2 && tgt == NOBODY { tgt = i }
+                    i = i + 1
+                }
+                if tgt != NOBODY {
+                    g.tgt = tgt
+                    g.st = AIM
+                    g.t = GULL_AIM
+                    sound(s, "whoosh", 0.5)
+                    if tgt == 0 { toast(s, "SEAGULL targeting you!", 1.2) }
+                } else {
+                    g.t = 2.0
+                }
+            }
+        } else if g.st == AIM {
+            ok = g.tgt != NOBODY && car(s, g.tgt).alive && !car(s, g.tgt).falling
+            if !ok {
+                g.st = CIRCLE
+                g.t = rnd(s, 2.0, 4.0)
+                g.tgt = NOBODY
+            } else {
+                c = car(s, g.tgt)
+                g.x = lerp(g.x, c.x, 1.0 - exp(0.0 - 5.0 * dt))
+                g.z = lerp(g.z, c.z, 1.0 - exp(0.0 - 5.0 * dt))
+                g.y = lerp(g.y, 5.4, 1.0 - exp(0.0 - 4.0 * dt))
+                g.flap = g.flap + dt * 15.0
+                g.t = g.t - dt
+                if g.t <= 0.0 {
+                    dx = c.x - g.x
+                    dz = c.z - g.z
+                    d = hyp(dx, dz)
+                    if d == 0.0 { d = 1.0 }
+                    g.dx = dx / d
+                    g.dz = dz / d
+                    g.st = DIVE
+                    g.t = 1.6
+                    sound(s, "whoosh", 1.0)
+                }
+            }
+        } else if g.st == DIVE {
+            g.x = g.x + g.dx * GULL_DIVE * dt
+            g.z = g.z + g.dz * GULL_DIVE * dt
+            g.y = lerp(g.y, 0.95, 1.0 - exp(0.0 - 7.0 * dt))
+            g.flap = g.flap + dt * 3.0
+            hit = false
+            i = 0
+            while i < cups.TOYS {
+                c = car(s, i)
+                i = i + 1
+                if !c.alive || c.falling || c.y > 1.8 { continue }
+                if hyp(c.x - g.x, c.z - g.z) < c.rad + 0.95 {
+                    gull_hit(s, g, c)
+                    hit = true
+                    i = cups.TOYS
+                }
+            }
+            if s.ball_on && hyp(s.ball_x - g.x, s.ball_z - g.z) < BALL_R + 0.9 {
+                s.bvx = s.bvx + g.dx * 11.0
+                s.bvz = s.bvz + g.dz * 11.0
+                s.bvy = most(s.bvy, 6.0)
+                hit = true
+            }
+            g.t = g.t - dt
+            if hit || g.y <= 1.05 || g.t <= 0.0 {
+                g.st = AWAY
+                g.t = 1.5
+                g.vy = 9.0
+            }
+        } else {
+            g.vy = lerp(g.vy, 7.0, 1.0 - exp(0.0 - 2.0 * dt))
+            g.y = g.y + g.vy * dt
+            g.x = g.x + g.dx * 7.0 * dt
+            g.z = g.z + g.dz * 7.0 * dt
+            g.flap = g.flap + dt * 11.0
+            if g.y > GULL_Y - 0.4 || hyp(g.x, g.z) > r * 1.1 {
+                g.a = atan2(g.z, g.x)
+                g.orbit = clamp(r * 0.7, 3.0, r)
+                g.st = CIRCLE
+                g.t = rnd(s, 2.2, 4.4)
+                g.tgt = NOBODY
+            }
+        }
+    }
+}
+
+// ── PINCH the crab ─────────────────────────────────────────────────────
+
+// A new place to wander to. The original reached for ROUND_R * 0.62, an
+// array times a number, so the search never found a place and the crab
+// always settled for one within two units of the middle, where the fight
+// is. That is how it plays, so it is kept.
+crab_to(s: *Sim, c: *Crab) {
+    c.tx = rnd(s, 0.0 - 2.0, 2.0)
+    c.tz = rnd(s, 0.0 - 2.0, 2.0)
+}
+
+update_crabs(s: *Sim, dt: float) {
+    r = s.r
+    k = 0
+    while k < list.size(s.crabs) {
+        c = crab_at(s, k)
+        k = k + 1
+        c.cd = most(0.0, c.cd - dt)
+        c.ph = c.ph + dt * 9.0
+        if hyp(c.x, c.z) >= r + 0.6 { continue }
+        if c.st == STUN {
+            c.t = c.t - dt
+            c.flip = lerp(c.flip, 1.0, 1.0 - exp(0.0 - 8.0 * dt))
+            if c.t <= 0.0 {
+                c.st = WALK
+                c.flip = 0.0
+                crab_to(s, c)
+            }
+        } else {
+            c.flip = lerp(c.flip, 0.0, 1.0 - exp(0.0 - 6.0 * dt))
+            dx = c.tx - c.x
+            dz = c.tz - c.z
+            d = hyp(dx, dz)
+            if d < 0.6 {
+                c.t = c.t - dt
+                if c.t <= 0.0 {
+                    crab_to(s, c)
+                    c.t = rnd(s, 1.4, 3.2)
+                }
+            } else {
+                want = atan2(dx, dz)
+                da = wrap(want - c.h)
+                c.h = c.h + clamp(da, 0.0 - 3.0 * dt, 3.0 * dt)
+                sp = c.spd * (1.0 + 0.35 * sin(c.ph * 0.5))
+                c.x = c.x + sin(c.h) * sp * dt
+                c.z = c.z + cos(c.h) * sp * dt
+            }
+            // it pinches anything close
+            i = 0
+            while i < cups.TOYS {
+                a = car(s, i)
+                i = i + 1
+                if !a.alive || a.falling || a.y > 1.4 || a.cd_crab > 0.0 { continue }
+                ddx = a.x - c.x
+                ddz = a.z - c.z
+                dd = hyp(ddx, ddz)
+                if dd == 0.0 { dd = 0.001 }
+                if dd > 2.15 + a.rad * 0.35 { continue }
+                nx = ddx / dd
+                nz = ddz / dd
+                pw = 1.0
+                if a.p_big > 0.0 { pw = 0.6 }
+                if a.shield > 0.0 { pw = pw * 0.65 }
+                a.vx = a.vx + nx * 10.5 * pw
+                a.vz = a.vz + nz * 10.5 * pw
+                if chance(s, 0.5) { a.spin = a.spin - 2.6 } else { a.spin = a.spin + 2.6 }
+                a.sq = 0.7
+                a.sqv = 0.0
+                a.hit_flash = most(a.hit_flash, 0.8)
+                a.cd_crab = 1.1
+                c.cd = 0.7
+                burst(s, "spark", c.x + nx * 1.2, 0.7, c.z + nz * 1.2, 14)
+                ring(s, c.x, c.z, 0xff5a3d, 0.8, 3.4, 0.42, 0.06)
+                pop(s, pick_word(s, "PINCH!", "SNAP!", "OUCH!", "", "", 3), a.x, 2.4, a.z, juice.BAD)
+                sound(s, "boing", 0.7)
+                sound(s, "thud", 1.0)
+                if is_player(a) {
+                    shake(s, 0.26, 1.1)
+                    toast(s, "the crab pinched you!", 1.3)
+                } else {
+                    shake(s, 0.12, 1.1)
+                }
+            }
+        }
+        // a hard ram flips it over: a real answer to the crab
+        if c.st == WALK {
+            i = 0
+            while i < cups.TOYS {
+                a = car(s, i)
+                i = i + 1
+                if !a.alive || a.falling { continue }
+                ddx = c.x - a.x
+                ddz = c.z - a.z
+                dd = hyp(ddx, ddz)
+                if dd == 0.0 { dd = 0.001 }
+                if dd > 2.0 + a.rad * 0.3 { continue }
+                sp = hyp(a.vx, a.vz)
+                nx = ddx / dd
+                nz = ddz / dd
+                a.x = c.x - nx * (2.0 + a.rad * 0.3)
+                a.z = c.z - nz * (2.0 + a.rad * 0.3)
+                if sp > 8.5 || a.p_big > 0.0 || a.boost_t > 0.25 {
+                    c.st = STUN
+                    c.t = 2.6
+                    c.x = c.x + nx * 1.4
+                    c.z = c.z + nz * 1.4
+                    burst(s, "star", c.x, 1.4, c.z, 6)
+                    burst(s, "spark", c.x, 0.8, c.z, 12)
+                    pop(s, "FLIPPED!", c.x, 2.2, c.z, juice.GOOD)
+                    sound(s, "boing", 1.1)
+                    sound(s, "thud", 1.0)
+                    shake(s, 0.2, 1.1)
+                    if is_player(a) {
+                        award(s, a, 60)
+                        cheer(s, 0.6)
+                    }
+                } else {
+                    a.vx = a.vx - nx * 4.5
+                    a.vz = a.vz - nz * 4.5
+                    a.sq = 0.82
+                }
+            }
+        }
+        // kept on the plate
+        dc = hyp(c.x, c.z)
+        if dc > r - 1.1 {
+            kq = (r - 1.1) / dc
+            c.x = c.x * kq
+            c.z = c.z * kq
+            crab_to(s, c)
+        }
+    }
+}
+
+// ── Crates ─────────────────────────────────────────────────────────────
+
+spawn_crate(s: *Sim, kind: int, x: float, z: float) {
+    p = heap.new(Crate)
+    p.kind = kind
+    p.x = x
+    p.z = z
+    p.y = 22.0
+    p.t = rnd(s, 0.0, 6.0)
+    p.life = 26.0
+    list.add_raw(s.crates, p as ptr)
+}
+
+clear_crates(s: *Sim) {
+    k = 0
+    while k < list.size(s.crates) {
+        heap.free(crate_at(s, k))
+        k = k + 1
+    }
+    list.clear(s.crates)
+}
+
+remove_crate(s: *Sim, k: int) {
+    p = crate_at(s, k)
+    list.remove(s.crates, k)
+    heap.free(p)
+}
+
+// SLAM: a shockwave that throws everything near.
+slam_blast(s: *Sim, c: *Car) {
+    sound(s, "slam", 1.0)
+    ring(s, c.x, c.z, 0xff7ab8, 0.8, SLAM_R * 1.6, 0.55, 0.06)
+    ring(s, c.x, c.z, 0xfff6e6, 0.5, SLAM_R, 0.4, 0.08)
+    burst(s, "spark", c.x, 0.7, c.z, 30)
+    burst(s, "goo_pink", c.x, 0.6, c.z, 26)
+    hits = 0
+    i = 0
+    while i < cups.TOYS {
+        o = car(s, i)
+        i = i + 1
+        if o.i == c.i || !o.alive || o.falling { continue }
+        dx = o.x - c.x
+        dz = o.z - c.z
+        d = hyp(dx, dz)
+        if d > SLAM_R || d < 0.001 { continue }
+        nx = dx / d
+        nz = dz / d
+        k = 1.0 - d / SLAM_R
+        p = (10.0 + 12.0 * k) * k
+        if o.p_big > 0.0 { p = p * 0.5 }
+        if o.scl < 1.0 { p = p * 1.25 }
+        o.vx = o.vx + nx * p
+        o.vz = o.vz + nz * p
+        o.vy = most(o.vy, 2.2 + k * 2.4)
+        o.y = most(o.y, 0.1)
+        o.spin = o.spin + (nx * cos(o.h) - nz * sin(o.h)) * 2.6 + rnd(s, 0.0 - 1.0, 1.0)
+        o.sq = 0.7
+        o.sqv = 0.0
+        o.tilt_vx = o.tilt_vx + 2.2
+        o.hit_flash = most(o.hit_flash, 0.9)
+        if o.last_hit == NOBODY || !car(s, o.last_hit).alive { o.last_hit = c.i }
+        hits = hits + 1
+    }
+    if is_player(c) && hits > 0 { c.score = c.score + hits * 40 }
+    if s.ball_on {
+        dx = s.ball_x - c.x
+        dz = s.ball_z - c.z
+        d = hyp(dx, dz)
+        if d < SLAM_R && d > 0.001 {
+            s.bvx = s.bvx + dx / d * 13.0 * (1.0 - d / SLAM_R)
+            s.bvz = s.bvz + dz / d * 13.0 * (1.0 - d / SLAM_R)
+            s.bvy = most(s.bvy, 5.0)
+        }
+    }
+    // the floor takes it too: weak planks near crack open
+    k2 = 0
+    while k2 < list.size(s.planks) {
+        pl = plank_at(s, k2)
+        if pl.st == INTACT && hyp(pl.x - c.x, pl.z - c.z) < SLAM_R * 0.8 { pl.heat = 1.0 }
+        k2 = k2 + 1
+    }
+    if hits > 0 { pop(s, "SLAM! x${hits}", c.x, 3.1, c.z, juice.GOOD) } else { pop(s, "SLAM!", c.x, 3.1, c.z, juice.GOOD) }
+    shake(s, 0.5, 1.3)
+    hit_stop(s, 0.07)
+    if is_player(c) { cheer(s, 0.5 + (hits as float) * 0.2) }
+}
+
+apply_pow(s: *Sim, c: *Car, kind: int) {
+    d = cups.pow(kind)
+    match kind {
+        0 -> { c.p_big = d.dur }
+        1 -> { c.p_mag = d.dur }
+        2 -> {
+            c.p_spr = d.dur
+            c.hop_t = 0.0
+        }
+        3 -> {
+            c.p_shl = d.dur
+            c.shield = 1.0
+        }
+        4 -> {
+            c.p_nit = d.dur
+            c.boost_cd = 0.0
+            c.boost_t = 0.4
+        }
+        5 -> { c.p_slam = d.dur }
+        _ -> {
+            c.p_goo = d.dur
+            c.spin = c.spin + rnd(s, 0.0 - 7.0, 7.0)
+            c.av = 0.0
+        }
+    }
+    if kind == cups.SLAM {
+        slam_blast(s, c)
+        return
+    }
+    if d.bad { sound(s, "pickup_bad", 1.0) } else { sound(s, "pickup", 1.0) }
+    burst(s, "spark", c.x, 1.3, c.z, 22)
+    if d.bad {
+        pop(s, d.label, c.x, 2.6, c.z, juice.BAD)
+        shake(s, 0.3, 1.0)
+        if is_player(c) {
+            hit_stop(s, 0.05)
+            sound(s, "lose", 1.0)
+        }
+    } else {
+        pop(s, "${d.label}!", c.x, 2.6, c.z, juice.GOOD)
+        if is_player(c) { shake(s, 0.2, 1.0) }
+    }
+}
+
+update_crates(s: *Sim, dt: float) {
+    if s.st == PLAY {
+        s.pow_timer = s.pow_timer - dt
+        if s.pow_timer <= 0.0 {
+            s.pow_timer = rnd(s, 6.0, 10.0)
+            kind = cups.crate_pick(s.cup, unit(s))
+            a = rnd(s, 0.0, 6.28)
+            rr = sqrt(unit(s)) * (s.r - 2.2) * 0.72
+            spawn_crate(s, kind, cos(a) * rr, sin(a) * rr)
+        }
+    }
+    k = list.size(s.crates) - 1
+    while k >= 0 {
+        p = crate_at(s, k)
+        gone = false
+        p.t = p.t + dt
+        p.life = p.life - dt
+        if !p.landed {
+            p.vy = p.vy - 30.0 * dt
+            p.y = p.y + p.vy * dt
+            if p.y <= 0.55 {
+                p.y = 0.55
+                p.landed = true
+                p.vy = 0.0
+                burst(s, "spark", p.x, 0.4, p.z, 10)
+                sound(s, "thud", 1.0)
+            }
+        }
+        // the floor crumbles under a crate: it drops away with the tiles
+        if p.landed && hyp(p.x, p.z) > s.r - 1.1 {
+            burst(s, "splash", p.x, 0.0, p.z, 10)
+            pop(s, "gone!", p.x, 1.4, p.z, juice.PLAIN)
+            remove_crate(s, k)
+            gone = true
+        }
+        if !gone && p.landed {
+            i = 0
+            while i < cups.TOYS {
+                c = car(s, i)
+                i = i + 1
+                if !c.alive || c.falling { continue }
+                if hyp(c.x - p.x, c.z - p.z) < c.rad + 0.9 {
+                    kind = p.kind
+                    remove_crate(s, k)
+                    gone = true
+                    apply_pow(s, c, kind)
+                    i = cups.TOYS
+                }
+            }
+        }
+        if !gone && p.life <= 0.0 { remove_crate(s, k) }
+        k = k - 1
+    }
+}
+
+// The crates' timers that keep running after a round is decided.
+soft_pows(c: *Car, dt: float) {
+    c.p_big = most(0.0, c.p_big - dt)
+    c.p_mag = most(0.0, c.p_mag - dt)
+    c.p_spr = most(0.0, c.p_spr - dt)
+}
+
+// ── Score, combo, knockouts ────────────────────────────────────────────
+
+combo_of(c: *Car) -> int {
+    if c.combo_t > 0.0 {
+        v = c.combo + 1
+        if v > 4 { v = 4 }
+        return v
+    }
+    return 1
+}
+
+award(s: *Sim, c: *Car, pts: int) {
+    if is_player(c) && s.st != MENU {
+        c.score = c.score + pts
+        pop(s, "+${pts}", c.x, 2.9, c.z, juice.GOOD)
+    }
+}
+
+award_ko(s: *Sim, by: *Car, victim: *Car) {
+    mult = combo_of(by)
+    by.combo = mult
+    by.combo_t = 4.5
+    pts = 150 * mult
+    by.score = by.score + pts
+    if !is_player(by) { return }
+    by.r_kos = by.r_kos + 1
+    if mult > 1 { pop(s, "KO! x${mult}", victim.x, 3.4, victim.z, juice.GOOD) } else { pop(s, "KO!", victim.x, 3.4, victim.z, juice.GOOD) }
+    pop(s, "+${pts}", by.x, 4.6, by.z, juice.GOOD)
+    cheer(s, 0.5 + (mult as float) * 0.25)
+    add_heat(s, 22.0 + (mult as float) * 6.0)
+    sound(s, "heat", 1.0)
+    if mult >= 3 {
+        toast(s, "COMBO x${mult}!", 1.4)
+        flash(s)
+    }
+    hit_stop(s, 0.05 + (mult as float) * 0.02)
+    // the crown: the bountied toy pays a fat bonus
+    if victim.i == s.bounty {
+        bonus = BOUNTY_PTS * mult
+        by.score = by.score + bonus
+        pop(s, "BOUNTY DOWN! +${bonus}", victim.x, 5.4, victim.z, juice.GOOD)
+        burst(s, "confetti", victim.x, 3.2, victim.z, 60)
+        cheer(s, 1.2)
+        sound(s, "cheer", 1.2)
+        flash(s)
+        drop_bounty(s)
+        s.bounty_t = 6.0
+    } else {
+        extra = 0
+        label = ""
+        if by.boost_t > 0.0 {
+            extra = extra + 75
+            label = "BOOST KO!"
+        }
+        if by.revenge_of == victim.i {
+            extra = extra + 75
+            if label == "" { label = "REVENGE!" } else { label = "${label} + REVENGE!" }
+            by.revenge_of = NOBODY
+        }
+        if extra > 0 {
+            by.score = by.score + extra
+            pop(s, "${label} +${extra}", victim.x, 4.5, victim.z, juice.GOOD)
+            sound(s, "beep", 1.0)
+        }
+    }
+}
+
+// ── The bounty crown ───────────────────────────────────────────────────
+
+drop_bounty(s: *Sim) { s.bounty = NOBODY }
+
+pick_bounty(s: *Sim, quiet_first: bool) {
+    best = NOBODY
+    bs = 0 - 1
+    bscore = 0 - 1
+    k = 1
+    while k < cups.TOYS {
+        c = car(s, k)
+        if c.active && c.alive && !c.falling && !c.in_sea {
+            v = c.kos * 2 + c.wins
+            if v > bs || (v == bs && c.score > bscore) {
+                bs = v
+                bscore = c.score
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    s.bounty = best
+    if best == NOBODY { return }
+    s.bounty_t = 18.0
+    s.bounty_pulse = 0.4
+    if !quiet_first {
+        sound(s, "beep", 1.0)
+        b = car(s, best)
+        ring(s, b.x, b.z, 0xffc72e, 1.0, 4.4, 0.7, 0.06)
+    }
+}
+
+update_bounty(s: *Sim, dt: float) {
+    if s.bounty != NOBODY {
+        b = car(s, s.bounty)
+        // a FALLING bounty keeps its crown until the KO is settled
+        if !b.alive || b.in_sea {
+            drop_bounty(s)
+            if s.bounty_t <= 0.0 { s.bounty_t = 8.0 }
+            return
+        }
+        if !b.falling {
+            s.bounty_t = s.bounty_t - dt
+            s.bounty_pulse = s.bounty_pulse - dt
+            if s.bounty_pulse <= 0.0 {
+                s.bounty_pulse = 1.15
+                ring(s, b.x, b.z, 0xffc72e, 0.7, 3.2, 0.8, 0.06)
+            }
+            if s.bounty_t <= 0.0 { pick_bounty(s, false) }
+        }
+    } else {
+        s.bounty_t = s.bounty_t - dt
+        if s.bounty_t <= 0.0 { pick_bounty(s, true) }
+    }
+}
+
+// ── HEAT and OVERDRIVE (the player's) ──────────────────────────────────
+
+reset_heat(s: *Sim) {
+    s.heat = 0.0
+    s.heat_idle = 0.0
+    s.ovr_t = 0.0
+    s.ovr_auto = 0.0
+}
+
+add_heat(s: *Sim, n: float) {
+    if s.st != PLAY || s.ovr_t > 0.0 { return }
+    before = s.heat
+    s.heat = clamp(s.heat + n, 0.0, HEAT_MAX)
+    s.heat_idle = 0.0
+    if s.heat >= HEAT_MAX && before < HEAT_MAX {
+        sound(s, "beep", 1.0)
+        toast(s, "overdrive ready - press E!", 2.2)
+        p = player(s)
+        pop(s, "READY!", p.x, 3.2, p.z, juice.GOOD)
+        s.ovr_auto = 7.0
+    }
+}
+
+fire_overdrive(s: *Sim) -> bool {
+    p = player(s)
+    if s.heat < HEAT_MAX || s.ovr_t > 0.0 || !p.alive || s.st != PLAY { return false }
+    s.heat = 0.0
+    s.ovr_auto = 0.0
+    s.ovr_t = OVER_T
+    p.ovr = OVER_T
+    flash(s)
+    shake(s, 0.85, 1.5)
+    hit_stop(s, 0.09)
+    cheer(s, 1.4)
+    sound(s, "overdrive", 1.0)
+    pop(s, "OVERDRIVE!", p.x, 4.0, p.z, juice.GOOD)
+    ring(s, p.x, p.z, 0xffb43d, 1.2, 12.0, 0.65, 0.12)
+    ring(s, p.x, p.z, 0xfff3c4, 0.8, 8.0, 0.45, 0.06)
+    burst(s, "star", p.x, 1.4, p.z, 16)
+    burst(s, "spark", p.x, 1.0, p.z, 40)
+    burst(s, "confetti", p.x, 2.2, p.z, 48)
+    return true
+}
+
+tick_heat(s: *Sim, dt: float) {
+    if s.ovr_t > 0.0 {
+        s.ovr_t = most(0.0, s.ovr_t - dt)
+        if s.ovr_t <= 0.0 {
+            player(s).ovr = 0.0
+            toast(s, "overdrive spent", 1.2)
+        }
+    } else if s.st == PLAY {
+        s.heat_idle = s.heat_idle + dt
+        if s.ovr_auto > 0.0 {
+            s.ovr_auto = s.ovr_auto - dt
+            if s.ovr_auto <= 0.0 { _f = fire_overdrive(s) }
+        }
+        // a gauge you stop feeding cools down slowly
+        if s.heat_idle > 4.0 && s.heat > 0.0 { s.heat = most(0.0, s.heat - dt * 7.0) }
+    }
+}
+
+// ── The crowd surge (SPACE while you are out) ──────────────────────────
+
+reset_crowd(s: *Sim) {
+    s.surge_charges = 3
+    s.crowd_cd = 0.0
+}
+
+crowd_surge(s: *Sim) {
+    if s.surge_charges <= 0 || s.crowd_cd > 0.0 {
+        if s.surge_charges <= 0 { toast(s, "the crowd is out of puff", 1.0) }
+        return
+    }
+    s.surge_charges = s.surge_charges - 1
+    s.crowd_cd = 7.0
+    big_r = s.r
+    ring(s, 0.0, 0.0, 0xffd23f, 1.6, big_r * 2.1, 0.55, 0.16)
+    ring(s, 0.0, 0.0, 0xfff6e6, 1.1, big_r * 1.5, 0.40, 0.10)
+    flash(s)
+    shake(s, 0.7, 1.4)
+    hit_stop(s, 0.10)
+    burst(s, "debris", 0.0, 0.0, 0.0, 14)
+    cheer(s, 1.5)
+    sound(s, "crumble", 1.0)
+    pop(s, "CROWD SURGE!", 0.0, 3.4, 0.0, juice.GOOD)
+    k = 1
+    while k < cups.TOYS {
+        c = car(s, k)
+        k = k + 1
+        if !c.alive || c.falling { continue }
+        d = hyp(c.x, c.z)
+        if d == 0.0 { d = 0.001 }
+        // strongest near the lip: that is where a shove finishes a toy
+        near = clamp((d - big_r * 0.42) / (big_r * 0.58), 0.0, 1.0)
+        f = 5.4 + near * 8.6
+        c.vx = c.vx + c.x / d * f
+        c.vz = c.vz + c.z / d * f
+        c.tilt_vx = c.tilt_vx + rnd(s, 0.0 - 3.0, 3.0)
+        c.tilt_vz = c.tilt_vz + rnd(s, 0.0 - 3.0, 3.0)
+    }
+    burst(s, "confetti", 0.0, 1.2, 0.0, 50)
+    toast(s, "crowd surge! ${s.surge_charges} left", 1.4)
+}
+
+// ── HOT POTATO ─────────────────────────────────────────────────────────
+
+pot_from(s: *Sim) -> int {
+    if s.mode == ATTACK { return cups.NEVER }
+    return cup_of(s).pot_from
+}
+
+drop_potato(s: *Sim) {
+    s.pot_on = false
+    s.pot_car = NOBODY
+}
+
+start_potato(s: *Sim) {
+    n = rolling_count(s)
+    if n == 0 { return }
+    want = (unit(s) * (n as float)) as int
+    pick = NOBODY
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        if c.alive && !c.falling {
+            if want == 0 && pick == NOBODY { pick = k }
+            want = want - 1
+        }
+        k = k + 1
+    }
+    if pick == NOBODY { return }
+    c = car(s, pick)
+    s.pot_on = true
+    s.pot_car = pick
+    s.pot_t = POT_FUSE
+    s.pot_cool = 0.6
+    if pick == 0 { banner(s, "HOT POTATO!", "ram someone - do NOT hold it!") } else { banner(s, "HOT POTATO!", "${c.name} is holding the bomb") }
+    ring(s, c.x, c.z, 0xff5a4d, 1.0, 5.2, 0.7, 0.06)
+    burst(s, "spark", c.x, 1.4, c.z, 14)
+    sound(s, "beep", 1.0)
+}
+
+pass_potato(s: *Sim, from: *Car, to: *Car) {
+    s.pot_car = to.i
+    s.pot_t = POT_FUSE * 0.94
+    s.pot_cool = 0.7
+    pop(s, "PASSED!", to.x, 3.7, to.z, juice.GOOD)
+    if is_player(from) {
+        award(s, from, 150)
+        cheer(s, 0.5)
+    }
+    ring(s, to.x, to.z, 0xffd23f, 0.8, 3.8, 0.5, 0.06)
+    sound(s, "beep", 0.0)
+    sound(s, "bonk", 0.7)
+}
+
+potato_boom(s: *Sim) {
+    c = car(s, s.pot_car)
+    x = c.x
+    z = c.z
+    pr = POT_R
+    drop_potato(s)
+    s.pot_timer = rnd(s, 13.0, 19.0)
+    ring(s, x, z, 0xfff2b0, 1.0, pr * 2.0, 0.8, 0.1)
+    ring(s, x, z, 0xff8a4d, 0.6, pr * 1.3, 0.6, 0.12)
+    burst(s, "spark", x, 1.1, z, 66)
+    burst(s, "star", x, 1.6, z, 16)
+    burst(s, "shrapnel", x, 0.9, z, 30)
+    burst(s, "smoke", x, 1.4, z, 22)
+    pop(s, "BOOM!", x, 3.4, z, juice.BAD)
+    sound(s, "boom", 1.0)
+    sound(s, "crumble", 1.0)
+    hit_stop(s, 0.13)
+    shake(s, 0.85, 1.6)
+    flash(s)
+    cheer(s, 1.2)
+    k = 0
+    while k < cups.TOYS {
+        o = car(s, k)
+        k = k + 1
+        if !o.alive || o.falling { continue }
+        dx = o.x - x
+        dz = o.z - z
+        d = hyp(dx, dz)
+        if d > pr { continue }
+        f = 1.0 - d / pr
+        nx = rnd(s, 0.0 - 1.0, 1.0)
+        nz = rnd(s, 0.0 - 1.0, 1.0)
+        if d > 0.01 {
+            nx = dx / d
+            nz = dz / d
+        }
+        imp = (10.0 + f * 24.0) * (1.25 / o.mass)
+        o.vx = o.vx + nx * imp
+        o.vz = o.vz + nz * imp
+        o.spin = o.spin + rnd(s, 0.0 - 6.0, 6.0) * f
+        o.last_hit = c.i
+        o.sq = 0.62
+        o.sqv = 0.0
+        o.hit_flash = 1.0
+        o.eye_shake = 1.0
+        o.tilt_vx = o.tilt_vx - f * 2.2
+        if o.i == c.i {
+            o.vy = 9.5
+            o.y = most(o.y, 0.25)
+            o.sq = 1.3
+            o.tilt_vx = o.tilt_vx + 3.4
+        }
+    }
+    if s.st == PLAY {
+        if is_player(c) { toast(s, "the bomb went off in your hands!", 1.8) } else { toast(s, "${c.name} held it too long!", 1.8) }
+    }
+}
+
+update_potato(s: *Sim, dt: float) {
+    s.pot_tick = most(0.0, s.pot_tick - dt)
+    if !s.pot_on {
+        from = pot_from(s)
+        if s.round >= from && from < cups.NEVER {
+            s.pot_timer = s.pot_timer - dt
+            if s.pot_timer <= 0.0 { start_potato(s) }
+        } else {
+            s.pot_timer = most(s.pot_timer, 7.0)
+        }
+        return
+    }
+    c = car(s, s.pot_car)
+    if !c.alive || c.in_sea {
+        drop_potato(s)
+        s.pot_timer = rnd(s, 9.0, 14.0)
+        return
+    }
+    if !c.falling {
+        s.pot_t = s.pot_t - dt
+        s.pot_cool = most(0.0, s.pot_cool - dt)
+        if s.pot_t < 2.4 && s.pot_tick <= 0.0 {
+            s.pot_tick = 0.5
+            if s.pot_t < 1.8 { s.pot_tick = 0.34 }
+            if s.pot_t < 1.1 { s.pot_tick = 0.2 }
+            sound(s, "beep", 0.0)
+        }
+        if s.pot_t <= 0.0 { potato_boom(s) }
+    }
+}
+
+// ── SURF SURGE ─────────────────────────────────────────────────────────
+
+surge_from(s: *Sim) -> int {
+    if s.mode == ATTACK { return cups.NEVER }
+    return cup_of(s).surge_from
+}
+
+kill_surge(s: *Sim) { s.surge_on = false }
+
+start_surge(s: *Sim) {
+    a = rnd(s, 0.0, 6.28)
+    s.surge_on = true
+    s.surge_st = WARN
+    s.surge_t = 2.7
+    s.surge_p = 0.0
+    s.surge_dx = cos(a)
+    s.surge_dz = sin(a)
+    sound(s, "beep", 0.0)
+    sound(s, "whoosh", 0.6)
+}
+
+update_surge(s: *Sim, dt: float) {
+    r = s.r
+    from = surge_from(s)
+    if !s.surge_on {
+        if s.round < from || from >= cups.NEVER { return }
+        s.surge_wait = s.surge_wait - dt
+        if s.surge_wait <= 0.0 { start_surge(s) }
+        return
+    }
+    s.surge_t = s.surge_t - dt
+    if s.surge_st == WARN {
+        s.surge_p = 0.0 - (r + 1.6)
+        if s.surge_t <= 0.0 {
+            s.surge_st = RUN
+            s.surge_p = 0.0 - (r + 1.6)
+            sound(s, "whoosh", 1.2)
+            burst(s, "spray", s.surge_dx * s.surge_p, 0.6, s.surge_dz * s.surge_p, 26)
+        }
+        return
+    }
+    s.surge_p = s.surge_p + SURGE_SPEED * dt
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        k = k + 1
+        if !c.alive || c.falling || c.y > 0.6 { continue }
+        proj = c.x * s.surge_dx + c.z * s.surge_dz
+        gap = fabs(proj - s.surge_p)
+        if gap > SURGE_BAND { continue }
+        if hyp(c.x, c.z) > r + 0.5 { continue }
+        f = 1.0 - gap / SURGE_BAND
+        c.vx = c.vx + s.surge_dx * SURGE_PUSH * f * dt
+        c.vz = c.vz + s.surge_dz * SURGE_PUSH * f * dt
+        c.spin = c.spin + rnd(s, 0.0 - 1.4, 1.4) * f
+        c.sq = least(c.sq, 0.9)
+    }
+    if chance(s, dt * 12.0) {
+        a = rnd(s, 0.0 - 1.0, 1.0) * (r + 1.5)
+        burst(s, "spray", s.surge_dx * s.surge_p - s.surge_dz * a, 0.4, s.surge_dz * s.surge_p + s.surge_dx * a, 6)
+    }
+    if fabs(s.surge_p) > r + 5.5 {
+        kill_surge(s)
+        s.surge_wait = rnd(s, 9.0, 15.0)
+    }
+}
+
+// ── HOT SEAT ───────────────────────────────────────────────────────────
+
+kill_seat(s: *Sim) {
+    s.seat_on = false
+    s.seat_holder = NOBODY
+}
+
+start_seat(s: *Sim, r: float) {
+    a = rnd(s, 0.0, 6.28)
+    rr = rnd(s, 0.0, r * 0.4)
+    s.seat_on = true
+    s.seat_x = cos(a) * rr
+    s.seat_z = sin(a) * rr
+    s.seat_y = 7.0
+    s.seat_tx = s.seat_x
+    s.seat_tz = s.seat_z
+    s.seat_st = DROP
+    s.seat_t = 1.1
+    s.seat_move = SEAT_MOVE
+    s.seat_hold = 0.0
+    s.seat_holder = NOBODY
+    s.seat_empty = 0.0
+    s.seat_tick = 0.0
+    s.seat_warn = false
+    s.seat_ph = 0.0
+}
+
+seat_hop(s: *Sim, r: float) {
+    k = 0
+    while k < 8 {
+        a = rnd(s, 0.0, 6.28)
+        rr = rnd(s, 0.6, r * 0.58)
+        nx = cos(a) * rr
+        nz = sin(a) * rr
+        if hyp(nx - s.seat_x, nz - s.seat_z) > 3.4 {
+            s.seat_tx = nx
+            s.seat_tz = nz
+            k = 8
+        }
+        k = k + 1
+    }
+    // The original zeroed the hold here, and as the seat hops every 6.5 s
+    // nobody could ever hold it the 10 s that takes the round. The port
+    // keeps the hold: the holder has to chase the seat, and the hold drains
+    // while they are off it (the original's own grace, below).
+    s.seat_st = HOP
+    s.seat_t = 0.75
+    banner(s, "THE SEAT MOVED!", "everyone scrambles")
+    sound(s, "whoosh", 0.9)
+}
+
+update_seat(s: *Sim, dt: float) {
+    if s.mode != HOTSEAT {
+        kill_seat(s)
+        return
+    }
+    r = s.r
+    if !s.seat_on { start_seat(s, r) }
+    s.seat_ph = s.seat_ph + dt
+    if s.seat_st == DROP {
+        s.seat_y = lerp(s.seat_y, 0.0, 1.0 - exp(0.0 - 6.0 * dt))
+        s.seat_t = s.seat_t - dt
+        if s.seat_t <= 0.0 {
+            s.seat_y = 0.0
+            s.seat_st = SIT
+            s.seat_move = SEAT_MOVE
+            ring(s, s.seat_x, s.seat_z, 0xff4d8d, 1.0, 6.0, 0.5, 0.06)
+            sound(s, "thud", 1.0)
+            burst(s, "puff", s.seat_x, 0.2, s.seat_z, 16)
+            shake(s, 0.2, 1.0)
+        }
+    } else if s.seat_st == SIT {
+        s.seat_y = lerp(s.seat_y, 0.0, 1.0 - exp(0.0 - 8.0 * dt))
+        s.seat_move = s.seat_move - dt
+        if s.seat_move <= 1.2 && !s.seat_warn {
+            s.seat_warn = true
+            sound(s, "beep", 0.0)
+            ring(s, s.seat_x, s.seat_z, 0xffc72e, 1.4, 4.2, 0.5, 0.06)
+            if s.st == PLAY { toast(s, "the seat is about to hop!", 1.1) }
+        }
+        if s.seat_move <= 0.0 {
+            seat_hop(s, r)
+            s.seat_warn = false
+        }
+    } else {
+        s.seat_t = s.seat_t - dt
+        k = 1.0 - clamp(s.seat_t / 0.75, 0.0, 1.0)
+        s.seat_x = lerp(s.seat_x, s.seat_tx, 1.0 - exp(0.0 - 5.0 * dt))
+        s.seat_z = lerp(s.seat_z, s.seat_tz, 1.0 - exp(0.0 - 5.0 * dt))
+        s.seat_y = sin(k * PI) * 3.4
+        if s.seat_t <= 0.0 {
+            s.seat_x = s.seat_tx
+            s.seat_z = s.seat_tz
+            s.seat_y = 0.0
+            s.seat_st = SIT
+            s.seat_move = SEAT_MOVE
+            s.seat_warn = false
+            ring(s, s.seat_x, s.seat_z, 0xff4d8d, 1.0, 5.4, 0.45, 0.06)
+            sound(s, "thud", 1.0)
+            burst(s, "confetti", s.seat_x, 1.4, s.seat_z, 22)
+            shake(s, 0.18, 1.0)
+        }
+    }
+    // who is sitting on it
+    inside = NOBODY
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        if c.alive && !c.falling && c.y <= 1.6 && inside == NOBODY {
+            if hyp(c.x - s.seat_x, c.z - s.seat_z) < SEAT_R + c.rad * 0.3 { inside = k }
+        }
+        k = k + 1
+    }
+    if inside != NOBODY {
+        c = car(s, inside)
+        if s.seat_holder != NOBODY && s.seat_holder != inside { s.seat_hold = 0.0 }
+        s.seat_holder = inside
+        s.seat_empty = 0.0
+        s.seat_hold = s.seat_hold + dt
+        s.seat_tick = s.seat_tick + dt
+        if s.seat_tick >= 0.5 {
+            s.seat_tick = s.seat_tick - 0.5
+            c.score = c.score + 12
+            if is_player(c) && chance(s, 0.5) { pop(s, "+12", c.x, 2.4, c.z, juice.GOOD) }
+        }
+        if s.seat_hold >= SEAT_GOAL {
+            pop(s, "SEAT HELD!", c.x, 3.4, c.z, juice.GOOD)
+            burst(s, "confetti", c.x, 2.6, c.z, 54)
+            cheer(s, 1.3)
+            sound(s, "cheer", 1.2)
+            flash(s)
+            end_round(s, inside, NOBODY)
+            return
+        }
+        if is_player(c) && s.seat_hold > SEAT_GOAL - 3.0 && chance(s, dt * 4.0) { sound(s, "beep", 0.0) }
+    } else if s.seat_holder != NOBODY {
+        s.seat_empty = s.seat_empty + dt
+        s.seat_hold = most(0.0, s.seat_hold - dt * 1.6)
+        if s.seat_empty > 2.6 {
+            s.seat_holder = NOBODY
+            s.seat_hold = 0.0
+        }
+    } else {
+        s.seat_hold = 0.0
+    }
+}
+
+// ── Rounds and the cup ─────────────────────────────────────────────────
+
+// The title: the cup's first floor, the toys parading.
+show_menu(s: *Sim) {
+    s.st = MENU
+    s.state_t = 0.0
+    s.mode = BRAWL
+    kill_seat(s)
+    set_cars(s)
+    s.round = 1
+    s.r = cups.radius(cup_of(s), 1)
+    s.r_from = s.r
+    s.r_to = s.r
+    reset_cars(s, s.r)
+    clear_crates(s)
+    setup_hazards(s, 1, 0.0, 0 - 1)
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        c.wins = 0
+        c.kos = 0
+        c.last_hit = NOBODY
+        k = k + 1
+    }
+    s.quiet = 0.0
+    s.slow_mo = 0.0
+    s.hit_stop = 0.0
+    s.sinking = false
+    s.centre_t = 0.0 - 1.0
+    s.centre_shown = 0 - 1
+    s.sudden = false
+    s.sd_used = false
+    drop_bounty(s)
+    s.bounty_t = 6.0
+    drop_potato(s)
+    s.pot_timer = 99.0
+    kill_surge(s)
+    s.surge_wait = 99.0
+}
+
+// A match of the cup in a mode (BRAWL or HOTSEAT; ATTACK is begin_attack).
+start_match(s: *Sim, mode: int) {
+    if mode == ATTACK {
+        begin_attack(s)
+        return
+    }
+    set_cars(s)
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        c.wins = 0
+        c.kos = 0
+        c.last_hit = NOBODY
+        c.score = 0
+        c.combo = 0
+        c.combo_t = 0.0
+        k = k + 1
+    }
+    s.mode = mode
+    s.lost_rounds = 0
+    s.stars_won = 0
+    s.sd_used = false
+    s.sudden = false
+    s.match_winner = NOBODY
+    s.match_draw = false
+    s.r = cups.radius(cup_of(s), 1)
+    s.r_from = s.r
+    s.r_to = s.r
+    begin_round(s, 1)
+}
+
+begin_round(s: *Sim, n: int) {
+    kill_seat(s)
+    s.round = n
+    s.winner = NOBODY
+    s.st = INTRO
+    s.state_t = 0.0
+    s.intro_n = 0 - 1
+    s.round_time = 0.0
+    s.sinking = false
+    s.is_out = false
+    s.sink_rate = 0.62
+    s.sink_delay = 0.0
+    s.quiet = 0.0
+    s.fast_fwd = false
+    s.slow_mo = 0.0
+    s.hit_stop = 0.0
+    s.centre_t = 0.0 - 1.0
+    s.centre_shown = 0 - 1
+    s.sudden = false
+    cp = cup_of(s)
+    set_cars(s)
+    drop_bounty(s)
+    s.bounty_t = 6.0
+    drop_potato(s)
+    s.pot_timer = 99.0
+    if pot_from(s) <= n { s.pot_timer = rnd(s, 5.0, 9.0) }
+    kill_surge(s)
+    s.surge_wait = 99.0
+    if surge_from(s) <= n { s.surge_wait = rnd(s, 4.0, 7.0) }
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        c.revenge_of = NOBODY
+        c.r_kos = 0
+        c.r_teeter = 0
+        c.ovr = 0.0
+        k = k + 1
+    }
+    reset_heat(s)
+    player(s).r_score0 = player(s).score
+    s.sink_at = cp.sink_at
+    // the original counts every toy, active or not, so this is always 5
+    s.sink_min = cups.sink_min(cups.TOYS)
+    to = cups.radius(cp, n)
+    s.r_from = s.r
+    s.r_to = to
+    s.r_t = 0.0
+    s.r_dur = 1.7
+    clear_crates(s)
+    s.pow_timer = rnd(s, 5.0, 8.0)
+    reset_cars(s, to)
+    setup_hazards(s, n, 0.0, 0 - 1)
+    if s.r_from > to + 0.05 {
+        burst(s, "debris", 0.0, 0.0, 0.0, 60)
+        sound(s, "crumble", 1.0)
+    }
+    hz = cups.tier(cp, n)
+    sub = "shove them into the sea!"
+    if n == 2 { sub = "the floor is crumbling..." }
+    if n == 3 { sub = "watch the spinning bar!" }
+    if n == 4 { sub = "bumper posts + oil slick!" }
+    if n >= 5 { sub = "last one rolling wins it!" }
+    if hz >= 3 { sub = "everything on the floor!" }
+    if hz >= 7 { sub = "the gulls are hunting!" }
+    if s.mode == HOTSEAT { sub = "hold the hopping seat for 10 s!" }
+    banner(s, "ROUND ${n}", sub)
+}
+
+// A knockout landed (a car hit the sea).
+on_car_down(s: *Sim, c: *Car) {
+    s.quiet = 0.0
+    if s.st != PLAY && s.st != MENU { return }
+    if s.mode == ATTACK {
+        ab = NOBODY
+        if c.last_hit != NOBODY && car(s, c.last_hit).alive { ab = c.last_hit }
+        if ab != NOBODY && ab != c.i {
+            b = car(s, ab)
+            b.kos = b.kos + 1
+            c.revenge_of = ab
+            award_ko(s, b, c)
+        }
+        if c.i == s.bounty && ab != 0 {
+            drop_bounty(s)
+            if s.bounty_t <= 0.0 { s.bounty_t = 4.0 }
+        }
+        w = s.atk_wait as float[]
+        if is_player(c) {
+            c.lives = c.lives - 1
+            sound(s, "lose", 1.0)
+            if c.lives <= 0 {
+                banner(s, "OUT OF LIVES!", "")
+                end_attack(s)
+                return
+            }
+            if c.lives == 1 { banner(s, "SPLASHED!", "1 life left") } else { banner(s, "SPLASHED!", "${c.lives} lives left") }
+            w[0] = 1.1
+        } else {
+            w[c.i] = 1.5
+        }
+        return
+    }
+    by = NOBODY
+    if c.last_hit != NOBODY && car(s, c.last_hit).alive { by = c.last_hit }
+    if by != NOBODY && by != c.i {
+        b = car(s, by)
+        b.kos = b.kos + 1
+        c.revenge_of = by
+        award_ko(s, b, c)
+        // being flattened fills the gauge too: a comeback
+        if is_player(c) && by != 0 {
+            add_heat(s, 18.0)
+            toast(s, "heat +18 - you are owed one", 1.5)
+        }
+        if b.kos == 2 {
+            if by == 0 { banner(s, "DOUBLE TROUBLE!", "YOU HAVE TWO KNOCKOUTS") } else { banner(s, "DOUBLE TROUBLE!", "${b.name} HAS TWO KNOCKOUTS") }
+            cheer(s, 0.9)
+        } else if b.kos >= 3 {
+            banner(s, "RAMPAGE!", "${b.name} has ${b.kos} knockouts")
+            cheer(s, 1.1)
+        }
+    }
+    burst(s, "confetti", c.x, 3.4, c.z, 34)
+    cheer(s, 1.0)
+    pop(s, "KO!", c.x, 4.2, c.z, juice.BAD)
+    if by != NOBODY && by != 0 { toast(s, "${car(s, by).name} knocked out ${c.name}", 1.6) }
+    else if by == 0 { toast(s, "you knocked out ${c.name}!", 1.6) }
+    if c.i == s.bounty && by != 0 {
+        drop_bounty(s)
+        if s.bounty_t <= 0.0 { s.bounty_t = 8.0 }
+    }
+    if alive_count(s) <= 1 {
+        last = NOBODY
+        k = 0
+        while k < cups.TOYS {
+            if car(s, k).alive && last == NOBODY { last = k }
+            k = k + 1
+        }
+        end_round(s, last, c.i)
+        return
+    }
+    if s.st == PLAY && is_player(c) && !s.is_out {
+        s.is_out = true
+        s.sink_rate = 1.7
+        s.sink_delay = 1.1
+        reset_crowd(s)
+        sound(s, "lose", 1.0)
+        banner(s, "SPLASHED OUT!", "SPACE = crowd surge - ENTER to fast-forward")
+    }
+}
+
+cup_standing(s: *Sim) -> string {
+    bw = 0
+    k = 1
+    while k < cups.TOYS {
+        if car(s, k).wins > bw { bw = car(s, k).wins }
+        k = k + 1
+    }
+    return "${player(s).wins} - ${bw}"
+}
+
+// The round won (or lost, or nobody's): the receipt's numbers go in
+// s.receipt_* for the panel.
+end_round(s: *Sim, winner: int, loser: int) {
+    if s.st != PLAY { return }
+    s.st = ROUND_END
+    s.state_t = 0.0
+    s.winner = winner
+    p = player(s)
+    if winner != NOBODY {
+        w = car(s, winner)
+        w.wins = w.wins + 1
+        if winner == 0 {
+            // the round's rewards: the win, its knockouts, keeping your wheels on
+            kk = p.r_kos
+            ko_b = kk * 70
+            clean = 0
+            if p.r_teeter == 0 { clean = 200 } else if p.r_teeter < 3 { clean = 90 }
+            tot = 300 + ko_b + clean
+            p.score = p.score + tot
+            if kk >= 2 { sound(s, "cheer", 1.3) } else { sound(s, "cheer", 1.0) }
+            left = cups.WINS_NEEDED - p.wins
+            if left == 1 { banner(s, "ROUND WON!", "1 more round win to take the cup") }
+            else if left <= 0 { banner(s, "ROUND WON!", "the cup is yours") }
+            else { banner(s, "ROUND WON!", "${left} more round wins to take the cup") }
+            flash(s)
+            pop(s, "CHEERS!", p.x, 3.0, p.z, juice.GOOD)
+            if ko_b > 0 { pop(s, "+${ko_b} KO BONUS", p.x, 5.2, p.z, juice.GOOD) }
+            if clean == 200 { pop(s, "NOT A SCRAPE +200", p.x, 6.4, p.z, juice.GOOD) }
+            if clean == 90 { pop(s, "STEADY +90", p.x, 6.4, p.z, juice.GOOD) }
+            burst(s, "confetti", p.x, 2.6, p.z, 60 + ko_b / 6)
+            cheer(s, 1.4)
+            shake(s, 0.3, 1.2)
+            if kk >= 2 {
+                toast(s, "HAT-TRICK ROUND! ${kk} knockouts", 2.0)
+            }
+        } else {
+            s.lost_rounds = s.lost_rounds + 1
+            sound(s, "lose", 1.0)
+            banner(s, "ROUND LOST", "${w.name} takes it")
+        }
+    } else if loser != NOBODY && others_alive(s) {
+        s.lost_rounds = s.lost_rounds + 1
+        sound(s, "lose", 1.0)
+        banner(s, "ROUND LOST", "you went in the drink")
+    } else {
+        // everybody went in at once: nobody scores, the sea wins
+        sound(s, "lose", 1.0)
+        banner(s, "MUTUAL DESTRUCTION!", "everybody went in the drink")
+        pop(s, "ouch!", 0.0, 3.0, 0.0, juice.PLAIN)
+    }
+    shake(s, 0.4, 1.2)
+}
+
+others_alive(s: *Sim) -> bool {
+    k = 1
+    while k < cups.TOYS {
+        if car(s, k).alive { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// 2-2 after five rounds: one more, tiny, everything on; one knockout wins.
+begin_sudden_death(s: *Sim) {
+    s.sd_used = true
+    s.sudden = true
+    s.round = cups.MAX_ROUNDS + 1
+    s.winner = NOBODY
+    s.st = INTRO
+    s.state_t = 0.0
+    s.intro_n = 0 - 1
+    s.round_time = 0.0
+    s.sinking = false
+    s.is_out = false
+    s.sink_rate = 0.55
+    s.sink_delay = 0.0
+    s.quiet = 0.0
+    s.fast_fwd = false
+    s.slow_mo = 0.0
+    s.hit_stop = 0.0
+    s.centre_t = 0.0 - 1.0
+    s.sink_at = 15.0
+    s.sink_min = cups.sink_min(cups.TOYS)
+    s.r_from = 7.6
+    s.r_to = 7.6
+    s.r_t = 0.0
+    s.r_dur = 1.2
+    clear_crates(s)
+    s.pow_timer = 2.5
+    drop_bounty(s)
+    s.bounty_t = 3.0
+    drop_potato(s)
+    s.pot_timer = 4.5
+    kill_surge(s)
+    s.surge_wait = 5.0
+    reset_cars(s, 7.6)
+    setup_hazards(s, 2, 7.6, 3)
+    burst(s, "debris", 0.0, 0.0, 0.0, 60)
+    sound(s, "crumble", 1.0)
+    banner(s, "SUDDEN DEATH!", "tiny floor - one knockout takes the cup")
+    flash(s)
+}
+
+// After a round's result: the next round, sudden death, or the cup's end.
+finish_round(s: *Sim) {
+    topped = NOBODY
+    best_w = 0
+    k = 0
+    while k < cups.TOYS {
+        c = car(s, k)
+        if c.wins >= cups.WINS_NEEDED && topped == NOBODY { topped = k }
+        if c.wins > best_w { best_w = c.wins }
+        k = k + 1
+    }
+    n_best = 0
+    k = 0
+    while k < cups.TOYS {
+        if car(s, k).wins == best_w { n_best = n_best + 1 }
+        k = k + 1
+    }
+    tied = n_best > 1
+    if topped == NOBODY && !s.sd_used && s.round >= cups.MAX_ROUNDS && tied && s.st != MENU {
+        begin_sudden_death(s)
+        return
+    }
+    s.sudden = false
+    if topped != NOBODY || s.round >= cups.MAX_ROUNDS {
+        s.match_winner = topped
+        if topped == NOBODY && n_best == 1 {
+            k = 0
+            while k < cups.TOYS {
+                if car(s, k).wins == best_w { s.match_winner = k }
+                k = k + 1
+            }
+        }
+        s.match_draw = topped == NOBODY && n_best > 1
+        s.st = MATCH_END
+        s.state_t = 0.0
+        s.stars_won = cups.stars(s.match_winner == 0, s.lost_rounds)
+        if s.match_winner == 0 { burst(s, "confetti", 0.0, 6.0, 0.0, 90) }
+        return
+    }
+    begin_round(s, s.round + 1)
+}
+
+// ── SCORE ATTACK ───────────────────────────────────────────────────────
+
+begin_attack(s: *Sim) {
+    s.mode = ATTACK
+    set_cars(s)
+    s.r = 9.2
+    s.r_from = 9.2
+    s.r_to = 9.2
+    s.r_t = 0.0
+    s.r_dur = 1.0
+    k = 0
+    w = s.atk_wait as float[]
+    while k < cups.TOYS {
+        c = car(s, k)
+        c.wins = 0
+        c.kos = 0
+        c.last_hit = NOBODY
+        c.score = 0
+        c.combo = 0
+        c.combo_t = 0.0
+        c.lives = 3
+        c.revenge_of = NOBODY
+        w[k] = 0.0 - 1.0
+        k = k + 1
+    }
+    s.atk_time = 60.0
+    s.atk_end = false
+    s.round = 1
+    s.winner = NOBODY
+    s.match_winner = NOBODY
+    s.st = INTRO
+    s.state_t = 0.0
+    s.intro_n = 0 - 1
+    s.round_time = 0.0
+    s.sinking = false
+    s.is_out = false
+    s.quiet = 0.0
+    s.slow_mo = 0.0
+    s.hit_stop = 0.0
+    s.centre_t = 0.0 - 1.0
+    s.sudden = false
+    s.sd_used = true
+    s.sink_at = 1.0e9
+    s.sink_min = 9.2
+    clear_crates(s)
+    s.pow_timer = 3.0
+    drop_bounty(s)
+    s.bounty_t = 4.0
+    drop_potato(s)
+    s.pot_timer = 99.0
+    kill_surge(s)
+    s.surge_wait = 99.0
+    kill_seat(s)
+    reset_heat(s)
+    reset_cars(s, 9.2)
+    setup_hazards(s, 3, 9.2, 3)
+    banner(s, "SCORE ATTACK!", "60 seconds - knock them off - 3 lives")
+}
+
+respawn_car(s: *Sim, c: *Car) {
+    a = rnd(s, 0.0, 6.28)
+    rr = s.r * 0.45
+    c.x = cos(a) * rr
+    c.z = sin(a) * rr
+    c.h = atan2(0.0 - c.x, 0.0 - c.z)
+    c.vx = 0.0
+    c.vz = 0.0
+    c.av = 0.0
+    c.spin = 0.0
+    c.vy = 0.0
+    c.y = 1.6
+    c.teeter_t = 0.0
+    c.alive = true
+    c.falling = false
+    c.in_sea = false
+    c.saved_fall = false
+    c.fall_rx = 0.0
+    c.fall_rz = 0.0
+    c.fall_ry = 0.0
+    c.p_goo = 0.0
+    c.p_shl = 0.0
+    c.shield = 0.0
+    ring(s, c.x, c.z, 0x7fe0ff, 0.8, 5.2, 0.6, 0.06)
+    burst(s, "spark", c.x, 1.4, c.z, 20)
+    sound(s, "boing", 0.8)
+}
+
+attack_tick(s: *Sim, raw: float) {
+    s.atk_time = s.atk_time - raw
+    w = s.atk_wait as float[]
+    k = 0
+    while k < cups.TOYS {
+        if w[k] >= 0.0 {
+            w[k] = w[k] - raw
+            if w[k] < 0.0 {
+                w[k] = 0.0 - 1.0
+                respawn_car(s, car(s, k))
+            }
+        }
+        k = k + 1
+    }
+    if s.atk_time <= 10.0 && !s.atk_end {
+        s.atk_end = true
+        sound(s, "beep", 0.0)
+        toast(s, "10 SECONDS!", 1.2)
+    }
+    if s.atk_time <= 0.0 {
+        s.atk_time = 0.0
+        end_attack(s)
+    }
+}
+
+end_attack(s: *Sim) {
+    if s.st == MATCH_END { return }
+    s.st = MATCH_END
+    s.state_t = 0.0
+}

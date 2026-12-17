@@ -1,0 +1,282 @@
+// bumper.sim and bumper.bout: a round's life, a cup's, sudden death, score
+// attack, the hot seat. Headless; the toys and you are moved by hand or
+// driven by the brain.
+
+import std.spec
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car)
+import bumper.bout
+import bumper.bout (Hands)
+
+fx(s: *Sim) -> *KitJuice { return s.fx as *KitJuice }
+
+run(s: *Sim, seconds: float, h: Hands) {
+    t = 0.0
+    while t < seconds {
+        bout.step(s, 1.0 / 60.0, h)
+        juice.clear(fx(s))
+        t = t + 1.0 / 60.0
+    }
+}
+
+// Steps until the state changes from `st` (or `seconds` pass); true if it did.
+until_not(s: *Sim, st: int, seconds: float, h: Hands) -> bool {
+    t = 0.0
+    while t < seconds && s.st == st {
+        bout.step(s, 1.0 / 60.0, h)
+        juice.clear(fx(s))
+        t = t + 1.0 / 60.0
+    }
+    return s.st != st
+}
+
+pilot() -> Hands {
+    h = bout.no_hands()
+    h.pilot = true
+    return h
+}
+
+// Every toy stopped, its boost spent (the charge at GO boosts everyone).
+park(s: *Sim) {
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        c.vx = 0.0
+        c.vz = 0.0
+        c.boost_t = 0.0
+        k = k + 1
+    }
+}
+
+round_cases(fw: @keep ptr) {
+    spec.describe(fw, "a round") {
+        spec.it("starts with a 2.15 s countdown, the floor dropping in, the toys still") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            spec.assert_eq(s.st, sim.INTRO)
+            spec.assert_eq(s.round, 1)
+            x0 = sim.car(s, 1).x
+            run(s, 2.0, bout.no_hands())
+            spec.assert_eq(s.st, sim.INTRO)
+            spec.assert_near(sim.car(s, 1).x, x0, 0.0001)
+            run(s, 0.2, bout.no_hands())
+            spec.assert_eq(s.st, sim.PLAY)
+        }
+        spec.it("GO flings every car at the middle (the charge)") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            c = sim.car(s, 2)
+            inward = 0.0 - (c.vx * c.x + c.vz * c.z) / sim.hyp(c.x, c.z)
+            spec.assert_true(inward > 4.0)
+        }
+        spec.it("knocking the last toy out wins the round: KOs combo, +300, +70 a KO, +200 for no scrape") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            park(s)
+            score0 = sim.car(s, 0).score
+            k = 1
+            while k < 4 {
+                c = sim.car(s, k)
+                c.last_hit = 0
+                c.alive = false
+                sim.on_car_down(s, c)
+                if k < 3 { spec.assert_eq(s.st, sim.PLAY) }
+                k = k + 1
+            }
+            spec.assert_eq(s.st, sim.ROUND_END)
+            spec.assert_eq(s.winner, 0)
+            spec.assert_eq(sim.car(s, 0).wins, 1)
+            spec.assert_eq(sim.car(s, 0).kos, 3)
+            // three KOs at 150 x the combo (1, 2, 3), the round 300 + 3 x 70 + 200
+            spec.assert_eq(sim.car(s, 0).score - score0, 150 + 300 + 450 + 300 + 210 + 200)
+            spec.assert_true(juice.heard(fx(s), juice.BANNER, "ROUND WON") >= 1)
+        }
+        spec.it("you in the sea with others rolling: out, and the floor sinks faster") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            sim.car(s, 0).alive = false
+            sim.car(s, 0).last_hit = 1
+            sim.on_car_down(s, sim.car(s, 0))
+            spec.assert_true(s.is_out)
+            spec.assert_near(s.sink_rate, 1.7, 0.0001)
+            spec.assert_eq(sim.car(s, 1).kos, 1)
+            spec.assert_eq(s.surge_charges, 3)
+        }
+        spec.it("the round result lasts 2.6 s, then the next round") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            sim.end_round(s, 2, sim.NOBODY)
+            spec.assert_eq(s.lost_rounds, 1)
+            run(s, 2.5, bout.no_hands())
+            spec.assert_eq(s.st, sim.ROUND_END)
+            run(s, 0.2, bout.no_hands())
+            spec.assert_eq(s.st, sim.INTRO)
+            spec.assert_eq(s.round, 2)
+            spec.assert_near(s.r_to, 9.8, 0.0001)
+        }
+        spec.it("after the cup's time the floor sinks to 5.25, and the toy nearest the middle takes it") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            s.round_time = 31.9
+            k = 0
+            while k < 4 {
+                c = sim.car(s, k)
+                c.x = 0.5 + (k as float) * 1.4
+                c.z = 0.0 - 1.0
+                c.vx = 0.0
+                c.vz = 0.0
+                c.ai_t = 99.0
+                k = k + 1
+            }
+            // hold everyone still: the toys' brains are asleep for the test
+            t = 0.0
+            while t < 20.0 && s.st == sim.PLAY {
+                k = 0
+                while k < 4 {
+                    c = sim.car(s, k)
+                    c.x = 0.5 + (k as float) * 1.4
+                    c.z = 0.0 - 1.0
+                    c.vx = 0.0
+                    c.vz = 0.0
+                    k = k + 1
+                }
+                bout.step(s, 1.0 / 60.0, bout.no_hands())
+                juice.clear(fx(s))
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_eq(s.st, sim.ROUND_END)
+            spec.assert_eq(s.winner, 0)
+            spec.assert_near(s.r, 5.25, 0.001)
+        }
+    }
+    spec.describe(fw, "a cup") {
+        spec.it("three round wins take it; a sweep is three stars") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            n = 0
+            while n < 3 {
+                until_not(s, sim.INTRO, 5.0, bout.no_hands())
+                sim.end_round(s, 0, sim.NOBODY)
+                until_not(s, sim.ROUND_END, 5.0, bout.no_hands())
+                n = n + 1
+            }
+            spec.assert_eq(s.st, sim.MATCH_END)
+            spec.assert_eq(s.match_winner, 0)
+            spec.assert_eq(s.stars_won, 3)
+        }
+        spec.it("2-2 after five rounds is SUDDEN DEATH on a tiny floor") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            w = [0, 1, 0, 1, 2]
+            n = 0
+            while n < 5 {
+                until_not(s, sim.INTRO, 5.0, bout.no_hands())
+                sim.end_round(s, w[n], sim.NOBODY)
+                until_not(s, sim.ROUND_END, 5.0, bout.no_hands())
+                n = n + 1
+            }
+            spec.assert_eq(s.st, sim.INTRO)
+            spec.assert_true(s.sudden)
+            spec.assert_eq(s.round, 6)
+            spec.assert_near(s.r_to, 7.6, 0.0001)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            sim.end_round(s, 1, sim.NOBODY)
+            until_not(s, sim.ROUND_END, 5.0, bout.no_hands())
+            spec.assert_eq(s.st, sim.MATCH_END)
+            spec.assert_eq(s.match_winner, 1)
+            spec.assert_eq(s.stars_won, 0)
+        }
+        spec.it("the pilot plays the PLAYSET cup to its end") callback {
+            s = sim.new_sim(0, 1, 11)
+            sim.start_match(s, sim.BRAWL)
+            until_not(s, sim.PLAY, 0.0, pilot())
+            t = 0.0
+            while t < 400.0 && s.st != sim.MATCH_END {
+                bout.step(s, 1.0 / 60.0, pilot())
+                juice.clear(fx(s))
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_eq(s.st, sim.MATCH_END)
+            spec.assert_true(s.round >= 3)
+        }
+    }
+    spec.describe(fw, "score attack") {
+        spec.it("a minute, three lives; a fallen toy comes back 1.5 s later") callback {
+            s = sim.new_sim(2, 1, 3)
+            sim.start_match(s, sim.ATTACK)
+            spec.assert_eq(s.mode, sim.ATTACK)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            spec.assert_near(s.atk_time, 60.0, 0.05)
+            c = sim.car(s, 2)
+            c.last_hit = 0
+            c.alive = false
+            sim.on_car_down(s, c)
+            spec.assert_eq(sim.car(s, 0).kos, 1)
+            run(s, 1.6, bout.no_hands())
+            spec.assert_true(c.alive)
+            p = sim.player(s)
+            p.alive = false
+            sim.on_car_down(s, p)
+            spec.assert_eq(p.lives, 2)
+            p.alive = false
+            sim.on_car_down(s, p)
+            p.alive = false
+            sim.on_car_down(s, p)
+            spec.assert_eq(s.st, sim.MATCH_END)
+        }
+        spec.it("the clock runs out at 60 s") callback {
+            s = sim.new_sim(2, 1, 3)
+            sim.start_match(s, sim.ATTACK)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            s.atk_time = 0.5
+            run(s, 0.6, bout.no_hands())
+            spec.assert_eq(s.st, sim.MATCH_END)
+        }
+    }
+    spec.describe(fw, "hot seat") {
+        spec.it("sitting on the cushion for 10 s takes the round") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.HOTSEAT)
+            until_not(s, sim.INTRO, 5.0, bout.no_hands())
+            t = 0.0
+            while t < 13.0 && s.st == sim.PLAY {
+                p = sim.player(s)
+                if s.seat_on {
+                    p.x = s.seat_x
+                    p.z = s.seat_z
+                    p.vx = 0.0
+                    p.vz = 0.0
+                }
+                k = 1
+                while k < 4 {
+                    c = sim.car(s, k)
+                    c.x = 0.0 - 6.0 + (k as float) * 0.1
+                    c.z = 6.0 * ((k as float) - 2.0)
+                    c.vx = 0.0
+                    c.vz = 0.0
+                    k = k + 1
+                }
+                bout.step(s, 1.0 / 60.0, bout.no_hands())
+                juice.clear(fx(s))
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_eq(s.st, sim.ROUND_END)
+            spec.assert_eq(s.winner, 0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("bumper round")
+    round_cases(fw)
+    return spec.run_summary(fw)
+}

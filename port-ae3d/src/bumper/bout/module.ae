@@ -1,0 +1,370 @@
+// bumper.bout: one frame of the brawl, in the original's order. The hit-
+// stop and slow motion bend the game's clock; the countdown drops the floor
+// into place and flings every car at the middle on GO; each car is driven
+// (you by your hands, the toys by bumper.brain, the title's parade) and
+// stepped; then the crown and the bomb, the collisions, every hazard, the
+// hot seat and the surf; then the round's clock: the floor sinks after the
+// cup's time, and when it is as small as it gets the toy nearest the
+// middle after six seconds takes the round. Score attack respawns the
+// fallen and counts down its minute.
+
+import std.list
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car, Drive)
+import bumper.brain
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+// What the player's hands do this frame.
+struct Hands {
+    thr: float              // +1 forward (W), -1 back (S)
+    steer: float            // +1 left (A), -1 right (D)
+    drift: bool             // SHIFT
+    boost: bool             // SPACE, pressed this frame
+    over: bool              // E, pressed this frame
+    skip: bool              // ENTER, held: fast-forward when out
+    pilot: bool             // the brain drives your car (demos, tests)
+}
+
+no_hands() -> Hands { return Hands { thr: 0.0, steer: 0.0, drift: false, boost: false, over: false, skip: false, pilot: false } }
+
+hyp(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+player_drive(s: *Sim, c: *Car, h: Hands, dt: float) -> Drive {
+    if h.pilot {
+        d = brain.think(s, c, dt)
+        d.fight = true
+        // the pilot boosts when it is lined up on its target
+        if c.boost_cd <= 0.0 && c.ai_tgt != sim.NOBODY && sim.chance(s, dt * 0.9) {
+            t = sim.car(s, c.ai_tgt)
+            if hyp(t.x - c.x, t.z - c.z) < 7.0 && hyp(c.x, c.z) < s.r - 4.0 { sim.try_boost(s, c) }
+        }
+        return d
+    }
+    fight = h.thr != 0.0 || h.steer != 0.0
+    return Drive { thr: h.thr, steer: h.steer, drift: h.drift, fight: fight }
+}
+
+// The player's keys that act once (boost, overdrive, the crowd).
+presses(s: *Sim, h: Hands) {
+    if h.boost {
+        if s.is_out && s.st == sim.PLAY { sim.crowd_surge(s) } else { sim.try_boost(s, sim.player(s)) }
+    }
+    if h.over {
+        if !sim.fire_overdrive(s) && s.st == sim.PLAY {
+            if s.heat >= sim.HEAT_MAX { sim.toast(s, "not right now!", 1.5) }
+            else { sim.toast(s, "heat ${(s.heat + 0.5) as int}% - land shoves to fill it", 1.5) }
+        }
+    }
+}
+
+// One frame of `raw` seconds.
+step(s: *Sim, raw: float, h: Hands) {
+    sim.rings_clear(s)
+    presses(s, h)
+    dt = raw
+    if s.hit_stop > 0.0 {
+        s.hit_stop = s.hit_stop - raw
+        dt = raw * 0.06
+    }
+    if s.slow_mo > 0.0 {
+        s.slow_mo = s.slow_mo - raw
+        if raw * 0.34 < dt { dt = raw * 0.34 }
+    }
+    paused = s.st == sim.PAUSED
+    if paused { dt = 0.0 }
+    s.time = s.time + dt
+    if !paused { s.state_t = s.state_t + raw }
+    s.cheer = sim.most(0.0, s.cheer - raw * 0.55)
+    fx = s.fx as *KitJuice
+    juice.settle(fx, raw)
+
+    if s.st == sim.INTRO {
+        s.r_t = s.r_t + raw
+        k = sim.clamp(s.r_t / s.r_dur, 0.0, 1.0)
+        s.r = sim.lerp(s.r_from, s.r_to, 1.0 - pow(1.0 - k, 2.4))
+        left = sim.INTRO_T - s.r_t
+        n = 0
+        if left - 0.001 > 0.0 { n = ((left - 0.001) as int) + 1 }
+        if n != s.intro_n {
+            s.intro_n = n
+            if n > 0 { sim.sound(s, "beep", 0.0) }
+        }
+        if s.r_t >= sim.INTRO_T { go(s) }
+    }
+    // the bar turns on the page's clock, the posts settle
+    if s.bar_on {
+        s.bar_angle = s.bar_angle + s.bar_spin * raw
+        if s.bar_angle > sim.TAU { s.bar_angle = s.bar_angle - sim.TAU }
+        if s.bar_angle < 0.0 { s.bar_angle = s.bar_angle + sim.TAU }
+    }
+    q = 0
+    while q < list.size(s.posts) {
+        p = sim.post_at(s, q)
+        p.squash = sim.most(0.0, p.squash - raw * 4.5)
+        q = q + 1
+    }
+
+    drive = s.st == sim.PLAY
+    attract = s.st == sim.MENU
+    if attract && sim.alive_count(s) == 0 { sim.reset_cars(s, s.r) }
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        k = k + 1
+        if !c.alive { continue }
+        inp = brain.idle()
+        if drive {
+            if c.i == 0 { inp = player_drive(s, c, h, dt) } else { inp = brain.think(s, c, dt) }
+        } else if attract {
+            inp = brain.parade(s, c)
+        }
+        sim.step_car(s, c, dt, inp)
+        c.eye_shake = sim.most(0.0, c.eye_shake - dt * 3.4)
+        c.hit_flash = sim.most(0.0, c.hit_flash - dt * 5.0)
+    }
+    if s.st == sim.PLAY && !attract {
+        sim.update_bounty(s, dt)
+        sim.update_potato(s, dt)
+    }
+    if drive || attract {
+        sim.collide_cars(s)
+        sim.collide_posts(s)
+        sim.magnet_forces(s, dt)
+        sim.update_ball(s, dt)
+        sim.update_pads(s, dt)
+        sim.update_fans(s, dt)
+        sim.update_planks(s, dt)
+        sim.update_gulls(s, dt)
+        sim.update_crabs(s, dt)
+        if s.mode == sim.HOTSEAT { sim.update_seat(s, dt) } else { sim.kill_seat(s) }
+        if drive && !attract { sim.update_surge(s, dt) } else { sim.kill_surge(s) }
+        if attract {
+            // nobody really dies on the title
+            k = 0
+            while k < cups.TOYS {
+                c = sim.car(s, k)
+                k = k + 1
+                if c.alive && c.falling && c.y < 0.0 - 2.2 {
+                    sim.burst(s, "splash", c.x, 0.0, c.z, 12)
+                    c.falling = false
+                    c.in_sea = false
+                    c.y = 0.0
+                    c.vy = 0.0
+                    c.fall_rx = 0.0
+                    c.fall_rz = 0.0
+                    c.fall_ry = 0.0
+                    a = sim.rnd(s, 0.0, 6.28)
+                    rr = s.r * 0.5
+                    c.x = cos(a) * rr
+                    c.z = sin(a) * rr
+                    c.vx = 0.0
+                    c.vz = 0.0
+                    c.spin = 0.0
+                }
+            }
+            s.quiet = s.quiet + dt
+        }
+    }
+    if drive { clock(s, raw, dt, h) }
+    else if s.st == sim.ROUND_END {
+        k = 0
+        while k < cups.TOYS {
+            c = sim.car(s, k)
+            if c.alive { sim.soft_pows(c, dt) }
+            k = k + 1
+        }
+        if s.state_t > 2.6 { sim.finish_round(s) }
+    }
+    if s.st != sim.MENU {
+        if !paused { hud_tick(s, raw) }
+    }
+    watchdog(s)
+}
+
+// GO!: the whistle, and THE CHARGE: every car flung at the middle.
+go(s: *Sim) {
+    s.st = sim.PLAY
+    s.state_t = 0.0
+    s.r = s.r_to
+    sim.sound(s, "go", 1.0)
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        k = k + 1
+        if !c.alive || c.falling { continue }
+        dl = hyp(c.x, c.z)
+        if dl == 0.0 { dl = 1.0 }
+        c.vx = c.vx - c.x / dl * 5.4
+        c.vz = c.vz - c.z / dl * 5.4
+        c.boost_t = sim.most(c.boost_t, 0.5)
+        sim.burst(s, "puff", c.x, 0.22, c.z, 7)
+        sim.ring(s, c.x, c.z, 0xffffff, 0.6, 2.6, 0.34, 0.06)
+    }
+    sim.sound(s, "whoosh", 1.0)
+    sim.flash(s)
+    sim.shake(s, 0.16, 1.0)
+    sim.ring(s, 0.0, 0.0, 0x8ef0b6, 1.2, s.r * 1.1, 0.55, 0.1)
+}
+
+// The round's clock while it plays.
+clock(s: *Sim, raw: float, dt: float, h: Hands) {
+    s.round_time = s.round_time + raw
+    s.quiet = s.quiet + raw
+    if s.mode == sim.ATTACK {
+        sim.attack_tick(s, raw)
+        if s.st != sim.PLAY { return }
+        sim.update_crates(s, dt)
+    } else if s.quiet > 9.0 && s.quiet < 9.0 + raw && !s.is_out && sim.rolling_count(s) == s.ncars && sim.player(s).edge > 1.2 {
+        sim.toast(s, "nobody is falling - go shove someone!", 2.2)
+    }
+    // out of the round: ENTER fast-forwards the sinking floor
+    if s.is_out && !s.fast_fwd && h.skip {
+        s.fast_fwd = true
+        s.sink_rate = 7.0
+        s.sink_delay = 0.0
+        s.sinking = true
+        sim.toast(s, "fast forward", 1.2)
+        sim.sound(s, "crumble", 1.0)
+    }
+    if s.mode != sim.ATTACK && s.sink_delay > 0.0 {
+        s.sink_delay = s.sink_delay - raw
+        if s.sink_delay <= 0.0 && !s.sinking {
+            s.sinking = true
+            sim.sound(s, "crumble", 1.0)
+        }
+    }
+    if !s.sinking && s.round_time > s.sink_at {
+        s.sinking = true
+        sim.banner(s, "THE FLOOR IS SINKING!", "get to the middle")
+        sim.sound(s, "crumble", 1.0)
+    }
+    if s.sinking && s.r > s.sink_min {
+        s.r = sim.most(s.sink_min, s.r - s.sink_rate * raw)
+        if sim.chance(s, raw * 7.0) { sim.burst(s, "debris", 0.0, 0.0, 0.0, 4) }
+    }
+    // the floor is gone and two or more still roll: nearest the middle wins
+    if s.sinking && s.r <= s.sink_min + 0.02 && sim.rolling_count(s) > 1 {
+        if s.centre_t < 0.0 {
+            s.centre_t = 6.0
+            sim.banner(s, "NEAREST THE MIDDLE WINS!", "hold the centre - 6 seconds")
+            sim.sound(s, "beep", 0.0)
+        }
+        s.centre_t = s.centre_t - raw
+        ct = ceil_of(s.centre_t)
+        if ct != s.centre_shown {
+            s.centre_shown = ct
+            nb = nearest_middle(s)
+            if nb != sim.NOBODY {
+                c = sim.car(s, nb)
+                if nb == 0 {
+                    sim.toast(s, "YOU are closest to the middle", 1.1)
+                    sim.ring(s, c.x, c.z, 0x8ef0b6, 0.6, 3.0, 0.5, 0.06)
+                } else {
+                    sim.toast(s, "${c.name} is closest to the middle", 1.1)
+                    sim.ring(s, c.x, c.z, 0xffd23f, 0.6, 3.0, 0.5, 0.06)
+                }
+            }
+            if ct <= 3 { sim.sound(s, "beep", 0.0) }
+        }
+        if s.centre_t <= 0.0 {
+            best = nearest_middle(s)
+            if best != sim.NOBODY {
+                c = sim.car(s, best)
+                sim.pop(s, "CENTRE HELD!", c.x, 3.2, c.z, juice.GOOD)
+                sim.ring(s, c.x, c.z, 0x8ef0b6, 1.0, 6.0, 0.6, 0.06)
+                sim.end_round(s, best, sim.NOBODY)
+            }
+        }
+    }
+    if s.mode != sim.ATTACK { sim.update_crates(s, dt) }
+    // never leave a round with nobody left to play
+    if s.mode != sim.ATTACK && s.st == sim.PLAY && sim.alive_count(s) == 0 { sim.end_round(s, sim.NOBODY, sim.NOBODY) }
+}
+
+ceil_of(v: float) -> int {
+    k = v as int
+    if (k as float) < v { k = k + 1 }
+    return k
+}
+
+nearest_middle(s: *Sim) -> int {
+    best = sim.NOBODY
+    bd = 1.0e9
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        if c.alive && !c.falling {
+            d = hyp(c.x, c.z)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// What the HUD's clock ran in the original: the crowd's breath, combos,
+// the heat gauge, the first clutch-save hint.
+hud_tick(s: *Sim, raw: float) {
+    if s.crowd_cd > 0.0 { s.crowd_cd = sim.most(0.0, s.crowd_cd - raw) }
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        if c.combo_t > 0.0 {
+            c.combo_t = c.combo_t - raw
+            if c.combo_t <= 0.0 { c.combo = 0 }
+        }
+        k = k + 1
+    }
+    sim.tick_heat(s, raw)
+}
+
+// One bad number must never wreck the round.
+watchdog(s: *Sim) {
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        if !finite(c.x) || !finite(c.z) || !finite(c.vx) || !finite(c.vz) || !finite(c.y) || !finite(c.vy) || !finite(c.h) {
+            c.x = 0.0
+            c.z = 0.0
+            c.y = 0.0
+            c.vx = 0.0
+            c.vz = 0.0
+            c.vy = 0.0
+            c.av = 0.0
+            c.spin = 0.0
+            c.h = 0.0
+        }
+        k = k + 1
+    }
+    if !finite(s.ball_x) || !finite(s.bvx) {
+        s.ball_x = 0.0
+        s.ball_z = 0.0
+        s.bvx = 4.0
+        s.bvz = 3.0
+        s.ball_y = sim.BALL_R
+        s.bvy = 0.0
+    }
+}
+
+finite(v: float) -> bool { return v == v && v < 1.0e30 && v > 0.0 - 1.0e30 }
+
+
+// Paused or not.
+pause(s: *Sim) {
+    if s.st == sim.PLAY || s.st == sim.INTRO {
+        s.resume_st = s.st
+        s.st = sim.PAUSED
+    } else if s.st == sim.PAUSED {
+        s.st = s.resume_st
+    }
+}

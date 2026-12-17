@@ -1,0 +1,310 @@
+// bumper.sim: everything on the floor, one at a time, stepped by hand with
+// the cars held where a test wants them. The hot potato, the surf, a gust
+// fan, a weak plank, the seagull, PINCH the crab, the crates and SLAM, the
+// bounty crown, HEAT and OVERDRIVE, the crowd surge.
+
+import std.spec
+import std.list
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car, Drive, Fan, Plank, Gull, Crab, Crate)
+import bumper.bout
+
+fx(s: *Sim) -> *KitJuice { return s.fx as *KitJuice }
+
+// A round under way on cup `cup` (0-based), round `n`, the toys asleep.
+playing(cup: int, n: int) -> *Sim {
+    s = sim.new_sim(cup, 1, 5)
+    sim.start_match(s, sim.BRAWL)
+    if n > 1 { sim.begin_round(s, n) }
+    t = 0.0
+    while s.st == sim.INTRO && t < 5.0 {
+        bout.step(s, 1.0 / 60.0, bout.no_hands())
+        t = t + 1.0 / 60.0
+    }
+    still(s)
+    juice.clear(fx(s))
+    return s
+}
+
+still(s: *Sim) {
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        c.vx = 0.0
+        c.vz = 0.0
+        c.boost_t = 0.0
+        c.spin = 0.0
+        c.av = 0.0
+        k = k + 1
+    }
+}
+
+put(s: *Sim, i: int, x: float, z: float) {
+    c = sim.car(s, i)
+    c.x = x
+    c.z = z
+    c.vx = 0.0
+    c.vz = 0.0
+}
+
+no_drive() -> Drive { return Drive { thr: 0.0, steer: 0.0, drift: false, fight: false } }
+
+// The floor's own step for `seconds`, the cars coasting (no brains).
+coast(s: *Sim, seconds: float) {
+    t = 0.0
+    dt = 1.0 / 60.0
+    while t < seconds {
+        s.time = s.time + dt
+        k = 0
+        while k < cups.TOYS {
+            sim.step_car(s, sim.car(s, k), dt, no_drive())
+            k = k + 1
+        }
+        sim.collide_cars(s)
+        sim.collide_posts(s)
+        sim.update_ball(s, dt)
+        sim.update_pads(s, dt)
+        sim.update_fans(s, dt)
+        sim.update_planks(s, dt)
+        sim.update_gulls(s, dt)
+        sim.update_crabs(s, dt)
+        sim.update_crates(s, dt)
+        sim.update_potato(s, dt)
+        sim.update_surge(s, dt)
+        sim.update_bounty(s, dt)
+        t = t + dt
+    }
+}
+
+speed(c: *Car) -> float { return sim.hyp(c.vx, c.vz) }
+
+floor_cases(fw: @keep ptr) {
+    spec.describe(fw, "the hot potato") {
+        spec.it("lands on HARBOUR from round 2 and not in round 1") callback {
+            s = playing(1, 1)
+            s.pot_timer = 0.01
+            coast(s, 0.1)
+            spec.assert_true(!s.pot_on)
+            s2 = playing(1, 2)
+            s2.pot_timer = 0.01
+            coast(s2, 0.1)
+            spec.assert_true(s2.pot_on)
+        }
+        spec.it("passes on contact, with a fresh fuse") callback {
+            s = playing(1, 2)
+            s.pot_on = true
+            s.pot_car = 0
+            s.pot_t = 2.0
+            s.pot_cool = 0.0
+            put(s, 0, 0.0, 0.0)
+            put(s, 1, 2.0, 0.0)
+            sim.car(s, 0).vx = 3.0
+            coast(s, 0.3)
+            spec.assert_eq(s.pot_car, 1)
+            spec.assert_true(s.pot_t > 4.3)
+        }
+        spec.it("held too long, it blows everyone near off their wheels") callback {
+            s = playing(1, 2)
+            put(s, 1, 0.0, 0.0)
+            put(s, 2, 3.0, 0.0)
+            put(s, 3, 0.0 - 7.0, 0.0)
+            put(s, 0, 0.0, 7.0)
+            s.pot_on = true
+            s.pot_car = 1
+            s.pot_t = 0.05
+            coast(s, 0.1)
+            spec.assert_true(!s.pot_on)
+            spec.assert_true(speed(sim.car(s, 2)) > 10.0)
+            spec.assert_eq(sim.car(s, 2).last_hit, 1)
+            spec.assert_true(sim.car(s, 1).y > 0.2)
+        }
+    }
+    spec.describe(fw, "the surf") {
+        spec.it("warns for 2.7 s, then rolls across and shoves what is in its band") callback {
+            s = playing(2, 2)
+            put(s, 1, 0.0, 0.0)
+            sim.start_surge(s)
+            s.surge_dx = 1.0
+            s.surge_dz = 0.0
+            coast(s, 2.6)
+            spec.assert_eq(s.surge_st, sim.WARN)
+            coast(s, 1.4)
+            spec.assert_eq(s.surge_st, sim.RUN)
+            spec.assert_true(sim.car(s, 1).x > 0.5)
+        }
+    }
+    spec.describe(fw, "a gust fan") {
+        spec.it("idles, charges for 0.95 s, then blows a car in its cone toward the sea") callback {
+            s = playing(5, 3)
+            spec.assert_eq(list.size(s.fans), 2)
+            f = sim.fan_at(s, 0)
+            ca = sim.cos_of(f.a)
+            sa = sim.sin_of(f.a)
+            // a car in front of the mouth, between the fan and the middle (the wind blows outward)
+            put(s, 1, f.x + ca * 3.0, f.z + sa * 3.0)
+            f.t = 0.01
+            coast(s, 0.05)
+            spec.assert_eq(f.st, sim.CHARGE)
+            coast(s, 1.0)
+            spec.assert_eq(f.st, sim.BLOW)
+            c = sim.car(s, 1)
+            out = c.vx * ca + c.vz * sa
+            spec.assert_true(out > 0.5)
+        }
+    }
+    spec.describe(fw, "a weak plank") {
+        spec.it("cracks under a parked car in under a second, then swallows it") callback {
+            s = playing(5, 5)
+            spec.assert_eq(list.size(s.planks), 2)
+            p = sim.plank_at(s, 0)
+            put(s, 1, p.x, p.z)
+            coast(s, 0.8)
+            spec.assert_eq(p.st, sim.INTACT)
+            spec.assert_true(p.heat > 0.85)
+            coast(s, 0.2)
+            spec.assert_true(sim.car(s, 1).falling)
+            spec.assert_eq(p.st, sim.REFILL)
+        }
+    }
+    spec.describe(fw, "the seagull") {
+        spec.it("circles, picks you, aims 1.25 s, then dives and kicks you outward") callback {
+            s = playing(7, 3)
+            spec.assert_eq(list.size(s.gulls), 1)
+            g = sim.gull_at(s, 0)
+            k = 1
+            while k < cups.TOYS {
+                put(s, k, 0.0 - 6.0, 0.0 - 6.0 + (k as float) * 2.5)
+                sim.car(s, k).alive = false
+                k = k + 1
+            }
+            put(s, 0, 2.0, 0.0)
+            g.t = 0.01
+            coast(s, 0.05)
+            spec.assert_eq(g.st, sim.AIM)
+            spec.assert_eq(g.tgt, 0)
+            t = 0.0
+            while t < 4.0 && g.st != sim.AWAY {
+                put(s, 0, 2.0, 0.0)
+                coast(s, 1.0 / 60.0)
+                t = t + 1.0 / 60.0
+            }
+            spec.assert_eq(g.st, sim.AWAY)
+            spec.assert_true(sim.car(s, 0).vx > 5.0)
+        }
+    }
+    spec.describe(fw, "PINCH the crab") {
+        spec.it("pinches a slow car away; a fast ram flips it over") callback {
+            s = playing(7, 4)
+            spec.assert_eq(list.size(s.crabs), 1)
+            cr = sim.crab_at(s, 0)
+            cr.x = 0.0
+            cr.z = 0.0
+            cr.tx = 0.0
+            cr.tz = 0.0
+            // pinched from 2.5, outside the 2.4 a ram needs, it is only pushed away
+            put(s, 1, 2.5, 0.0)
+            sim.update_crabs(s, 1.0 / 60.0)
+            spec.assert_true(sim.car(s, 1).vx > 4.0)
+            spec.assert_eq(cr.st, sim.WALK)
+            cr.x = 0.0
+            cr.z = 0.0
+            cr.cd = 0.0
+            put(s, 2, 0.0 - 2.4, 0.0)
+            sim.car(s, 2).vx = 12.0
+            sim.car(s, 2).cd_crab = 2.0
+            sim.update_crabs(s, 1.0 / 60.0)
+            spec.assert_eq(cr.st, sim.STUN)
+        }
+    }
+    spec.describe(fw, "crates") {
+        spec.it("fall from the sky, land, and are picked up by driving over them") callback {
+            s = playing(0, 1)
+            put(s, 1, 3.0, 0.0)
+            sim.spawn_crate(s, cups.BIG, 3.0, 0.0)
+            spec.assert_eq(list.size(s.crates), 1)
+            coast(s, 1.1)
+            spec.assert_eq(list.size(s.crates), 1)
+            coast(s, 0.2)
+            spec.assert_eq(list.size(s.crates), 0)
+            spec.assert_near(sim.car(s, 1).p_big, 9.0, 0.2)
+            coast(s, 1.0)
+            spec.assert_true(sim.car(s, 1).mass > 2.0)
+        }
+        spec.it("a SLAM throws every toy within 7.4") callback {
+            s = playing(0, 1)
+            put(s, 0, 0.0, 0.0)
+            put(s, 1, 3.0, 0.0)
+            put(s, 2, 0.0, 9.0)
+            put(s, 3, 0.0 - 8.0, 0.0)
+            sim.apply_pow(s, sim.car(s, 0), cups.SLAM)
+            spec.assert_true(sim.car(s, 1).vx > 6.0)
+            spec.assert_near(speed(sim.car(s, 2)), 0.0, 0.0001)
+            spec.assert_eq(sim.car(s, 0).score, 40)
+        }
+        spec.it("a shield eats one trip into the sea") callback {
+            s = playing(0, 1)
+            c = sim.car(s, 1)
+            sim.apply_pow(s, c, cups.SHL)
+            put(s, 1, s.r + 0.3, 0.0)
+            sim.step_car(s, c, 1.0 / 60.0, no_drive())
+            spec.assert_true(c.x < s.r - 1.0)
+            spec.assert_near(c.p_shl, 0.0, 0.0001)
+        }
+    }
+    spec.describe(fw, "the crown, the heat, the crowd") {
+        spec.it("the bounty crowns the most dangerous toy; its KO pays 250 more, times the combo") callback {
+            s = playing(0, 1)
+            sim.car(s, 3).kos = 2
+            s.bounty_t = 0.01
+            coast(s, 0.05)
+            spec.assert_eq(s.bounty, 3)
+            score0 = sim.car(s, 0).score
+            // on a combo (a KO in the last 4.5 s) both the KO and the crown double
+            sim.car(s, 0).combo = 1
+            sim.car(s, 0).combo_t = 2.0
+            c = sim.car(s, 3)
+            c.last_hit = 0
+            c.alive = false
+            sim.on_car_down(s, c)
+            spec.assert_eq(sim.car(s, 0).score - score0, 300 + 500)
+            spec.assert_eq(s.bounty, sim.NOBODY)
+        }
+        spec.it("a full gauge fires OVERDRIVE: heavier and faster for 6.5 s") callback {
+            s = playing(0, 1)
+            sim.add_heat(s, 100.0)
+            spec.assert_near(s.ovr_auto, 7.0, 0.0001)
+            spec.assert_true(sim.fire_overdrive(s))
+            spec.assert_near(sim.player(s).ovr, 6.5, 0.0001)
+            sim.step_car(s, sim.player(s), 1.0 / 60.0, no_drive())
+            spec.assert_true(sim.player(s).mass > 1.4)
+            spec.assert_true(!sim.fire_overdrive(s))
+        }
+        spec.it("an idle gauge cools after 4 s") callback {
+            s = playing(0, 1)
+            sim.add_heat(s, 50.0)
+            sim.tick_heat(s, 4.5)
+            sim.tick_heat(s, 1.0)
+            spec.assert_true(s.heat < 50.0)
+        }
+        spec.it("out of the round, SPACE is a crowd surge: three, 7 s apart") callback {
+            s = playing(0, 1)
+            sim.reset_crowd(s)
+            put(s, 1, 6.0, 0.0)
+            sim.crowd_surge(s)
+            spec.assert_eq(s.surge_charges, 2)
+            spec.assert_true(sim.car(s, 1).vx > 5.0)
+            sim.crowd_surge(s)
+            spec.assert_eq(s.surge_charges, 2)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("bumper floor")
+    floor_cases(fw)
+    return spec.run_summary(fw)
+}
