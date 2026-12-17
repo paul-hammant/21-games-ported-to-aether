@@ -1,0 +1,926 @@
+// powder.course: what stands on one mountain, scattered from the mountain's
+// own seed (the same slope every time): the gates and slalom combis,
+// kickers, logs, rings, rails, snowcats, crosswind bands, boost strips,
+// crevasses, big air ramps, flow orb lines, the three sector checkpoints,
+// powder patches, blue ice, and the trees and rocks beside the piste.
+// Pure: nothing here draws.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+
+const PENDING = 0 - 1
+const MISSED = 0
+const HIT = 1
+
+struct Gate {
+    x: float
+    z: float
+    gap: float
+    i: int
+    state: int          // PENDING, MISSED or HIT
+}
+
+struct Kicker {
+    x: float
+    z: float
+}
+
+struct Log {
+    x: float
+    z: float
+    len: float
+}
+
+struct Ring {
+    x: float
+    y: float
+    z: float
+    air: bool
+    done: bool
+}
+
+struct Rail {
+    x: float
+    z: float
+    z0: float
+    z1: float
+    y0: float
+    y1: float
+    len: float
+    done: bool
+}
+
+struct Cat {
+    z: float
+    spd: float
+    amp: float
+    ph: float
+    x: float
+    dir: float
+}
+
+struct Wind {
+    z: float
+    z1: float
+    dir: float
+}
+
+struct Boost {
+    x: float
+    z: float
+    done: bool
+}
+
+struct Crev {
+    x: float
+    z: float
+    w: float
+    dz: float
+}
+
+struct Big {
+    x: float
+    z: float
+}
+
+struct Orb {
+    x: float
+    y: float
+    z: float
+    line: int
+    done: bool
+}
+
+struct OrbLine {
+    n: int
+    got: int
+    done: bool
+    air: bool
+    z: float
+}
+
+struct Sector {
+    z: float
+    i: int
+    done: bool
+}
+
+struct Pocket {          // a patch of powder or of ice
+    x: float
+    z: float
+    r: float
+    done: bool
+}
+
+struct Obstacle {        // a tree or a rock: a post to hit
+    x: float
+    z: float
+    r: float
+    tree: bool
+    s: float             // its size
+    turn: float
+    shade: float
+}
+
+struct Course {
+    m: ptr               // *Mountain
+    rng: ptr             // *KitRng
+    gates: ptr
+    kickers: ptr
+    logs: ptr
+    rings: ptr
+    rails: ptr
+    cats: ptr
+    winds: ptr
+    boosts: ptr
+    crevs: ptr
+    bigs: ptr
+    orbs: ptr
+    lines: ptr
+    sectors: ptr
+    powders: ptr
+    ices: ptr
+    obstacles: ptr
+    combi: int           // gates that came from the slalom combi bands
+}
+
+mount(c: *Course) -> *Mountain { return c.m as *Mountain }
+
+// ── Reads ──────────────────────────────────────────────────────────────
+
+gate_count(c: *Course) -> int { return list.size(c.gates) }
+gate_at(c: *Course, i: int) -> *Gate { return list.get_raw(c.gates, i) as *Gate }
+kicker_count(c: *Course) -> int { return list.size(c.kickers) }
+kicker_at(c: *Course, i: int) -> *Kicker { return list.get_raw(c.kickers, i) as *Kicker }
+log_count(c: *Course) -> int { return list.size(c.logs) }
+log_at(c: *Course, i: int) -> *Log { return list.get_raw(c.logs, i) as *Log }
+ring_count(c: *Course) -> int { return list.size(c.rings) }
+ring_at(c: *Course, i: int) -> *Ring { return list.get_raw(c.rings, i) as *Ring }
+rail_count(c: *Course) -> int { return list.size(c.rails) }
+rail_at(c: *Course, i: int) -> *Rail { return list.get_raw(c.rails, i) as *Rail }
+cat_count(c: *Course) -> int { return list.size(c.cats) }
+cat_at(c: *Course, i: int) -> *Cat { return list.get_raw(c.cats, i) as *Cat }
+wind_count(c: *Course) -> int { return list.size(c.winds) }
+wind_at(c: *Course, i: int) -> *Wind { return list.get_raw(c.winds, i) as *Wind }
+boost_count(c: *Course) -> int { return list.size(c.boosts) }
+boost_at(c: *Course, i: int) -> *Boost { return list.get_raw(c.boosts, i) as *Boost }
+crev_count(c: *Course) -> int { return list.size(c.crevs) }
+crev_at(c: *Course, i: int) -> *Crev { return list.get_raw(c.crevs, i) as *Crev }
+big_count(c: *Course) -> int { return list.size(c.bigs) }
+big_at(c: *Course, i: int) -> *Big { return list.get_raw(c.bigs, i) as *Big }
+orb_count(c: *Course) -> int { return list.size(c.orbs) }
+orb_at(c: *Course, i: int) -> *Orb { return list.get_raw(c.orbs, i) as *Orb }
+line_count(c: *Course) -> int { return list.size(c.lines) }
+line_at(c: *Course, i: int) -> *OrbLine { return list.get_raw(c.lines, i) as *OrbLine }
+sector_count(c: *Course) -> int { return list.size(c.sectors) }
+sector_at(c: *Course, i: int) -> *Sector { return list.get_raw(c.sectors, i) as *Sector }
+powder_count(c: *Course) -> int { return list.size(c.powders) }
+powder_at(c: *Course, i: int) -> *Pocket { return list.get_raw(c.powders, i) as *Pocket }
+ice_count(c: *Course) -> int { return list.size(c.ices) }
+ice_at(c: *Course, i: int) -> *Pocket { return list.get_raw(c.ices, i) as *Pocket }
+obstacle_count(c: *Course) -> int { return list.size(c.obstacles) }
+obstacle_at(c: *Course, i: int) -> *Obstacle { return list.get_raw(c.obstacles, i) as *Obstacle }
+
+// The next gate not yet passed or missed, or null.
+next_gate(c: *Course) -> *Gate {
+    k = 0
+    while k < gate_count(c) {
+        g = gate_at(c, k)
+        if g.state == PENDING { return g }
+        k = k + 1
+    }
+    return null
+}
+
+// A rail's height at z: the tube is 1.5 m over the snow along its fall.
+rail_y(r: *Rail, z: float) -> float {
+    return num.lerp(r.y0, r.y1, num.clamp((z - r.z) / r.len, 0.0, 1.0)) + 1.5
+}
+
+// Whether something already stands near (x, z): the placement's exclusion.
+near_gate_or_kicker(c: *Course, x: float, z: float, pad: float) -> bool {
+    k = 0
+    while k < gate_count(c) {
+        g = gate_at(c, k)
+        if num.abs(z - g.z) < 13.0 && num.abs(x - g.x) < 13.0 + pad { return true }
+        k = k + 1
+    }
+    k = 0
+    while k < kicker_count(c) {
+        q = kicker_at(c, k)
+        if num.abs(z - q.z) < 17.0 && num.abs(x - q.x) < 11.0 + pad { return true }
+        k = k + 1
+    }
+    k = 0
+    while k < rail_count(c) {
+        r = rail_at(c, k)
+        if z > r.z0 - 10.0 && z < r.z1 + 10.0 && num.abs(x - r.x) < 7.0 + pad { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// ── Building ───────────────────────────────────────────────────────────
+
+fresh(m: *Mountain) -> *Course {
+    c = heap.new(Course)
+    c.m = m as ptr
+    c.rng = rng.seeded(levels.seed(m.id)) as ptr
+    c.gates = list.new()
+    c.kickers = list.new()
+    c.logs = list.new()
+    c.rings = list.new()
+    c.rails = list.new()
+    c.cats = list.new()
+    c.winds = list.new()
+    c.boosts = list.new()
+    c.crevs = list.new()
+    c.bigs = list.new()
+    c.orbs = list.new()
+    c.lines = list.new()
+    c.sectors = list.new()
+    c.powders = list.new()
+    c.ices = list.new()
+    c.obstacles = list.new()
+    return c
+}
+
+r01(c: *Course) -> float { return rng.unit(c.rng as *KitRng) }
+
+// A mountain's course: the same every time it is built.
+build(m: *Mountain) -> *Course {
+    c = fresh(m)
+    put_powder(c)
+    put_ice(c)
+    put_gates(c)
+    put_kickers(c)
+    put_logs(c)
+    put_rings(c)
+    put_rails(c)
+    put_cats(c)
+    put_winds(c)
+    put_boosts(c)
+    put_crevs(c)
+    put_bigs(c)
+    put_combis(c)
+    put_orbs(c)
+    put_sectors(c)
+    put_trees(c)
+    return c
+}
+
+put_powder(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < m.powder {
+        z = 110.0 + ((i as float) + 0.5) * ((m.len - 160.0) / num.most(1.0, m.powder as float)) + (r01(c) - 0.5) * 30.0
+        x = (r01(c) * 2.0 - 1.0) * m.half * 0.45
+        p = heap.new(Pocket)
+        p.x = x
+        p.z = z
+        p.r = 10.0 + r01(c) * 5.0
+        list.add_raw(c.powders, p as ptr)
+        i = i + 1
+    }
+}
+
+put_ice(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < m.ice {
+        z = 150.0 + ((i as float) + 0.5 + r01(c) * 0.5) * ((m.len - 260.0) / num.most(1.0, m.ice as float))
+        x = (r01(c) * 2.0 - 1.0) * m.half * 0.5
+        p = heap.new(Pocket)
+        p.x = x
+        p.z = z
+        p.r = 4.5 + r01(c) * 3.5
+        list.add_raw(c.ices, p as ptr)
+        i = i + 1
+    }
+}
+
+add_gate(c: *Course, x: float, z: float, gap: float) {
+    g = heap.new(Gate)
+    g.x = x
+    g.z = z
+    g.gap = gap
+    g.i = gate_count(c)
+    g.state = PENDING
+    list.add_raw(c.gates, g as ptr)
+}
+
+// The first three gates are free points down the middle and the read; the
+// gap and the offset then tighten gate by gate.
+put_gates(c: *Course) {
+    m = mount(c)
+    gz = 72.0
+    i = 0
+    while i < m.gates {
+        t = num.clamp(((i - 2) as float) / 7.0, 0.0, 1.0)
+        gap = num.lerp(14.0, 8.6, t)
+        side = 0.0 - 1.0
+        if i % 2 == 1 { side = 1.0 }
+        gx = 0.0
+        if i >= 3 { gx = side * (2.2 + t * num.least(m.half - 9.0, 7.5)) }
+        add_gate(c, gx, gz, gap)
+        step = num.most(38.0, (m.len - 150.0) / (m.gates as float))
+        if i < 3 { step = step * 1.12 }
+        gz = gz + step
+        i = i + 1
+    }
+}
+
+// Kickers about 70 per cent more often than the table says; every third on
+// the fall line, so air comes round every twenty seconds or so.
+put_kickers(c: *Course) {
+    m = mount(c)
+    n = num.round((m.kick as float) * 1.7) + 1
+    i = 0
+    while i < n {
+        z = 90.0 + (i as float) * ((m.len - 160.0) / num.most(1.0, (n as float) - 0.35))
+        x = (if i % 2 == 1 { 1.0 } else { 0.0 - 1.0 }) * m.half * 0.42
+        if i % 3 == 2 { x = (r01(c) - 0.5) * 3.0 }
+        k = heap.new(Kicker)
+        k.x = num.clamp(x, 0.0 - m.half + 6.0, m.half - 6.0)
+        k.z = z
+        list.add_raw(c.kickers, k as ptr)
+        i = i + 1
+    }
+}
+
+// Logs span the piste: the only way past is an ollie (or a kicker's pop).
+put_logs(c: *Course) {
+    m = mount(c)
+    haz = levels.safe_run(m)
+    i = 0
+    while i < m.logs {
+        z = haz + ((i as float) + r01(c) * 0.6) * ((m.len - haz - 80.0) / num.most(1.0, m.logs as float))
+        if !near_gate_or_kicker(c, 0.0, z, 2.0) {
+            l = heap.new(Log)
+            l.x = 0.0
+            l.z = z
+            l.len = m.half * 2.0 - 2.0
+            list.add_raw(c.logs, l as ptr)
+        }
+        i = i + 1
+    }
+}
+
+add_ring(c: *Course, x: float, z: float, up: float, air: bool) {
+    m = mount(c)
+    r = heap.new(Ring)
+    r.x = x
+    r.z = z
+    r.y = land.height(m, x, z) + up
+    r.air = air
+    list.add_raw(c.rings, r as ptr)
+}
+
+// Rings: half float over a kicker (pop through), half sit low (ride through).
+put_rings(c: *Course) {
+    m = mount(c)
+    want = m.ring
+    // the planned rings: over kickers first, then low ones
+    air_x = list.new()
+    k = 0
+    while k < kicker_count(c) {
+        if r01(c) < 0.85 { list.add_raw(air_x, kicker_at(c, k) as ptr) }
+        k = k + 1
+    }
+    placed = 0
+    k = 0
+    while k < list.size(air_x) && placed < want {
+        q = list.get_raw(air_x, k) as *Kicker
+        add_ring(c, q.x, q.z + 7.0, 5.4, true)
+        placed = placed + 1
+        k = k + 1
+    }
+    list.free(air_x)
+    rn = 0
+    guard = 0
+    while placed < want && rn < 40 && guard < 400 {
+        guard = guard + 1
+        z = 130.0 + (((rn as float) + 0.5 + r01(c) * 0.4) / 40.0) * (m.len - 220.0)
+        x = (r01(c) * 2.0 - 1.0) * m.half * 0.55
+        if !near_gate_or_kicker(c, x, z, 3.0) && !near_gate_or_kicker(c, x, z + 7.0, 3.0) {
+            add_ring(c, x, z, 2.2, false)
+            placed = placed + 1
+            rn = rn + 1
+        } else if r01(c) < 0.5 {
+            rn = rn + 1
+        }
+    }
+}
+
+// Rails: just past a kicker whenever there is one, so a grind line is set up.
+put_rails(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < m.rail {
+        len = 16.0 + (num.round(r01(c) * 12.0) as float)
+        placed = false
+        attempt = 0
+        while attempt < 14 && !placed {
+            x = 0.0
+            z = 0.0
+            if kicker_count(c) > 0 && r01(c) < 0.8 {
+                k = kicker_at(c, i % kicker_count(c))
+                x = num.clamp(k.x + (r01(c) - 0.5) * 7.0, 0.0 - m.half + 5.0, m.half - 5.0)
+                z = k.z + 13.0 + r01(c) * 10.0
+            } else {
+                z = 170.0 + ((i as float) + r01(c) * 0.5) * ((m.len - 260.0) / num.most(1.0, m.rail as float)) + (attempt as float) * 26.0
+                x = (r01(c) * 2.0 - 1.0) * m.half * 0.5
+            }
+            x = num.clamp(x, 0.0 - m.half + 5.0, m.half - 5.0)
+            z = num.least(z, m.len - 140.0)
+            ok = true
+            g = 0
+            while g < gate_count(c) {
+                ga = gate_at(c, g)
+                if z < ga.z + 22.0 && z + len > ga.z - 14.0 { ok = false }
+                g = g + 1
+            }
+            g = 0
+            while g < rail_count(c) {
+                ra = rail_at(c, g)
+                if z < ra.z1 + 30.0 && z + len > ra.z0 - 30.0 { ok = false }
+                g = g + 1
+            }
+            g = 0
+            while g < log_count(c) {
+                if num.abs(z - log_at(c, g).z) < 16.0 { ok = false }
+                g = g + 1
+            }
+            if ok {
+                r = heap.new(Rail)
+                r.x = x
+                r.z = z
+                r.z0 = z - 1.0
+                r.z1 = z + len
+                r.y0 = land.height(m, x, z)
+                r.y1 = land.height(m, x, z + len)
+                r.len = len
+                list.add_raw(c.rails, r as ptr)
+                placed = true
+            }
+            attempt = attempt + 1
+        }
+        i = i + 1
+    }
+}
+
+// Snowcats shuttle across the piste from the fourth log on.
+put_cats(c: *Course) {
+    m = mount(c)
+    haz = levels.safe_run(m)
+    want = 0
+    if m.logs >= 4 { want = num.least_int(5, 1 + (m.logs - 3) / 2) }
+    slot = 0
+    tries = 0
+    while cat_count(c) < want && tries < want * 14 {
+        tries = tries + 1
+        z = haz + (((slot as float) + 0.5 + r01(c) * 0.4) / (want as float)) * (m.len - haz - 140.0)
+        if !near_gate_or_kicker(c, 0.0, z, 4.0) {
+            slot = slot + 1
+            k = heap.new(Cat)
+            k.z = z
+            k.spd = 0.7 + r01(c) * 0.5
+            k.amp = m.half * 0.62
+            k.ph = r01(c) * 6.28
+            k.dir = 1.0
+            list.add_raw(c.cats, k as ptr)
+        }
+    }
+}
+
+// Crosswind bands, never in the first fifth and never on the finish.
+put_winds(c: *Course) {
+    m = mount(c)
+    haz = levels.safe_run(m)
+    i = 0
+    while i < m.wind {
+        z = haz + (((i as float) + 0.5 + r01(c) * 0.4) / num.most(1.0, m.wind as float)) * (m.len - haz - 160.0)
+        w = heap.new(Wind)
+        w.z = z
+        w.z1 = z + 52.0 + r01(c) * 54.0
+        w.dir = 1.0
+        if r01(c) < 0.5 { w.dir = 0.0 - 1.0 }
+        list.add_raw(c.winds, w as ptr)
+        i = i + 1
+    }
+}
+
+put_boosts(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < m.boost {
+        z = 120.0 + ((i as float) + r01(c) * 0.7) * ((m.len - 200.0) / num.most(1.0, m.boost as float))
+        x = (r01(c) * 2.0 - 1.0) * m.half * 0.5
+        if !near_gate_or_kicker(c, x, z, 2.0) {
+            b = heap.new(Boost)
+            b.x = x
+            b.z = z
+            list.add_raw(c.boosts, b as ptr)
+        }
+        i = i + 1
+    }
+}
+
+// Crevasses: never in the first quarter, never on a gate, log, rail, kicker
+// or sector line, and spaced; a rejected slot is retried at a new z.
+put_crevs(c: *Course) {
+    m = mount(c)
+    z0 = num.most(230.0, m.len * 0.25)
+    span = m.len - z0 - 150.0
+    i = 0
+    while i < m.crev {
+        placed = false
+        a = 0
+        while a < 20 && !placed {
+            z = num.round(z0 + (((i as float) + r01(c)) / num.most(1.0, m.crev as float)) * span) as float
+            w = 11.0 + r01(c) * 5.0
+            lim = num.most(0.0, m.half - w * 0.5 - 1.5)
+            x = num.round((r01(c) * 2.0 - 1.0) * lim) as float
+            ok = true
+            k = 0
+            while k < log_count(c) {
+                if num.abs(z - log_at(c, k).z) < 16.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < rail_count(c) {
+                r = rail_at(c, k)
+                if z > r.z0 - 16.0 && z < r.z1 + 16.0 { ok = false }
+                k = k + 1
+            }
+            f = 1
+            while f <= 3 {
+                if num.abs(z - m.len * 0.25 * (f as float)) < 48.0 { ok = false }
+                f = f + 1
+            }
+            k = 0
+            while k < gate_count(c) {
+                ga = gate_at(c, k)
+                if z < ga.z + 18.0 && z > ga.z - 14.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < kicker_count(c) {
+                if num.abs(z - kicker_at(c, k).z) < 20.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < crev_count(c) {
+                if num.abs(z - crev_at(c, k).z) < 80.0 { ok = false }
+                k = k + 1
+            }
+            if ok {
+                cv = heap.new(Crev)
+                cv.x = x
+                cv.z = z
+                cv.w = w
+                cv.dz = 7.2
+                list.add_raw(c.crevs, cv as ptr)
+                placed = true
+            }
+            a = a + 1
+        }
+        i = i + 1
+    }
+}
+
+// Big air ramps: clear of the kicker line, near the middle where there is
+// room to spin.
+put_bigs(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < m.big {
+        placed = false
+        a = 0
+        while a < 20 && !placed {
+            z = num.round(210.0 + (((i as float) + r01(c)) / num.most(1.0, m.big as float)) * (m.len - 360.0)) as float
+            ok = true
+            k = 0
+            while k < kicker_count(c) {
+                q = kicker_at(c, k)
+                if z > q.z - 36.0 && z < q.z + 26.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < gate_count(c) {
+                ga = gate_at(c, k)
+                if z < ga.z + 32.0 && z > ga.z - 26.0 { ok = false }
+                k = k + 1
+            }
+            f = 1
+            while f <= 3 {
+                if num.abs(z - m.len * 0.25 * (f as float)) < 60.0 { ok = false }
+                f = f + 1
+            }
+            k = 0
+            while k < crev_count(c) {
+                if num.abs(z - crev_at(c, k).z) < 46.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < big_count(c) {
+                if num.abs(z - big_at(c, k).z) < 170.0 { ok = false }
+                k = k + 1
+            }
+            k = 0
+            while k < rail_count(c) {
+                r = rail_at(c, k)
+                if z > r.z0 - 40.0 && z < r.z1 + 40.0 { ok = false }
+                k = k + 1
+            }
+            if ok {
+                lim = num.most(0.0, m.half - 11.0)
+                b = heap.new(Big)
+                b.x = num.round((r01(c) * 2.0 - 1.0) * lim) as float
+                b.z = z
+                list.add_raw(c.bigs, b as ptr)
+                placed = true
+            }
+            a = a + 1
+        }
+        i = i + 1
+    }
+}
+
+// Slalom combis from the fourth mountain: three narrow gates 26 m apart,
+// alternating side to side.
+put_combis(c: *Course) {
+    m = mount(c)
+    if m.id < 3 { return }
+    haz = levels.safe_run(m)
+    bands = 1 + num.least_int(2, (m.id - 1) / 4)
+    b = 0
+    while b < bands {
+        z0 = num.round(haz * 0.8 + (((b as float) + 0.5) / (bands as float)) * (m.len - haz - 220.0) + r01(c) * 30.0) as float
+        ok = true
+        k = 0
+        while k < log_count(c) {
+            if num.abs(z0 + 30.0 - log_at(c, k).z) < 36.0 { ok = false }
+            k = k + 1
+        }
+        k = 0
+        while k < rail_count(c) {
+            r = rail_at(c, k)
+            if z0 + 90.0 > r.z0 - 24.0 && z0 - 20.0 < r.z1 + 24.0 { ok = false }
+            k = k + 1
+        }
+        if ok {
+            n = 0
+            while n < 3 {
+                z = z0 + (n as float) * 26.0
+                side = 1.0
+                if n % 2 == 0 { side = 0.0 - 1.0 }
+                if b % 2 == 0 { side = 0.0 - side }
+                // (the original flips the first of the band by the band's parity)
+                if !near_gate_or_kicker(c, side * 5.5, z, 1.0) {
+                    add_gate(c, side * 5.5, z, 8.6)
+                    c.combi = c.combi + 1
+                }
+                n = n + 1
+            }
+        }
+        b = b + 1
+    }
+}
+
+// ── Orb lines ──────────────────────────────────────────────────────────
+
+blocked(c: *Course, z: float) -> bool {
+    k = 0
+    while k < gate_count(c) {
+        g = gate_at(c, k)
+        if z > g.z - 15.0 && z < g.z + 24.0 { return true }
+        k = k + 1
+    }
+    k = 0
+    while k < log_count(c) {
+        if num.abs(z - log_at(c, k).z) < 20.0 { return true }
+        k = k + 1
+    }
+    k = 0
+    while k < rail_count(c) {
+        r = rail_at(c, k)
+        if z > r.z0 - 18.0 && z < r.z1 + 18.0 { return true }
+        k = k + 1
+    }
+    return false
+}
+
+push_orb(c: *Course, x: float, y: float, z: float, line: int) {
+    o = heap.new(Orb)
+    o.x = x
+    o.y = y
+    o.z = z
+    o.line = line
+    list.add_raw(c.orbs, o as ptr)
+    line_at(c, line).n = line_at(c, line).n + 1
+}
+
+smooth(t: float) -> float { return t * t * (3.0 - 2.0 * t) }
+
+// Flow lines: five to eight orbs along a carved S across the piste, or six
+// riding the parabola of a kicker so the only way through is to pop.
+put_orbs(c: *Course) {
+    m = mount(c)
+    want = num.clamp_int(num.round(3.0 + (m.id as float) * 0.5), 3, 9)
+    placed = 0
+    guard = 0
+    while placed < want && guard < 160 {
+        guard = guard + 1
+        air = kicker_count(c) > 0 && r01(c) < 0.45
+        z = 0.0
+        x0 = 0.0
+        x1 = 0.0
+        skip = false
+        if air {
+            k = kicker_at(c, (placed * 3 + 1) % kicker_count(c))
+            z = k.z + 6.0
+            x0 = k.x
+            sgn = 1.0
+            if r01(c) < 0.5 { sgn = 0.0 - 1.0 }
+            x1 = num.clamp(k.x + sgn * 7.0, 0.0 - m.half + 3.0, m.half - 3.0)
+            if z > m.len - 140.0 { skip = true }
+        } else {
+            z = 140.0 + (((placed as float) + 0.35 + r01(c) * 0.3) / (want as float)) * (m.len - 260.0)
+            a = 1.0
+            if r01(c) < 0.5 { a = 0.0 - 1.0 }
+            amp = m.half * (0.30 + r01(c) * 0.24)
+            x0 = num.clamp(a * amp, 0.0 - m.half + 3.0, m.half - 3.0)
+            x1 = num.clamp(0.0 - a * amp * 0.35, 0.0 - m.half + 3.0, m.half - 3.0)
+        }
+        if !skip {
+            tries = 0
+            while blocked(c, z) && tries < 10 {
+                tries = tries + 1
+                z = z + 17.0
+                if z > m.len - 70.0 {
+                    z = m.len - 70.0
+                    tries = 99
+                }
+            }
+            if !blocked(c, z) {
+                cnt = 6
+                sp = 4.0
+                if !air {
+                    cnt = 5 + ((r01(c) * 3.0) as int)
+                    sp = 5.2
+                }
+                id = line_count(c)
+                ln = heap.new(OrbLine)
+                ln.air = air
+                ln.z = z
+                list.add_raw(c.lines, ln as ptr)
+                i = 0
+                while i < cnt {
+                    t = (i as float) / num.most(1.0, (cnt - 1) as float)
+                    zz = z + (i as float) * sp
+                    if zz <= m.len - 40.0 {
+                        xx = num.lerp(x0, x1, smooth(t))
+                        yy = 0.0
+                        if air {
+                            u = ((i as float) + 0.4) / (cnt as float)
+                            yy = land.height(m, xx, zz) + 1.4 + sin_of(u * 3.14159265) * 4.6
+                        } else {
+                            yy = land.height(m, xx, zz) + 1.15 + sin_of(t * 3.14159265) * 0.5
+                        }
+                        push_orb(c, xx, yy, zz, id)
+                    }
+                    i = i + 1
+                }
+                placed = placed + 1
+            }
+        }
+    }
+}
+
+extern sin(x: float) -> float
+sin_of(v: float) -> float { return sin(v) }
+
+// Three sector gantries at the quarter marks, slid off any gate.
+put_sectors(c: *Course) {
+    m = mount(c)
+    i = 0
+    while i < 3 {
+        cz = num.round(m.len * ((i + 1) as float) / 4.0) as float
+        t = 0
+        while t < 16 {
+            hit = false
+            k = 0
+            while k < gate_count(c) {
+                if num.abs(gate_at(c, k).z - cz) < 34.0 { hit = true }
+                k = k + 1
+            }
+            if !hit { t = 99 } else {
+                cz = cz + 15.0
+                t = t + 1
+            }
+        }
+        s = heap.new(Sector)
+        s.z = cz
+        s.i = i
+        list.add_raw(c.sectors, s as ptr)
+        i = i + 1
+    }
+}
+
+// Trees climb the hillside right up to the piste edge, and the densest
+// mountains plant a few inside it (never on the run-in); rocks stand on the
+// piste (never in the first part).
+put_trees(c: *Course) {
+    m = mount(c)
+    haz = levels.safe_run(m)
+    lz2 = m.len + 200.0
+    n = ((m.tree_on * 40.0 + 8.0) * (lz2 / 80.0)) as int
+    i = 0
+    while i < n {
+        z = 20.0 + r01(c) * lz2
+        side = 1.0
+        if r01(c) < 0.5 { side = 0.0 - 1.0 }
+        x = side * (m.half + 2.0 + pow_of(r01(c), 0.72) * 72.0)
+        inside = m.tree_on > 0.85 && r01(c) < 0.5 && z > haz + 50.0
+        if inside { x = side * (m.half * 0.42 + r01(c) * m.half * 0.42) }
+        s = 0.8 + r01(c) * 1.1
+        pad = 0.0
+        if inside { pad = 4.0 }
+        turn = r01(c) * 6.2831853
+        shade = r01(c)
+        if !near_gate_or_kicker(c, x, z, pad) {
+            o = heap.new(Obstacle)
+            o.x = x
+            o.z = z
+            o.r = 0.42 * s + 0.42
+            o.tree = true
+            o.s = s
+            o.turn = turn
+            o.shade = shade
+            list.add_raw(c.obstacles, o as ptr)
+        }
+        i = i + 1
+    }
+    rocks = ((m.rock_on * 26.0) as int)
+    i = 0
+    while i < rocks {
+        z = haz * 0.6 + r01(c) * (m.len - haz * 0.6 - 40.0)
+        x = (r01(c) * 2.0 - 1.0) * (m.half - 3.0)
+        s = 0.34 + r01(c) * 0.44
+        turn = r01(c) * 6.2831853
+        if !near_gate_or_kicker(c, x, z, 0.0) {
+            o = heap.new(Obstacle)
+            o.x = x
+            o.z = z
+            o.r = s * 0.85 + 0.35
+            o.tree = false
+            o.s = s
+            o.turn = turn
+            o.shade = 0.5
+            list.add_raw(c.obstacles, o as ptr)
+        }
+        i = i + 1
+    }
+}
+
+extern pow(x: float, y: float) -> float
+pow_of(a: float, b: float) -> float { return pow(a, b) }
+
+// The gates counted: those hit, those missed, the total including combis.
+gates_hit(c: *Course) -> int {
+    n = 0
+    k = 0
+    while k < gate_count(c) {
+        if gate_at(c, k).state == HIT { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+free(c: *Course) {
+    lists = list.new()
+    list.free(c.gates)
+    list.free(c.kickers)
+    list.free(c.logs)
+    list.free(c.rings)
+    list.free(c.rails)
+    list.free(c.cats)
+    list.free(c.winds)
+    list.free(c.boosts)
+    list.free(c.crevs)
+    list.free(c.bigs)
+    list.free(c.orbs)
+    list.free(c.lines)
+    list.free(c.sectors)
+    list.free(c.powders)
+    list.free(c.ices)
+    list.free(c.obstacles)
+    list.free(lists)
+    heap.free(c)
+}
