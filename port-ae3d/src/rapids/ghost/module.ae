@@ -1,0 +1,123 @@
+// rapids.ghost: TIME TRIAL. While a river is run its raft's place is kept
+// every tenth of a second; the fastest finish of a river is kept and a pale
+// raft replays it beside the next try. (Kept for the session; the original
+// saved them with the rest.)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import rapids.sim
+import rapids.sim (Run)
+
+extern calloc(count: int, size: int) -> ptr
+
+const MOST = 4000
+const EVERY = 0.1
+
+struct Trace {
+    n: int
+    time: float                // the finish time it was run in
+    data: ptr                  // float[2 * MOST]: x, z
+}
+
+struct Ghosts {
+    model: ptr                 // *KitModel
+    best: ptr                  // list of *Trace or null, by river slot
+    now: ptr                   // *Trace being laid
+    t: float
+}
+
+new_trace() -> *Trace {
+    tr = heap.new(Trace)
+    tr.data = calloc(2 * MOST, 8)
+    return tr
+}
+
+build(e: *Engine) -> *Ghosts {
+    g = heap.new(Ghosts)
+    g.best = list.new()
+    k = 0
+    while k < 25 {
+        list.add_raw(g.best, null)
+        k = k + 1
+    }
+    tube = shapes.torus(1.45, 0.44, 20, 8)
+    m = parts.model(e, "Ghost raft") {
+        shape(tube, 0.0, 0.42, 0.0, 1.0, 1.0, 1.0, 0xbfeeff)
+        ball(-0.62, 1.0, 0.35, 0.3, 0xbfeeff)
+        ball(0.62, 1.0, -0.35, 0.3, 0xbfeeff)
+    }
+    parts.glow(m, parts.KIND_BALL, 0x9fe8ff, 0.8)
+    parts.resize(m, 1.16)
+    parts.show(m, false)
+    g.model = m as ptr
+    g.now = new_trace() as ptr
+    return g
+}
+
+// A new attempt begun.
+restart(g: *Ghosts) {
+    g.now = new_trace() as ptr
+    g.t = 0.0
+}
+
+// The raft's place kept as the run goes.
+record(g: *Ghosts, run: *Run, dt: float) {
+    tr = g.now as *Trace
+    g.t = g.t + dt
+    while g.t >= EVERY && tr.n < MOST {
+        g.t = g.t - EVERY
+        d = tr.data as float[]
+        d[tr.n * 2] = run.x
+        d[tr.n * 2 + 1] = run.z
+        tr.n = tr.n + 1
+    }
+}
+
+// A finished run: kept when it is the river's fastest.
+finish(g: *Ghosts, slot: int, run: *Run) {
+    if slot < 0 || slot >= 25 || run.state != sim.WON { return }
+    old = list.get_raw(g.best, slot)
+    if old == null || (old as *Trace).time > run.elapsed {
+        tr = g.now as *Trace
+        tr.time = run.elapsed
+        list.set(g.best, slot, tr as ptr)
+    }
+}
+
+has(g: *Ghosts, slot: int) -> bool {
+    return slot >= 0 && slot < 25 && list.get_raw(g.best, slot) != null
+}
+
+best_time(g: *Ghosts, slot: int) -> float {
+    if !has(g, slot) { return 0.0 }
+    return (list.get_raw(g.best, slot) as *Trace).time
+}
+
+// The ghost at `seconds` into its run: (found, x, z).
+place(g: *Ghosts, slot: int, seconds: float) -> (bool, float, float) {
+    if !has(g, slot) { return (false, 0.0, 0.0) }
+    tr = list.get_raw(g.best, slot) as *Trace
+    if tr.n < 2 { return (false, 0.0, 0.0) }
+    f = seconds / EVERY
+    k = f as int
+    if k >= tr.n - 1 { return (false, 0.0, 0.0) }
+    u = f - (k as float)
+    d = tr.data as float[]
+    return (true, d[k * 2] + (d[k * 2 + 2] - d[k * 2]) * u, d[k * 2 + 1] + (d[k * 2 + 3] - d[k * 2 + 1]) * u)
+}
+
+// The pale raft laid beside the run at `seconds`, or hidden.
+show(g: *Ghosts, slot: int, seconds: float, on: bool, lift: float) {
+    m = g.model as *KitModel
+    ok, x, z = place(g, slot, seconds)
+    if !on || !ok {
+        parts.show(m, false)
+        return
+    }
+    parts.show(m, true)
+    parts.place(m, core.vec3(x, 0.05 + lift, z), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+}

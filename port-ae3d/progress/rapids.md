@@ -11,12 +11,12 @@ Program: `src/rapids/main.ae` -> `build/rapids`. Debug variables: `RAPIDS_*` (se
 4. The player: done. The raft in seven paint jobs (torus tubes, rope, crew, swinging paddles), the chase lens (`rapids.rig`), A / D alternating strokes with held-key repeat, Space to hop.
 5. Everything that moves: done. Gates with banners numbered in world text, rocks with foam trains, logs, drifting logs with orange markers, kickers and their star arcs, crates, whirlpools, current pads, slipstream lanes, cross-currents, time gems, spike reefs, the narrows' rock walls, leaping salmon, the rockslide boulder, strainers (log walls), eddies, drops (ledge and fall), geysers with their plumes, flecks of foam racing downstream.
 6. Chrome and campaign: done. HUD (plate, chain, progress line with gate ticks, boost tube with tier and the A / D rhythm, mash, trick meter, rockslide band, bank warning), title, river select (23 + Gauntlet + Hot Seat), raft shed, pause, result card itemised; saves through kit.campaign (stars, best score, Gauntlet distance, Hot Seat).
-7. Sound: done (kit.sfx voices: paddle, splash, hop, gate, tick, boost, hit, whirl, geyser, rim, win, fail, ui). Not listened to. No music bed.
+7. Sound: done (kit.sfx voices: paddle, splash, hop, gate, tick, boost, hit, whirl, geyser, rim, win, fail, ui, thunder, and a music bed: 126 bpm kick, hat, bass and a minor-pentatonic lead, quickening with the raft's speed). Not listened to.
 8. Demos, coverage, polish: 14 demos; shots on both renderers in shots/rapids. coverage.sh not run; frame rate not measured.
 
-## Suites (tests/rapids): rules 13, course 9, sim 48, rig 7, world 15, demos 6 = 98 cases
+## Suites (tests/rapids): rules 13, course 9, sim 48, rig 7, world 15, demos 6, ghost 3 = 101 cases
 
-Run with `./run_tests.sh rapids`. Mutated and seen to fail: gate perfect radius, hull loss, end-of-run hull bonus, chain multiplier, strainer clear height, stage window, mash count, lens lift height and air cap, geyser spacing, room check in the course.
+Run with `./run_tests.sh rapids`. Mutated and seen to fail (ghost: the fastest-kept comparison and the won-only guard): gate perfect radius, hull loss, end-of-run hull bonus, chain multiplier, strainer clear height, stage window, mash count, lens lift height and air cap, geyser spacing, room check in the course.
 
 ## What is in, against NOTES.md
 
@@ -29,11 +29,14 @@ All 23 rivers (their tables as the original), the Gauntlet (gates refill the clo
 - The raft's water and ripples go downstream with it (a river's own frame), where the original's foam field was painted per river. The boil behind a rock is foam decals that fade downstream.
 - Geysers are spaced evenly down the river (at most 70 m apart, with a fifth of that as jitter) so a river with 14 never crowds two together; the original re-rolled at random.
 - Gate numbers are world text over a plain banner; no guide beams or the "next gate" arrow, no lightning, no stroke-splash decal of the original.
-- Hot Seat, Gauntlet, ghost and other saves: the Gauntlet's run number and Hot Seat's restart per session (not saved).
+- The Gauntlet's and Hot Seat's run numbers (which make them harder) restart each session; the worn paint job and the stars and bests are saved (kit.campaign).
 
 ## Not done / not verified
 
-Time trial ghosts (`#tt`) and their saved traces; the original's music bed (126 bpm, minor pentatonic with a kick); the worn paint job is not remembered between runs; gate guide beams, the next-gate arrow, lightning in the storm, the speed vignette, touch pads (dropped by plan). No person has played or listened to it. No real keyboard run (hidden runs have no keys): the demos and the pilot play. Frame rates not measured, coverage.sh not run. The pilot dies on the harder rivers (it finishes the first, second, fourth, sixth rivers from seed 1); not every demo shot looked at on both renderers (looked at: kicker, geyser start, whirlpool capsize, strainer, narrows start, title, river select, result, night, day, storm). Both renderers agree at every shot looked at; hidden-run small text and additive pools as in the Lakefish notes.
+Balance is unplayed: Hot Seat's 2000 target was reached by the pilot in 9 s of a seeded run (stars, a kicker's spin and the chain multiplier add up fast), and the pilot dies on the harder rivers, so par times, the 60% gate goal and the shed thresholds are the original's numbers, not tested play.
+
+
+Time trial (`T`, `RAPIDS_TT=1`): the ghost is kept for the session only, not saved between runs (the original saved traces); gate guide beams, the next-gate arrow, the speed vignette (lightning in the storm is a white flash and thunder every 6 to 15 s), touch pads (dropped by plan). No person has played or listened to it. No real keyboard run (hidden runs have no keys): the demos and the pilot play. Frame rates not measured, coverage.sh not run. The pilot dies on the harder rivers (it finishes the first, second, fourth, sixth rivers from seed 1); not every demo shot looked at on both renderers (looked at: kicker, geyser start, whirlpool capsize, strainer, narrows start, title, river select, result, night, day, storm). Both renderers agree at every shot looked at; hidden-run small text and additive pools as in the Lakefish notes.
 
 ## Kit wishes
 

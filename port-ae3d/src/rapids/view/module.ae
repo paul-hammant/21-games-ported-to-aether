@@ -46,6 +46,8 @@ import rapids.place
 import rapids.place (Place)
 import rapids.stage
 import rapids.stage (Stage)
+import rapids.ghost
+import rapids.ghost (Ghosts)
 import rapids.raft
 import rapids.raft (Raft)
 import rapids.rig
@@ -75,7 +77,11 @@ struct View {
     raft: ptr
     rig: ptr
     sfx: ptr
+    music: ptr
+    storm_t: float
     sparks: ptr
+    ghosts: ptr
+    tt: bool
     chrome: ptr
     juice: ptr
     camp: ptr
@@ -117,6 +123,10 @@ view(e: *Engine) -> *View {
     v.stage = stage.build(e) as ptr
     v.rig = rig.rig() as ptr
     v.sfx = sound.build(e) as ptr
+    v.music = sound.music_new() as ptr
+    v.storm_t = 6.0
+    v.ghosts = ghost.build(e) as ptr
+    v.tt = debug.trial()
     v.sparks = bits.build(e) as ptr
     v.chrome = chrome.new() as ptr
     v.juice = juice.new() as ptr
@@ -125,7 +135,8 @@ view(e: *Engine) -> *View {
     v.camp = campaign.open("rapids", 25) as ptr
     v.weather = weather.weather_new(e) as ptr
     v.gen = rng.seeded(4242) as ptr
-    v.skin = 0
+    v.skin = (v.camp as *KitCampaign).skin
+    if v.skin < 0 || v.skin >= rules.skin_count() { v.skin = 0 }
     if debug.skin() >= 0 { v.skin = num.clamp_int(debug.skin(), 0, rules.skin_count() - 1) }
     wk = wakes.wakes(pl.waves as *Ripples) {
         wake_fade(2.2)
@@ -161,6 +172,7 @@ bind(keys: *Input) {
     input.bind_key(keys, "rp_hot", platform.KEY_H)
     input.bind_key(keys, "rp_gauntlet", platform.KEY_G)
     input.bind_key(keys, "rp_shed", platform.KEY_S)
+    input.bind_key(keys, "rp_tt", platform.KEY_T)
     input.bind_mouse(keys, "rp_click", platform.MOUSE_LEFT)
 }
 
@@ -262,6 +274,7 @@ begin(v: *View, slot: int) {
     v.river_index = slot
     v.auto = debug.auto() || (plan.number > 0 && plan.auto)
     adopt(v, run)
+    ghost.restart(v.ghosts as *Ghosts)
     v.mode = PLAY
 }
 
@@ -306,6 +319,16 @@ show(v: *View, e: *Engine, dt: float, kind: int) {
         }
         k = k + 1
     }
+    md = v.mood as *Mood
+    if md.rain > 0.0 && kind == rig.PLAY && !v.paused {
+        v.storm_t = v.storm_t - dt
+        if v.storm_t <= 0.0 {
+            v.storm_t = 6.0 + rng.unit(v.gen as *KitRng) * 9.0
+            juice.flash(jx)
+            juice.sound(jx, "thunder", 0.0)
+        }
+    }
+    if kind == rig.PLAY && !v.paused { sound.music(v.sfx as *KitSfx, v.music as *sound.Music, dt, run.spd) }
     sfx.hear(v.sfx as *KitSfx, jx)
     sparks.hear(v.sparks as *KitSparks, jx)
     chrome.hear(ch, jx)
@@ -395,6 +418,9 @@ title_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
         v.mode = LEVELS
     } else if input.pressed(keys, "rp_shed") {
         v.mode = SHED
+    } else if input.pressed(keys, "rp_tt") {
+        v.tt = !v.tt
+        ui_sound(v)
     } else if input.pressed(keys, "rp_hot") {
         begin(v, HOT_SLOT)
     } else if input.pressed(keys, "rp_gauntlet") {
@@ -434,6 +460,9 @@ levels_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
         begin(v, v.sel)
     } else if input.pressed(keys, "rp_shed") {
         v.mode = SHED
+    } else if input.pressed(keys, "rp_tt") {
+        v.tt = !v.tt
+        ui_sound(v)
     } else if input.pressed(keys, "rp_escape") {
         v.mode = TITLE
     }
@@ -462,6 +491,9 @@ wear(v: *View, k: int) {
     raft.show(v.raft as *Raft, false)
     v.skin = k
     v.raft = raft.build(e, k) as ptr
+    camp = camp_of(v)
+    camp.skin = k
+    if debug.saving() { _s = campaign.save(camp) }
 }
 
 // ── A river ────────────────────────────────────────────────────────────
@@ -485,7 +517,7 @@ play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
             return
         }
         show(v, e, 0.0, rig.PLAY)
-        panels.play(e, run, v.chrome as *KitChrome, false)
+        panels.play(e, run, v.chrome as *KitChrome, false, v.tt, false)
         panels.paused(e)
         return
     }
@@ -515,8 +547,11 @@ play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
     if debug.log() && v.frames % 60 == 0 {
         println("rapids: t ${num.fixed(run.t, 1)} z ${num.fixed(run.z, 0)} x ${num.fixed(run.x, 1)} spd ${num.fixed(run.spd, 1)} score ${run.score} hull ${run.hull} gates ${run.gates}")
     }
+    gs = v.ghosts as *Ghosts
+    if run.state == sim.PLAY && !run.attract { ghost.record(gs, run, dt) }
+    ghost.show(gs, v.river_index, run.elapsed, v.tt && run.state == sim.PLAY, 0.0)
     show(v, e, dt, rig.PLAY)
-    if debug.hud() { panels.play(e, run, v.chrome as *KitChrome, run.elapsed < 9.0 && !v.auto) }
+    if debug.hud() { panels.play(e, run, v.chrome as *KitChrome, run.elapsed < 9.0 && !v.auto, v.tt, ghost.has(gs, v.river_index)) }
     if run.state != sim.PLAY { settle(v, run) }
 }
 
@@ -533,6 +568,7 @@ settle(v: *View, run: *Run) {
     if run.state != sim.WON && !r.gauntlet { st = 0 }
     if slot == GAUNTLET_SLOT { score = run.max_z as int }
     before = campaign.total_stars(camp)
+    if v.tt && !r.gauntlet && !r.hot { ghost.finish(v.ghosts as *Ghosts, slot, run) }
     v.record = campaign.record(camp, slot, st, score, run.time_left, 0)
     k = 0
     names = ""

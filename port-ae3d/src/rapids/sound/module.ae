@@ -12,6 +12,8 @@ import kit.sfx
 import kit.sfx (KitSfx)
 import kit.juice
 import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
 
 build(e: *Engine) -> *KitSfx {
     s = sfx.start(e)
@@ -93,5 +95,90 @@ build(e: *Engine) -> *KitSfx {
         adsr(0.005, 0.08, 0.0, 0.04)
         gain(0.13)
     })
+    sfx.add(s, "thunder", 0.4, 1.0, 0.0, synth.voice(m, "ambience") {
+        brown(1.0)
+        lowpass(160.0)
+        adsr(0.02, 1.4, 0.0, 1.0)
+        gain(0.5)
+    })
+    // the music bed: a kick, a hat, a bass and a lead, the lead and bass by pitch in hertz
+    sfx.add(s, "kick", 0.05, 1.0, 0.0, synth.voice(m, "music") {
+        sine(120.0)  sweep(0.3, 0.12)
+        adsr(0.002, 0.14, 0.0, 0.05)
+        gain(0.20)
+    })
+    sfx.add(s, "hat", 0.02, 1.0, 0.0, synth.voice(m, "music") {
+        white(1.0)
+        highpass(6000.0)
+        adsr(0.002, 0.04, 0.0, 0.02)
+        gain(0.05)
+    })
+    sfx.add(s, "bass", 0.05, 0.0, 1.0 / 110.0, synth.voice(m, "music") {
+        triangle(110.0)
+        adsr(0.01, 0.22, 0.0, 0.08)
+        gain(0.16)
+    })
+    sfx.add(s, "lead", 0.05, 0.0, 1.0 / 440.0, synth.voice(m, "music") {
+        square(440.0, 0.5, 0.5)
+        lowpass(2400.0)
+        adsr(0.01, 0.18, 0.0, 0.08)
+        gain(0.045)
+    })
     return s
+}
+
+// ── The music bed ──────────────────────────────────────────────────────
+
+struct Music {
+    t: float
+    step: int
+    gen: ptr
+}
+
+music_new() -> *Music {
+    mu = heap.new(Music)
+    mu.gen = rng.seeded(126) as ptr
+    return mu
+}
+
+// Hz of a note of the minor pentatonic over 110 Hz: degree 0 to 6.
+penta(degree: int, octave: int) -> float {
+    semis = [0, 3, 5, 7, 10, 12, 15]
+    k = degree
+    if k < 0 { k = 0 }
+    if k > 6 { k = 6 }
+    f = 110.0
+    o = octave
+    while o > 0 {
+        f = f * 2.0
+        o = o - 1
+    }
+    return f * pow2(semis[k])
+}
+
+pow2(semis: int) -> float {
+    f = 1.0
+    k = 0
+    while k < semis {
+        f = f * 1.0594631
+        k = k + 1
+    }
+    return f
+}
+
+// 126 bpm in sixteenths: the beat that the speed of the raft leans on.
+music(s: *KitSfx, mu: *Music, dt: float, speed: float) {
+    sixteenth = 60.0 / (126.0 + speed * 0.5) / 4.0
+    mu.t = mu.t + dt
+    while mu.t >= sixteenth {
+        mu.t = mu.t - sixteenth
+        k = mu.step % 16
+        g = mu.gen as *KitRng
+        if k % 4 == 0 { _p = sfx.play(s, "kick", 0.0) }
+        if k % 2 == 1 { _h = sfx.play(s, "hat", 0.0) }
+        if k == 0 || k == 6 || k == 10 { _b = sfx.play(s, "bass", penta(0, 0)) }
+        if k == 12 { _c = sfx.play(s, "bass", penta(2, 0)) }
+        if k % 2 == 0 && rng.chance(g, 0.45) { _l = sfx.play(s, "lead", penta(rng.below(g, 7), 2)) }
+        mu.step = mu.step + 1
+    }
 }
