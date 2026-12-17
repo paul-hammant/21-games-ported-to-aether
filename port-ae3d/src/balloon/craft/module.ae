@@ -1,0 +1,156 @@
+// balloon.craft: the balloon itself. The envelope is a real balloon profile
+// (a lathe of keyframed radii: the throat, the belly, the shoulder and the
+// crown) wearing a gored print painted for its paint job; the crown ring,
+// the skirt, the wicker basket, its rim, the load cables and the burner's
+// frame are figures of solids (balloon.figs) stamped about it each frame,
+// squashed and tilted with the envelope.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import balloon.rules
+import balloon.rules (Skin)
+import balloon.pictures
+import balloon.figs
+import balloon.figs (Figs, Fig, Pose)
+
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+
+const SEGMENTS = 30
+const RINGS = 30
+const SCALE = 1.25
+
+struct Craft {
+    e: ptr
+    envelope: ptr              // *Model
+    body: ptr                  // *Fig: the parts below the envelope
+    skin: int
+}
+
+// The envelope's radius at t (0 throat to 1 crown), smoothly between keys.
+profile_r(t: float) -> float {
+    ts = [0.0, 0.05, 0.14, 0.28, 0.44, 0.60, 0.74, 0.86, 0.94, 1.0]
+    rs = [0.58, 1.02, 1.42, 1.70, 1.84, 1.83, 1.66, 1.36, 1.02, 0.62]
+    i = 1
+    while i < 10 {
+        if t <= ts[i] {
+            k = (t - ts[i - 1]) / (ts[i] - ts[i - 1])
+            s = k * k * (3.0 - 2.0 * k)
+            return rs[i - 1] + (rs[i] - rs[i - 1]) * s
+        }
+        i = i + 1
+    }
+    return rs[9]
+}
+
+lathe_mesh(skin: int) -> *Model {
+    m = core.model_new()
+    core.mesh_reserve(m.mesh, (RINGS + 1) * (SEGMENTS + 1), RINGS * SEGMENTS * 6)
+    up = core.vec3(0.0, 1.0, 0.0)
+    j = 0
+    while j <= RINGS {
+        t = (j as float) / (RINGS as float)
+        r = num.most(0.05, profile_r(t) * 1.62)
+        y = -2.22 + t * 4.46
+        i = 0
+        while i <= SEGMENTS {
+            u = (i as float) / (SEGMENTS as float)
+            a = 6.2831853 * u
+            core.mesh_push_vertex(m.mesh, core.vec3(cos(a) * r, y, sin(a) * r), u, t, up)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < RINGS {
+        i = 0
+        while i < SEGMENTS {
+            a = j * (SEGMENTS + 1) + i
+            b = a + 1
+            c = a + SEGMENTS + 1
+            d = c + 1
+            core.mesh_push_triangle(m.mesh, a, c, b)
+            core.mesh_push_triangle(m.mesh, b, c, d)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.mesh_recalculate_normals(m.mesh)
+    return m
+}
+
+build(e: *Engine, f: *Figs, skin: int) -> *Craft {
+    cr = heap.new(Craft)
+    cr.e = e as ptr
+    cr.skin = skin
+    m = lathe_mesh(skin)
+    core.model_set_texture(m, pictures.gore(skin, rules.skin_at(skin)))
+    core.model_set_pbr(m, 0.02, 0.68)
+    core.model_set_double_sided(m, true)
+    core.model_set_name(m, "Envelope")
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    engine.engine_add_model(e, m)
+    cr.envelope = m as ptr
+    cr.body = figs.figure(f, "balloon body") {
+        // the crown ring and the dark opening
+        solid(figs.TORUS, 0.0, 2.22, 0.0, 2.0, 0.6, 2.0, 0xf0e0c4)
+        solid(figs.DISC, 0.0, 2.2, 0.0, 1.9, 1.0, 1.9, 0x40304a)
+        // the throat's skirt
+        solid(figs.CYL, 0.0, -2.42, 0.0, 1.7, 0.62, 1.7, 0x6d4630)
+        // the wicker basket, its rim, the burner frame
+        solid(figs.CYL, 0.0, -4.22, 0.0, 1.14, 0.86, 1.14, 0xd8a86a)
+        solid(figs.TORUS, 0.0, -3.79, 0.0, 1.2, 0.5, 1.2, 0x8a5a30)
+        solid(figs.BOX, 0.0, -2.66, 0.0, 0.44, 0.24, 0.30, 0x8d8f9c)
+        solid(figs.CYL, -0.34, -3.30, 0.0, 0.09, 1.4, 0.09, 0x8d8f9c)
+        solid(figs.CYL, 0.34, -3.30, 0.0, 0.09, 1.4, 0.09, 0x8d8f9c)
+        // the load cables, throat ring to the basket's corners
+        solid(figs.CYL, -0.69, -3.26, 0.0, 0.06, 1.2, 0.06, 0xf0dcb4)
+        turned(0.0, 0.0, 0.2)
+        solid(figs.CYL, 0.69, -3.26, 0.0, 0.06, 1.2, 0.06, 0xf0dcb4)
+        turned(0.0, 0.0, -0.2)
+        solid(figs.CYL, 0.0, -3.26, 0.69, 0.06, 1.2, 0.06, 0xf0dcb4)
+        turned(-0.2, 0.0, 0.0)
+        solid(figs.CYL, 0.0, -3.26, -0.69, 0.06, 1.2, 0.06, 0xf0dcb4)
+        turned(0.2, 0.0, 0.0)
+    }
+    return cr
+}
+
+// A new paint job.
+wear(cr: *Craft, skin: int) {
+    cr.skin = skin
+    m = cr.envelope as *Model
+    core.model_set_texture(m, pictures.gore(skin, rules.skin_at(skin)))
+}
+
+// Out of sight (shrunk to nothing); the next pose brings it back.
+vanish(cr: *Craft) {
+    m = cr.envelope as *Model
+    core.model_set_scale(m, 0.0001, 0.0001, 0.0001)
+    core.model_update_matrix(m)
+}
+
+// The balloon posed: where, how tilted and squashed (sq), its glow (the
+// burner lighting the fabric from inside, the fever lighting it more), and
+// how big the pop has left it.
+pose(cr: *Craft, f: *Figs, x: float, y: float, tilt: float, sq: float, yaw: float, size: float, glow: float, fever: float) {
+    m = cr.envelope as *Model
+    sx = SCALE * size / num.most(0.2, sqrt_of(sq))
+    sy = SCALE * size * sq
+    q = core.quat_mul(core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(tilt, core.vec3(0.0, 0.0, 1.0)))
+    core.model_set_position(m, x, y, 0.0)
+    core.model_set_rotation(m, q)
+    core.model_set_scale(m, sx, sy, sx)
+    core.model_update_matrix(m)
+    core.model_set_emissive(m, 1.0, 0.34 + glow * 0.12 + fever * 0.3, 0.07 + fever * 0.16, 0.06 + glow * 0.24 + fever * 0.85)
+    ps = figs.pose(x, y, 0.0, yaw)
+    ps.roll = tilt
+    ps.scale = SCALE * size
+    ps.k = sq
+    figs.stamp(f, cr.body as *Fig, ps)
+}
+
+sqrt_of(v: float) -> float { return core.sqrt_of(v) }

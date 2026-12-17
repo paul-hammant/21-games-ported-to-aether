@@ -1,0 +1,175 @@
+// balloon.place: the canyon as ground. The valley floor as one mesh down the
+// whole course (the dunes, the dry wash and the scree of the original's
+// groundSurf) painted for the light, and three layers of far cliff wall
+// behind it, each a strip of strata whose top rises and falls; all of it
+// rebuilt for each canyon. The sky, sun, clouds and fog are the engine's
+// (balloon.mood).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import balloon.rules
+import balloon.rules (Theme)
+import balloon.course
+import balloon.course (Course)
+import balloon.pictures
+
+extern sin(x: float) -> float
+extern floor(x: float) -> float
+
+const STEP = 3.0
+const ROWS = 13
+
+struct Place {
+    e: ptr
+    models: ptr                // list of *Model: the floor and the walls
+    theme: int
+    seed: float
+}
+
+place(e: *Engine) -> *Place {
+    p = heap.new(Place)
+    p.e = e as ptr
+    p.models = list.new()
+    p.theme = -1
+    return p
+}
+
+// The z of floor row k, nearest the camera last.
+row_z(k: int) -> float {
+    a = [-95.0, -72.0, -52.0, -38.0, -27.0, -19.0, -12.0, -6.0, 0.0, 6.0, 12.0, 20.0, 34.0]
+    return a[k]
+}
+
+hash1(x: float) -> float {
+    n = sin(x * 127.1 + 311.7) * 43758.5453
+    return n - floor(n)
+}
+
+smooth1(x: float, seed: float) -> float {
+    xi = floor(x)
+    f = x - xi
+    u = f * f * (3.0 - 2.0 * f)
+    a = hash1(xi + seed)
+    b = hash1(xi + 1.0 + seed)
+    return a + (b - a) * u
+}
+
+// The height of a far wall's top at x, layer 0 (near) to 2 (far).
+wall_top(c: *Course, layer: int, x: float) -> float {
+    base = c.ceiling + 12.0 + (layer as float) * 12.0
+    return base + smooth1(x * 0.045 + (layer as float) * 7.0, 3.0) * (16.0 + (layer as float) * 10.0) + smooth1(x * 0.17, 9.0) * 4.0
+}
+
+wall_z(layer: int) -> float {
+    if layer == 0 { return -56.0 }
+    if layer == 1 { return -125.0 }
+    return -215.0
+}
+
+clear_models(pl: *Place) {
+    e = pl.e as *Engine
+    k = 0
+    while k < list.size(pl.models) {
+        engine.engine_remove_model(e, list.get_raw(pl.models, k) as *Model)
+        k = k + 1
+    }
+    list.clear(pl.models)
+}
+
+// The floor and the walls of a canyon.
+lay(pl: *Place, c: *Course) {
+    e = pl.e as *Engine
+    clear_models(pl)
+    th = rules.theme_of(c.theme)
+    pl.theme = c.theme
+    ground(pl, e, c, th)
+    layer = 0
+    while layer < 3 {
+        wall(pl, e, c, th, layer)
+        layer = layer + 1
+    }
+}
+
+ground(pl: *Place, e: *Engine, c: *Course, th: *Theme) {
+    x0 = -60.0
+    cols = ((c.len + 200.0 - x0) / STEP) as int + 2
+    m = core.model_new()
+    core.mesh_reserve(m.mesh, cols * ROWS, cols * (ROWS - 1) * 6)
+    up = core.vec3(0.0, 1.0, 0.0)
+    i = 0
+    while i < cols {
+        x = x0 + (i as float) * STEP
+        j = 0
+        while j < ROWS {
+            z = row_z(j)
+            y = course.ground_surf(c, x, z)
+            core.mesh_push_vertex(m.mesh, core.vec3(x, y, z), x / 36.0, z / 36.0, up)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < cols - 1 {
+        j = 0
+        while j < ROWS - 1 {
+            a = i * ROWS + j
+            b = a + 1
+            cc = a + ROWS
+            d = cc + 1
+            core.mesh_push_triangle(m.mesh, a, cc, b)
+            core.mesh_push_triangle(m.mesh, b, cc, d)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    core.mesh_recalculate_normals(m.mesh)
+    core.model_set_texture(m, pictures.ground(th))
+    core.model_set_pbr(m, 0.0, 0.95)
+    core.model_set_double_sided(m, true)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_name(m, "Valley floor")
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    engine.engine_add_model(e, m)
+    list.add_raw(pl.models, m as ptr)
+}
+
+// A strip of cliff at depth `wall_z`: strata painted down it, its top the
+// skyline, its foot under the ground.
+wall(pl: *Place, e: *Engine, c: *Course, th: *Theme, layer: int) {
+    z = wall_z(layer)
+    x0 = -160.0 - (layer as float) * 60.0
+    x1 = c.len + 260.0 + (layer as float) * 120.0
+    step = 4.0 + (layer as float) * 2.0
+    cols = ((x1 - x0) / step) as int + 2
+    m = core.model_new()
+    core.mesh_reserve(m.mesh, cols * 2, cols * 6)
+    n = core.vec3(0.0, 0.0, 1.0)
+    i = 0
+    while i < cols {
+        x = x0 + (i as float) * step
+        top = wall_top(c, layer, x)
+        core.mesh_push_vertex(m.mesh, core.vec3(x, top, z), x / 60.0, 0.0, n)
+        core.mesh_push_vertex(m.mesh, core.vec3(x, -14.0, z), x / 60.0, 1.0, n)
+        i = i + 1
+    }
+    i = 0
+    while i < cols - 1 {
+        a = i * 2
+        core.mesh_push_triangle(m.mesh, a, a + 1, a + 2)
+        core.mesh_push_triangle(m.mesh, a + 1, a + 3, a + 2)
+        i = i + 1
+    }
+    core.mesh_recalculate_normals(m.mesh)
+    core.model_set_texture(m, pictures.cliff(th, layer))
+    core.model_set_pbr(m, 0.0, 1.0)
+    core.model_set_double_sided(m, true)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_name(m, "Cliff ${layer}")
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    engine.engine_add_model(e, m)
+    list.add_raw(pl.models, m as ptr)
+}

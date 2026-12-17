@@ -1,0 +1,207 @@
+// balloon.pilot: a rules-made player (the original's dev autopilot, #autoN):
+// a bang-bang altitude controller. Each step it picks, from every altitude it
+// could hold, the cheapest safe one: near the next ember or gate, clear of
+// stone, blades, wisps, crows and devils (a bobbing rock's swing predicted),
+// away from downdrafts, vents and the rain, high when the backdraft chases;
+// then burns while it is below the climb rate that altitude wants. The demos
+// and the suites fly with it, so a canyon is proved flyable end to end.
+
+import std.list
+import kit.num
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Pad)
+
+extern sin(x: float) -> float
+
+// The distance from a probe point to the nearest thing that hurts.
+clear_at(r: *Run, c: *Course, y: float, px: float) -> float {
+    d = 99.0
+    k = 0
+    while k < list.size(c.boxes) {
+        b = course.box_at(c, k)
+        k = k + 1
+        if num.abs(b.x - px) > b.hw + 16.0 { continue }
+        dx = num.most(0.0, num.abs(px - b.x) - b.hw)
+        dy = num.most(0.0, num.abs(y - b.y) - b.hh)
+        d = num.least(d, num.hypot(dx, dy))
+    }
+    k = 0
+    while k < list.size(c.rocks) {
+        o = course.rock_at(c, k)
+        k = k + 1
+        if num.abs(o.x - px) > o.r + 18.0 { continue }
+        tt = r.t + num.most(0.0, px - r.x) / num.most(1.0, c.speed)
+        oy = o.y0 + sin(tt * o.spd + o.ph) * o.bob
+        d = num.least(d, num.hypot(px - o.x, y - oy) - o.r)
+    }
+    k = 0
+    while k < list.size(c.rotors) {
+        m = course.rotor_at(c, k)
+        k = k + 1
+        if num.abs(px - m.x) > m.len + 6.0 { continue }
+        d = num.least(d, num.hypot(px - m.x, y - m.y) - m.len - 0.8)
+    }
+    k = 0
+    while k < list.size(c.wisps) {
+        w = course.wisp_at(c, k)
+        k = k + 1
+        if num.abs(px - w.x) > 10.0 { continue }
+        d = num.least(d, num.hypot(px - w.x, y - w.y) - 3.0)
+    }
+    k = 0
+    while k < list.size(c.crows) {
+        cw = course.crow_at(c, k)
+        k = k + 1
+        if num.abs(px - cw.x0) > cw.ax + (cw.n as float) * 1.6 { continue }
+        d = num.least(d, num.hypot((px - cw.x0) * 0.6, (y - cw.y0) * 0.7) - num.most(cw.ax, cw.amp) * 0.7 - 2.0)
+    }
+    k = 0
+    while k < list.size(c.devils) {
+        dv = course.devil_at(c, k)
+        k = k + 1
+        if num.abs(px - dv.x) > dv.r + 8.0 { continue }
+        d = num.least(d, num.abs(px - dv.x) - dv.r - 2.5)
+    }
+    // the new hazards: a column of arc, a slab, a hound's lane, a maw's reach
+    k = 0
+    while k < list.size(c.arcs) {
+        a = course.arc_at(c, k)
+        k = k + 1
+        if num.abs(px - a.x) > 12.0 { continue }
+        // wherever it will be: treat the sweep's middle half as stone
+        d = num.least(d, num.most(0.0, num.abs(px - a.x) - 1.5))
+        if num.abs(y - (a.y0 + a.y1) * 0.5) > (a.y1 - a.y0) * 0.5 { d = 99.0 }
+    }
+    k = 0
+    while k < list.size(c.maws) {
+        mw = course.maw_at(c, k)
+        k = k + 1
+        if num.abs(px - mw.x) > mw.reach { continue }
+        d = num.least(d, num.hypot(px - mw.x, y - mw.y) - mw.r - 2.5)
+    }
+    return d
+}
+
+// How unwelcome altitude `y` is at `px` for the things clear_at cannot see.
+bad_at(r: *Run, c: *Course, y: float, px: float) -> float {
+    d = 0.0
+    k = 0
+    while k < list.size(c.zones) {
+        z = course.zone_at(c, k)
+        k = k + 1
+        if z.fy >= -1.0 { continue }
+        if px > z.x - z.w * 0.5 - 2.0 && px < z.x + z.w * 0.5 + 2.0 && y > z.y0 - 3.0 && y < z.y1 + 3.0 { d = num.most(d, 1.0) }
+    }
+    k = 0
+    while k < list.size(c.geysers) {
+        g = course.geyser_at(c, k)
+        k = k + 1
+        if num.abs(px - g.x) < 5.0 { d = num.most(d, num.clamp((11.0 - (y - g.y)) / 8.0, 0.0, 1.0)) }
+    }
+    k = 0
+    while k < list.size(c.devils) {
+        dv = course.devil_at(c, k)
+        k = k + 1
+        if num.abs(px - dv.x) < dv.r + 3.0 { d = num.most(d, 0.9) }
+    }
+    k = 0
+    while k < list.size(c.kilns) {
+        kl = course.kiln_at(c, k)
+        k = k + 1
+        if num.abs(px - kl.x) < 5.5 { d = num.most(d, 0.6) }
+    }
+    k = 0
+    while k < list.size(c.rains) {
+        rn = course.rain_at(c, k)
+        k = k + 1
+        if px > rn.x0 - 8.0 && px < rn.x1 + 8.0 { d = num.most(d, 0.30) }
+    }
+    // a slab's column, while it is down or about to be
+    k = 0
+    while k < list.size(c.crushes) {
+        cr = course.crush_at(c, k)
+        k = k + 1
+        if num.abs(px - cr.x) < cr.hw + 3.0 && y < cr.low_y + 2.0 { d = num.most(d, 0.5) }
+    }
+    // the lake of fire: stay above its highest crest
+    k = 0
+    while k < list.size(c.surges) {
+        sg = course.surge_at(c, k)
+        k = k + 1
+        if px > sg.x0 - 3.0 && px < sg.x1 + 3.0 {
+            d = num.most(d, num.clamp((sg.lo + sg.amp + 5.5 - y) / 4.0, 0.0, 1.0))
+        }
+    }
+    // a hound's lane, once it has locked on
+    k = 0
+    while k < list.size(c.hounds) {
+        h = course.hound_at(c, k)
+        k = k + 1
+        if h.st == 1 || h.st == 2 {
+            if num.abs(y - h.lock_y) < 6.0 && h.x > r.x - 2.0 && h.x < r.x + 60.0 { d = num.most(d, 1.0) }
+        }
+    }
+    if c.chase || (c.chase_from > 0.0 && r.x > c.chase_from - 40.0) {
+        d = num.most(d, num.clamp(1.0 - (y - course.ground_y(c, px) - 9.0) / 13.0, 0.0, 1.0) * 0.85)
+    }
+    return d
+}
+
+// Whether to burn this step.
+drive(r: *Run, pd: *Pad) {
+    c = sim.course_of(r)
+    want_y = c.ceiling * 0.5
+    best = 1000000000.0
+    k = 0
+    while k < list.size(c.embers) {
+        e = course.ember_at(c, k)
+        k = k + 1
+        if e.taken { continue }
+        d = e.x - r.x
+        if d > -1.0 && d < 30.0 && d < best {
+            best = d
+            want_y = e.y
+        }
+    }
+    lo = course.ground_y(c, r.x) + 4.4
+    hi = c.ceiling - 2.4
+    safe = 3.9
+    target = num.clamp(want_y, lo, hi)
+    best_cost = 1000000000.0
+    // aim at the next gate if there is one coming
+    k = 0
+    while k < list.size(c.hoops) {
+        h = course.hoop_at(c, k)
+        k = k + 1
+        dx = h.x - r.x
+        if dx > -1.0 && dx < 26.0 {
+            wgt = 1.0 - dx / 26.0
+            want_y = want_y * (1.0 - wgt) + h.y * wgt
+        }
+    }
+    y = lo
+    while y <= hi {
+        cost = num.abs(y - want_y) * 0.3 + num.abs(y - r.y) * 0.1
+        cost = cost + num.most(0.0, safe - clear_at(r, c, y, r.x + 2.0)) * 16.0
+        cost = cost + num.most(0.0, safe - clear_at(r, c, y, r.x + 8.0)) * 12.0
+        cost = cost + num.most(0.0, safe - clear_at(r, c, y, r.x + 15.0)) * 8.0
+        cost = cost + bad_at(r, c, y, r.x + 6.0) * 22.0 + bad_at(r, c, y, r.x + 13.0) * 14.0
+        if cost < best_cost {
+            best_cost = cost
+            target = y
+        }
+        y = y + 0.5
+    }
+    want = num.clamp((target - r.y) * 1.9, -6.5, 6.5)
+    pd.auto = true
+    pd.burn = r.vy < want
+    pd.vent = false
+    // a siphon on the balloon is cooked by holding the burner
+    k = 0
+    while k < list.size(c.siphons) {
+        if course.siphon_at(c, k).st == 1 { pd.burn = true }
+        k = k + 1
+    }
+}

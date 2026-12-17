@@ -1,0 +1,1855 @@
+// balloon.sim: one flight, stepped by hand. The balloon's burner and heat,
+// its lift and drag and the wind zones; stone, floor and cloud deck; embers
+// pulled in by a magnet; caged lanterns; golden gates; and every hazard's
+// rule (windmills, the arc, the crush, geysers, wisps, crows, kilns and
+// their fireballs, dust devils, cinder rain, the backdraft, hounds, maws,
+// siphons, the surge). INFLAME, the fever the run builds toward; the three
+// bounties a canyon asks for; the score, its ranks and the stars. No window:
+// what happened goes to kit.juice, to be sounded and drawn by the view.
+
+import std.list
+import std.string
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import balloon.rules
+import balloon.rules (Level)
+import balloon.course
+import balloon.course (Course, Kiln, Crow, Rain)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fmod(x: float, y: float) -> float
+extern floor(x: float) -> float
+
+const PLAY = 1
+const WON = 2
+const LOST = 3
+
+const CANYON = 0
+const DRIFT = 1
+
+// the flight model (the original's numbers)
+const GRAV = 12.0
+const THRUST = 27.0
+const VENT = 15.0
+const R_ENV = 2.15
+const BASKET_DROP = 5.15
+const VYMAX = 14.0
+const DRAG = 0.95
+const HEAT_BURN = 11.0
+const HEAT_REFILL = 1.9
+const COLD_THRUST = 0.58
+const FEVER_TIME = 9.0
+const SHOT_G = 15.0
+const KILN_MOUTH = 8.4
+const CINDER_G = 9.0
+const SP_S = 1.5
+
+const CINDERS = 14
+const POOLS = 10
+
+struct Pad {
+    burn: bool                 // held
+    vent: bool
+    auto: bool                 // a rules-made player: no press impulse
+}
+
+pad() -> *Pad { return heap.new(Pad) }
+
+struct Cinder { x: float  y: float  vx: float  vy: float  life: float  gy: float  tx: float  spin: float }
+struct Pool { x: float  y: float  life: float }
+
+struct Bounty {
+    kind: int
+    goal: int
+    bonus: int
+    label: string
+    short: string
+    hud: string
+    met: bool
+    gone: bool
+}
+
+struct Run {
+    course: ptr
+    juice: ptr
+    gen: ptr
+    bounties: ptr              // list of *Bounty
+    cinders: ptr
+    pools: ptr
+    mode: int
+    level: int
+    state: int
+    t: float
+    slow: float                // seconds of slow motion left
+    // the balloon
+    x: float
+    y: float
+    vy: float
+    hearts: int
+    inv: float
+    grace: float
+    shield: int
+    heat: float
+    cold: bool
+    lift: float
+    assist: float
+    pop: float
+    popping: bool
+    moved: bool
+    burning: bool
+    sputter: bool
+    was_burn: bool
+    was_vent: bool
+    wall_x: float
+    warn: float
+    near_t: float
+    near_arc: float
+    fx: float
+    // the score
+    score: int
+    emb: int
+    gates: int
+    combo: int
+    combo_t: float
+    max_combo: int
+    skim: int
+    near_misses: int
+    hits: int
+    charms_got: int
+    rain_hits: int
+    surge_hits: int
+    hounds_dodged: int
+    siphons_burned: int
+    wall_t: float
+    min_gap: float
+    maw_t: float
+    last_hit: string
+    last_bonus: int
+    rank: int
+    new_best: bool
+    // the fever
+    fever: float
+    fever_t: float
+    inflame: bool
+    inflames: int
+    fever_was: float
+    // per step, for the HUD
+    maw_k: float
+    latch_k: float
+    surge_warn_k: float
+    heart_t: float
+    beep_t: float
+    // the drift
+    leg_off: float
+    drift_leg: int
+    legs_cleared: int
+    sub_leg: int
+    // taught once
+    said: int
+    thunder_t: float
+}
+
+const S_RAIN = 1
+const S_SIPH = 2
+const S_SURGE = 4
+const S_CHASE = 8
+const S_FLAME = 16
+
+course_of(r: *Run) -> *Course { return r.course as *Course }
+juice_of(r: *Run) -> *KitJuice { return r.juice as *KitJuice }
+level_of(r: *Run) -> *Level { return rules.level_at(r.level) }
+
+bounty_at(r: *Run, i: int) -> *Bounty { return list.get_raw(r.bounties, i) as *Bounty }
+bounty_count(r: *Run) -> int { return list.size(r.bounties) }
+
+rnd(r: *Run) -> float { return rng.unit(r.gen as *KitRng) }
+
+// ── Starting ───────────────────────────────────────────────────────────
+
+// A flight over canyon `level` (0 to 25), or THE DRIFT (level -1).
+start(level: int, seed: int, fx: *KitJuice) -> *Run {
+    r = heap.new(Run)
+    r.juice = fx as ptr
+    r.gen = rng.seeded(seed + 31) as ptr
+    r.bounties = list.new()
+    r.cinders = list.new()
+    r.pools = list.new()
+    k = 0
+    while k < CINDERS {
+        c = heap.new(Cinder)
+        list.add_raw(r.cinders, c as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < POOLS {
+        p = heap.new(Pool)
+        list.add_raw(r.pools, p as ptr)
+        k = k + 1
+    }
+    r.level = level
+    r.mode = CANYON
+    if level < 0 {
+        r.mode = DRIFT
+        r.course = course.build_drift(0) as ptr
+    } else {
+        r.course = course.build(level) as ptr
+    }
+    launch(r)
+    return r
+}
+
+// The balloon at the start of a canyon, airborne at once.
+launch(r: *Run) {
+    c = course_of(r)
+    r.x = 8.0
+    r.y = num.clamp(course.ground_y(c, 8.0) + 9.5, 8.0, c.ceiling - 6.0)
+    r.vy = 1.6
+    r.hearts = 3
+    r.inv = 1.2
+    r.grace = 5.0
+    r.heat = 1.0
+    r.state = PLAY
+    r.wall_x = -60.0
+    r.min_gap = -1.0
+    r.last_hit = ""
+    r.t = 0.0
+    r.score = 0
+    r.sub_leg = 0
+    reset_bounties(r)
+    juice.toast(juice_of(r), c.name, 2.4)
+}
+
+// ── Small things the rules say ─────────────────────────────────────────
+
+say_burst(r: *Run, name: string, x: float, y: float, count: float) { juice.burst(juice_of(r), name, x, y, 0.0, count) }
+say_ring(r: *Run, hex: string, x: float, y: float, widest: float) { juice.burst(juice_of(r), "ring_${hex}", x, y, 0.0, widest) }
+say_sound(r: *Run, name: string, amount: float) { juice.sound(juice_of(r), name, amount) }
+say_toast(r: *Run, words: string) { juice.toast(juice_of(r), words, 1.8) }
+say_pop(r: *Run, words: string, x: float, y: float, tone: int) { juice.popup(juice_of(r), words, x, y, 0.0, tone) }
+say_shake(r: *Run, a: float) { juice.shake(juice_of(r), a) }
+say_stop(r: *Run, s: float) { juice.hit_stop(juice_of(r), s) }
+
+add_score(r: *Run, n: int) {
+    if r.inflame { r.score = r.score + n * 2 } else { r.score = r.score + n }
+}
+
+distance(r: *Run) -> float { return r.leg_off + r.x }
+
+taught(r: *Run, bit: int) -> bool {
+    if (r.said & bit) != 0 { return true }
+    r.said = r.said | bit
+    return false
+}
+
+// ── INFLAME ────────────────────────────────────────────────────────────
+// Every dangerous thing feeds one meter; full, the envelope catches for
+// nine seconds: double score, a burner that will not cool, a wider magnet.
+
+add_fever(r: *Run, n: float, x: float, y: float) {
+    if r.inflame || r.popping { return }
+    was = r.fever
+    r.fever = num.clamp(was + n, 0.0, 1.0)
+    if r.fever >= 1.0 {
+        start_inflame(r)
+    } else if was < 0.999 && r.fever > was && n >= 0.1 {
+        say_ring(r, "orange", x, y, 2.6)
+    }
+}
+
+start_inflame(r: *Run) {
+    r.inflame = true
+    r.fever_t = FEVER_TIME
+    r.fever = 1.0
+    r.inflames = r.inflames + 1
+    say_sound(r, "inflame", 0.0)
+    say_stop(r, 0.10)
+    say_shake(r, 0.75)
+    juice.flash(juice_of(r))
+    say_burst(r, "flame", r.x, r.y, 60.0)
+    say_burst(r, "soft", r.x, r.y, 18.0)
+    say_ring(r, "orange", r.x, r.y, 12.0)
+    say_ring(r, "gold", r.x, r.y, 7.0)
+    say_toast(r, "INFLAME  -  DOUBLE SCORE, THE ENVELOPE IS LIT")
+    say_pop(r, "INFLAME!", r.x, r.y + 3.4, juice.GOOD)
+}
+
+// Arriving at the beacon still lit banks the flame.
+end_inflame(r: *Run, banked: bool) {
+    if !r.inflame { return }
+    r.inflame = false
+    r.fever = 0.0
+    r.fever_t = 0.0
+    if banked {
+        pay = 700 + r.inflames * 150
+        add_score(r, pay)
+        say_toast(r, "FLAME BANKED  +${pay}")
+        say_sound(r, "star", 2.0)
+    }
+}
+
+// ── Ranks ──────────────────────────────────────────────────────────────
+
+target(r: *Run) -> int {
+    c = course_of(r)
+    if r.mode == DRIFT { return rules.drift_target(distance(r), r.drift_leg) }
+    return rules.score_target(r.level, c.need, list.size(c.hoops))
+}
+
+rank_now(r: *Run) -> int { return rules.rank_tier(r.score, target(r)) }
+
+// ── Bounties ───────────────────────────────────────────────────────────
+
+bounty_kinds(level: int, c: *Course) -> ptr {
+    out = list.new()
+    has_gates = list.size(c.hoops) > 0
+    has_charm = list.size(c.charms) > 0
+    chase = c.chase || c.chase_from > 0.0
+    has_hounds = list.size(c.hounds) >= 3
+    has_siph = list.size(c.siphons) >= 3
+    has_surge = list.size(c.surges) > 0
+    push_kind(out, rules.B_EMBERS)
+    if chase {
+        push_kind(out, rules.B_FIREBREAK)
+        if has_gates { push_kind(out, rules.B_GATES) } else { push_kind(out, rules.B_FLAWLESS) }
+    } else if has_hounds {
+        push_kind(out, rules.B_HUNTER)
+        if has_gates { push_kind(out, rules.B_GATES) } else { push_kind(out, rules.B_FLAWLESS) }
+    } else if has_surge {
+        push_kind(out, rules.B_SURGEFREE)
+        if has_gates { push_kind(out, rules.B_GATES) } else { push_kind(out, rules.B_FLAWLESS) }
+    } else {
+        if has_gates { push_kind(out, rules.B_GATES) } else { push_kind(out, rules.B_FLAWLESS) }
+        if list.size(c.rains) > 0 { push_kind(out, rules.B_RAINFREE) }
+    }
+    if has_siph && !has_kind(out, rules.B_SCORCH) { set_kind(out, list.size(out) - 1, rules.B_SCORCH) }
+    // the third rotates so no two neighbouring canyons ask for the same discipline
+    rot = [rules.B_SKIM, rules.B_HUNTER, rules.B_SCORCH, rules.B_CHAIN, rules.B_FLAWLESS, rules.B_FLAME, rules.B_LANTERNS]
+    which = level % 3
+    if which == 1 { rot = [rules.B_CHAIN, rules.B_HUNTER, rules.B_SCORCH, rules.B_FLAWLESS, rules.B_FLAME, rules.B_SKIM, rules.B_LANTERNS] }
+    if which == 2 { rot = [rules.B_FLAWLESS, rules.B_HUNTER, rules.B_SCORCH, rules.B_FLAME, rules.B_LANTERNS, rules.B_CHAIN, rules.B_SKIM] }
+    k = 0
+    while k < 7 && list.size(out) < 3 {
+        want = rot[k]
+        k = k + 1
+        if want == rules.B_LANTERNS && !has_charm { continue }
+        if want == rules.B_HUNTER && !has_hounds { continue }
+        if want == rules.B_SCORCH && !has_siph { continue }
+        if has_kind(out, want) { continue }
+        push_kind(out, want)
+    }
+    while list.size(out) < 3 { push_kind(out, rules.B_SKIM) }
+    return out
+}
+
+struct Kind { v: int }
+
+push_kind(l: ptr, v: int) {
+    k = heap.new(Kind)
+    k.v = v
+    list.add_raw(l, k as ptr)
+}
+
+kind_at(l: ptr, i: int) -> int { return (list.get_raw(l, i) as *Kind).v }
+set_kind(l: ptr, i: int, v: int) { (list.get_raw(l, i) as *Kind).v = v }
+
+has_kind(l: ptr, v: int) -> bool {
+    k = 0
+    while k < list.size(l) {
+        if kind_at(l, k) == v { return true }
+        k = k + 1
+    }
+    return false
+}
+
+reset_bounties(r: *Run) {
+    list.clear(r.bounties)
+    if r.mode == DRIFT { return }
+    c = course_of(r)
+    kinds = bounty_kinds(r.level, c)
+    k = 0
+    while k < 3 {
+        kind = kind_at(kinds, k)
+        info = rules.bounty_info(kind)
+        b = heap.new(Bounty)
+        b.kind = kind
+        b.goal = info.goal
+        b.bonus = info.bonus
+        b.label = info.label
+        b.short = info.short
+        b.hud = info.hud
+        if kind == rules.B_EMBERS {
+            need = c.need
+            want = need
+            if need > 9 { want = need - 2 } else if need > 5 { want = need - 1 }
+            if want < 1 { want = 1 }
+            b.goal = want
+            if want < need { b.label = "GATHER ${want} OF ${need} EMBERS" }
+        }
+        if kind == rules.B_SKIM {
+            b.goal = 6 + (r.level / 4) * 2
+            b.label = "${b.goal} CLOSE SHAVES"
+        }
+        if kind == rules.B_CHAIN {
+            b.goal = 8 + r.level / 6
+            b.label = "BUILD A x${b.goal} CHAIN"
+        }
+        if kind == rules.B_FLAME {
+            b.goal = 1
+            if r.level >= 14 { b.goal = 2 }
+            if b.goal == 1 { b.label = "LIGHT THE ENVELOPE ONCE" } else { b.label = "LIGHT THE ENVELOPE TWICE" }
+        }
+        list.add_raw(r.bounties, b as ptr)
+        k = k + 1
+    }
+    list.free(kinds)
+}
+
+bounty_done(r: *Run, b: *Bounty) -> bool {
+    c = course_of(r)
+    k = b.kind
+    if k == rules.B_EMBERS { return r.emb >= b.goal }
+    if k == rules.B_GATES { return list.size(c.hoops) > 0 && r.gates >= list.size(c.hoops) }
+    if k == rules.B_SKIM { return r.near_misses >= b.goal }
+    if k == rules.B_HUNTER { return r.hounds_dodged >= b.goal }
+    if k == rules.B_SCORCH { return r.siphons_burned >= b.goal }
+    if k == rules.B_CHAIN { return r.max_combo >= b.goal }
+    if k == rules.B_FLAME { return r.inflames >= b.goal }
+    if k == rules.B_LANTERNS { return list.size(c.charms) > 0 && r.charms_got >= list.size(c.charms) }
+    if k == rules.B_PACE { return r.t <= level_of(r).par }
+    return !b.gone
+}
+
+bounty_lost(r: *Run, b: *Bounty) -> bool {
+    c = course_of(r)
+    k = b.kind
+    if k == rules.B_FLAWLESS { return r.hits > 0 }
+    if k == rules.B_FIREBREAK {
+        return (c.chase || c.chase_from > 0.0) && r.wall_t > 4.0 && r.min_gap >= 0.0 && r.min_gap < (b.goal as float)
+    }
+    if k == rules.B_RAINFREE { return r.rain_hits > 0 }
+    if k == rules.B_SURGEFREE { return r.surge_hits > 0 }
+    return false
+}
+
+// The live reading of a bounty: "4/9", "x6", "LOST", "SAFE".
+bounty_text(r: *Run, b: *Bounty) -> string {
+    c = course_of(r)
+    k = b.kind
+    if k == rules.B_EMBERS { return "${r.emb}/${c.need}" }
+    if k == rules.B_GATES { return "${r.gates}/${list.size(c.hoops)}" }
+    if k == rules.B_SKIM { return "${r.near_misses}/${b.goal}" }
+    if k == rules.B_HUNTER { return "${r.hounds_dodged}/${b.goal}" }
+    if k == rules.B_SCORCH { return "${r.siphons_burned}/${b.goal}" }
+    if k == rules.B_CHAIN { return "x${r.max_combo}" }
+    if k == rules.B_FLAME { return "${r.inflames}/${b.goal}" }
+    if k == rules.B_LANTERNS { return "${r.charms_got}/${list.size(c.charms)}" }
+    if k == rules.B_FIREBREAK {
+        if r.min_gap < 0.0 { return "-" }
+        return "${num.round(r.min_gap)}m"
+    }
+    if k == rules.B_PACE { return "${num.round(r.t)}/${num.round(level_of(r).par)}" }
+    if k == rules.B_FLAWLESS {
+        if r.hits > 0 { return "LOST" }
+        return "SAFE"
+    }
+    if k == rules.B_SURGEFREE {
+        if r.surge_hits > 0 { return "LOST" }
+        return "CLEAN"
+    }
+    if r.rain_hits > 0 { return "LOST" }
+    return "CLEAN"
+}
+
+// Each step: a bounty met is banked, one broken is lost. The fail-only ones
+// are only judged at the beacon.
+tick_bounties(r: *Run) {
+    if r.mode == DRIFT || r.state != PLAY { return }
+    k = 0
+    while k < list.size(r.bounties) {
+        b = bounty_at(r, k)
+        k = k + 1
+        if b.met || b.gone { continue }
+        if rules.fail_only(b.kind) {
+            if bounty_lost(r, b) {
+                b.gone = true
+                say_toast(r, "BOUNTY LOST  -  ${b.label}")
+                say_sound(r, "bounty_lost", 0.0)
+            }
+            continue
+        }
+        if bounty_lost(r, b) {
+            b.gone = true
+            say_toast(r, "BOUNTY LOST  -  ${b.label}")
+            say_sound(r, "bounty_lost", 0.0)
+            continue
+        }
+        if bounty_done(r, b) {
+            b.met = true
+            add_score(r, b.bonus)
+            say_toast(r, "BOUNTY SECURED  -  ${b.label}  +${b.bonus}")
+            say_pop(r, "+${b.bonus} ${b.short}", r.x, r.y + 3.2, juice.GOOD)
+            say_sound(r, "bounty", 0.0)
+            say_ring(r, "green", r.x, r.y, 7.0)
+            say_burst(r, "confetti", r.x, r.y, 40.0)
+            say_stop(r, 0.05)
+            say_shake(r, 0.3)
+        }
+    }
+}
+
+bounties_met(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(r.bounties) {
+        if bounty_at(r, k).met { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// One star for the beacon, one for each bounty; the drift's by distance.
+stars(r: *Run) -> int {
+    if r.mode == DRIFT {
+        n = 1
+        if r.x > 420.0 { n = n + 1 }
+        if r.x > 820.0 { n = n + 1 }
+        return n
+    }
+    return 1 + bounties_met(r)
+}
+
+// The fail-only bounties and par time are judged at the beacon.
+settle_bounties(r: *Run) {
+    if r.mode == DRIFT { return }
+    k = 0
+    while k < list.size(r.bounties) {
+        b = bounty_at(r, k)
+        k = k + 1
+        if b.gone || b.met { continue }
+        if rules.fail_only(b.kind) {
+            b.met = !b.gone && bounty_done(r, b)
+        } else if bounty_done(r, b) {
+            b.met = true
+        }
+    }
+}
+
+// ── Safe places ────────────────────────────────────────────────────────
+
+// Whether a balloon at (x, y) has clear air about it.
+clear_of(c: *Course, x: float, y: float) -> bool {
+    k = 0
+    while k < list.size(c.boxes) {
+        b = course.box_at(c, k)
+        k = k + 1
+        if num.abs(b.x - x) > b.hw + R_ENV + 2.6 { continue }
+        dx = num.most(0.0, num.abs(x - b.x) - b.hw)
+        dy = num.most(0.0, num.abs(y - b.y) - b.hh)
+        if dx * dx + dy * dy < (R_ENV + 2.2) * (R_ENV + 2.2) { return false }
+    }
+    k = 0
+    while k < list.size(c.rocks) {
+        o = course.rock_at(c, k)
+        k = k + 1
+        if num.abs(o.x - x) > o.r + R_ENV + 2.6 + o.bob { continue }
+        if num.hypot(x - o.x, y - o.y) < o.r + R_ENV + 2.4 + o.bob { return false }
+    }
+    k = 0
+    while k < list.size(c.rotors) {
+        ro = course.rotor_at(c, k)
+        k = k + 1
+        if num.abs(ro.x - x) < ro.len + 3.4 && num.hypot(x - ro.x, y - ro.y) < ro.len + 2.6 { return false }
+    }
+    k = 0
+    while k < list.size(c.geysers) {
+        if num.abs(course.geyser_at(c, k).x - x) < 4.5 { return false }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.wisps) {
+        w = course.wisp_at(c, k)
+        k = k + 1
+        if num.hypot(x - w.x, y - w.y) < 6.0 { return false }
+    }
+    k = 0
+    while k < list.size(c.crows) {
+        cw = course.crow_at(c, k)
+        k = k + 1
+        if num.abs(x - cw.x0) < cw.ax + (cw.n as float) * 1.4 && num.abs(y - cw.y0) < cw.amp + 3.0 { return false }
+    }
+    k = 0
+    while k < list.size(c.devils) {
+        d = course.devil_at(c, k)
+        k = k + 1
+        if num.abs(x - d.x) < d.r + 2.5 { return false }
+    }
+    k = 0
+    while k < list.size(c.kilns) {
+        if num.abs(x - course.kiln_at(c, k).x) < 4.5 { return false }
+        k = k + 1
+    }
+    return y - BASKET_DROP > course.ground_y(c, x) + 3.0 && y + R_ENV < c.ceiling - 1.5
+}
+
+// An altitude with air about it, near the middle of the corridor.
+safe_altitude(c: *Course, x: float) -> float {
+    lo = course.ground_y(c, x) + BASKET_DROP + 2.6
+    hi = c.ceiling - 2.6
+    best = (lo + hi) * 0.5
+    bd = -1.0
+    y = lo
+    while y <= hi {
+        d = -1.0
+        if clear_of(c, x, y) { d = 10.0 - num.abs(y - (lo + hi) * 0.5) }
+        if d > bd {
+            bd = d
+            best = y
+        }
+        y = y + 0.6
+    }
+    return best
+}
+
+// Whether any air near x (up to 26 m behind it) is clear.
+clear_spot(c: *Course, x: float) -> bool {
+    dx = 0.0
+    while dx <= 26.0 {
+        t = x - dx
+        if t < 6.0 { break }
+        y = course.ground_y(c, t) + 5.0
+        while y < c.ceiling - 3.0 {
+            if clear_of(c, t, y) { return true }
+            y = y + 1.0
+        }
+        dx = dx + 2.0
+    }
+    return false
+}
+
+// ── Taking a hit ───────────────────────────────────────────────────────
+
+hit_name(cause: string) -> string {
+    match cause {
+        "STONE" -> { return "STONE" }
+        "GROUND" -> { return "THE VALLEY FLOOR" }
+        "CROWS" -> { return "THE CROWS" }
+        "FIREBALL" -> { return "A KILN FIREBALL" }
+        "BLADE" -> { return "A MILL BLADE" }
+        "FIRE" -> { return "A FIRE GEYSER" }
+        "WISP" -> { return "A WISP" }
+        "DEVIL" -> { return "A DUST DEVIL" }
+        "KILN" -> { return "A KILN STATUE" }
+        "CINDER" -> { return "A FALLING CINDER" }
+        "FIREPOOL" -> { return "THE BURNING FLOOR" }
+        "BACKDRAFT" -> { return "THE BACKDRAFT" }
+        "ARC" -> { return "A SWEEPING ARC" }
+        "CRUSH" -> { return "A FALLING MONOLITH" }
+        "HOUND" -> { return "A CINDER HOUND" }
+        "MAW" -> { return "THE MAW" }
+        "SURGE" -> { return "THE FIRE SURGE" }
+        _ -> { return cause }
+    }
+}
+
+// A hit: an aegis lantern eats it, otherwise a heart goes and the balloon pops.
+crash(r: *Run, cause: string) {
+    if r.inv > 0.0 || r.state != PLAY || r.popping { return }
+    if r.shield > 0 {
+        r.shield = 0
+        r.inv = 1.7
+        r.vy = num.most(r.vy, 4.5)
+        c = course_of(r)
+        if c.chase || c.chase_from > 0.0 { r.wall_x = num.least(r.wall_x, r.x - 30.0) }
+        say_sound(r, "shield_break", 0.0)
+        say_burst(r, "ice", r.x, r.y, 54.0)
+        say_ring(r, "cyan", r.x, r.y, 6.2)
+        juice.flash(juice_of(r))
+        say_shake(r, 0.9)
+        say_stop(r, 0.10)
+        r.skim = 0
+        say_pop(r, "AEGIS SHATTERED", r.x, r.y + 3.0, juice.GOOD)
+        say_toast(r, "AEGIS LANTERN SHATTERED  -  ${r.hearts} HEARTS LEFT")
+        r.combo = 0
+        r.combo_t = 0.0
+        return
+    }
+    r.fever = num.most(0.0, r.fever * 0.25)
+    r.inflame = false
+    r.fever_t = 0.0
+    r.hearts = r.hearts - 1
+    r.hits = r.hits + 1
+    if cause == "FIREPOOL" { r.rain_hits = r.rain_hits + 1 }
+    if cause == "SURGE" { r.surge_hits = r.surge_hits + 1 }
+    r.last_hit = hit_name(cause)
+    if r.hearts > 0 { say_toast(r, "${r.last_hit}  -  ${r.hearts} LEFT") } else { say_toast(r, r.last_hit) }
+    say_sound(r, "crash", 0.0)
+    say_shake(r, 1.5)
+    say_stop(r, 0.13)
+    juice.flash(juice_of(r))
+    say_burst(r, "shard", r.x, r.y, 30.0)
+    say_burst(r, "flame", r.x, r.y, 34.0)
+    say_ring(r, "orange", r.x, r.y, 4.6)
+    r.combo = 0
+    r.combo_t = 0.0
+    r.skim = 0
+    r.popping = true
+    r.pop = 0.62
+    r.moved = false
+    r.burning = false
+    r.lift = 0.0
+}
+
+// Back up a little, far enough to clear the stone, never so far that the run
+// feels erased; the last checkpoint if the whole stretch is stone.
+relocate(r: *Run) {
+    c = course_of(r)
+    cp = 8.0
+    k = 0
+    while k < list.size(c.cps) {
+        if course.cp_at(c, k) <= r.x - 8.0 { cp = course.cp_at(c, k) }
+        k = k + 1
+    }
+    cx = cp
+    d = 11.0
+    found = false
+    while d <= 44.0 && !found {
+        t = r.x - d
+        if t < 8.0 { break }
+        if clear_spot(c, t) {
+            cx = t
+            found = true
+        }
+        d = d + 1.5
+    }
+    if !clear_spot(c, cx) { cx = num.most(cp, r.x - 13.0) }
+    r.x = cx
+    r.y = safe_altitude(c, cx)
+    r.vy = 0.4
+    if c.chase || c.chase_from > 0.0 { r.wall_x = r.x - 44.0 }
+    r.heat = 1.0
+    r.cold = false
+    r.lift = 0.0
+    say_burst(r, "ember", r.x, r.y, 24.0)
+    say_ring(r, "gold", r.x, r.y, 3.8)
+    say_sound(r, "respawn", 0.0)
+}
+
+// The pop is over: the run ends, or the balloon returns at a checkpoint with
+// the controls handed back gently.
+finish_crash(r: *Run) {
+    r.popping = false
+    if r.hearts <= 0 {
+        fail(r)
+        return
+    }
+    c = course_of(r)
+    cx = 8.0
+    k = 0
+    while k < list.size(c.cps) {
+        if course.cp_at(c, k) <= r.x - 8.0 { cx = course.cp_at(c, k) }
+        k = k + 1
+    }
+    r.x = cx
+    r.y = num.clamp(course.ground_y(c, cx) + 9.5, 8.0, c.ceiling - 6.0)
+    r.vy = 0.5
+    if c.chase || c.chase_from > 0.0 { r.wall_x = r.x - 44.0 }
+    r.heat = 1.0
+    r.cold = false
+    r.lift = 0.0
+    r.inv = 2.6
+    r.grace = 2.6
+    r.assist = 2.8
+    say_burst(r, "ember", r.x, r.y, 26.0)
+    say_ring(r, "gold", r.x, r.y, 9.0)
+    say_sound(r, "respawn", 0.0)
+    if r.hearts == 1 { say_toast(r, "AUTO-LIFT  -  1 HEART LEFT") } else { say_toast(r, "AUTO-LIFT  -  ${r.hearts} HEARTS LEFT") }
+}
+
+fail(r: *Run) {
+    r.state = LOST
+    r.slow = 0.7
+    say_sound(r, "fail", 0.0)
+}
+
+// ── The goal ───────────────────────────────────────────────────────────
+
+win(r: *Run) {
+    c = course_of(r)
+    r.state = WON
+    settle_bounties(r)
+    r.slow = 1.0
+    end_inflame(r, r.inflame)
+    lv = level_of(r)
+    time_bonus = num.most_int(0, num.round((lv.par - r.t) * 22.0))
+    r.last_bonus = time_bonus
+    r.score = r.score + 600 + r.hearts * 180 + time_bonus
+    if bounties_met(r) == 3 {
+        r.score = r.score + 900
+        say_toast(r, "ALL BOUNTIES  +900  CANYON MASTERED")
+    }
+    r.rank = rank_now(r)
+    say_sound(r, "win", 0.0)
+    gy = course.ground_y(c, c.len) + 13.0
+    say_ring(r, "white", c.len, gy, 5.0)
+    say_ring(r, "gold", c.len, gy, 7.5)
+    say_ring(r, "orange", c.len, gy, 10.0)
+    say_burst(r, "confetti", c.len, gy, 150.0)
+    say_burst(r, "soft", c.len, gy, 40.0)
+    juice.flash(juice_of(r))
+    say_shake(r, 1.1)
+    say_stop(r, 0.18)
+}
+
+// The drift's door: a new canyon streams in, the wind rises, distance carries.
+next_leg(r: *Run) {
+    done_leg = r.drift_leg
+    carried = distance(r)
+    leg_no = done_leg + 1
+    bonus = 500 + done_leg * 260 + r.hearts * 120
+    r.score = r.score + bonus
+    r.legs_cleared = r.legs_cleared + 1
+    mend = false
+    if r.legs_cleared % 3 == 0 && r.hearts < 3 {
+        r.hearts = r.hearts + 1
+        mend = true
+    }
+    say_sound(r, "leg", 0.0)
+    c = course.build_drift(leg_no)
+    r.course = c as ptr
+    r.leg_off = carried
+    r.drift_leg = leg_no
+    r.sub_leg = 0
+    r.x = 10.0
+    r.y = num.clamp(course.ground_y(c, 10.0) + 9.5, 8.0, c.ceiling - 6.0)
+    r.vy = 1.2
+    r.inv = 1.6
+    r.grace = 2.2
+    r.heat = num.most(r.heat, 0.75)
+    r.wall_x = -60.0
+    r.shield = 0
+    r.said = r.said & (S_FLAME)
+    k = 0
+    while k < list.size(r.cinders) {
+        (list.get_raw(r.cinders, k) as *Cinder).life = 0.0
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(r.pools) {
+        (list.get_raw(r.pools, k) as *Pool).life = 0.0
+        k = k + 1
+    }
+    say_shake(r, 0.9)
+    juice.flash(juice_of(r))
+    say_stop(r, 0.09)
+    if mend { say_toast(r, "LEG ${leg_no} CLEARED  +${bonus}  +1 HEART") } else { say_toast(r, "LEG ${leg_no} CLEARED  +${bonus}") }
+    say_ring(r, "green", 6.0, r.y, 8.5)
+    say_burst(r, "confetti", 4.0, r.y, 120.0)
+    say_pop(r, "+${bonus}", 12.0, r.y + 5.0, juice.GOOD)
+}
+
+// ── The step ───────────────────────────────────────────────────────────
+
+// The clock's rate: a slow beat at the beacon and on the last heart.
+pace(r: *Run) -> float {
+    if r.slow > 0.0 { return 0.35 }
+    return 1.0
+}
+
+step(r: *Run, pd: *Pad, dt0: float) {
+    c = course_of(r)
+    dt = dt0
+    if r.state != PLAY {
+        if r.slow > 0.0 { r.slow = r.slow - dt0 }
+        return
+    }
+    if r.slow > 0.0 { r.slow = r.slow - dt0 }
+    r.t = r.t + dt
+    if r.inv > 0.0 { r.inv = r.inv - dt }
+    if r.grace > 0.0 { r.grace = r.grace - dt }
+    r.maw_k = 0.0
+    r.latch_k = 0.0
+    r.surge_warn_k = 0.0
+    if r.mode == DRIFT {
+        c.speed = rules.drift_speed(r.x, r.drift_leg)
+        r.fx = c.speed * dt * 1.4
+        r.maw_t = r.maw_t
+        // the run scores by the metre
+        r.score = r.score + (r.fx + 0.5) as int
+        leg = (r.x / 190.0) as int
+        if leg != r.sub_leg {
+            r.sub_leg = leg
+            if leg > 0 {
+                say_toast(r, "${num.round(distance(r))} m  -  THE WIND RISES")
+                say_ring(r, "gold", r.x, r.y, 5.0)
+                add_score(r, 120)
+            }
+        }
+    }
+    if r.popping {
+        r.pop = r.pop - dt
+        if r.pop <= 0.34 && !r.moved {
+            r.moved = true
+            if r.hearts > 0 { relocate(r) }
+        }
+        if r.pop <= 0.0 { finish_crash(r) }
+    }
+    if r.state != PLAY { return }
+    live = !r.popping
+
+    // ---- the burner ----
+    manual = pd.burn && live
+    venting = pd.vent && live
+    if live {
+        if manual && !r.was_burn && !pd.auto {
+            r.vy = r.vy + 3.4
+            say_sound(r, "burn", 0.0)
+            say_burst(r, "ember", r.x, r.y - 2.6, 7.0)
+            say_shake(r, 0.07)
+            if r.level == 0 && r.mode == CANYON && r.t < 6.0 { juice.toast(juice_of(r), "BURNER LIT  -  RELEASE TO SINK", 1.4) }
+        }
+        if venting && !r.was_vent && !pd.auto {
+            r.vy = r.vy - 2.4
+            say_sound(r, "vent", 0.0)
+            say_burst(r, "soft", r.x, r.y + 2.2, 6.0)
+        }
+        r.was_burn = manual
+        r.was_vent = venting
+    }
+    if r.assist > 0.0 && manual { r.assist = 0.0 }
+    assisted = r.assist > 0.0 && live
+    want_burn = manual
+    if assisted {
+        r.assist = r.assist - dt
+        safe_y = num.clamp(course.ground_y(c, r.x) + 9.0, 8.0, c.ceiling - 5.0)
+        want_burn = r.y < safe_y || r.vy < 0.0
+    }
+    // heat
+    r.sputter = false
+    if assisted {
+        r.heat = num.least(1.0, r.heat + dt * 1.5)
+        r.cold = false
+    } else if r.inflame {
+        r.heat = 1.0
+        r.cold = false
+    } else if want_burn {
+        if r.cold && r.heat > 0.34 { r.cold = false }
+        if !r.cold && r.heat > 0.0 {
+            r.heat = num.most(0.0, r.heat - dt / HEAT_BURN)
+            // canyon 1 is a tutorial: the burner never fully dies there
+            if r.level == 0 && r.mode == CANYON && r.heat < 0.16 { r.heat = 0.16 }
+            if r.heat <= 0.0 {
+                r.cold = true
+                r.sputter = true
+                say_sound(r, "cooling", 0.0)
+                say_toast(r, "BURNER COOLING  -  LET IT RECHARGE")
+            }
+        } else {
+            r.sputter = true
+        }
+    } else {
+        r.heat = num.least(1.0, r.heat + dt / HEAT_REFILL)
+        if r.cold && r.heat > 0.34 { r.cold = false }
+    }
+    thr_t = 0.0
+    if want_burn {
+        if r.sputter { thr_t = COLD_THRUST } else { thr_t = 1.0 }
+    }
+    thr_k = 1.0
+    if r.inflame { thr_k = 1.22 }
+    rate = 7.5
+    if thr_t > r.lift { rate = 13.0 }
+    r.lift = r.lift + (thr_t - r.lift) * num.least(1.0, dt * rate)
+    r.burning = r.lift > 0.05
+
+    // ---- forces ----
+    fy = 0.0 - GRAV + THRUST * r.lift * thr_k
+    fx = 0.0
+    if venting { fy = fy - VENT }
+    k = 0
+    while k < list.size(c.zones) {
+        z = course.zone_at(c, k)
+        k = k + 1
+        if r.x > z.x - z.w * 0.5 && r.x < z.x + z.w * 0.5 && r.y > z.y0 && r.y < z.y1 {
+            fx = fx + z.fx
+            fy = fy + z.fy
+        }
+    }
+    if live {
+        r.vy = num.clamp(r.vy + fy * dt, 0.0 - VYMAX, VYMAX)
+        r.vy = r.vy - r.vy * DRAG * dt
+        r.y = r.y + r.vy * dt
+        r.x = r.x + (c.speed + fx) * dt
+    }
+
+    if live {
+        collide(r, c, dt)
+        gather(r, c, dt)
+        if r.combo_t > 0.0 {
+            r.combo_t = r.combo_t - dt
+            if r.combo_t <= 0.0 {
+                r.combo = 0
+                r.skim = 0
+            }
+        }
+        if r.combo > r.max_combo {
+            prev = r.max_combo
+            r.max_combo = r.combo
+            milestone(r, prev)
+        }
+        tick_bounties(r)
+    }
+    hazards(r, c, dt, live)
+    cinder_tick(r, c, dt, live)
+    backdraft(r, c, dt, live)
+    hunters(r, c, dt, live)
+    reef(r, c, pd, dt, live)
+
+    // ---- the fever ----
+    if r.inflame {
+        r.fever_t = r.fever_t - dt
+        r.fever = num.clamp(r.fever_t / FEVER_TIME, 0.0, 1.0)
+        if r.fever_t <= 0.0 {
+            end_inflame(r, false)
+            say_toast(r, "THE FLAME SETTLED")
+        }
+    } else if r.combo_t <= 0.0 && r.fever > 0.0 {
+        r.fever = num.most(0.0, r.fever - dt * 0.045)
+        if r.fever == 0.0 && r.fever_was >= 0.999 { say_toast(r, "THE FLAME COOLED") }
+    }
+    if !r.inflame { r.fever_was = r.fever }
+    // the last heart: the heartbeat
+    if r.hearts <= 1 && !r.inflame && live {
+        r.heart_t = r.heart_t - dt
+        if r.heart_t <= 0.0 {
+            r.heart_t = 1.05
+            say_sound(r, "heart", 0.0)
+        }
+    } else {
+        r.heart_t = 0.0
+    }
+    // the ground's beep rises as the floor nears
+    if r.warn > 0.16 && live {
+        r.beep_t = r.beep_t - dt
+        if r.beep_t <= 0.0 {
+            r.beep_t = 0.42 - r.warn * 0.26
+            say_sound(r, "beep", r.warn)
+        }
+    }
+    // storms thunder on their own beat
+    k = 0
+    while k < list.size(c.storms) {
+        s = course.storm_at(c, k)
+        k = k + 1
+        s.t = s.t - dt
+        if s.t <= 0.0 && num.abs(s.x - r.x) < 34.0 {
+            s.t = 2.4 + rnd(r) * 2.6
+            say_sound(r, "thunder", 0.0)
+            say_shake(r, 0.25)
+            say_burst(r, "violet", s.x + (rnd(r) - 0.5) * 6.0, s.y - 3.0, 18.0)
+        }
+    }
+    // the door and the beacon
+    if live && r.x >= c.len {
+        if r.mode == DRIFT { next_leg(r) } else { win(r) }
+    }
+}
+
+// The cloud deck, the valley floor, and the stone.
+collide(r: *Run, c: *Course, dt: float) {
+    if r.y + R_ENV > c.ceiling {
+        r.y = c.ceiling - R_ENV
+        if r.vy > 2.0 {
+            say_burst(r, "soft", r.x, r.y + R_ENV, 12.0)
+            say_sound(r, "bump", 0.0)
+            say_shake(r, 0.26)
+        }
+        r.vy = 0.0 - num.abs(r.vy) * 0.3 - 1.2
+    }
+    gy = course.ground_y(c, num.most(0.0, r.x))
+    clr = (r.y - BASKET_DROP) - gy
+    r.warn = 0.0
+    if !(r.inv > 0.0 || r.grace > 0.0) { r.warn = num.clamp(1.0 - clr / 6.5, 0.0, 1.0) }
+    if clr < 0.0 {
+        if r.inv > 0.0 || r.grace > 0.0 {
+            r.y = gy + BASKET_DROP + 0.05
+            if r.vy < 0.0 { r.vy = num.most(4.2, 0.0 - r.vy * 0.5) }
+            say_burst(r, "dust", r.x, gy + 0.35, 12.0)
+            say_sound(r, "bump", 0.0)
+            say_shake(r, 0.22)
+        } else {
+            crash(r, "GROUND")
+        }
+    }
+    if r.inv > 0.0 || r.grace > 0.0 { return }
+    near = 99.0
+    hit = false
+    k = 0
+    while k < list.size(c.boxes) && !hit {
+        b = course.box_at(c, k)
+        k = k + 1
+        if num.abs(b.x - r.x) > b.hw + R_ENV + 2.2 { continue }
+        cx = num.clamp(r.x, b.x - b.hw, b.x + b.hw)
+        cy = num.clamp(r.y, b.y - b.hh, b.y + b.hh)
+        d = num.hypot(r.x - cx, r.y - cy)
+        if d < R_ENV { hit = true } else { near = num.least(near, d - R_ENV) }
+    }
+    k = 0
+    while k < list.size(c.rocks) && !hit {
+        o = course.rock_at(c, k)
+        k = k + 1
+        if num.abs(o.x - r.x) > o.r + R_ENV + 2.2 { continue }
+        d = num.hypot(r.x - o.x, r.y - o.y)
+        if d < o.r + R_ENV { hit = true } else { near = num.least(near, d - o.r - R_ENV) }
+    }
+    if hit {
+        crash(r, "STONE")
+    } else if near < 1.5 {
+        r.near_t = r.near_t - dt
+        if r.near_t <= 0.0 {
+            // threading a gap pays the burner back: risky flying is rewarded
+            r.near_t = 0.95
+            if r.assist <= 0.0 { r.heat = num.least(1.0, r.heat + 0.11) }
+            say_sound(r, "shave", 0.0)
+            say_burst(r, "ember", r.x + 1.4, r.y, 8.0)
+            r.near_misses = r.near_misses + 1
+            r.skim = r.skim + 1
+            r.combo_t = num.most(r.combo_t, 1.9)
+            pay = 16 + num.least_int(10, r.combo) * 9 + num.least_int(5, r.skim) * 7
+            add_score(r, pay)
+            add_fever(r, 0.030, r.x, r.y)
+            if r.skim > 2 { say_pop(r, "SHAVE x${r.skim}  +${pay}", r.x, r.y + 2.4, juice.GOOD) } else { say_pop(r, "CLOSE! +${pay}", r.x, r.y + 2.4, juice.PLAIN) }
+            if r.skim % 4 == 0 {
+                say_sound(r, "chime", 4.0)
+                say_ring(r, "gold", r.x, r.y, 3.4)
+                say_shake(r, 0.14)
+            }
+            say_shake(r, 0.1)
+        }
+    }
+}
+
+// Embers (a magnet eases the near ones in), caged lanterns.
+gather(r: *Run, c: *Course, dt: float) {
+    mag = 9.0
+    catch_r = 3.15
+    if r.inflame {
+        mag = 17.0
+        catch_r = 4.1
+    }
+    k = 0
+    while k < list.size(c.embers) {
+        e = course.ember_at(c, k)
+        k = k + 1
+        if e.taken { continue }
+        dx = r.x - e.x
+        dy = r.y - e.y
+        d2 = dx * dx + dy * dy
+        if d2 < mag * mag {
+            pull = num.least(1.0, dt * (1.0 - sqrt(d2) / mag) * 8.5)
+            e.x = e.x + dx * pull
+            e.y = e.y + dy * pull
+        }
+        if d2 < catch_r * catch_r {
+            e.taken = true
+            r.emb = r.emb + 1
+            add_score(r, 90 + num.least_int(11, r.combo) * 35)
+            r.combo_t = 3.2
+            r.combo = r.combo + 1
+            add_fever(r, 0.085, e.x, e.y)
+            say_sound(r, "pickup", (r.combo - 1) as float)
+            say_stop(r, 0.045)
+            say_burst(r, "ember", e.x, e.y, 30.0)
+            say_ring(r, "gold", e.x, e.y, 3.0)
+            if r.combo > 1 {
+                tone = juice.GOOD
+                say_pop(r, "+${r.combo}  x${r.combo}", e.x, e.y + 0.8, tone)
+            } else {
+                say_pop(r, "+1", e.x, e.y + 0.8, juice.PLAIN)
+            }
+            say_shake(r, 0.18)
+            if r.mode == CANYON && r.emb == c.need {
+                say_toast(r, "EVERY EMBER  -  THE BEACON AWAITS")
+                say_sound(r, "chime", 8.0)
+            }
+        }
+    }
+    k = 0
+    while k < list.size(c.charms) {
+        ch = course.charm_at(c, k)
+        k = k + 1
+        if ch.taken { continue }
+        dx = r.x - ch.x
+        dy = r.y - ch.y
+        if dx * dx + dy * dy < 9.0 {
+            ch.taken = true
+            r.charms_got = r.charms_got + 1
+            if ch.kind != course.MENDS {
+                r.shield = 1
+                say_toast(r, "AEGIS LANTERN LIT  -  ONE HIT FORGIVEN")
+                say_pop(r, "AEGIS", ch.x, ch.y + 1.2, juice.GOOD)
+                say_ring(r, "cyan", ch.x, ch.y, 5.0)
+                say_sound(r, "aegis", 0.0)
+            } else {
+                if r.hearts < 3 {
+                    r.hearts = r.hearts + 1
+                    say_toast(r, "ENVELOPE MENDED  -  A HEART BACK")
+                    say_pop(r, "+1 HEART", ch.x, ch.y + 1.2, juice.GOOD)
+                } else {
+                    r.heat = 1.0
+                    r.cold = false
+                    add_score(r, 320)
+                    say_toast(r, "FULL ENVELOPE  -  BURNER RELOADED")
+                    say_pop(r, "+HEAT", ch.x, ch.y + 1.2, juice.GOOD)
+                }
+                say_sound(r, "mend", 0.0)
+                say_ring(r, "red", ch.x, ch.y, 5.0)
+            }
+            add_score(r, 180 + num.least_int(9, r.combo) * 40)
+            add_fever(r, 0.14, ch.x, ch.y)
+            if ch.kind != course.MENDS { say_burst(r, "ice", ch.x, ch.y, 34.0) } else { say_burst(r, "ember", ch.x, ch.y, 34.0) }
+            say_stop(r, 0.05)
+            say_shake(r, 0.28)
+        }
+    }
+}
+
+// A chain milestone: a chime and a burst so a long chain feels earned.
+milestone(r: *Run, prev: int) {
+    cb = r.combo
+    if cb == 4 || cb == 6 || cb == 8 || cb == 12 || cb == 16 {
+        say_sound(r, "chime", cb as float)
+        say_ring(r, "gold", r.x, r.y, 4.6 + (cb as float) * 0.2)
+        say_burst(r, "ember", r.x, r.y, (12 + cb * 2) as float)
+        say_pop(r, "x${cb} CHAIN", r.x, r.y + 2.8, juice.GOOD)
+        if prev > 0 { say_shake(r, 0.12) }
+    }
+}
+
+// ── Hazards ────────────────────────────────────────────────────────────
+
+seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float {
+    dx = bx - ax
+    dy = by - ay
+    l2 = dx * dx + dy * dy
+    t = 0.0
+    if l2 > 0.0 { t = num.clamp(((px - ax) * dx + (py - ay) * dy) / l2, 0.0, 1.0) }
+    return num.hypot(px - (ax + dx * t), py - (ay + dy * t))
+}
+
+hazards(r: *Run, c: *Course, dt: float, live: bool) {
+    t = r.t
+    // windmills
+    near = 99.0
+    k = 0
+    while k < list.size(c.rotors) {
+        m = course.rotor_at(c, k)
+        k = k + 1
+        m.a = m.a + m.spd * dt
+        b = 0
+        while b < m.bl {
+            ang = m.a + (b as float) * (6.2831853 / (m.bl as float))
+            if live && num.abs(m.x - r.x) < m.len + 8.0 {
+                near = num.least(near, seg_dist(r.x, r.y, m.x, m.y, m.x + cos(ang) * m.len, m.y + sin(ang) * m.len) - 0.62)
+            }
+            b = b + 1
+        }
+    }
+    if live {
+        if near < 1.85 {
+            say_burst(r, "debris", r.x, r.y, 16.0)
+            crash(r, "BLADE")
+        } else if near < 3.1 {
+            r.near_t = r.near_t - dt
+            if r.near_t <= 0.0 {
+                r.near_t = 0.5
+                if r.assist <= 0.0 { r.heat = num.least(1.0, r.heat + 0.08) }
+                say_sound(r, "shave", 0.0)
+                say_burst(r, "ember", r.x + 1.2, r.y, 7.0)
+                say_pop(r, "BLADE! +HEAT", r.x, r.y + 2.6, juice.PLAIN)
+                say_shake(r, 0.1)
+            }
+        }
+    }
+    // the arc: a hot segment sweeping a rail
+    k = 0
+    while k < list.size(c.arcs) {
+        a = course.arc_at(c, k)
+        k = k + 1
+        u = sin(t * a.spd + a.ph)
+        a.y = (a.y0 + a.y1) * 0.5 + u * (a.y1 - a.y0) * 0.5
+        fl = 0.82 + sin(t * 27.0 + a.ph) * 0.13 + sin(t * 61.0 + a.ph * 2.0) * 0.06
+        seg = a.seg * (0.86 + fl * 0.16)
+        a.near = 0.0
+        if live { a.near = num.clamp(1.0 - num.abs(r.y - a.y) / (seg * 2.4), 0.0, 1.0) }
+        if live {
+            dx = num.abs(r.x - a.x)
+            if dx < 1.9 && num.abs(r.y - a.y) < seg * 0.5 + 1.15 {
+                say_burst(r, "spark", r.x, r.y, 34.0)
+                crash(r, "ARC")
+            } else if dx < 5.5 && num.abs(r.y - a.y) < seg * 0.5 + 3.2 {
+                r.near_arc = r.near_arc - dt
+                if r.near_arc <= 0.0 {
+                    r.near_arc = 0.45
+                    if r.assist <= 0.0 { r.heat = num.least(1.0, r.heat + 0.07) }
+                    say_sound(r, "shave", 0.0)
+                    say_pop(r, "ARC! +HEAT", r.x, r.y + 2.6, juice.PLAIN)
+                    say_shake(r, 0.09)
+                }
+            }
+        }
+    }
+    // the crush: a monolith that slams on a beat
+    k = 0
+    while k < list.size(c.crushes) {
+        cr = course.crush_at(c, k)
+        k = k + 1
+        u = fmod(t + cr.ph, cr.per) / cr.per
+        open = c.ceiling - 7.5
+        bot = open
+        cr.warn = 0.0
+        cr.slam = false
+        if u < 0.52 {
+            bot = open
+        } else if u < 0.66 {
+            kk = (u - 0.52) / 0.14
+            bot = open + (cr.low_y - open) * (kk * kk)
+            cr.slam = kk > 0.9
+        } else if u < 0.86 {
+            bot = cr.low_y
+        } else {
+            kk = (u - 0.86) / 0.14
+            bot = cr.low_y + (open - cr.low_y) * kk
+        }
+        if u > 0.30 && u < 0.52 { cr.warn = (u - 0.30) / 0.22 }
+        cr.bot = bot
+        near_c = num.abs(cr.x - r.x) < 46.0
+        if cr.slam && !cr.did {
+            cr.did = true
+            if near_c {
+                say_sound(r, "roar", 0.0)
+                say_shake(r, 0.55)
+                say_stop(r, 0.05)
+            }
+            say_burst(r, "dust", cr.x, cr.low_y - 1.5, 26.0)
+            say_burst(r, "ember", cr.x, cr.low_y - 1.0, 14.0)
+        }
+        if !cr.slam { cr.did = false }
+        if live && num.abs(r.x - cr.x) < cr.hw + 1.2 && r.y < bot - 0.5 && bot < c.ceiling - 2.0 { crash(r, "CRUSH") }
+    }
+    // geysers
+    k = 0
+    while k < list.size(c.geysers) {
+        g = course.geyser_at(c, k)
+        k = k + 1
+        u = fmod(t + g.ph, g.per) / g.per
+        wk = 0.0
+        if u > 0.30 && u < 0.72 { wk = (u - 0.30) / 0.42 }
+        fire = 0.0
+        if u >= 0.72 { fire = sin(num.clamp((u - 0.72) / 0.28, 0.0, 1.0) * 3.14159265) }
+        g.warn = wk
+        g.fire = fire
+        near_g = num.abs(g.x - r.x) < 44.0
+        if fire > 0.55 && !g.roared {
+            g.roared = true
+            if near_g { say_sound(r, "roar", 0.0) }
+        }
+        if fire < 0.08 { g.roared = false }
+        if live && fire > 0.3 && num.abs(r.x - g.x) < 2.15 && r.y < g.y + g.h * fire * 0.95 {
+            say_burst(r, "flame", r.x, r.y, 26.0)
+            crash(r, "FIRE")
+        }
+    }
+    // golden gates
+    k = 0
+    while k < list.size(c.hoops) {
+        h = course.hoop_at(c, k)
+        k = k + 1
+        if live && !h.done && r.x > h.x - 0.6 {
+            h.done = true
+            if num.hypot(r.x - h.x, r.y - h.y) < h.r - 0.3 {
+                h.taken = true
+                r.gates = r.gates + 1
+                add_score(r, 220)
+                add_fever(r, 0.20, h.x, h.y)
+                r.heat = num.least(1.0, r.heat + 0.5)
+                r.cold = false
+                say_sound(r, "gate", 0.0)
+                say_ring(r, "gold", h.x, h.y, h.r * 1.7)
+                say_burst(r, "ember", h.x, h.y, 46.0)
+                say_pop(r, "GATE +HEAT", h.x, h.y + 1.6, juice.GOOD)
+                say_shake(r, 0.3)
+                say_stop(r, 0.05)
+            } else {
+                say_sound(r, "gate_miss", 0.0)
+                say_pop(r, "MISSED", h.x, h.y + 1.6, juice.BAD)
+            }
+        }
+    }
+    // wisps hunt your altitude, slowly
+    k = 0
+    while k < list.size(c.wisps) {
+        w = course.wisp_at(c, k)
+        k = k + 1
+        if live && num.abs(w.x - r.x) < 34.0 {
+            w.y0 = w.y0 + num.clamp(r.y - w.y0, -1.0, 1.0) * dt * 0.7
+            w.y0 = num.clamp(w.y0, course.ground_y(c, w.x0) + 5.5, c.ceiling - 5.5)
+        }
+        w.x = w.x0 + sin(t * 0.55 + w.ph) * w.ax
+        w.y = w.y0 + sin(t * w.spd + w.ph) * w.amp
+        if live && num.hypot(r.x - w.x, r.y - w.y) < 2.5 { crash(r, "WISP") }
+    }
+    // crows
+    k = 0
+    while k < list.size(c.crows) {
+        cw = course.crow_at(c, k)
+        k = k + 1
+        cw.x = cw.x0 + sin(t * 0.55 + cw.ph) * cw.ax
+        cw.y = cw.y0 + sin(t * cw.spd + cw.ph * 1.7) * cw.amp
+        if live && num.abs(cw.x - r.x) < 42.0 {
+            cw.y0 = cw.y0 + num.clamp(r.y - cw.y0, -1.0, 1.0) * dt * 0.5
+            cw.y0 = num.clamp(cw.y0, course.ground_y(c, cw.x0) + 6.5, c.ceiling - 6.5)
+        }
+        i = 0
+        while i < cw.n && live {
+            bx = 0.0
+            by = 0.0
+            bird(cw, t, i, c)
+            bx = crow_x
+            by = crow_y
+            if num.hypot(r.x - bx, r.y - by) < 1.9 {
+                crash(r, "CROWS")
+                break
+            }
+            i = i + 1
+        }
+    }
+    // kilns and their fireballs
+    k = 0
+    while k < list.size(c.kilns) {
+        kl = course.kiln_at(c, k)
+        k = k + 1
+        u = fmod(t + kl.ph, kl.per) / kl.per
+        kl.chg = 0.0
+        if u > 0.60 { kl.chg = (u - 0.60) / 0.40 }
+        if num.abs(kl.x - r.x) < 44.0 {
+            if live && num.abs(r.x - kl.x) < 2.3 && r.y - BASKET_DROP < kl.y + 7.2 && r.y > kl.y - 2.0 { crash(r, "KILN") }
+            if live && kl.last_u > 0.5 && u < kl.last_u && num.abs(r.x - kl.x) < 80.0 { fire_shot(r, c, kl) }
+        }
+        kl.last_u = u
+    }
+    k = 0
+    while k < list.size(c.shots) {
+        s = course.shot_at(c, k)
+        k = k + 1
+        if s.life <= 0.0 { continue }
+        s.vy = s.vy - SHOT_G * dt
+        s.x = s.x + s.vx * dt
+        s.y = s.y + s.vy * dt
+        s.life = s.life - dt
+        if live && num.hypot(r.x - s.x, r.y - s.y) < 2.1 {
+            say_ring(r, "orange", s.x, s.y, 4.6)
+            s.life = 0.0
+            crash(r, "FIREBALL")
+        }
+        if s.y < course.ground_y(c, s.x) + 0.4 { s.life = 0.0 }
+    }
+    // dust devils
+    k = 0
+    while k < list.size(c.devils) {
+        dv = course.devil_at(c, k)
+        k = k + 1
+        dv.x = dv.x0 + sin(t * dv.spd + dv.ph) * dv.amp
+        dv.rot = dv.rot + dt * 3.4
+        dx = r.x - dv.x
+        if live && num.abs(dx) < dv.r + 2.0 {
+            kk = 1.0 - num.abs(dx) / (dv.r + 2.0)
+            r.vy = r.vy + 26.0 * kk * dt
+            r.x = r.x - 5.5 * kk * dt
+            if num.abs(dx) < 1.75 { crash(r, "DEVIL") }
+        }
+    }
+}
+
+// The kiln's mouth throws a fireball on an arc to where you are.
+fire_shot(r: *Run, c: *Course, kl: *Kiln) {
+    pick = 0
+    k = 0
+    while k < list.size(c.shots) {
+        if course.shot_at(c, k).life <= 0.0 {
+            pick = k
+            break
+        }
+        if course.shot_at(c, k).life < course.shot_at(c, pick).life { pick = k }
+        k = k + 1
+    }
+    s = course.shot_at(c, pick)
+    tt = num.clamp(num.abs(r.x - kl.x) / 10.5, 0.85, 2.1)
+    s.x = kl.x
+    s.y = kl.y + KILN_MOUTH
+    s.vx = (r.x - kl.x) / tt
+    s.vy = (r.y - s.y) / tt + 0.5 * SHOT_G * tt
+    s.life = tt + 0.25
+    say_ring(r, "orange", kl.x, kl.y + KILN_MOUTH, 4.2)
+    say_sound(r, "kiln", 0.0)
+}
+
+var crow_x: float = 0.0
+var crow_y: float = 0.0
+
+// Where bird `i` of a flock is at time t (a V behind its leader).
+bird(w: *Crow, t: float, i: int, c: *Course) {
+    side = -1.0
+    if i % 2 == 1 { side = 1.0 }
+    ring = ((i / 2) + 1) as float
+    ox = 0.0 - side * ring * 1.25 + sin(t * 2.0 + (i as float)) * 0.22
+    oy = ring * 0.30 + sin(t * 2.6 + (i as float) * 1.3) * 0.28
+    crow_x = w.x + ox
+    crow_y = w.y + oy
+}
+
+// ── Cinder rain ────────────────────────────────────────────────────────
+
+spawn_cinder(r: *Run, c: *Course, rn: *Rain) {
+    k = 0
+    pick = -1
+    while k < list.size(r.cinders) {
+        if (list.get_raw(r.cinders, k) as *Cinder).life <= 0.0 {
+            pick = k
+            break
+        }
+        k = k + 1
+    }
+    if pick < 0 { return }
+    s = list.get_raw(r.cinders, pick) as *Cinder
+    tx = rn.x0 + rnd(r) * (rn.x1 - rn.x0)
+    tx = num.clamp(tx, r.x - 4.0, r.x + 40.0)
+    if tx < rn.x0 || tx > rn.x1 { return }
+    gy = course.ground_y(c, tx)
+    y0 = c.ceiling + 3.0
+    tt = 1.45 + rnd(r) * 0.55
+    vy0 = (gy - y0) / tt - 0.5 * CINDER_G * tt
+    vx = 0.0 - (3.2 + rnd(r) * 2.6)
+    x0 = tx - vx * tt
+    // never aimed to land on the balloon
+    s2 = 0
+    while s2 <= 8 {
+        ts = tt * (s2 as float) / 8.0
+        if num.hypot((x0 + vx * ts) - r.x, (y0 + vy0 * ts + 0.5 * CINDER_G * ts * ts) - r.y) < 5.0 { return }
+        s2 = s2 + 1
+    }
+    s.life = tt + 0.05
+    s.x = x0
+    s.y = y0
+    s.vx = vx
+    s.vy = vy0
+    s.gy = gy
+    s.tx = tx
+    s.spin = rnd(r) * 6.28
+    if !taught(r, S_RAIN) { say_toast(r, "FALLING CINDERS  -  WATCH THE LINE") }
+}
+
+cinder_tick(r: *Run, c: *Course, dt: float, live: bool) {
+    on = r.state == PLAY
+    k = 0
+    while k < list.size(c.rains) && on {
+        rn = course.rain_at(c, k)
+        k = k + 1
+        if rn.x1 < r.x - 24.0 || rn.x0 > r.x + 66.0 { continue }
+        rn.acc = rn.acc - dt
+        if rn.acc <= 0.0 {
+            rn.acc = rn.rate * (0.7 + rnd(r) * 0.7)
+            spawn_cinder(r, c, rn)
+        }
+    }
+    k = 0
+    while k < list.size(r.cinders) {
+        s = list.get_raw(r.cinders, k) as *Cinder
+        k = k + 1
+        if s.life <= 0.0 { continue }
+        s.vy = s.vy - CINDER_G * dt
+        s.x = s.x + s.vx * dt
+        s.y = s.y + s.vy * dt
+        s.life = s.life - dt
+        if live && num.hypot(r.x - s.x, r.y - s.y) < 1.85 {
+            s.life = 0.0
+            crash(r, "CINDER")
+            continue
+        }
+        if s.y <= s.gy + 0.2 {
+            s.life = 0.0
+            slot = 0
+            j = 0
+            while j < list.size(r.pools) {
+                if (list.get_raw(r.pools, j) as *Pool).life <= 0.0 {
+                    slot = j
+                    break
+                }
+                if (list.get_raw(r.pools, j) as *Pool).life < (list.get_raw(r.pools, slot) as *Pool).life { slot = j }
+                j = j + 1
+            }
+            p = list.get_raw(r.pools, slot) as *Pool
+            p.life = 1.35
+            p.x = s.tx
+            p.y = s.gy
+            say_burst(r, "flame", s.tx, s.gy + 0.4, 18.0)
+            say_ring(r, "orange", s.tx, s.gy + 0.4, 3.4)
+            if num.abs(s.tx - r.x) < 26.0 { say_shake(r, 0.16) }
+        }
+    }
+    k = 0
+    while k < list.size(r.pools) {
+        p = list.get_raw(r.pools, k) as *Pool
+        k = k + 1
+        if p.life <= 0.0 { continue }
+        p.life = p.life - dt
+        if live && num.abs(r.x - p.x) < 2.6 && r.y - course.ground_y(c, r.x) < 5.4 {
+            p.life = 0.0
+            crash(r, "FIREPOOL")
+        }
+    }
+}
+
+// ── The backdraft ──────────────────────────────────────────────────────
+// A wall of fire rubber-banded to the balloon: the gap is a function of
+// altitude. Fly the high road and it falls behind; sink and it eats ground.
+
+backdraft_on(r: *Run, c: *Course) -> bool {
+    return c.chase || (c.chase_from > 0.0 && r.x > c.chase_from)
+}
+
+backdraft(r: *Run, c: *Course, dt: float, live: bool) {
+    if !backdraft_on(r, c) { return }
+    if !taught(r, S_CHASE) { say_toast(r, "THE BACKDRAFT  -  LOW FLIGHT FEEDS IT, CLIMB") }
+    gy = course.ground_y(c, r.x)
+    span = num.most(6.0, c.ceiling - gy - 12.0)
+    alt_k = num.clamp((r.y - gy - 6.0) / span, 0.0, 1.0)
+    want = r.x - (8.0 + alt_k * 13.0)
+    if r.wall_x < r.x - 44.0 { r.wall_x = r.x - 34.0 }
+    err = want - r.wall_x
+    spd = num.most(2.0, c.speed - 5.0)
+    if err > 0.0 { spd = c.speed + 6.0 }
+    sgn = 1.0
+    if err < 0.0 { sgn = -1.0 }
+    r.wall_x = r.wall_x + sgn * num.least(num.abs(err), spd * dt)
+    gap = num.most(0.0, r.x - r.wall_x)
+    if live {
+        r.wall_t = r.wall_t + dt
+        if r.min_gap < 0.0 { r.min_gap = gap } else { r.min_gap = num.least(r.min_gap, gap) }
+    }
+    if live && gap < 3.4 && !r.popping {
+        crash(r, "BACKDRAFT")
+        if r.shield == 0 { r.wall_x = r.x - 30.0 }
+    }
+}
+
+// ── The hound and the maw ──────────────────────────────────────────────
+
+hunters(r: *Run, c: *Course, dt: float, live: bool) {
+    t = r.t
+    // one hound is live at a time: a pack hunts in sequence
+    live_charge = 0
+    k = 0
+    while k < list.size(c.hounds) {
+        h2 = course.hound_at(c, k)
+        if h2.st == 1 || h2.st == 2 { live_charge = live_charge + 1 }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.hounds) {
+        hd = course.hound_at(c, k)
+        k = k + 1
+        dx = r.x - hd.x
+        if !live { hd.st = 0 }
+        if hd.st == 0 {
+            hd.y = hd.y0 + sin(t * hd.bob * 2.0 + hd.ph) * hd.amp * 0.5
+            hd.x = hd.x0 + sin(t * 0.5 + hd.ph) * 2.2
+            if live && live_charge == 0 && num.abs(dx) < 58.0 && dx > -6.0 {
+                live_charge = 1
+                hd.st = 1
+                hd.t = 0.70
+                hd.dodged = false
+                hd.lock_y = num.clamp(r.y, course.ground_y(c, hd.x) + 6.0, c.ceiling - 5.5)
+                say_ring(r, "orange", hd.x, hd.y, 5.0)
+                say_sound(r, "hound_aim", 0.0)
+            }
+        } else if hd.st == 1 {
+            hd.t = hd.t - dt
+            hd.y = hd.y + (hd.lock_y - hd.y) * num.least(1.0, dt * 6.0)
+            if hd.t <= 0.0 {
+                hd.st = 2
+                say_ring(r, "gold", hd.x, hd.y, 5.5)
+                say_sound(r, "hound_charge", 0.0)
+            }
+        } else if hd.st == 2 {
+            hd.x = hd.x - hd.spd * dt
+            if live && num.abs(r.x - hd.x) < 3.1 && num.abs(r.y - hd.y) < 3.0 && !r.popping { crash(r, "HOUND") }
+            if !hd.dodged && hd.x < r.x - 4.0 {
+                hd.dodged = true
+                gap = num.abs(r.y - hd.y)
+                if gap < 5.5 && live {
+                    r.hounds_dodged = r.hounds_dodged + 1
+                    r.near_misses = r.near_misses + 1
+                    r.combo_t = num.most(r.combo_t, 1.9)
+                    pay = 90 + num.least_int(200, r.combo * 22)
+                    add_score(r, pay)
+                    add_fever(r, 0.12, r.x, r.y)
+                    say_pop(r, "DODGED +${pay}", r.x, r.y + 3.0, juice.GOOD)
+                    say_ring(r, "orange", r.x, r.y, 4.4)
+                }
+            }
+            if hd.x < hd.x0 - 34.0 { hd.st = 3 }
+        } else {
+            hd.x = hd.x + (hd.x0 - hd.x) * num.least(1.0, dt * 1.4)
+            hd.y = hd.y + (hd.y0 - hd.y) * num.least(1.0, dt * 1.6)
+            if num.abs(hd.x - hd.x0) < 2.5 { hd.st = 0 }
+        }
+    }
+    // the maw bends the flight toward it; skimming its halo pays, the core eats you
+    k = 0
+    while k < list.size(c.maws) {
+        mw = course.maw_at(c, k)
+        k = k + 1
+        mw.spin = mw.spin + dt * 0.9
+        dx = mw.x - r.x
+        dy = mw.y - r.y
+        d = num.most(0.001, num.hypot(dx, dy))
+        if live && d < mw.reach {
+            kk = 1.0 - d / mw.reach
+            r.maw_k = num.most(r.maw_k, kk)
+            f = num.least(15.0, mw.pull * kk * kk)
+            r.vy = r.vy + (dy / d) * f * dt
+            r.x = r.x + (dx / d) * f * dt * 0.30
+            if d < mw.r + 1.6 && !r.popping {
+                crash(r, "MAW")
+            } else if d < mw.reach * 0.42 {
+                r.maw_t = r.maw_t - dt
+                if r.maw_t <= 0.0 {
+                    r.maw_t = 0.85
+                    r.near_misses = r.near_misses + 1
+                    r.combo_t = num.most(r.combo_t, 1.9)
+                    add_score(r, 34 + num.least_int(12, r.combo) * 8)
+                    add_fever(r, 0.09, r.x, r.y)
+                }
+            }
+        }
+    }
+}
+
+// ── The siphon and the surge ───────────────────────────────────────────
+
+reef(r: *Run, c: *Course, pd: *Pad, dt: float, live: bool) {
+    t = r.t
+    burner_on = r.lift > 0.05
+    venting = pd.vent && live
+    k = 0
+    while k < list.size(c.siphons) {
+        sp = course.siphon_at(c, k)
+        k = k + 1
+        if sp.dead { continue }
+        dx = r.x - sp.x
+        dy = r.y - sp.y
+        dist = num.hypot(dx, dy)
+        if sp.st == 0 {
+            sp.y = sp.y0 + sin(t * sp.spd * 0.7 + sp.ph) * sp.amp
+            sp.x = sp.x0 + sin(t * 0.42 + sp.ph) * 3.2
+            if live && dist < 40.0 {
+                sp.y0 = sp.y0 + num.clamp(r.y - sp.y0, -1.0, 1.0) * dt * 1.5
+                sp.y0 = num.clamp(sp.y0, course.ground_y(c, sp.x0) + 7.5, c.ceiling - 7.0)
+                sp.x0 = sp.x0 + num.clamp(r.x - sp.x0, -1.0, 1.0) * dt * sp.spd * 0.55
+            }
+            if live && dist < 3.4 && !r.popping {
+                sp.st = 1
+                sp.t = 0.0
+                sp.latch = 0.0
+                if !taught(r, S_SIPH) { say_toast(r, "A SIPHON IS DRINKING YOUR FIRE  -  BURN IT") }
+                say_shake(r, 0.2)
+                say_ring(r, "cyan", sp.x, sp.y, 3.4)
+                say_sound(r, "siphon", 0.0)
+            }
+        } else if sp.st == 1 {
+            sp.t = sp.t + dt
+            sp.latch = sp.latch + dt
+            sp.x = sp.x + (r.x - sp.x) * num.least(1.0, dt * 9.0)
+            sp.y = sp.y + (r.y + 4.2 - sp.y) * num.least(1.0, dt * 9.0)
+            r.heat = num.most(0.0, r.heat - dt * 0.52)
+            r.vy = r.vy - dt * 5.2
+            if r.heat < 0.12 { r.cold = true }
+            cook = 0.0
+            if burner_on { cook = cook + dt * 0.92 }
+            if venting { cook = cook + dt * 1.7 }
+            sp.burn = sp.burn + cook
+            r.latch_k = sp.burn
+            if sp.burn >= 1.0 {
+                sp.st = 3
+                sp.t = 0.0
+                r.siphons_burned = r.siphons_burned + 1
+                r.combo_t = num.most(r.combo_t, 2.6)
+                pay = 240 + num.least_int(300, r.combo * 36)
+                add_score(r, pay)
+                add_fever(r, 0.30, sp.x, sp.y)
+                r.heat = num.least(1.0, r.heat + 0.34)
+                r.vy = r.vy + 3.0
+                say_ring(r, "cyan", sp.x, sp.y, 5.4)
+                say_burst(r, "ice", sp.x, sp.y, 40.0)
+                say_pop(r, "SCORCHED +${pay}", sp.x, sp.y + 2.0, juice.GOOD)
+                say_sound(r, "siphon_pop", 0.0)
+                say_stop(r, 0.06)
+                say_shake(r, 0.34)
+                juice.flash(juice_of(r))
+            } else if sp.latch > 9.5 {
+                sp.st = 3
+                sp.t = 0.0
+                say_toast(r, "THE SIPHON LET GO")
+            }
+        } else {
+            sp.t = sp.t + dt
+            sp.y = sp.y + dt * 7.0
+            sp.x = sp.x - dt * 3.0
+            if sp.t > 1.1 { sp.dead = true }
+        }
+    }
+    k = 0
+    while k < list.size(c.surges) {
+        sg = course.surge_at(c, k)
+        k = k + 1
+        u = fmod(t + sg.ph, sg.per) / sg.per
+        wave = 0.5 - 0.5 * cos(u * 6.283185)
+        sg.y = sg.lo + sg.amp * wave
+        sg.warn_k = 0.0
+        if live {
+            // predict the surface 1.25 s ahead; if it will come up past the balloon, say so
+            u2 = fmod(t + 1.25 + sg.ph, sg.per) / sg.per
+            y_next = sg.lo + sg.amp * (0.5 - 0.5 * cos(u2 * 6.283185))
+            near_x = r.x > sg.x0 - 26.0 && r.x < sg.x1 + 26.0
+            rise = y_next - sg.y
+            if near_x && rise > 0.25 {
+                sg.warn_k = num.clamp(1.0 - (r.y - 3.0 - y_next) / 11.0, 0.0, 1.0) * num.clamp(rise / 2.2, 0.0, 1.0)
+            }
+            r.surge_warn_k = num.most(r.surge_warn_k, sg.warn_k)
+            if r.x > sg.x0 - 2.0 && r.x < sg.x1 + 2.0 {
+                if r.y - 2.7 < sg.y {
+                    crash(r, "SURGE")
+                } else if r.y - 4.4 < sg.y {
+                    sg.warn_t = sg.warn_t - dt
+                    if sg.warn_t <= 0.0 {
+                        sg.warn_t = 0.7
+                        r.near_misses = r.near_misses + 1
+                        r.combo_t = num.most(r.combo_t, 1.9)
+                        add_score(r, 40 + num.least_int(16, r.combo) * 9)
+                        add_fever(r, 0.075, r.x, r.y)
+                        if !sg.said {
+                            sg.said = true
+                            say_toast(r, "THE FLAME LINE IS BARELY BELOW YOU")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

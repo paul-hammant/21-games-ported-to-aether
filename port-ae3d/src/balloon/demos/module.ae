@@ -1,0 +1,195 @@
+// balloon.demos: what BALLOON_DEMO=n does, as one table. A demo says which
+// canyon it flies, how long it runs for a shot, where it starts (down the
+// canyon), whether the pilot flies, the state it begins in (INFLAME lit, a
+// heart left, an aegis), and what happens when (seconds since the flight
+// began): the burner held, a vent, a teleport. The commands drive the real
+// rules (the same Pad the keys make), so a demo is a played game with no
+// keyboard, and what the tests and coverage run.
+//
+//     BALLOON_DEMO=3 ./demo.sh balloon 3      (the plan sets its own canyon)
+
+import std.list
+import std.string
+import kit.num
+import balloon.rules
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Pad)
+
+struct Cmd {
+    at: float
+    verb: string
+    arg: float
+    done: bool
+}
+
+struct DemoPlan {
+    number: int
+    words: string
+    frames: int
+    level: int                 // 0 to 25; -1 the drift
+    auto: bool
+    start_x: float
+    fever: bool
+    hearts: int
+    shield: bool
+    god: bool
+    heat: float
+    cmds: ptr
+}
+
+var g_plan: ptr = null
+var g_plan_number: int = -1
+
+plan(number: int) -> *DemoPlan {
+    if g_plan != null && g_plan_number == number { return g_plan as *DemoPlan }
+    p = table(number)
+    g_plan = p as ptr
+    g_plan_number = number
+    return p
+}
+
+count() -> int { return 16 }
+
+demo_list(number: int) -> ptr {
+    p = heap.new(DemoPlan)
+    p.number = number
+    p.words = ""
+    p.frames = 600
+    p.hearts = 3
+    p.heat = 1.0
+    p.cmds = list.new()
+    return p as ptr
+}
+
+// Demo `n`: its block fills the plan when it is the chosen one, and is
+// ignored otherwise (its setters are given nothing).
+demo(_ctx: @into ptr, n: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p == null || p.number != n { return null }
+    p.words = string.copy(words)
+    return p as ptr
+}
+
+frames(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).frames = n } }
+on_canyon(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).level = n - 1 } }
+in_drift(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).level = -1 } }
+plays_itself(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).auto = true } }
+starts_at(_ctx: ptr, x: float) { if _ctx != null { (_ctx as *DemoPlan).start_x = x } }
+with_flame(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).fever = true } }
+with_hearts(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).hearts = n } }
+with_aegis(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).shield = true } }
+cannot_die(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).god = true } }
+
+add(_ctx: ptr, at: float, verb: string, arg: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    c = heap.new(Cmd)
+    c.at = at
+    c.verb = verb
+    c.arg = arg
+    list.add_raw(p.cmds, c as ptr)
+}
+burns(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "burn", seconds) }
+vents(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "vent", seconds) }
+
+table(number: int) -> *DemoPlan {
+    return demo_list(number) {
+        demo(1, "the first canyon: hold SPACE to climb, release to sink, embers and a gate") {
+            on_canyon(1)  frames(600)
+            burns(0.5, 1.0)  burns(2.4, 1.2)  burns(5.0, 1.0)  burns(7.2, 1.5)
+        }
+        demo(2, "a full flight of the first canyon by the pilot") {
+            on_canyon(1)  frames(2400)  plays_itself()
+        }
+        demo(3, "THERMALS: amber columns lift, blue ones push down") {
+            on_canyon(3)  frames(900)  plays_itself()  starts_at(40.0)
+        }
+        demo(4, "THE MILLS: windmill blades hung from the deck") {
+            on_canyon(9)  frames(700)  plays_itself()  starts_at(60.0)
+        }
+        demo(5, "FIRE FIELDS: vents erupt on a beat") {
+            on_canyon(10)  frames(700)  plays_itself()  starts_at(80.0)
+        }
+        demo(6, "INFLAME: the envelope catches, double score") {
+            on_canyon(2)  frames(540)  plays_itself()  with_flame()  starts_at(40.0)
+        }
+        demo(7, "THE BACKDRAFT: the wall of fire at your back") {
+            on_canyon(17)  frames(700)  plays_itself()  starts_at(120.0)
+        }
+        demo(8, "THE ARC WEAVE: lightning on a rail") {
+            on_canyon(18)  frames(700)  plays_itself()  starts_at(60.0)
+        }
+        demo(9, "THE CRUSH: monoliths slam on a beat") {
+            on_canyon(19)  frames(700)  plays_itself()  starts_at(60.0)
+        }
+        demo(10, "HOUND RUN: the hound glows, locks your altitude, charges") {
+            on_canyon(21)  frames(700)  plays_itself()  starts_at(50.0)
+        }
+        demo(11, "THE MAW: a void that pulls") {
+            on_canyon(22)  frames(700)  plays_itself()  starts_at(50.0)
+        }
+        demo(12, "SIPHON REEF: latch on, hold the burner to cook it") {
+            on_canyon(24)  frames(800)  plays_itself()  starts_at(40.0)
+        }
+        demo(13, "THE SURGE: a lake of fire that breathes") {
+            on_canyon(25)  frames(800)  plays_itself()  starts_at(30.0)
+        }
+        demo(14, "THE RECKONING: the last canyon, everything at once") {
+            on_canyon(26)  frames(900)  plays_itself()
+        }
+        demo(15, "THE DRIFT: the endless run") {
+            in_drift()  frames(1200)  plays_itself()
+        }
+        demo(16, "a hit: no hands, the stone does the rest") {
+            on_canyon(2)  frames(500)  starts_at(60.0)
+        }
+    }
+}
+
+// The run set up as the plan asks.
+setup(p: *DemoPlan, r: *Run) {
+    if p.number <= 0 { return }
+    if p.start_x > 0.0 {
+        c = sim.course_of(r)
+        r.x = p.start_x
+        r.y = sim.safe_altitude(c, p.start_x)
+        r.vy = 0.0
+        r.grace = 2.0
+        r.inv = 0.5
+        // gates and embers behind the balloon are behind it
+        k = 0
+        while k < list.size(c.hoops) {
+            h = course.hoop_at(c, k)
+            if h.x < p.start_x { h.done = true }
+            k = k + 1
+        }
+        k = 0
+        while k < list.size(c.embers) {
+            e = course.ember_at(c, k)
+            if e.x < p.start_x - 6.0 { e.taken = true }
+            k = k + 1
+        }
+        if c.chase || c.chase_from > 0.0 { r.wall_x = p.start_x - 40.0 }
+    }
+    r.hearts = p.hearts
+    if p.shield { r.shield = 1 }
+    if p.fever {
+        r.fever = 1.0
+        sim.start_inflame(r)
+    }
+}
+
+// The pad for this moment, from the commands that have come due.
+step(p: *DemoPlan, r: *Run, pd: *Pad, t: float) {
+    k = 0
+    while k < list.size(p.cmds) {
+        c = list.get_raw(p.cmds, k) as *Cmd
+        k = k + 1
+        if t >= c.at && t < c.at + c.arg {
+            if c.verb == "burn" { pd.burn = true }
+            if c.verb == "vent" { pd.vent = true }
+        }
+    }
+}

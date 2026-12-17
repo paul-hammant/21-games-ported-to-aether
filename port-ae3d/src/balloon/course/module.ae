@@ -1,0 +1,1187 @@
+// balloon.course: a canyon laid out. The valley floor's height, then every
+// hazard and reward placed down it as a chain of single ideas (the beats),
+// one every few seconds of flight, each dropping its ember on the safe line.
+// A beat's `k` (0 to 1 through the canyon) ramps the size of the threat.
+// Pure: the same canyon makes the same course, and the rules and the view
+// both read this one set of lists. THE DRIFT's legs are built the same way
+// from a pool of beats that grows leg by leg.
+
+import std.list
+import std.string
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import balloon.rules
+import balloon.rules (Level)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+
+const DEPTH = 5.0                  // how deep every stone block is (the game is a 2.5D side-scroll)
+
+const ZUP = 0
+const ZDOWN = 1
+const ZSTORM = 2
+const ZWIND = 3
+
+const AEGIS = 0
+const MENDS = 1
+
+struct Box { x: float  y: float  hw: float  hh: float }
+
+struct Rock {
+    x: float
+    y: float
+    r: float
+    bob: float
+    spd: float
+    ph: float
+    y0: float
+    rx: float
+    ry: float
+    rz: float
+}
+
+struct Zone { x: float  w: float  y0: float  y1: float  fx: float  fy: float  kind: int }
+struct Ember { x: float  y: float  taken: bool  ph: float }
+struct Storm { x: float  y: float  r: float  t: float }
+struct Cp { x: float }
+
+struct Geyser {
+    x: float
+    y: float
+    h: float
+    per: float
+    ph: float
+    warn: float
+    fire: float
+    roared: bool
+}
+
+struct Rotor { x: float  y: float  len: float  spd: float  bl: int  a: float  ph: float }
+struct Hoop { x: float  y: float  r: float  taken: bool  done: bool  ph: float }
+
+struct Wisp { x0: float  y0: float  x: float  y: float  ax: float  amp: float  spd: float  ph: float }
+
+struct Crow {
+    x0: float
+    y0: float
+    x: float
+    y: float
+    n: int
+    ax: float
+    amp: float
+    spd: float
+    ph: float
+    flap: float
+}
+
+struct Kiln { x: float  y: float  per: float  ph: float  chg: float  last_u: float }
+struct Shot { x: float  y: float  vx: float  vy: float  life: float }
+struct Devil { x0: float  x: float  y: float  amp: float  r: float  spd: float  ph: float  rot: float }
+struct Charm { x: float  y: float  kind: int  taken: bool  ph: float }
+struct Rain { x0: float  x1: float  rate: float  acc: float }
+struct Arc { x: float  y0: float  y1: float  seg: float  spd: float  ph: float  y: float  near: float }
+
+struct Crush {
+    x: float
+    hw: float
+    per: float
+    ph: float
+    bot: float
+    low_y: float
+    warn: float
+    slam: bool
+    did: bool
+}
+
+struct Hound {
+    x0: float
+    y0: float
+    x: float
+    y: float
+    st: int                   // 0 perch, 1 aim, 2 charge, 3 spent
+    t: float
+    lock_y: float
+    spd: float
+    ph: float
+    dodged: bool
+    amp: float
+    bob: float
+}
+
+struct Maw { x: float  y: float  r: float  reach: float  pull: float  spin: float  ph: float }
+
+struct Siphon {
+    x0: float
+    y0: float
+    x: float
+    y: float
+    st: int                   // 0 roam, 1 latched, 3 gone
+    t: float
+    burn: float
+    spd: float
+    ph: float
+    amp: float
+    latch: float
+    dead: bool
+}
+
+struct Surge {
+    x0: float
+    x1: float
+    lo: float
+    hi: float
+    amp: float
+    per: float
+    ph: float
+    y: float
+    warn_k: float
+    warn_t: float
+    said: bool
+}
+
+struct Course {
+    level: int                 // 0 to 25; -1 the drift
+    leg: int
+    name: string
+    len: float
+    speed: float
+    ceiling: float
+    par: float
+    need: int
+    theme: int
+    amp: float
+    seed: float
+    chase: bool
+    chase_from: float          // the backdraft wakes here (0 for never)
+    endless: bool
+    gen: ptr
+    boxes: ptr
+    rocks: ptr
+    zones: ptr
+    embers: ptr
+    storms: ptr
+    cps: ptr
+    geysers: ptr
+    rotors: ptr
+    hoops: ptr
+    wisps: ptr
+    crows: ptr
+    kilns: ptr
+    shots: ptr
+    devils: ptr
+    charms: ptr
+    rains: ptr
+    arcs: ptr
+    crushes: ptr
+    hounds: ptr
+    maws: ptr
+    siphons: ptr
+    surges: ptr
+}
+
+// ── Reading ────────────────────────────────────────────────────────────
+
+n_of(l: ptr) -> int { return list.size(l) }
+
+box_at(c: *Course, i: int) -> *Box { return list.get_raw(c.boxes, i) as *Box }
+rock_at(c: *Course, i: int) -> *Rock { return list.get_raw(c.rocks, i) as *Rock }
+zone_at(c: *Course, i: int) -> *Zone { return list.get_raw(c.zones, i) as *Zone }
+ember_at(c: *Course, i: int) -> *Ember { return list.get_raw(c.embers, i) as *Ember }
+storm_at(c: *Course, i: int) -> *Storm { return list.get_raw(c.storms, i) as *Storm }
+geyser_at(c: *Course, i: int) -> *Geyser { return list.get_raw(c.geysers, i) as *Geyser }
+rotor_at(c: *Course, i: int) -> *Rotor { return list.get_raw(c.rotors, i) as *Rotor }
+hoop_at(c: *Course, i: int) -> *Hoop { return list.get_raw(c.hoops, i) as *Hoop }
+wisp_at(c: *Course, i: int) -> *Wisp { return list.get_raw(c.wisps, i) as *Wisp }
+crow_at(c: *Course, i: int) -> *Crow { return list.get_raw(c.crows, i) as *Crow }
+kiln_at(c: *Course, i: int) -> *Kiln { return list.get_raw(c.kilns, i) as *Kiln }
+shot_at(c: *Course, i: int) -> *Shot { return list.get_raw(c.shots, i) as *Shot }
+devil_at(c: *Course, i: int) -> *Devil { return list.get_raw(c.devils, i) as *Devil }
+charm_at(c: *Course, i: int) -> *Charm { return list.get_raw(c.charms, i) as *Charm }
+rain_at(c: *Course, i: int) -> *Rain { return list.get_raw(c.rains, i) as *Rain }
+arc_at(c: *Course, i: int) -> *Arc { return list.get_raw(c.arcs, i) as *Arc }
+crush_at(c: *Course, i: int) -> *Crush { return list.get_raw(c.crushes, i) as *Crush }
+hound_at(c: *Course, i: int) -> *Hound { return list.get_raw(c.hounds, i) as *Hound }
+maw_at(c: *Course, i: int) -> *Maw { return list.get_raw(c.maws, i) as *Maw }
+siphon_at(c: *Course, i: int) -> *Siphon { return list.get_raw(c.siphons, i) as *Siphon }
+surge_at(c: *Course, i: int) -> *Surge { return list.get_raw(c.surges, i) as *Surge }
+
+// ── The valley floor ───────────────────────────────────────────────────
+
+// The collision floor: a few slow sines, the amplitude of the canyon.
+ground_y(c: *Course, x: float) -> float {
+    s = c.seed
+    a = c.amp
+    return 1.4 + a * (1.05 * sin(x * 0.031 + s) + 0.5 * sin(x * 0.087 + s * 2.3) + 0.22 * sin(x * 0.19 + s * 0.7))
+}
+
+// The visible valley surface: the floor plus the dunes, the dry wash and the
+// scree fans. Everything that stands on the ground uses this.
+ground_surf(c: *Course, x: float, wz: float) -> float {
+    sd = c.seed
+    a = sin(x * 0.043 + wz * 0.021 + sd) * 1.55
+    b = sin(x * 0.0171 - wz * 0.037 + sd * 1.7) * 2.30
+    d = sin(x * 0.089 + wz * 0.052 + sd * 0.4) * 0.55
+    az = wz
+    if az < 0.0 { az = 0.0 - az }
+    lane_k = num.clamp((az - 16.0) / 34.0, 0.0, 1.0)
+    wash_c = -46.0 + sin(x * 0.0125 + sd) * 13.0 + sin(x * 0.037) * 5.0
+    wd = (wz - wash_c) / 9.0
+    wash = exp(0.0 - wd * wd) * 2.6
+    sd2 = (wz + 62.0) / 16.0
+    scree = exp(0.0 - sd2 * sd2) * (2.2 + 1.6 * sin(x * 0.05 + sd))
+    return ground_y(c, x) + (a + b + d) * lane_k - wash + scree
+}
+
+// ── Factories ──────────────────────────────────────────────────────────
+
+rnd(c: *Course) -> float { return rng.unit(c.gen as *KitRng) }
+
+add_box(c: *Course, x: float, y: float, hw: float, hh: float) {
+    b = heap.new(Box)
+    b.x = x
+    b.y = y
+    b.hw = hw
+    b.hh = hh
+    list.add_raw(c.boxes, b as ptr)
+}
+
+// A lone pillar always leaves 6 units of clear air above it, so no obstacle
+// is ever an unavoidable wall.
+gpillar(c: *Course, x: float, hw: float, top0: float) {
+    g = ground_y(c, x)
+    top = top0
+    if c.ceiling - top < 6.0 { top = c.ceiling - 6.0 }
+    if top - g < 4.0 { return }
+    add_box(c, x, (g + top) / 2.0, hw, (top - g) / 2.0)
+    add_box(c, x, top - 0.45, hw * 1.32, 0.45)
+}
+
+hang(c: *Course, x: float, hw: float, bot0: float) {
+    g = ground_y(c, x)
+    bot = bot0
+    if bot - g < 6.0 { bot = g + 6.0 }
+    if c.ceiling - bot < 4.0 { return }
+    add_box(c, x, (c.ceiling + bot) / 2.0, hw, (c.ceiling - bot) / 2.0)
+    add_box(c, x, bot + 0.45, hw * 1.32, 0.45)
+}
+
+// A drifting rock: a bobbing one never sweeps more than half the free
+// corridor, so there is always a lane above or below it.
+rock(c: *Course, x: float, y0: float, r: float, bob0: float, spd: float) {
+    g = ground_y(c, x)
+    bob = bob0
+    span = num.most(0.0, (c.ceiling - g - 12.5) * 0.5)
+    if r + bob > span { bob = num.most(0.0, span - r) }
+    lo = g + 5.6 + r + bob
+    hi = c.ceiling - 5.6 - r - bob
+    y = y0
+    if hi > lo { y = num.clamp(y0, lo, hi) } else { y = (g + c.ceiling) * 0.5 }
+    k = heap.new(Rock)
+    k.x = x
+    k.y = y
+    k.y0 = y
+    k.r = r
+    k.bob = bob
+    k.spd = spd
+    k.ph = rnd(c) * 6.28
+    k.rx = 0.9 + rnd(c) * 0.35
+    k.ry = 0.8 + rnd(c) * 0.34
+    k.rz = 0.85 + rnd(c) * 0.3
+    list.add_raw(c.rocks, k as ptr)
+}
+
+emb(c: *Course, x: float, y: float) {
+    e = heap.new(Ember)
+    e.x = x
+    e.y = y
+    e.ph = rnd(c) * 6.28
+    list.add_raw(c.embers, e as ptr)
+}
+
+zone(c: *Course, x: float, w: float, y0: float, y1: float, fx: float, fy: float, kind: int) {
+    z = heap.new(Zone)
+    z.x = x
+    z.w = w
+    z.y0 = y0
+    z.y1 = y1
+    z.fx = fx
+    z.fy = fy
+    z.kind = kind
+    list.add_raw(c.zones, z as ptr)
+}
+
+gey(c: *Course, x: float, per: float, off: float) {
+    g = heap.new(Geyser)
+    g.x = x
+    g.y = ground_y(c, x)
+    g.h = c.ceiling - 3.0
+    g.per = per
+    if off < 0.0 { g.ph = rnd(c) * per } else { g.ph = off }
+    list.add_raw(c.geysers, g as ptr)
+}
+
+rotor(c: *Course, x: float, len0: float, spd0: float, bl: int) {
+    g = ground_y(c, x)
+    len = num.least(len0, (c.ceiling - g - 13.0) * 0.5)
+    if len < 3.2 { return }
+    hy = c.ceiling - len - 1.6
+    add_box(c, x, (c.ceiling + hy) / 2.0, 0.5, (c.ceiling - hy) / 2.0)
+    r = heap.new(Rotor)
+    r.x = x
+    r.y = hy
+    r.len = len
+    r.spd = spd0
+    r.bl = bl
+    r.a = rnd(c) * 6.28
+    r.ph = rnd(c) * 6.28
+    list.add_raw(c.rotors, r as ptr)
+}
+
+hoop(c: *Course, x: float, y: float, r: float) {
+    h = heap.new(Hoop)
+    h.x = x
+    h.y = num.clamp(y, ground_y(c, x) + 5.5, c.ceiling - 5.0)
+    h.r = r
+    h.ph = rnd(c) * 6.28
+    list.add_raw(c.hoops, h as ptr)
+}
+
+wisp(c: *Course, x: float, y: float, amp: float, spd: float) {
+    w = heap.new(Wisp)
+    w.x0 = x
+    w.x = x
+    w.y0 = num.clamp(y, ground_y(c, x) + 5.0, c.ceiling - 5.0)
+    w.y = y
+    w.ax = 5.0 + rnd(c) * 5.0
+    w.amp = amp
+    w.spd = spd
+    w.ph = rnd(c) * 6.28
+    list.add_raw(c.wisps, w as ptr)
+}
+
+crow(c: *Course, x: float, y: float, n: int, spd: float) {
+    w = heap.new(Crow)
+    w.x0 = x
+    w.x = x
+    w.y0 = num.clamp(y, ground_y(c, x) + 7.0, c.ceiling - 7.0)
+    w.y = y
+    w.n = n
+    w.ax = 6.0 + rnd(c) * 6.0
+    w.amp = 5.0 + rnd(c) * 5.0
+    w.spd = spd
+    w.ph = rnd(c) * 6.28
+    w.flap = rnd(c) * 6.28
+    list.add_raw(c.crows, w as ptr)
+}
+
+kiln(c: *Course, x: float, per: float) {
+    k = heap.new(Kiln)
+    k.x = x
+    k.y = ground_y(c, x)
+    k.per = per
+    k.ph = rnd(c) * per
+    list.add_raw(c.kilns, k as ptr)
+}
+
+devil(c: *Course, x: float, amp: float) {
+    d = heap.new(Devil)
+    d.x0 = x
+    d.x = x
+    d.y = ground_y(c, x)
+    d.amp = amp
+    d.r = 4.2 + rnd(c) * 1.6
+    d.spd = 0.28 + rnd(c) * 0.26
+    d.ph = rnd(c) * 6.28
+    list.add_raw(c.devils, d as ptr)
+}
+
+charm(c: *Course, x: float, y: float, kind: int) {
+    ch = heap.new(Charm)
+    ch.x = x
+    ch.y = num.clamp(y, ground_y(c, x) + 6.5, c.ceiling - 5.5)
+    ch.kind = kind
+    ch.ph = rnd(c) * 6.28
+    list.add_raw(c.charms, ch as ptr)
+}
+
+pick_charm(c: *Course, p: float) -> int {
+    if rnd(c) < p { return AEGIS }
+    return MENDS
+}
+
+rain(c: *Course, x0: float, x1: float, rate: float) {
+    r = heap.new(Rain)
+    r.x0 = x0
+    r.x1 = x1
+    r.rate = rate
+    r.acc = rnd(c) * 0.3
+    list.add_raw(c.rains, r as ptr)
+}
+
+arc(c: *Course, x: float, seg: float, spd: float) {
+    a = heap.new(Arc)
+    a.x = x
+    a.y0 = ground_y(c, x) + 5.2
+    a.y1 = c.ceiling - 4.2
+    a.seg = seg
+    a.spd = spd
+    a.ph = rnd(c) * 6.28
+    a.y = (a.y0 + a.y1) * 0.5
+    list.add_raw(c.arcs, a as ptr)
+}
+
+crush(c: *Course, x: float, per: float, low: float) {
+    g = ground_y(c, x)
+    k = heap.new(Crush)
+    k.x = x
+    k.hw = 2.1 + rnd(c) * 0.5
+    k.per = per
+    k.ph = rnd(c) * per
+    k.bot = c.ceiling
+    k.low_y = num.most(g + 6.8, g + 9.0)
+    if low > 0.0 { k.low_y = num.most(g + 6.8, low) }
+    list.add_raw(c.crushes, k as ptr)
+}
+
+hound(c: *Course, x: float, y: float, spd: float) {
+    g = ground_y(c, x)
+    yy = num.clamp(y, g + 6.5, c.ceiling - 6.0)
+    h = heap.new(Hound)
+    h.x0 = x
+    h.y0 = yy
+    h.x = x
+    h.y = yy
+    h.spd = spd
+    h.ph = rnd(c) * 6.28
+    h.amp = 2.0 + rnd(c) * 2.0
+    h.bob = 0.55 + rnd(c) * 0.35
+    list.add_raw(c.hounds, h as ptr)
+}
+
+maw(c: *Course, x: float, y: float, r: float) {
+    g = ground_y(c, x)
+    m = heap.new(Maw)
+    m.x = x
+    m.y = num.clamp(y, g + 8.0, c.ceiling - 8.0)
+    m.r = r
+    m.reach = r * 4.6
+    m.pull = 22.0 + rnd(c) * 8.0
+    m.spin = rnd(c) * 6.28
+    m.ph = rnd(c) * 6.28
+    list.add_raw(c.maws, m as ptr)
+}
+
+siphon(c: *Course, x: float, y: float, spd: float) {
+    g = ground_y(c, x)
+    yy = num.clamp(y, g + 7.5, c.ceiling - 7.0)
+    s = heap.new(Siphon)
+    s.x0 = x
+    s.y0 = yy
+    s.x = x
+    s.y = yy
+    s.spd = spd
+    s.ph = rnd(c) * 6.28
+    s.amp = 3.0 + rnd(c) * 2.5
+    list.add_raw(c.siphons, s as ptr)
+}
+
+// A lake of fire over a stretch of floor. Two lakes never overlap: two
+// breaths out of phase would stack into a step the player cannot read.
+surge(c: *Course, x0: float, x1: float, per: float, amp0: float, off: float) {
+    k = 0
+    while k < list.size(c.surges) {
+        s2 = surge_at(c, k)
+        if x0 < s2.x1 + 22.0 && x1 > s2.x0 - 22.0 { return }
+        k = k + 1
+    }
+    g = ground_y(c, (x0 + x1) * 0.5)
+    lo = g + 3.2
+    hi = num.most(lo + 3.0, c.ceiling - 8.5)
+    s = heap.new(Surge)
+    s.x0 = x0
+    s.x1 = x1
+    s.lo = lo
+    s.hi = hi
+    s.amp = num.least(amp0, hi - lo)
+    s.per = per
+    if off < 0.0 { s.ph = rnd(c) * 20.0 } else { s.ph = off }
+    s.y = lo
+    list.add_raw(c.surges, s as ptr)
+}
+
+last_arc(c: *Course) -> *Arc { return arc_at(c, list.size(c.arcs) - 1) }
+last_crush(c: *Course) -> *Crush { return crush_at(c, list.size(c.crushes) - 1) }
+last_hound(c: *Course) -> *Hound { return hound_at(c, list.size(c.hounds) - 1) }
+last_maw(c: *Course) -> *Maw { return maw_at(c, list.size(c.maws) - 1) }
+last_siphon(c: *Course) -> *Siphon { return siphon_at(c, list.size(c.siphons) - 1) }
+
+// ── The beats ──────────────────────────────────────────────────────────
+
+// One idea at x; `k` (0 to 1) is how far through the canyon, which sizes the
+// threat. An unknown name is a gate: a typo never throws.
+beat(c: *Course, name: string, x: float, k: float) {
+    mid = c.ceiling * 0.5
+    g = ground_y(c, x)
+    match name {
+        "arch" -> {
+            cy = mid + (rnd(c) - 0.5) * (c.ceiling - 16.0)
+            gap = 10.6 - k * 3.2
+            gpillar(c, x, 2.3 + rnd(c) * 0.7, cy - gap * 0.5)
+            hang(c, x, 2.3 + rnd(c) * 0.7, cy + gap * 0.5)
+            emb(c, x, cy)
+        }
+        "spire" -> {
+            top = g + 9.5 + k * 4.5 + rnd(c) * 3.0
+            gpillar(c, x, 2.2 + rnd(c) * 0.9, top)
+            emb(c, x, top + 4.6)
+        }
+        "shelf" -> {
+            bot = c.ceiling - 5.2 - rnd(c) * 2.6
+            hang(c, x, 2.5 + rnd(c) * 0.9, bot)
+            emb(c, x, bot - 4.4)
+        }
+        "boulder" -> {
+            rock(c, x, mid + (rnd(c) - 0.5) * (c.ceiling - 17.0), 1.9 + rnd(c) * 0.7 + k * 0.6, 2.0 + rnd(c) * 2.0 + k * 1.2, 0.55 + rnd(c) * 0.65)
+            emb(c, x + 6.5, mid + (rnd(c) - 0.5) * (c.ceiling - 18.0))
+        }
+        "lift" -> {
+            zone(c, x, 12.0, 1.0, c.ceiling, 0.0, 11.0 + k * 2.5, ZUP)
+            emb(c, x, c.ceiling - 6.5)
+        }
+        "sink" -> {
+            zone(c, x, 12.0, 1.0, c.ceiling, 0.0, 0.0 - (7.0 + k * 2.5), ZDOWN)
+            emb(c, x, 7.6)
+        }
+        "storm" -> {
+            cy = c.ceiling - 3.5
+            s = heap.new(Storm)
+            s.x = x
+            s.y = cy
+            s.r = 8.5
+            s.t = 1.0 + rnd(c) * 2.0
+            list.add_raw(c.storms, s as ptr)
+            zone(c, x, 14.0, 1.0, cy - 2.5, -1.2, 0.0 - (7.5 + k * 2.0), ZSTORM)
+            emb(c, x, 6.2)
+        }
+        "mill" -> {
+            rotor(c, x, 6.0 + rnd(c) * 1.4, 0.9 + rnd(c) * 0.5 + k * 0.45, bladed(c, 0.4))
+            hoop(c, x, g + 7.0, 3.1)
+            emb(c, x, g + 7.0)
+        }
+        "vent" -> {
+            gey(c, x, 3.5 + rnd(c) * 0.9, rnd(c) * 3.2)
+            emb(c, x, g + 11.5)
+            if rnd(c) < 0.45 { hoop(c, x, g + 12.6, 3.0) }
+        }
+        "wisp" -> {
+            wisp(c, x, mid + (rnd(c) - 0.5) * 9.0, 5.0 + rnd(c) * 2.5, 0.5 + rnd(c) * 0.4 + k * 0.35)
+            emb(c, x + 8.0, mid + (rnd(c) - 0.5) * (c.ceiling - 18.0))
+        }
+        "twins" -> {
+            gap = 8.4 - k * 1.8
+            gpillar(c, x - 4.5, 1.9, mid - gap * 0.5)
+            gpillar(c, x + 4.5, 1.9, mid - gap * 0.5)
+            emb(c, x, mid - gap * 0.5 + 3.4)
+        }
+        "flock" -> {
+            crow(c, x + 4.0, mid + (rnd(c) - 0.5) * 7.0, 5 + num.round(k * 2.0), 0.95 + k * 0.45)
+            emb(c, x - 8.0, g + 6.5)
+            if k > 0.45 { crow(c, x + 26.0, g + 13.0, 4, 1.1) }
+        }
+        "highflock" -> {
+            crow(c, x + 6.0, c.ceiling - 8.0, 5, 1.0 + k * 0.4)
+            emb(c, x, g + 6.0)
+            emb(c, x + 14.0, g + 7.0)
+        }
+        "kiln" -> {
+            kiln(c, x, 3.2 + rnd(c) * 1.2 - k * 0.7)
+            emb(c, x + 9.0, mid + (rnd(c) - 0.5) * 8.0)
+            if rnd(c) < 0.5 { hoop(c, x + 20.0, num.clamp(mid + (rnd(c) - 0.5) * 8.0, g + 6.5, c.ceiling - 6.0), 3.1) }
+        }
+        "devilb" -> {
+            devil(c, x + 6.0, 6.0 + rnd(c) * 8.0)
+            emb(c, x - 6.0, mid + (rnd(c) - 0.5) * 9.0)
+            emb(c, x + 18.0, mid + (rnd(c) - 0.5) * 9.0)
+        }
+        "gust" -> {
+            zone(c, x, 22.0, 1.0, c.ceiling, 0.0 - (2.6 + k * 2.2), 0.0, ZWIND)
+            emb(c, x - 4.0, g + 7.5)
+            emb(c, x + 10.0, g + 9.5)
+            if k > 0.4 { rock(c, x + 16.0, mid + (rnd(c) - 0.5) * 8.0, 2.0 + k * 0.5, 2.2, 0.7) }
+        }
+        "kilngate" -> {
+            kiln(c, x, 3.0 + rnd(c) * 1.0)
+            hoop(c, x + 16.0, g + 7.0, 3.0)
+            emb(c, x + 16.0, g + 7.0)
+        }
+        "cinders" -> {
+            rain(c, x - 10.0, x + 34.0, 0.30 - k * 0.08)
+            emb(c, x + 12.0, g + 7.5)
+            emb(c, x + 26.0, g + 9.0)
+            charm(c, x + 18.0, c.ceiling * 0.62, pick_charm(c, 0.6))
+            if k > 0.4 { gey(c, x + 30.0, 3.4 + rnd(c) * 0.8, -1.0) }
+        }
+        "cinderarch" -> {
+            rain(c, x - 8.0, x + 30.0, 0.34)
+            cy = c.ceiling - 9.5
+            hang(c, x + 12.0, 2.4 + rnd(c) * 0.6, cy + 4.4)
+            gpillar(c, x + 12.0, 2.4, cy - 4.4)
+            emb(c, x + 12.0, cy)
+        }
+        "lanterns" -> {
+            charm(c, x + 6.0, mid + (rnd(c) - 0.5) * 8.0, AEGIS)
+            hoop(c, x + 18.0, g + 7.5, 3.2)
+            emb(c, x + 18.0, g + 7.5)
+            if rnd(c) < 0.5 { rock(c, x + 30.0, mid, 2.1 + k * 0.5, 2.2, 0.7) }
+        }
+        "mend" -> {
+            charm(c, x + 4.0, g + 8.0, MENDS)
+            gpillar(c, x + 16.0, 2.2 + rnd(c) * 0.8, ground_y(c, x + 16.0) + 9.5 + k * 4.0 + rnd(c) * 3.0)
+            hoop(c, x + 28.0, mid + (rnd(c) - 0.5) * 8.0, 3.2)
+            emb(c, x + 28.0, mid + (rnd(c) - 0.5) * 8.0)
+        }
+        "arcw" -> {
+            arc(c, x, 6.2 + k * 2.6, 0.52 + rnd(c) * 0.3 + k * 0.42)
+            emb(c, x - 7.0, g + 7.0)
+            emb(c, x + 8.0, c.ceiling - 6.5)
+            if k > 0.5 { hoop(c, x + 16.0, g + 7.5, 3.1) }
+        }
+        "arcgate" -> {
+            arc(c, x, 7.0 + k * 2.4, 0.55 + rnd(c) * 0.3 + k * 0.4)
+            hoop(c, x + 3.0, g + 6.8, 3.2)
+            emb(c, x + 3.0, g + 6.8)
+            emb(c, x + 18.0, c.ceiling - 7.0)
+            if rnd(c) < 0.5 { arc(c, x + 22.0, 6.0 + k * 2.0, 0.6 + rnd(c) * 0.3) }
+        }
+        "arcfield" -> {
+            arc(c, x - 4.0, 5.6 + k * 2.2, 0.55 + rnd(c) * 0.3 + k * 0.4)
+            arc(c, x + 16.0, 5.6 + k * 2.2, 0.55 + rnd(c) * 0.3 + k * 0.4)
+            last_arc(c).ph = last_arc(c).ph + 3.14
+            emb(c, x + 8.0, g + 7.5)
+            emb(c, x + 24.0, c.ceiling - 7.0)
+            if k > 0.45 { charm(c, x + 30.0, c.ceiling * 0.6, pick_charm(c, 0.6)) }
+        }
+        "crushb" -> {
+            crush(c, x, 3.6 + rnd(c) * 1.2 - k * 0.9, 0.0)
+            emb(c, x + 7.0, c.ceiling - 7.0)
+            emb(c, x + 18.0, g + 7.0)
+            if rnd(c) < 0.5 { gey(c, x + 26.0, 3.6 + rnd(c) * 0.8, -1.0) }
+        }
+        "crushmill" -> {
+            crush(c, x, 3.2 + rnd(c) * 1.0, 0.0)
+            rotor(c, x + 20.0, 5.6 + rnd(c) * 1.2, 0.95 + rnd(c) * 0.5 + k * 0.4, bladed(c, 0.4))
+            hoop(c, x + 34.0, g + 7.0, 3.1)
+            emb(c, x + 34.0, g + 7.0)
+            emb(c, x + 20.0, g + 11.0)
+        }
+        "crushrun" -> {
+            crush(c, x, 3.0 + rnd(c) * 0.8, g + 8.0)
+            crush(c, x + 22.0, 3.0 + rnd(c) * 0.8, g + 8.0)
+            crush(c, x + 44.0, 3.0 + rnd(c) * 0.8, g + 8.0)
+            last_crush(c).ph = last_crush(c).ph + 1.5
+            emb(c, x + 11.0, g + 7.0)
+            emb(c, x + 33.0, g + 7.0)
+            charm(c, x + 52.0, c.ceiling * 0.6, MENDS)
+        }
+        "houndb" -> {
+            hound(c, x + 10.0, mid + (rnd(c) - 0.5) * 8.0, 15.5 + k * 3.5)
+            emb(c, x - 9.0, ground_y(c, x - 9.0) + 7.5)
+            emb(c, x + 22.0, mid + (rnd(c) - 0.5) * 10.0)
+            if k > 0.5 && rnd(c) < 0.5 { hoop(c, x + 34.0, ground_y(c, x + 34.0) + 7.5, 3.1) }
+        }
+        "houndgate" -> {
+            hound(c, x + 12.0, g + 13.5, 16.0 + k * 3.5)
+            hoop(c, x, g + 7.0, 3.2)
+            emb(c, x, g + 7.0)
+            emb(c, x + 24.0, c.ceiling - 7.0)
+        }
+        "houndpair" -> {
+            hound(c, x + 8.0, g + 9.0, 16.0 + k * 3.0)
+            hound(c, x + 30.0, c.ceiling - 8.0, 16.5 + k * 3.0)
+            last_hound(c).ph = last_hound(c).ph + 3.14
+            emb(c, x + 19.0, mid + (rnd(c) - 0.5) * 6.0)
+            if rnd(c) < 0.5 { charm(c, x + 42.0, mid, AEGIS) }
+        }
+        "houndrun" -> {
+            hound(c, x + 6.0, mid + 6.0, 17.0 + k * 3.0)
+            hound(c, x + 26.0, mid - 6.0, 17.5 + k * 3.0)
+            hound(c, x + 46.0, mid + 6.0, 18.0 + k * 3.0)
+            last_hound(c).ph = last_hound(c).ph + 2.1
+            emb(c, x + 16.0, ground_y(c, x + 16.0) + 7.5)
+            emb(c, x + 36.0, c.ceiling - 7.5)
+            if rnd(c) < 0.6 { charm(c, x + 56.0, mid, MENDS) }
+        }
+        "mawb" -> {
+            y = mid + (rnd(c) - 0.5) * 8.0
+            maw(c, x + 10.0, y, 2.5 + k * 0.9)
+            m = last_maw(c)
+            emb(c, x + 10.0 - m.reach * 0.62, y)
+            emb(c, x + 10.0 + m.reach * 0.62, y)
+            emb(c, x + 10.0, y - m.reach * 0.55)
+            charm(c, x + 34.0, y + (rnd(c) - 0.5) * 6.0, pick_charm(c, 0.5))
+        }
+        "mawgate" -> {
+            y = mid + (rnd(c) - 0.5) * 7.0
+            maw(c, x + 6.0, y, 2.6 + k * 0.8)
+            m = last_maw(c)
+            emb(c, x + 6.0 + m.reach * 0.7, y)
+            hy = num.clamp(y, g + 6.5, c.ceiling - 6.0)
+            hoop(c, x + 30.0, hy, 3.3)
+            emb(c, x + 30.0, hy)
+            emb(c, x - 6.0, ground_y(c, x - 6.0) + 7.5)
+        }
+        "mawspire" -> {
+            y = mid + (rnd(c) - 0.5) * 6.0
+            maw(c, x + 14.0, y, 2.4 + k * 0.8)
+            gpillar(c, x - 2.0, 2.2 + rnd(c) * 0.7, ground_y(c, x - 2.0) + 9.5 + k * 3.5)
+            gpillar(c, x + 30.0, 2.2 + rnd(c) * 0.7, ground_y(c, x + 30.0) + 9.5 + k * 3.5)
+            emb(c, x + 14.0, y + 6.5)
+            emb(c, x + 5.0, ground_y(c, x + 5.0) + 7.5)
+            if rnd(c) < 0.45 { gey(c, x + 38.0, 3.4 + rnd(c) * 0.8, -1.0) }
+        }
+        "huntmaw" -> {
+            hound(c, x + 4.0, mid + 7.0, 16.5 + k * 3.0)
+            maw(c, x + 30.0, mid - 4.0, 2.6 + k * 0.7)
+            m = last_maw(c)
+            emb(c, x + 30.0, mid - 4.0 - m.reach * 0.5)
+            emb(c, x + 46.0, ground_y(c, x + 46.0) + 8.0)
+            if rnd(c) < 0.5 { charm(c, x + 56.0, mid + 4.0, AEGIS) }
+        }
+        "siphb" -> {
+            siphon(c, x + 8.0, mid + (rnd(c) - 0.5) * 7.0, 1.4 + k * 0.9)
+            emb(c, x - 8.0, ground_y(c, x - 8.0) + 8.0)
+            emb(c, x + 20.0, mid + (rnd(c) - 0.5) * 9.0)
+            if rnd(c) < 0.5 { hoop(c, x + 34.0, num.clamp(mid, g + 6.5, c.ceiling - 6.0), 3.2) }
+        }
+        "siphpair" -> {
+            siphon(c, x + 6.0, g + 11.0, 1.5 + k * 1.0)
+            siphon(c, x + 28.0, c.ceiling - 8.0, 1.6 + k * 1.0)
+            last_siphon(c).ph = last_siphon(c).ph + 2.4
+            emb(c, x + 17.0, mid + (rnd(c) - 0.5) * 6.0)
+            if rnd(c) < 0.5 { charm(c, x + 40.0, mid, AEGIS) }
+        }
+        "siphmill" -> {
+            siphon(c, x + 8.0, mid + (rnd(c) - 0.5) * 5.0, 1.6 + k * 1.0)
+            rotor(c, x + 26.0, 5.8 + rnd(c) * 1.2, 0.95 + rnd(c) * 0.5 + k * 0.4, bladed(c, 0.4))
+            hoop(c, x + 40.0, ground_y(c, x + 40.0) + 7.0, 3.1)
+            emb(c, x + 40.0, ground_y(c, x + 40.0) + 7.0)
+            emb(c, x + 18.0, ground_y(c, x + 18.0) + 11.0)
+        }
+        "siphreef" -> {
+            siphon(c, x + 4.0, mid + 7.0, 1.7 + k * 1.1)
+            siphon(c, x + 22.0, mid - 6.0, 1.7 + k * 1.1)
+            siphon(c, x + 40.0, mid + 6.0, 1.8 + k * 1.1)
+            last_siphon(c).ph = last_siphon(c).ph + 1.9
+            emb(c, x + 13.0, ground_y(c, x + 13.0) + 8.0)
+            emb(c, x + 31.0, c.ceiling - 7.5)
+            charm(c, x + 52.0, mid, MENDS)
+        }
+        "surgeb" -> {
+            surge(c, x - 8.0, x + 56.0, 8.5 + rnd(c) * 2.5, 7.0 + k * 2.5, -1.0)
+            emb(c, x + 10.0, c.ceiling - 7.0)
+            emb(c, x + 28.0, c.ceiling - 8.5)
+            if rnd(c) < 0.6 { hoop(c, x + 40.0, c.ceiling - 8.0, 3.2) }
+        }
+        "surgegate" -> {
+            surge(c, x - 6.0, x + 50.0, 9.0 + rnd(c) * 2.0, 6.4 + k * 2.6, -1.0)
+            hoop(c, x + 16.0, c.ceiling - 8.5, 3.3)
+            emb(c, x + 16.0, c.ceiling - 8.5)
+            emb(c, x + 38.0, c.ceiling - 9.5)
+            if rnd(c) < 0.5 { charm(c, x + 58.0, c.ceiling * 0.7, pick_charm(c, 0.6)) }
+        }
+        "surgemill" -> {
+            surge(c, x - 6.0, x + 52.0, 8.0 + rnd(c) * 2.0, 6.8 + k * 2.4, -1.0)
+            rotor(c, x + 24.0, 5.6 + rnd(c) * 1.0, 1.0 + rnd(c) * 0.4 + k * 0.4, bladed(c, 0.4))
+            emb(c, x + 24.0, c.ceiling - 7.5)
+            emb(c, x + 44.0, c.ceiling - 9.0)
+            if k > 0.5 { siphon(c, x + 34.0, c.ceiling - 10.0, 1.7) }
+        }
+        "run" -> {
+            c.chase = true
+            hang(c, x, 2.4 + rnd(c) * 0.6, c.ceiling - 4.6)
+            gpillar(c, x + 20.0, 2.3, ground_y(c, x + 20.0) + 7.0)
+            emb(c, x + 8.0, c.ceiling - 7.5)
+            emb(c, x + 20.0, ground_y(c, x + 20.0) + 11.0)
+            if rnd(c) < 0.45 { charm(c, x + 30.0, mid, MENDS) }
+        }
+        _ -> {
+            // "gate" and anything unknown
+            hoop(c, x, num.clamp(mid + (rnd(c) - 0.5) * 10.0, g + 6.5, c.ceiling - 6.0), 3.4)
+            emb(c, x, mid + (rnd(c) - 0.5) * 8.0)
+        }
+    }
+}
+
+// 3 blades one time in `p` of the rolls, otherwise 2.
+bladed(c: *Course, p: float) -> int {
+    if rnd(c) < p { return 3 }
+    return 2
+}
+
+// ── Building a canyon ──────────────────────────────────────────────────
+
+blank(level: int, leg: int, seed: float, len: float, speed: float, ceiling: float, amp: float, theme: int, genseed: int) -> *Course {
+    c = heap.new(Course)
+    c.level = level
+    c.leg = leg
+    c.len = len
+    c.speed = speed
+    c.ceiling = ceiling
+    c.amp = amp
+    c.theme = theme
+    c.seed = seed
+    c.gen = rng.seeded(genseed) as ptr
+    c.boxes = list.new()
+    c.rocks = list.new()
+    c.zones = list.new()
+    c.embers = list.new()
+    c.storms = list.new()
+    c.cps = list.new()
+    c.geysers = list.new()
+    c.rotors = list.new()
+    c.hoops = list.new()
+    c.wisps = list.new()
+    c.crows = list.new()
+    c.kilns = list.new()
+    c.shots = list.new()
+    c.devils = list.new()
+    c.charms = list.new()
+    c.rains = list.new()
+    c.arcs = list.new()
+    c.crushes = list.new()
+    c.hounds = list.new()
+    c.maws = list.new()
+    c.siphons = list.new()
+    c.surges = list.new()
+    k = 0
+    while k < 6 {
+        s = heap.new(Shot)
+        s.y = -999.0
+        list.add_raw(c.shots, s as ptr)
+        k = k + 1
+    }
+    return c
+}
+
+checkpoint(c: *Course, x: float) {
+    p = heap.new(Cp)
+    p.x = x
+    list.add_raw(c.cps, p as ptr)
+}
+
+cp_at(c: *Course, i: int) -> float { return (list.get_raw(c.cps, i) as *Cp).x }
+
+// Canyon `idx` (0 to 25).
+build(idx: int) -> *Course {
+    lv = rules.level_at(idx)
+    c = blank(idx, 0, 7.7 + (idx as float) * 3.19, lv.len, lv.speed, lv.ceiling, lv.amp, lv.theme, idx + 11)
+    c.name = lv.name
+    c.par = lv.par
+    mid = c.ceiling * 0.5
+    x = 20.0
+    while x < c.len {
+        checkpoint(c, x)
+        x = x + 95.0
+    }
+    if idx == 0 {
+        emb(c, 24.0, mid - 3.0)
+        emb(c, 38.0, mid + 2.0)
+        emb(c, 52.0, mid - 1.0)
+        gpillar(c, 72.0, 2.2, 6.5)
+        gpillar(c, 112.0, 2.2, 7.5)
+        gpillar(c, 158.0, 2.4, 6.8)
+        gpillar(c, 206.0, 2.4, 7.4)
+        i = 0
+        while i < 5 {
+            t = ((i + 1) as float) / 6.0
+            emb(c, 60.0 + t * (c.len - 140.0), mid + sin(t * 7.2) * 6.0)
+            i = i + 1
+        }
+    } else if idx == 17 {
+        // THE ARC WEAVE: taught, then tested
+        arc(c, 78.0, 5.4, 0.42)
+        emb(c, 66.0, ground_y(c, 66.0) + 7.0)
+        emb(c, 90.0, c.ceiling - 6.5)
+        arc(c, 126.0, 6.4, 0.58)
+        emb(c, 114.0, ground_y(c, 114.0) + 7.0)
+        emb(c, 138.0, c.ceiling - 7.0)
+        hoop(c, 150.0, ground_y(c, 150.0) + 7.0, 3.2)
+        emb(c, 150.0, ground_y(c, 150.0) + 7.0)
+        arc(c, 188.0, 6.8, 0.66)
+        arc(c, 212.0, 6.8, 0.66)
+        last_arc(c).ph = last_arc(c).ph + 3.14
+        emb(c, 200.0, ground_y(c, 200.0) + 7.5)
+        run_beats(c, lv, 250.0, false)
+    } else if idx == 18 {
+        // THE CRUSH: taught, then tested
+        crush(c, 80.0, 4.4, 0.0)
+        emb(c, 68.0, ground_y(c, 68.0) + 7.0)
+        emb(c, 94.0, c.ceiling - 7.0)
+        crush(c, 130.0, 4.0, 0.0)
+        emb(c, 118.0, ground_y(c, 118.0) + 7.0)
+        emb(c, 144.0, c.ceiling - 7.0)
+        rotor(c, 170.0, 5.6, 1.0, 2)
+        emb(c, 170.0, ground_y(c, 170.0) + 11.0)
+        crush(c, 206.0, 3.4, 0.0)
+        crush(c, 232.0, 3.4, 0.0)
+        last_crush(c).ph = last_crush(c).ph + 1.7
+        emb(c, 219.0, ground_y(c, 219.0) + 7.0)
+        charm(c, 262.0, c.ceiling * 0.6, AEGIS)
+        run_beats(c, lv, 290.0, false)
+    } else if idx == 5 {
+        // THE NEEDLE: a winding tunnel, tight
+        px = 56.0
+        ph = rnd(c) * 6.28
+        n = 0
+        while px < c.len - 64.0 {
+            cy = mid + sin(px * 0.026 + ph) * 6.2
+            gpillar(c, px, 2.4, cy - 4.5)
+            hang(c, px, 2.4, cy + 4.5)
+            if n % 2 == 0 { emb(c, px, cy) }
+            px = px + 13.0
+            n = n + 1
+        }
+    } else {
+        run_beats(c, lv, 62.0, true)
+    }
+    // a reward gate in the last third of every canyon
+    hoop(c, c.len - 46.0, num.clamp(mid + (rnd(c) - 0.5) * 8.0, ground_y(c, c.len - 46.0) + 6.5, c.ceiling - 6.0), 3.4)
+    // THE BACKDRAFT always chases; the late canyons wake it at a point
+    if idx == 16 {
+        c.chase = true
+        charm(c, c.len * 0.42, mid + 3.0, MENDS)
+        charm(c, c.len * 0.74, mid - 2.0, AEGIS)
+    }
+    if idx == 19 {
+        c.chase_from = c.len * 0.60
+        charm(c, c.len * 0.34, mid + 2.0, MENDS)
+        charm(c, c.len * 0.62, mid - 2.0, AEGIS)
+    }
+    // each new canyon opens with one slow, generous specimen of its idea
+    if idx == 20 {
+        hound(c, 76.0, mid + 5.0, 14.5)
+        emb(c, 64.0, ground_y(c, 64.0) + 7.5)
+        emb(c, 90.0, ground_y(c, 90.0) + 8.0)
+    }
+    if idx == 21 {
+        maw(c, 82.0, mid + 3.0, 2.3)
+        emb(c, 82.0, mid + 3.0 - 2.3 * 4.6 * 0.6)
+        emb(c, 82.0, mid + 3.0 + 2.3 * 4.6 * 0.6)
+    }
+    if idx == 22 {
+        c.chase_from = c.len * 0.66
+        charm(c, c.len * 0.30, mid + 2.0, MENDS)
+        charm(c, c.len * 0.56, mid - 2.0, AEGIS)
+    }
+    if idx == 23 {
+        siphon(c, 74.0, mid + 4.0, 1.2)
+        emb(c, 62.0, ground_y(c, 62.0) + 8.0)
+        emb(c, 96.0, mid + 2.0)
+        charm(c, 120.0, mid - 2.0, AEGIS)
+    }
+    if idx == 24 {
+        surge(c, 58.0, 170.0, 11.0, 6.0, 0.0)
+        emb(c, 74.0, c.ceiling - 8.0)
+        emb(c, 104.0, c.ceiling - 9.0)
+        emb(c, 134.0, c.ceiling - 8.0)
+        hoop(c, 158.0, c.ceiling - 8.5, 3.4)
+        emb(c, 158.0, c.ceiling - 8.5)
+    }
+    if idx == 25 {
+        c.chase_from = c.len * 0.62
+        charm(c, c.len * 0.28, mid + 2.0, MENDS)
+        charm(c, c.len * 0.54, mid - 2.0, AEGIS)
+        surge(c, c.len * 0.36, c.len * 0.36 + 96.0, 9.0, 7.0, 2.0)
+        siphon(c, c.len * 0.22, mid + 3.0, 1.4)
+    }
+    // every canyon that rains also gets one aegis lantern in its first third
+    if list.size(c.rains) > 0 && list.size(c.charms) == 0 { charm(c, c.len * 0.30, mid, AEGIS) }
+    // the first ten seconds are never empty: four embers on the launch line
+    oy0 = ground_y(c, 14.0) + 9.5
+    ox = [0.0, 7.0, 14.0, 21.0]
+    oy = [0.0, 6.0, 11.0, 7.0]
+    i = 0
+    while i < 4 {
+        emb(c, 14.0 + ox[i], num.clamp(oy0 + oy[i], 7.5, c.ceiling - 4.5))
+        i = i + 1
+    }
+    finish(c, true)
+    return c
+}
+
+// The canyon's beats laid from `bx` on, one every `step` metres. A canyon
+// that opens on its own lesson skips the gentle gate-then-spire opening.
+run_beats(c: *Course, lv: *Level, bx0: float, gentle: bool) {
+    names = string.split(lv.mix, ",")
+    count = string.array_size(names)
+    n = num.most_int(3, ((c.len - 56.0 - bx0) / lv.step) as int)
+    bx = bx0
+    i = 0
+    while i < n {
+        k = 1.0
+        if n >= 2 { k = (i as float) / ((n - 1) as float) }
+        kind = string.array_get(names, (((rnd(c) * (count as float)) as int) + i) % count)
+        if gentle && i == 0 { kind = "gate" }
+        if gentle && i == 1 { kind = "spire" }
+        beat(c, kind, bx, k)
+        bx = bx + lv.step * (0.86 + rnd(c) * 0.30)
+        i = i + 1
+    }
+    string.array_free(names)
+}
+
+// Embers sorted by x and clamped; the goal follows what the layout offers;
+// nothing is buried in a lake of fire.
+finish(c: *Course, goal: bool) {
+    sort_embers(c)
+    k = 0
+    while k < list.size(c.embers) {
+        e = ember_at(c, k)
+        e.y = num.clamp(e.y, 7.5, c.ceiling - 4.5)
+        k = k + 1
+    }
+    if goal {
+        c.need = num.clamp_int(num.round(((list.size(c.embers)) as float) * 0.72), 5, 16)
+        while list.size(c.embers) > c.need { list.remove(c.embers, list.size(c.embers) - 1) }
+    }
+    s = 0
+    while s < list.size(c.surges) {
+        sg = surge_at(c, s)
+        k = 0
+        while k < list.size(c.embers) {
+            e = ember_at(c, k)
+            if e.x > sg.x0 - 4.0 && e.x < sg.x1 + 4.0 { e.y = num.most(e.y, sg.hi - 2.0) }
+            k = k + 1
+        }
+        k = 0
+        while k < list.size(c.hoops) {
+            h = hoop_at(c, k)
+            if h.x > sg.x0 - 4.0 && h.x < sg.x1 + 4.0 { h.y = num.most(h.y, sg.hi - 1.6) }
+            k = k + 1
+        }
+        k = 0
+        while k < list.size(c.charms) {
+            ch = charm_at(c, k)
+            if ch.x > sg.x0 - 4.0 && ch.x < sg.x1 + 4.0 { ch.y = num.most(ch.y, sg.hi - 2.0) }
+            k = k + 1
+        }
+        s = s + 1
+    }
+}
+
+// Insertion sort by x (the lists are short).
+sort_embers(c: *Course) {
+    n = list.size(c.embers)
+    i = 1
+    while i < n {
+        j = i
+        while j > 0 && ember_at(c, j - 1).x > ember_at(c, j).x {
+            a = list.get_raw(c.embers, j - 1)
+            b = list.get_raw(c.embers, j)
+            list.set(c.embers, j - 1, b)
+            list.set(c.embers, j, a)
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+// ── THE DRIFT ──────────────────────────────────────────────────────────
+
+drift_pool(leg: int) -> string {
+    k = leg
+    if k > 14 { k = 14 }
+    if k == 0 { return "arch,spire,gate,shelf" }
+    if k == 1 { return "boulder,lift,sink,arch" }
+    if k == 2 { return "mill,vent,storm,arch" }
+    if k == 3 { return "wisp,flock,arch,gate" }
+    if k == 4 { return "kiln,devilb,gust,spire" }
+    if k == 5 { return "kilngate,highflock,vent,twins,storm,mill" }
+    if k == 6 { return "cinders,kiln,devilb,mill,gate" }
+    if k == 7 { return "cinderarch,kilngate,flock,vent,twins,mill" }
+    if k == 8 { return "arcw,kilngate,cinderarch,devilb,mill,houndb" }
+    if k == 9 { return "crushb,arcgate,kiln,storm,vent,mawb,houndb" }
+    if k == 10 { return "arcfield,crushmill,cinders,kilngate,devilb,arcgate,houndpair,mawb" }
+    if k == 11 { return "huntmaw,houndrun,mawspire,arcfield,crushmill,houndpair,mawgate,siphb" }
+    if k == 12 { return "siphpair,surgeb,surgemill,siphreef,surgegate,crushmill,houndrun,mawspire" }
+    if k == 13 { return "surgegate,siphreef,huntmaw,surgemill,surgeb,houndpair,mawgate,arcfield" }
+    return "siphreef,surgeb,huntmaw,surgegate,crushmill,siphpair,mawgate,arcfield"
+}
+
+// Leg `leg` of THE DRIFT: one long canyon from the whole vocabulary, harder
+// each leg (the pool starts further along the ramp).
+build_drift(leg: int) -> *Course {
+    c = blank(-1, leg, 41.3 + (leg as float) * 17.13, rules.DRIFT_LEN, rules.DRIFT_SPEED, rules.DRIFT_CEILING, rules.DRIFT_AMP, rules.DRIFT_THEME, 777 + leg * 911)
+    c.name = "THE DRIFT"
+    c.endless = true
+    mid = c.ceiling * 0.5
+    x = 20.0
+    while x < c.len {
+        checkpoint(c, x)
+        x = x + 88.0
+    }
+    emb(c, 22.0, mid)
+    emb(c, 36.0, mid + 3.0)
+    // the launch notch: a butte on the floor with a column over it
+    g0 = ground_y(c, 0.0)
+    gpillar(c, 34.0, 2.9, g0 + 9.5)
+    hang(c, 34.0, 2.5, c.ceiling - 9.5)
+    emb(c, 18.0, g0 + 8.5)
+    emb(c, 27.0, g0 + 11.0)
+    emb(c, 45.0, g0 + 9.5)
+    hoop(c, 58.0, g0 + 12.0, 3.4)
+    gpillar(c, 104.0, 2.4, ground_y(c, 104.0) + 8.0)
+    emb(c, 112.0, ground_y(c, 104.0) + 11.5)
+    charm(c, 150.0, g0 + 13.0, AEGIS)
+    bx = 64.0
+    while bx < c.len - 70.0 {
+        k = num.clamp((bx - 64.0) / (c.len - 200.0) + (leg as float) * 0.18, 0.0, 1.0)
+        pl = num.least_int(14, ((bx / 190.0) as int) + leg * 3)
+        names = string.split(drift_pool(pl), ",")
+        pick = string.array_get(names, rng.below(c.gen as *KitRng, string.array_size(names)))
+        beat(c, pick, bx, k)
+        string.array_free(names)
+        step = 24.0 - k * 7.0
+        bx = bx + step * (0.85 + rnd(c) * 0.32)
+    }
+    // a lantern every 300 m, and the backdraft wakes on a later schedule
+    lx = 170.0
+    while lx < c.len - 90.0 {
+        charm(c, lx, mid + (rnd(c) - 0.5) * 8.0, pick_charm(c, 0.55) )
+        lx = lx + 300.0
+    }
+    c.chase_from = num.most(300.0, 520.0 - (leg as float) * 80.0)
+    emb(c, 22.0, mid)
+    finish(c, false)
+    c.need = num.clamp_int(num.round(((list.size(c.embers)) as float) * 0.55), 10, 999)
+    return c
+}
+
+// ── Queries the rules and the pilot use ────────────────────────────────
+
+// How many beats of a kind of thing a canyon holds (for the suites).
+count_hazards(c: *Course) -> int {
+    n = list.size(c.rocks) + list.size(c.geysers) + list.size(c.rotors) + list.size(c.wisps) + list.size(c.crows)
+    n = n + list.size(c.kilns) + list.size(c.devils) + list.size(c.arcs) + list.size(c.crushes) + list.size(c.hounds)
+    n = n + list.size(c.maws) + list.size(c.siphons) + list.size(c.surges)
+    return n
+}
+
+// Whether a ball of radius `r` at (x, y) touches the stone.
+touches_stone(c: *Course, x: float, y: float, r: float) -> bool {
+    k = 0
+    while k < list.size(c.boxes) {
+        b = box_at(c, k)
+        k = k + 1
+        if num.abs(b.x - x) > b.hw + r + 0.5 { continue }
+        cx = num.clamp(x, b.x - b.hw, b.x + b.hw)
+        cy = num.clamp(y, b.y - b.hh, b.y + b.hh)
+        dx = x - cx
+        dy = y - cy
+        if dx * dx + dy * dy < r * r { return true }
+    }
+    return false
+}

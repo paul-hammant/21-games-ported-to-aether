@@ -1,0 +1,741 @@
+// balloon.stage: every thing in the canyon drawn from the rules' lists each
+// frame, as figures of a few solids in shared pools (balloon.figs): the
+// stone (a slab with an ink margin round it, as the original's paper-cut
+// outline), drifting boulders, embers with their halos, golden gates, the
+// windmills, the geysers, wisps, crows, kilns and their fireballs, the dust
+// devils, wind zones, caged lanterns, the cinders, the arcs and their
+// pylons, the crush's monolith, the hounds, the maws, the siphons, the lake
+// of fire, the backdraft's wall, the beacon and the cloud deck. Only what is
+// near the camera is put out.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import balloon.rules
+import balloon.rules (Theme)
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Cinder, Pool)
+import balloon.figs
+import balloon.figs (Figs, Fig, Pose)
+import balloon.craft
+import balloon.craft (Craft)
+import balloon.bits
+import balloon.bits (Bits)
+import balloon.pictures
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fmod(x: float, y: float) -> float
+extern floor(x: float) -> float
+extern sqrt(x: float) -> float
+
+const WINDOW = 80.0
+const PI = 3.14159265
+
+struct Ring {
+    x: float
+    y: float
+    t: float
+    life: float
+    widest: float
+    hex: int
+}
+
+struct Stage {
+    e: ptr
+    f: ptr                     // *Figs
+    craft: ptr
+    bits: ptr
+    rings: ptr                 // list of *Ring
+    ring_next: int
+    t: float
+    // the figures
+    ember: ptr
+    gate: ptr
+    lantern: ptr
+    wisp: ptr
+    kiln: ptr
+    fireball: ptr
+    hound: ptr
+    maw: ptr
+    siphon: ptr
+    cinder: ptr
+    beacon: ptr
+    squash: float
+    drawn: int
+}
+
+lin(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+yaw_q(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+roll_q(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 0.0, 1.0)) }
+flat_q() -> Quat { return core.quat_rotate(PI * 0.5, core.vec3(1.0, 0.0, 0.0)) }
+ident() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+build(e: *Engine, skin: int) -> *Stage {
+    pictures.paint_all()
+    st = heap.new(Stage)
+    st.e = e as ptr
+    f = figs.figs_new(e)
+    st.f = f as ptr
+    st.bits = bits.build(e) as ptr
+    st.rings = list.new()
+    st.squash = 1.0
+    k = 0
+    while k < 24 {
+        r = heap.new(Ring)
+        r.life = 0.0
+        list.add_raw(st.rings, r as ptr)
+        k = k + 1
+    }
+    st.craft = craft.build(e, f, skin) as ptr
+    st.ember = figs.figure(f, "ember") {
+        glow(figs.OCTA, 0.0, 0.0, 0.0, 1.1, 1.5, 1.1, 0xffd257)
+        halo(0.0, 0.0, -0.3, 1.9, figs.dim(0xff9a30, 0.35))
+    }
+    st.gate = figs.figure(f, "gate") {
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0xf4c24a)
+        turned(1.5708, 0.0, 0.0)
+        halo(0.0, 0.0, -0.4, 3.4, figs.dim(0xffb040, 0.20))
+    }
+    st.lantern = figs.figure(f, "lantern") {
+        solid(figs.BOX, 0.0, 0.0, 0.0, 1.0, 1.5, 1.0, 0x3a2a24)
+        glow(figs.BALL, 0.0, 0.0, 0.0, 1.3, 1.9, 1.3, 0xffffff)
+        halo(0.0, 0.0, -0.3, 2.6, figs.dim(0xffffff, 0.3))
+    }
+    st.wisp = figs.figure(f, "wisp") {
+        glow(figs.BALL, 0.0, 0.0, 0.0, 1.7, 1.7, 1.7, 0xa8e4ff)
+        halo(0.0, 0.0, 0.3, 4.2, figs.dim(0x6fb8ff, 0.35))
+    }
+    st.kiln = figs.figure(f, "kiln") {
+        solid(figs.BOX, 0.0, 1.6, 0.0, 3.4, 3.2, 3.0, 0x4a3430)
+        solid(figs.BOX, 0.0, 4.6, 0.0, 2.4, 3.0, 2.2, 0x5c3f36)
+        solid(figs.CYL, 0.0, 6.9, 0.0, 3.2, 1.6, 2.8, 0x6a4a3e)
+        glow(figs.DISC, 0.0, 7.75, 0.0, 2.2, 1.0, 2.2, 0xff7a2c)
+        halo(0.0, 8.0, 0.8, 3.0, figs.dim(0xff7a2c, 0.35))
+        tag(0)
+    }
+    st.fireball = figs.figure(f, "fireball") {
+        glow(figs.ICO, 0.0, 0.0, 0.0, 1.9, 1.9, 1.9, 0xffb030)
+        halo(0.0, 0.0, 0.4, 5.6, figs.dim(0xff7a2c, 0.5))
+    }
+    st.hound = figs.figure(f, "hound") {
+        solid(figs.BALL, 0.0, 0.0, 0.0, 3.4, 1.7, 1.6, 0x1c1418)
+        solid(figs.BALL, -1.9, 0.5, 0.0, 1.6, 1.3, 1.2, 0x1c1418)
+        solid(figs.CONE, -3.0, 0.5, 0.0, 0.5, 1.2, 0.5, 0x2a1a20)
+        turned(0.0, 0.0, 1.5708)
+        glow(figs.BALL, -2.35, 0.8, 0.5, 0.35, 0.35, 0.35, 0xff9a40)
+        glow(figs.BALL, -2.35, 0.8, -0.5, 0.35, 0.35, 0.35, 0xff9a40)
+        solid(figs.CONE, 2.2, -0.2, 0.0, 0.7, 2.2, 0.7, 0x1c1418)
+        turned(0.0, 0.0, -1.5708)
+        halo(0.0, 0.0, 0.8, 4.4, figs.dim(0xff7a2c, 0.30))
+    }
+    st.maw = figs.figure(f, "maw") {
+        solid(figs.BALL, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0x07050c)
+        glow(figs.TORUS, 0.0, 0.0, 0.0, 2.3, 2.3, 2.3, 0x9a6cff)
+        turned(1.5708, 0.0, 0.0)
+        halo(0.0, 0.0, -0.3, 3.0, figs.dim(0x7a4cd8, 0.5))
+    }
+    st.siphon = figs.figure(f, "siphon") {
+        glow(figs.BALL, 0.0, 0.0, 0.0, 2.3, 1.9, 2.3, 0x5ad8e8)
+        glow(figs.BALL, 0.0, -0.1, 0.0, 0.9, 0.9, 0.9, 0xe8ffff)
+        glow(figs.CYL, -0.7, -1.9, 0.0, 0.1, 1.9, 0.1, 0x6fd0e0)
+        glow(figs.CYL, 0.0, -2.1, 0.0, 0.1, 2.2, 0.1, 0x6fd0e0)
+        glow(figs.CYL, 0.7, -1.9, 0.0, 0.1, 1.9, 0.1, 0x6fd0e0)
+        halo(0.0, 0.0, 0.3, 4.4, figs.dim(0x4ac8e0, 0.4))
+    }
+    st.cinder = figs.figure(f, "cinder") {
+        glow(figs.ICO, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0xffb040)
+        halo(0.0, 0.0, 0.2, 2.6, figs.dim(0xff7a2c, 0.5))
+    }
+    st.beacon = figs.figure(f, "beacon") {
+        solid(figs.CYL, 0.0, 6.0, 0.0, 2.6, 12.0, 2.6, 0x6a5a58)
+        solid(figs.CYL, 0.0, 12.4, 0.0, 5.0, 1.0, 5.0, 0x4a3a38)
+        solid(figs.CYL, 0.0, 13.2, 0.0, 4.2, 0.8, 4.2, 0x2a1c1a)
+        glow(figs.TORUS, 0.0, 15.0, 0.0, 7.0, 7.0, 7.0, 0xf4c24a)
+        turned(1.5708, 0.0, 0.0)
+        halo(0.0, 15.0, -0.5, 14.0, figs.dim(0xffb040, 0.3))
+    }
+    // all the pools the frame will use are made now, not mid-run
+    return st
+}
+
+stage_figs(st: *Stage) -> *Figs { return st.f as *Figs }
+stage_craft(st: *Stage) -> *Craft { return st.craft as *Craft }
+stage_bits(st: *Stage) -> *Bits { return st.bits as *Bits }
+
+// A ring thrown by the rules (a name from the juice's "ring_<colour>").
+ring_add(st: *Stage, x: float, y: float, widest: float, hex: int) {
+    r = list.get_raw(st.rings, st.ring_next) as *Ring
+    st.ring_next = (st.ring_next + 1) % list.size(st.rings)
+    r.x = x
+    r.y = y
+    r.t = 0.0
+    r.life = 0.5
+    r.widest = widest
+    r.hex = hex
+}
+
+rr(hex: int) -> float { return pow22(lin(hex, 16)) }
+gg(hex: int) -> float { return pow22(lin(hex, 8)) }
+bb(hex: int) -> float { return pow22(lin(hex, 0)) }
+
+pow22(v: float) -> float { return v * v * (0.4 + 0.6 * v) }
+
+// A solid by itself, lit, in an sRGB colour.
+lit(st: *Stage, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    figs.put(stage_figs(st), shape, figs.LIT, core.vec3(x, y, z), core.vec3(sx, sy, sz), q, rr(hex), gg(hex), bb(hex))
+}
+
+// A solid as light of its own, `k` times its colour.
+beam(st: *Stage, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int, k: float) {
+    figs.put(stage_figs(st), shape, figs.GLOW, core.vec3(x, y, z), core.vec3(sx, sy, sz), q, rr(hex) * k, gg(hex) * k, bb(hex) * k)
+}
+
+// A field of light added over what is behind (a haze, a column, a halo).
+added(st: *Stage, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int, k: float) {
+    figs.put(stage_figs(st), shape, figs.ADD, core.vec3(x, y, z), core.vec3(sx, sy, sz), q, rr(hex) * k, gg(hex) * k, bb(hex) * k)
+}
+
+stamp(st: *Stage, fg: ptr, x: float, y: float, z: float, scale: float, yaw: float, spin: float, bright: float, tint: int) {
+    ps = figs.pose(x, y, z, yaw)
+    ps.scale = scale
+    ps.a1 = spin
+    ps.bright = bright
+    ps.tint = tint
+    figs.stamp(stage_figs(st), fg as *Fig, ps)
+}
+
+near(x: float, cx: float) -> bool { return num.abs(x - cx) < WINDOW }
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// Put out every thing near the camera at `cx` for this frame.
+frame(st: *Stage, r: *Run, e: *Engine, dt: float, cx: float) {
+    st.t = st.t + dt
+    c = sim.course_of(r)
+    f = stage_figs(st)
+    figs.begin(f)
+    th = rules.theme_of(c.theme)
+    t = st.t
+    stone(st, c, th, cx)
+    rocks(st, c, th, cx, t)
+    embers(st, c, cx, t, r)
+    gates(st, c, cx, t)
+    mills(st, c, cx, t)
+    geysers(st, c, cx, t)
+    wisps(st, c, cx, t)
+    crows(st, c, cx, t)
+    kilns(st, c, cx, t)
+    devils(st, c, cx, t)
+    zones(st, c, cx, t)
+    charms(st, c, cx, t)
+    rains(st, r, c, cx, t)
+    arcs(st, c, cx, t)
+    crushes(st, c, cx, t)
+    hounds(st, c, cx, t)
+    maws(st, c, cx, t)
+    siphons(st, r, c, cx, t)
+    surges(st, r, c, cx, t)
+    backdraft(st, r, c, cx, t)
+    if !c.endless { beacon(st, r, c, cx, t) }
+    deck(st, c, th, cx)
+    rings(st, dt)
+    balloon(st, r, f, t)
+    figs.finish(f)
+}
+
+// Slabs of stone with an ink margin: the paper-cut edge that lets a lethal
+// pillar separate from the canyon behind it.
+stone(st: *Stage, c: *Course, th: *Theme, cx: float) {
+    k = 0
+    n = list.size(c.boxes)
+    while k < n {
+        b = course.box_at(c, k)
+        k = k + 1
+        if !near(b.x, cx) { continue }
+        lit(st, figs.SLAB, b.x, b.y, 0.0, b.hw * 2.0, b.hh * 2.0, course.DEPTH, ident(), th.stone)
+        beam(st, figs.BOX, b.x, b.y, 1.4, b.hw * 2.0 + 0.5, b.hh * 2.0 + 0.5, 2.0, ident(), 0x100808, 0.05)
+    }
+}
+
+rocks(st: *Stage, c: *Course, th: *Theme, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.rocks) {
+        o = course.rock_at(c, k)
+        k = k + 1
+        if !near(o.x, cx) { continue }
+        y = o.y0 + sin(t * o.spd + o.ph) * o.bob
+        a = t * 0.12 + o.ph
+        sx = o.r * 2.0 * o.rx
+        sy = o.r * 2.0 * o.ry
+        sz = o.r * 2.0 * o.rz
+        lit(st, figs.ICO, o.x, y, 0.0, sx, sy, sz, yaw_q(a), th.stone)
+        beam(st, figs.BALL, o.x, y, -0.4, sx * 1.07, sy * 1.07, sz * 0.5, ident(), 0x100808, 0.05)
+    }
+}
+
+embers(st: *Stage, c: *Course, cx: float, t: float, r: *Run) {
+    k = 0
+    while k < list.size(c.embers) {
+        e = course.ember_at(c, k)
+        k = k + 1
+        if e.taken || !near(e.x, cx) { continue }
+        pul = 1.0 + sin(t * 4.0 + e.ph) * 0.12
+        d = num.abs(e.x - r.x)
+        bright = 1.0
+        if d < 26.0 { bright = 1.25 }
+        stamp(st, st.ember, e.x, e.y + sin(t * 2.0 + e.ph) * 0.28, 0.0, pul, t * 1.6 + e.ph, 0.0, bright, 0xffffff)
+    }
+}
+
+gates(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.hoops) {
+        h = course.hoop_at(c, k)
+        k = k + 1
+        if !near(h.x, cx) { continue }
+        pl = 1.0 + sin(t * 2.3 + h.ph) * 0.05
+        bright = 1.0
+        tint = 0xf4c24a
+        if h.taken {
+            bright = 0.55
+            tint = 0xf4c24a
+        } else if h.done {
+            bright = 0.25
+            tint = 0x9a8a70
+        } else {
+            bright = 1.0 + 0.2 * sin(t * 6.0)
+        }
+        stamp(st, st.gate, h.x, h.y, 0.0, h.r * pl, 0.0, 0.0, bright, tint)
+        if !h.done {
+            // the golden veil in the opening
+            added(st, figs.DISC, h.x, h.y, -0.1, h.r * 1.9, h.r * 1.9, 1.0, flat_q(), 0xffc860, 0.05)
+        }
+    }
+}
+
+mills(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.rotors) {
+        m = course.rotor_at(c, k)
+        k = k + 1
+        if !near(m.x, cx) { continue }
+        lit(st, figs.BALL, m.x, m.y, 0.3, 1.6, 1.6, 1.6, ident(), 0x6a4a3a)
+        b = 0
+        while b < m.bl {
+            ang = m.a + (b as float) * (6.2831853 / (m.bl as float))
+            ca = cos(ang)
+            sa = sin(ang)
+            lit(st, figs.BOX, m.x + ca * m.len * 0.5, m.y + sa * m.len * 0.5, 0.0, m.len, 1.1, 0.5, roll_q(ang), 0xcaa070)
+            beam(st, figs.BOX, m.x + ca * m.len * 0.5, m.y + sa * m.len * 0.5, -0.15, m.len + 0.4, 1.5, 0.7, roll_q(ang), 0x100808, 0.05)
+            beam(st, figs.BALL, m.x + ca * m.len, m.y + sa * m.len, 0.8, 0.9, 0.9, 0.9, ident(), 0xff6a3a, 1.2)
+            b = b + 1
+        }
+    }
+}
+
+geysers(st: *Stage, c: *Course, cx: float, t: float) {
+    bt = stage_bits(st)
+    k = 0
+    while k < list.size(c.geysers) {
+        g = course.geyser_at(c, k)
+        k = k + 1
+        if !near(g.x, cx) { continue }
+        // the vent in the floor
+        lit(st, figs.CONE, g.x, g.y + 0.5, 0.0, 3.4, 1.4, 3.4, ident(), 0x3a2a28)
+        wk = g.warn
+        beam(st, figs.DISC, g.x, g.y + 1.2, 0.2, 2.4 + wk * 1.6, 1.0, 2.4 + wk * 1.6, ident(), 0xff5a22, wk * wk * (0.45 + 0.4 * sin(t * 17.0)))
+        if g.fire > 0.05 {
+            h = g.h * g.fire * 0.9
+            added(st, figs.FLAME, g.x, g.y + 1.0 + h * 0.5, 0.0, 3.6, h, 1.0, ident(), 0xff7a2c, 0.6 + g.fire * 0.4)
+            bits.geyser(bt, g.x, g.y, g.fire, 5)
+            if g.fire > 0.6 { bits.smoke(bt, g.x, g.y + 5.0 + h * 0.5, 1) }
+        }
+    }
+}
+
+wisps(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.wisps) {
+        w = course.wisp_at(c, k)
+        k = k + 1
+        if !near(w.x, cx) { continue }
+        pul = 1.0 + sin(t * 7.0 + w.ph) * 0.12
+        stamp(st, st.wisp, w.x, w.y, 0.0, pul, 0.0, 0.0, 1.0, 0xffffff)
+    }
+}
+
+crows(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.crows) {
+        w = course.crow_at(c, k)
+        k = k + 1
+        if !near(w.x, cx) { continue }
+        i = 0
+        while i < w.n {
+            side = -1.0
+            if i % 2 == 1 { side = 1.0 }
+            ring = ((i / 2) + 1) as float
+            ox = 0.0 - side * ring * 1.25 + sin(t * 2.0 + (i as float)) * 0.22
+            oy = ring * 0.30 + sin(t * 2.6 + (i as float) * 1.3) * 0.28
+            fl = sin(t * 9.5 + w.flap + (i as float) * 0.7)
+            bx = w.x + ox
+            by = w.y + oy
+            // body and the beating wings, black
+            lit(st, figs.BALL, bx, by, 0.0, 1.1, 0.5, 0.6, ident(), 0x14101c)
+            lit(st, figs.BOX, bx - 0.6, by + fl * 0.5, 0.0, 1.5, 0.12, 0.9, roll_q(fl * 0.6), 0x14101c)
+            lit(st, figs.BOX, bx + 0.6, by + fl * 0.5, 0.0, 1.5, 0.12, 0.9, roll_q(0.0 - fl * 0.6), 0x14101c)
+            beam(st, figs.BALL, bx - 0.5, by + 0.1, 0.5, 0.18, 0.18, 0.18, ident(), 0xff3a2a, 1.0)
+            i = i + 1
+        }
+    }
+}
+
+kilns(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.kilns) {
+        kl = course.kiln_at(c, k)
+        k = k + 1
+        if !near(kl.x, cx) { continue }
+        stamp(st, st.kiln, kl.x, kl.y, 0.0, 1.0, 0.0, 0.0, 1.0, 0xffffff)
+        // the mouth glows as the charge builds
+        beam(st, figs.DISC, kl.x, kl.y + 7.8, 0.0, 2.4, 1.0, 2.4, ident(), 0xff6a22, 0.3 + kl.chg * 1.0 + 0.1 * sin(t * 18.0))
+        added(st, figs.HALO, kl.x, kl.y + 8.4, 0.9, 3.0 + kl.chg * 5.0, 3.0 + kl.chg * 5.0, 1.0, ident(), 0xff6a22, kl.chg * kl.chg * 0.7)
+    }
+    k = 0
+    while k < list.size(c.shots) {
+        s = course.shot_at(c, k)
+        k = k + 1
+        if s.life <= 0.0 { continue }
+        stamp(st, st.fireball, s.x, s.y, 0.0, 1.0 + sin(t * 22.0 + (k as float)) * 0.14, t * 4.0, 0.0, 1.0, 0xffffff)
+    }
+}
+
+devils(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.devils) {
+        dv = course.devil_at(c, k)
+        k = k + 1
+        if !near(dv.x, cx) { continue }
+        // a funnel: rings of dust, narrow at the foot and wide at the deck
+        j = 0
+        while j < 7 {
+            h = (j as float) / 6.0
+            y = dv.y + h * c.ceiling * 0.98
+            rad = dv.r * (0.30 + 0.95 * h)
+            a = dv.rot * (1.0 + h) + (j as float) * 1.3
+            added(st, figs.PUFF, dv.x + cos(a) * rad * 0.25, y, sin(a) * rad * 0.4, rad * 2.0, c.ceiling * 0.2, 1.0, ident(), 0xb08a60, 0.30)
+            lit(st, figs.ICO, dv.x + cos(a * 2.0) * rad * 0.8, y + 1.0, sin(a * 2.0) * rad * 0.5, 0.7, 0.4, 0.7, yaw_q(a), 0x8a7058)
+            j = j + 1
+        }
+        // the dark core that shreds fabric
+        lit(st, figs.CONE, dv.x, dv.y + 3.0, 0.0, 3.4, 6.0, 3.4, yaw_q(dv.rot), 0x2a1c18)
+    }
+}
+
+zones(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.zones) {
+        z = course.zone_at(c, k)
+        k = k + 1
+        if !near(z.x, cx) { continue }
+        h = z.y1 - z.y0
+        mid = (z.y0 + z.y1) * 0.5
+        if z.kind == course.ZUP {
+            added(st, figs.PUFF, z.x, mid, -1.0, z.w * 0.9, h, 1.0, ident(), 0xff9a40, 0.28)
+            added(st, figs.FLAME, z.x + sin(t * 1.5) * 1.5, z.y0 + h * 0.4, -0.5, z.w * 0.5, h * 0.8, 1.0, ident(), 0xffb050, 0.14)
+        } else if z.kind == course.ZDOWN {
+            added(st, figs.PUFF, z.x, mid, -1.0, z.w * 0.9, h, 1.0, ident(), 0x4aa8ff, 0.28)
+        } else if z.kind == course.ZSTORM {
+            added(st, figs.PUFF, z.x, mid, -1.0, z.w * 0.8, h, 1.0, ident(), 0x6a78b0, 0.22)
+        } else {
+            added(st, figs.PUFF, z.x, mid, -1.0, z.w * 0.9, h, 1.0, ident(), 0xd0c0a0, 0.10)
+        }
+    }
+    // the storm clouds under the deck
+    k = 0
+    while k < list.size(c.storms) {
+        s = course.storm_at(c, k)
+        k = k + 1
+        if !near(s.x, cx) { continue }
+        lit(st, figs.BALL, s.x, s.y, 0.0, s.r * 2.4, s.r * 0.9, s.r * 1.2, ident(), 0x3a4060)
+        lit(st, figs.BALL, s.x - s.r * 0.8, s.y + 0.6, 0.6, s.r * 1.5, s.r * 0.7, s.r * 1.0, ident(), 0x4a5278)
+        lit(st, figs.BALL, s.x + s.r * 0.9, s.y + 0.3, 0.6, s.r * 1.5, s.r * 0.8, s.r * 1.0, ident(), 0x424a6e)
+    }
+}
+
+charms(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.charms) {
+        ch = course.charm_at(c, k)
+        k = k + 1
+        if ch.taken || !near(ch.x, cx) { continue }
+        tint = 0xbfeaff
+        if ch.kind == course.MENDS { tint = 0xff9a9a }
+        stamp(st, st.lantern, ch.x, ch.y + sin(t * 1.8 + ch.ph) * 0.34, 0.0, 1.0 + sin(t * 3.4 + ch.ph) * 0.09, t * 0.8 + ch.ph, 0.0, 1.0, tint)
+    }
+}
+
+rains(st: *Stage, r: *Run, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(r.cinders) {
+        s = list.get_raw(r.cinders, k) as *Cinder
+        k = k + 1
+        if s.life <= 0.0 { continue }
+        stamp(st, st.cinder, s.x, s.y, 0.0, 1.0, t * 6.0 + s.spin, 0.0, 1.0, 0xffffff)
+        // the scorch ring on the floor where it will land
+        kk = num.clamp(1.0 - (s.y - s.gy) / num.most(1.0, s.vy * s.life + 8.0), 0.0, 1.0)
+        added(st, figs.RING, s.tx, s.gy + 0.2, 0.0, 1.0 + kk * 3.0, 1.0, 1.0 + kk * 3.0, ident(), 0xff6a22, 0.3 + kk * 0.5)
+    }
+    k = 0
+    while k < list.size(r.pools) {
+        p = list.get_raw(r.pools, k) as *Pool
+        k = k + 1
+        if p.life <= 0.0 { continue }
+        kk = num.clamp(p.life / 1.35, 0.0, 1.0)
+        added(st, figs.FLAME, p.x, p.y + 1.6 * kk, 0.0, 3.0, 3.2 * (0.45 + kk * 0.75), 1.0, ident(), 0xff8a30, 0.5 + kk * 0.5)
+    }
+}
+
+arcs(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.arcs) {
+        a = course.arc_at(c, k)
+        k = k + 1
+        if !near(a.x, cx) { continue }
+        fl = 0.82 + sin(t * 27.0 + a.ph) * 0.13 + sin(t * 61.0 + a.ph * 2.0) * 0.06
+        seg = a.seg * (0.86 + fl * 0.16)
+        // the bolt: a white core in a violet halo; it builds as you close on it
+        added(st, figs.HALO, a.x, a.y, 0.5, seg * (1.6 + a.near * 0.9), seg * (1.9 + a.near * 1.1), 1.0, ident(), 0x6a5cff, 0.5)
+        beam(st, figs.QUAD, a.x + sin(t * 19.0 + a.ph) * 0.16, a.y, 0.8, (1.4 + a.near) * fl, seg * 1.5, 1.0, ident(), 0xe8f2ff, 1.4)
+        // the rail it rides, and the two obsidian nodes that cap it
+        added(st, figs.QUAD, a.x, (a.y0 + a.y1) * 0.5, 0.0, 0.25, a.y1 - a.y0, 1.0, ident(), 0x6a5cff, 0.30)
+        lit(st, figs.CONE, a.x, a.y0 - 1.3, 0.9, 2.3, 3.0, 2.3, ident(), 0x14101c)
+        lit(st, figs.CONE, a.x, a.y1 + 1.3, 0.9, 2.3, 3.0, 2.3, roll_q(PI), 0x14101c)
+    }
+}
+
+crushes(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.crushes) {
+        cr = course.crush_at(c, k)
+        k = k + 1
+        if !near(cr.x, cx) { continue }
+        bot = cr.bot
+        if bot <= 0.0 { bot = c.ceiling - 7.5 }
+        hh = num.most(0.6, c.ceiling + 3.0 - bot)
+        lit(st, figs.SLAB, cr.x, bot + hh * 0.5, 0.0, cr.hw * 2.0, hh, 3.2, ident(), 0x3a3038)
+        beam(st, figs.BOX, cr.x, bot + hh * 0.5, -0.2, cr.hw * 2.0 + 0.4, hh + 0.4, 3.6, ident(), 0x100808, 0.05)
+        // the hot striking edge
+        beam(st, figs.BOX, cr.x, bot + 0.4, 1.5, cr.hw * 2.0 + 0.1, 0.5, 0.4, ident(), 0xff6a22, 0.8 + cr.warn)
+        // a burning ring marks where it will land
+        gy = course.ground_y(c, cr.x)
+        added(st, figs.RING, cr.x, gy + 0.3, 0.0, cr.hw * 3.4, 1.0, cr.hw * 3.4, ident(), 0xff6a22, cr.warn * cr.warn * (0.5 + 0.5 * sin(t * 16.0)))
+    }
+}
+
+hounds(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.hounds) {
+        h = course.hound_at(c, k)
+        k = k + 1
+        if !near(h.x, cx) { continue }
+        flap = 5.5
+        if h.st == 2 { flap = 16.0 }
+        if h.st == 1 { flap = 11.0 }
+        fl = sin(t * flap + h.ph)
+        aim = 0.0
+        if h.st == 1 { aim = 1.0 - h.t / 0.7 }
+        if h.st == 2 { aim = 1.0 }
+        stamp(st, st.hound, h.x, h.y, 0.0, 1.0 + aim * 0.1, 0.0, 0.0, 1.0 + aim, 0xffffff)
+        // wings beating
+        lit(st, figs.BOX, h.x + 0.2, h.y + 1.6 + fl * 1.0, 0.0, 3.4, 0.18, 1.8, roll_q(fl * 0.55), 0x1c1418)
+        lit(st, figs.BOX, h.x + 0.2, h.y - 0.4 + fl * 0.6, -1.4, 3.0, 0.16, 1.6, roll_q(fl * 0.55), 0x14101c)
+        if aim > 0.0 {
+            // the lock-on line along the altitude it will charge at
+            added(st, figs.QUAD, h.x - 24.0, h.lock_y, 0.0, 48.0, 0.3, 1.0, ident(), 0xff7a2c, aim * 0.4)
+        }
+    }
+}
+
+maws(st: *Stage, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.maws) {
+        m = course.maw_at(c, k)
+        k = k + 1
+        if !near(m.x, cx) { continue }
+        pul = 1.0 + sin(t * 2.4 + m.ph) * 0.05
+        stamp(st, st.maw, m.x, m.y, 0.0, m.r * 2.0 * pul, 0.0, 0.0, 1.0, 0xffffff)
+        beam(st, figs.TORUS, m.x, m.y, 0.3, m.r * 3.4, m.r * 3.4, m.r * 3.4, core.quat_mul(roll_q(m.spin), flat_q()), 0x7a4cd8, 1.0)
+        added(st, figs.RING, m.x, m.y, -0.4, m.reach * 1.9, 1.0, m.reach * 1.9, core.quat_mul(roll_q(0.0 - m.spin * 0.4), flat_q()), 0x5a3cc0, 0.35)
+        added(st, figs.HALO, m.x, m.y, -0.6, m.reach * 1.5, m.reach * 1.5, 1.0, ident(), 0x4a2ca0, 0.30)
+    }
+}
+
+siphons(st: *Stage, r: *Run, c: *Course, cx: float, t: float) {
+    k = 0
+    while k < list.size(c.siphons) {
+        s = course.siphon_at(c, k)
+        k = k + 1
+        if s.dead || !near(s.x, cx) { continue }
+        sc = sim.SP_S
+        if s.st == 1 { sc = sim.SP_S * (1.0 + num.least(0.85, s.latch * 0.14)) }
+        if s.st == 3 { sc = sim.SP_S * num.clamp(1.0 - s.t / 1.1, 0.0, 1.0) * 1.2 }
+        stamp(st, st.siphon, s.x, s.y, 0.0, sc * (1.0 + sin(t * 2.2 + s.ph) * 0.03), 0.0, 0.0, 1.0 + s.burn * 1.6, 0xffffff)
+        if s.st == 1 {
+            // the beam it drinks the burner through
+            dx = r.x - s.x
+            dy = r.y - s.y
+            len = sqrt(dx * dx + dy * dy)
+            ang = core.atan2_of(dy, dx)
+            added(st, figs.QUAD, (s.x + r.x) * 0.5, (s.y + r.y) * 0.5, 0.5, len + 1.0, 1.1 + sin(t * 14.0) * 0.2, 1.0, roll_q(ang), 0x8ff0ff, 0.7)
+        }
+    }
+}
+
+surges(st: *Stage, r: *Run, c: *Course, cx: float, t: float) {
+    bt = stage_bits(st)
+    k = 0
+    while k < list.size(c.surges) {
+        sg = course.surge_at(c, k)
+        k = k + 1
+        if sg.x1 < cx - WINDOW || sg.x0 > cx + WINDOW { continue }
+        w = sg.x1 - sg.x0
+        mx = (sg.x0 + sg.x1) * 0.5
+        bot = sg.lo - 15.0
+        h = num.most(0.4, sg.y - bot)
+        wave = (sg.y - sg.lo) / num.most(0.1, sg.amp)
+        // the body of the lake, dark and hot, with a bright skin on top
+        beam(st, figs.BOX, mx, bot + h * 0.5, 0.0, w, h, 14.0, ident(), 0xd8400f, 0.55 + wave * 0.3)
+        beam(st, figs.BOX, mx, sg.y - 0.6, 3.0, w, 1.4, 8.0, ident(), 0xff9a30, 1.0 + wave * 0.6)
+        added(st, figs.QUAD, mx, sg.y + 2.4, 3.5, w, 5.0, 1.0, ident(), 0xff7a2c, 0.28 + wave * 0.2)
+        // tongues along the crest, near the camera
+        i = 0
+        while i < 6 {
+            px = cx - 40.0 + (i as float) * 16.0 + sin(t * 0.7 + (i as float)) * 3.0
+            if px > sg.x0 && px < sg.x1 { bits.lake(bt, px, sg.y, 1) }
+            i = i + 1
+        }
+        if sg.warn_k > 0.1 {
+            // a hot band swells at the foot of the frame as the lake rises
+            added(st, figs.BOX, mx, sg.y + 1.0, 4.0, w, 3.0, 1.0, ident(), 0xff5a22, sg.warn_k * 0.5)
+        }
+    }
+}
+
+backdraft(st: *Stage, r: *Run, c: *Course, cx: float, t: float) {
+    if !sim.backdraft_on(r, c) { return }
+    bt = stage_bits(st)
+    wx = r.wall_x
+    if wx < -50.0 { return }
+    gap = num.most(0.0, r.x - wx)
+    near_k = num.clamp(1.0 - gap / 30.0, 0.0, 1.0)
+    h = c.ceiling + 10.0
+    // the wall itself: a column of fire from the floor up past the deck
+    beam(st, figs.BOX, wx - 3.0, h * 0.4, 0.0, 6.0, h, 18.0, ident(), 0xd8400f, 0.55 + near_k * 0.3)
+    added(st, figs.PUFF, wx - 2.0, h * 0.4, 6.0, 16.0 + near_k * 6.0, h * 1.1, 1.0, ident(), 0xff7a2c, 0.5)
+    added(st, figs.FLAME, wx + 1.0, h * 0.4, 7.0, 6.0 + near_k * 3.0, h * 0.9, 1.0, ident(), 0xffb050, 0.6 + 0.3 * sin(t * 13.0))
+    j = 0
+    while j < 5 {
+        bits.wall(bt, wx + 1.0, 2.0 + (j as float) * (c.ceiling / 5.0), 1)
+        j = j + 1
+    }
+}
+
+beacon(st: *Stage, r: *Run, c: *Course, cx: float, t: float) {
+    if !near(c.len, cx) { return }
+    bt = stage_bits(st)
+    gy = course.ground_y(c, c.len)
+    ready = r.emb >= c.need
+    stamp(st, st.beacon, c.len, gy, 0.0, 1.0, 0.0, 0.0, 1.0 + 0.2 * sin(t * 3.0), 0xffffff)
+    if ready {
+        added(st, figs.QUAD, c.len, gy + 25.0, -0.5, 4.0, 40.0, 1.0, ident(), 0xffd480, 0.28 + 0.12 * sin(t * 2.1))
+    } else {
+        added(st, figs.QUAD, c.len, gy + 25.0, -0.5, 3.0, 40.0, 1.0, ident(), 0xff9a50, 0.12 + 0.05 * sin(t * 2.1))
+    }
+    bits.beacon(bt, c.len, gy + 13.6, 1)
+    // the pennants snapping in the canyon wind
+    j = 0
+    while j < 3 {
+        a = sin(t * 3.1 + (j as float) * 1.7) * 0.34
+        lit(st, figs.BOX, c.len + 3.4, gy + 11.5 - (j as float) * 1.8, 0.0, 2.6, 0.9, 0.12, yaw_q(a), 0xc03030)
+        j = j + 1
+    }
+}
+
+// The cloud deck: soft blobs laid along the top, deterministic by x.
+deck(st: *Stage, c: *Course, th: *Theme, cx: float) {
+    x0 = floor((cx - 80.0) / 9.0) * 9.0
+    i = 0
+    while i < 19 {
+        x = x0 + (i as float) * 9.0
+        h = hash_at(x)
+        h2 = hash_at(x * 1.7 + 5.0)
+        y = c.ceiling + 2.0 + h * 2.2
+        lit(st, figs.BALL, x + h2 * 4.0, y, -1.0 + h * 6.0 - 3.0, 12.0 + h2 * 5.0, 4.2 + h * 2.0, 8.0 + h2 * 4.0, ident(), th.deck)
+        if i % 2 == 0 {
+            lit(st, figs.BALL, x + 3.0, y + 2.2 + h2, -4.0, 8.0 + h * 4.0, 3.4, 6.0, ident(), th.deck)
+        }
+        i = i + 1
+    }
+}
+
+hash_at(x: float) -> float {
+    n = sin(x * 12.9898 + 78.233) * 43758.5453
+    return n - floor(n)
+}
+
+rings(st: *Stage, dt: float) {
+    k = 0
+    while k < list.size(st.rings) {
+        rg = list.get_raw(st.rings, k) as *Ring
+        k = k + 1
+        if rg.life <= 0.0 { continue }
+        rg.t = rg.t + dt
+        if rg.t >= rg.life {
+            rg.life = 0.0
+            continue
+        }
+        u = rg.t / rg.life
+        rad = rg.widest * (0.25 + 0.75 * (1.0 - (1.0 - u) * (1.0 - u)))
+        added(st, figs.RING, rg.x, rg.y, 0.6, rad * 2.0, 1.0, rad * 2.0, flat_q(), rg.hex, (1.0 - u) * 0.9)
+    }
+}
+
+// The balloon, its parts, and the burner's flame at its throat.
+balloon(st: *Stage, r: *Run, f: *Figs, t: float) {
+    cr = stage_craft(st)
+    size = 1.0
+    if r.popping {
+        if r.pop > 0.34 {
+            size = num.clamp((0.62 - r.pop) / 0.28, 0.0, 1.0)
+        } else {
+            size = num.clamp((0.34 - r.pop) / 0.34, 0.0, 1.0)
+        }
+        size = size * size * (3.0 - 2.0 * size)
+    }
+    if size < 0.03 {
+        craft.vanish(cr)
+        return
+    }
+    sq = 1.0
+    if r.burning { sq = 1.10 }
+    st.squash = st.squash + (sq - st.squash) * 0.2
+    tilt = num.clamp(0.0 - r.vy * 0.026, -0.34, 0.34) + sin(t * 1.7) * 0.025
+    glow = r.lift
+    fever = 0.0
+    if r.inflame { fever = (0.55 + 0.45 * sin(t * 13.0)) * num.clamp(r.fever_t / 1.4, 0.25, 1.0) }
+    craft.pose(cr, f, r.x, r.y, tilt, st.squash, sin(t * 0.6) * 0.25, size, glow, fever)
+    // the burner's flame
+    on = 0.0
+    if r.burning && !r.sputter { on = r.lift }
+    bits.burner(stage_bits(st), r.x, r.y - 2.9, on, 0.0)
+    // the aegis bubble
+    if r.shield > 0 {
+        added(st, figs.BALL, r.x, r.y, 0.0, 8.2, 8.6, 8.2, ident(), 0x9fd8ff, 0.14 + 0.05 * sin(t * 3.0))
+    }
+}

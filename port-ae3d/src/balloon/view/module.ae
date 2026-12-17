@@ -1,0 +1,568 @@
+// balloon.view: the game on the engine. Each frame: the keys made into a
+// Pad, the flight stepped (balloon.sim), what happened played (sounds,
+// bursts and rings, banners and floats), the canyon's things laid out
+// (balloon.stage), the camera settled (balloon.rig), the HUD drawn
+// (balloon.panels). Five modes: the title, the canyon select and the hangar
+// over a slow pilot-flown attract flight, a canyon in play (or paused), and
+// the card after it.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.sparks
+import kit.sparks (KitSparks)
+import balloon.rules
+import balloon.rules (Theme)
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Pad)
+import balloon.pilot
+import balloon.mood
+import balloon.place
+import balloon.place (Place)
+import balloon.stage
+import balloon.stage (Stage)
+import balloon.craft
+import balloon.bits
+import balloon.rig
+import balloon.rig (Rig)
+import balloon.panels
+import balloon.sound
+import balloon.sound (Music)
+import balloon.demos
+import balloon.demos (DemoPlan)
+import balloon.debug
+
+const TITLE = 0
+const LEVELS = 1
+const HANGAR = 2
+const PLAY = 3
+const RESULT = 4
+
+const DRIFT_SLOT = 26
+
+struct View {
+    e: ptr
+    mode: int
+    paused: bool
+    place: ptr
+    stage: ptr
+    rig: ptr
+    sfx: ptr
+    music: ptr
+    sparks: ptr
+    chrome: ptr
+    juice: ptr
+    camp: ptr
+    run: ptr
+    pad: ptr
+    plan: ptr
+    gen: ptr
+    sel: int
+    hangar_sel: int
+    skin: int
+    t: float
+    run_t: float
+    frames: int
+    record: KitRecord
+    fresh_skins: string
+    recorded: bool
+    slot: int                  // the canyon being flown (26 the drift)
+    auto: bool
+    muted: bool
+    laid: int                  // the canyon the place is laid for
+    streak_t: float
+    hint_t: float
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    bind(engine.engine_input(e))
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.5)
+    core.camera_set_far(cam, 1200.0)
+    v.camp = campaign.open("balloon", 27) as ptr
+    v.skin = (v.camp as *KitCampaign).skin
+    if v.skin < 0 || v.skin >= rules.skin_count() { v.skin = 0 }
+    if debug.skin() >= 0 { v.skin = num.clamp_int(debug.skin(), 0, rules.skin_count() - 1) }
+    v.place = place.place(e) as ptr
+    v.stage = stage.build(e, v.skin) as ptr
+    v.rig = rig.rig() as ptr
+    v.sfx = sound.build(e) as ptr
+    v.music = sound.music_new() as ptr
+    v.sparks = bits.kinds(e) as ptr
+    v.chrome = chrome.new() as ptr
+    v.juice = juice.new() as ptr
+    v.pad = sim.pad() as ptr
+    v.gen = rng.seeded(4242) as ptr
+    v.laid = -99
+    v.plan = demos.plan(debug.demo()) as ptr
+    dp = v.plan as *DemoPlan
+    if dp.number > 0 { println("balloon: demo ${dp.number}: ${dp.words}") }
+    start_screen(v)
+    return v
+}
+
+bind(keys: *Input) {
+    input.bind_key(keys, "bl_burn", platform.KEY_SPACE)
+    input.bind_key(keys, "bl_burn2", platform.KEY_UP)
+    input.bind_key(keys, "bl_burn3", platform.KEY_W)
+    input.bind_key(keys, "bl_burn4", platform.KEY_Z)
+    input.bind_key(keys, "bl_vent", platform.KEY_S)
+    input.bind_key(keys, "bl_vent2", platform.KEY_DOWN)
+    input.bind_key(keys, "bl_left", platform.KEY_LEFT)
+    input.bind_key(keys, "bl_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "bl_pause", platform.KEY_P)
+    input.bind_key(keys, "bl_escape", platform.KEY_ESCAPE)
+    input.bind_key(keys, "bl_accept", platform.KEY_ENTER)
+    input.bind_key(keys, "bl_restart", platform.KEY_R)
+    input.bind_key(keys, "bl_levels", platform.KEY_L)
+    input.bind_key(keys, "bl_hangar", platform.KEY_K)
+    input.bind_key(keys, "bl_drift", platform.KEY_D)
+    input.bind_key(keys, "bl_mute", platform.KEY_M)
+    input.bind_mouse(keys, "bl_click", platform.MOUSE_LEFT)
+}
+
+camp_of(v: *View) -> *KitCampaign { return v.camp as *KitCampaign }
+
+// The screen the program opens on: the title, or straight into a canyon.
+start_screen(v: *View) {
+    camp = camp_of(v)
+    plan = v.plan as *DemoPlan
+    v.sel = campaign.first_playable(camp, debug.all())
+    if v.sel > 25 { v.sel = 25 }
+    want = debug.screen()
+    if plan.number > 0 {
+        begin(v, plan.level)
+    } else if debug.drift() {
+        begin(v, -1)
+    } else if debug.level() >= 0 {
+        begin(v, num.clamp_int(debug.level(), 0, rules.level_count() - 1))
+    } else if want == "levels" {
+        idle(v)
+        v.mode = LEVELS
+    } else if want == "hangar" {
+        idle(v)
+        v.mode = HANGAR
+    } else if want == "pause" {
+        begin(v, v.sel)
+        v.paused = true
+    } else if want == "result" {
+        begin(v, v.sel)
+        r = v.run as *Run
+        r.score = 5200
+        r.emb = 7
+        r.gates = 2
+        r.t = 41.0
+        sim.win(r)
+        v.mode = RESULT
+    } else {
+        idle(v)
+        v.mode = TITLE
+    }
+}
+
+// A canyon with the pilot flying it and nothing hurting, for the title and
+// the menus to drift over.
+idle(v: *View) {
+    lvl = num.clamp_int(v.sel, 0, 25)
+    run = sim.start(lvl, 1, v.juice as *KitJuice)
+    run.inv = 100000.0
+    v.slot = lvl
+    adopt(v, run)
+    v.auto = true
+    v.mode = TITLE
+}
+
+// The run taken up: its canyon laid, the light set.
+adopt(v: *View, run: *Run) {
+    e = v.e as *Engine
+    v.run = run as ptr
+    c = sim.course_of(run)
+    key = c.level * 100 + c.leg
+    if key != v.laid {
+        v.laid = key
+        place.lay(v.place as *Place, c)
+        mood.apply(e, rules.theme_of(c.theme))
+    }
+    chrome.reset(v.chrome as *KitChrome)
+    rg = v.rig as *Rig
+    rg.started = false
+    v.recorded = false
+    v.fresh_skins = ""
+    v.run_t = 0.0
+    v.paused = false
+    v.hint_t = 0.0
+    dp = v.plan as *DemoPlan
+    if debug.start_x() > 0.0 { start_at(run, debug.start_x()) }
+    demos.setup(dp, run)
+    if debug.fever() { sim.start_inflame(run) }
+    if debug.god() || dp.god { run.shield = 1 }
+}
+
+start_at(run: *Run, x: float) {
+    c = sim.course_of(run)
+    run.x = x
+    run.y = sim.safe_altitude(c, x)
+    run.grace = 2.0
+    k = 0
+    while k < list.size(c.hoops) {
+        h = course.hoop_at(c, k)
+        if h.x < x { h.done = true }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.embers) {
+        em = course.ember_at(c, k)
+        if em.x < x - 6.0 { em.taken = true }
+        k = k + 1
+    }
+    if c.chase || c.chase_from > 0.0 { run.wall_x = x - 40.0 }
+}
+
+// A canyon begun: 0 to 25 a canyon, -1 THE DRIFT.
+begin(v: *View, level: int) {
+    plan = v.plan as *DemoPlan
+    run = sim.start(level, 1 + debug.seed(), v.juice as *KitJuice)
+    v.slot = level
+    if level < 0 { v.slot = DRIFT_SLOT }
+    v.auto = debug.auto() || (plan.number > 0 && plan.auto)
+    adopt(v, run)
+    v.mode = PLAY
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    v.frames = v.frames + 1
+    keys = engine.engine_input(e)
+    d = num.least(dt, 0.05)
+    if input.pressed(keys, "bl_mute") { v.muted = !v.muted }
+    if v.mode == TITLE {
+        title_frame(v, e, keys, d)
+    } else if v.mode == LEVELS {
+        levels_frame(v, e, keys, d)
+    } else if v.mode == HANGAR {
+        hangar_frame(v, e, keys, d)
+    } else if v.mode == PLAY {
+        play_frame(v, e, keys, d)
+    } else {
+        result_frame(v, e, keys, d)
+    }
+}
+
+ring_hex(name: string) -> int {
+    if name == "ring_gold" { return 0xffd257 }
+    if name == "ring_orange" { return 0xff8a3c }
+    if name == "ring_cyan" { return 0x9fe8ff }
+    if name == "ring_green" { return 0x8ff0d8 }
+    if name == "ring_red" { return 0xff9a9a }
+    return 0xfff3c4
+}
+
+// The things, the balloon, the bursts and rings, the sounds, the camera: a
+// frame of any mode. `kind` is the rig's PLAY, MENU or RESULT.
+show(v: *View, e: *Engine, dt: float, kind: int) {
+    run = v.run as *Run
+    jx = v.juice as *KitJuice
+    st = v.stage as *Stage
+    ch = v.chrome as *KitChrome
+    rg = v.rig as *Rig
+    k = 0
+    while k < juice.count(jx) {
+        ev = juice.event(jx, k)
+        if ev.kind == juice.BURST {
+            if string.starts_with(ev.text, "ring_") == 1 { stage.ring_add(st, ev.x, ev.y, ev.amount, ring_hex(ev.text)) }
+        }
+        k = k + 1
+    }
+    if kind == rig.PLAY && !v.paused { sound.bed(v.sfx as *KitSfx, v.music as *Music, run, dt) }
+    if !v.muted { sfx.hear(v.sfx as *KitSfx, jx) }
+    sparks.hear(v.sparks as *KitSparks, jx)
+    chrome.hear(ch, jx)
+    chrome.step(ch, dt)
+    sway = juice.sway(jx)
+    juice.clear(jx)
+    juice.settle(jx, dt)
+    rig.update(rg, run, kind, dt, sway, v.gen as *KitRng, 1.7778)
+    cam = engine.engine_camera(e)
+    px = rg.px
+    py = rg.py
+    pz = rg.pz
+    lx = rg.x
+    ly = rg.y
+    lz = 0.0
+    fov = rig.horizontal(rg.fov, 1.7778)
+    if os.getenv("BALLOON_CAM") != null {
+        px = num_at("BALLOON_CAM", 0)
+        py = num_at("BALLOON_CAM", 1)
+        pz = num_at("BALLOON_CAM", 2)
+        lx = num_at("BALLOON_CAM", 3)
+        ly = num_at("BALLOON_CAM", 4)
+        lz = num_at("BALLOON_CAM", 5)
+        fov = num_at("BALLOON_CAM", 6)
+    }
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(lx, ly, lz))
+    core.camera_set_fov(cam, fov)
+    core.camera_set_roll(cam, rg.roll)
+    ambient(v, run, rg, dt)
+    stage.frame(st, run, e, dt, rg.x)
+    chrome.overlays(ch, e)
+}
+
+// Wind streaks racing past, dust off the floor under a low basket.
+ambient(v: *View, run: *Run, rg: *Rig, dt: float) {
+    st = v.stage as *Stage
+    bt = stage.stage_bits(st)
+    g = v.gen as *KitRng
+    c = sim.course_of(run)
+    v.streak_t = v.streak_t - dt
+    while v.streak_t <= 0.0 {
+        v.streak_t = v.streak_t + 0.07
+        bits.streak(bt, rg.x + 24.0 + rng.unit(g) * 14.0, 1.0 + rng.unit(g) * (c.ceiling - 3.0), (rng.unit(g) - 0.5) * 14.0)
+    }
+}
+
+// Number k of a comma-separated environment variable.
+num_at(name: string, k: int) -> float {
+    text = os.getenv(name)
+    if text == null { return 0.0 }
+    parts = string.split(text, ",")
+    if string.array_size(parts) <= k {
+        string.array_free(parts)
+        return 0.0
+    }
+    v, err = string.to_float(string.array_get(parts, k))
+    string.array_free(parts)
+    if err != "" { return 0.0 }
+    return v
+}
+
+// ── The title, the select and the hangar ───────────────────────────────
+
+// An attract flight: the pilot flies, nothing hurts, and it starts again at
+// the beacon.
+drift(v: *View, e: *Engine, dt: float) {
+    run = v.run as *Run
+    pd = v.pad as *Pad
+    run.inv = 100000.0
+    pilot.drive(run, pd)
+    sim.step(run, pd, dt)
+    if run.state != sim.PLAY || run.x > sim.course_of(run).len - 20.0 {
+        nr = sim.start(num.clamp_int(v.sel, 0, 25), 1, v.juice as *KitJuice)
+        nr.inv = 100000.0
+        adopt(v, nr)
+    }
+    show(v, e, dt, rig.MENU)
+}
+
+ui_sound(v: *View) { juice.sound(v.juice as *KitJuice, "ui", 0.0) }
+
+title_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    saved = "Earn stars to open the canyons and the balloons."
+    if campaign.total_stars(camp) > 0 { saved = "${campaign.total_stars(camp)} stars earned" }
+    if debug.hud() { panels.title(e, saved, v.t, campaign.goals(camp, DRIFT_SLOT)) }
+    if input.pressed(keys, "bl_burn") || input.pressed(keys, "bl_accept") || input.pressed(keys, "bl_click") {
+        ui_sound(v)
+        begin(v, num.clamp_int(v.sel, 0, 25))
+    } else if input.pressed(keys, "bl_levels") {
+        v.mode = LEVELS
+    } else if input.pressed(keys, "bl_hangar") {
+        v.mode = HANGAR
+    } else if input.pressed(keys, "bl_drift") {
+        begin(v, -1)
+    }
+}
+
+slot_open(v: *View, i: int) -> bool {
+    if i >= 26 { return true }
+    return campaign.unlocked(camp_of(v), i, debug.all())
+}
+
+levels_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    want = v.sel
+    if input.pressed(keys, "bl_right") { want = want + 1 }
+    if input.pressed(keys, "bl_left") { want = want - 1 }
+    if input.pressed(keys, "bl_vent2") { want = want + 7 }
+    if input.pressed(keys, "bl_burn2") { want = want - 7 }
+    want = num.clamp_int(want, 0, 26)
+    if want != v.sel && slot_open(v, want) {
+        v.sel = want
+        ui_sound(v)
+        if v.sel < 26 && v.sel != v.slot {
+            nr = sim.start(v.sel, 1, v.juice as *KitJuice)
+            nr.inv = 100000.0
+            v.slot = v.sel
+            adopt(v, nr)
+        }
+    }
+    if debug.hud() { panels.levels(e, camp, v.sel, debug.all()) }
+    if input.pressed(keys, "bl_accept") || input.pressed(keys, "bl_burn") || input.pressed(keys, "bl_click") {
+        ui_sound(v)
+        if v.sel >= 26 { begin(v, -1) } else { begin(v, v.sel) }
+    } else if input.pressed(keys, "bl_hangar") {
+        v.mode = HANGAR
+    } else if input.pressed(keys, "bl_escape") {
+        v.mode = TITLE
+    }
+}
+
+hangar_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    total = campaign.total_stars(camp)
+    if debug.all() { total = 999 }
+    n = rules.skin_count()
+    if (input.pressed(keys, "bl_vent2") || input.pressed(keys, "bl_vent")) && v.hangar_sel < n - 1 { v.hangar_sel = v.hangar_sel + 1 }
+    if (input.pressed(keys, "bl_burn2") || input.pressed(keys, "bl_burn3")) && v.hangar_sel > 0 { v.hangar_sel = v.hangar_sel - 1 }
+    if debug.hud() { panels.hangar(e, total, v.hangar_sel, v.skin) }
+    if input.pressed(keys, "bl_accept") && rules.skin_at(v.hangar_sel).need <= total {
+        wear(v, v.hangar_sel)
+        ui_sound(v)
+    } else if input.pressed(keys, "bl_escape") {
+        v.mode = TITLE
+    }
+}
+
+// The balloon in another paint job.
+wear(v: *View, k: int) {
+    v.skin = k
+    craft.wear(stage.stage_craft(v.stage as *Stage), k)
+    camp = camp_of(v)
+    camp.skin = k
+    if debug.saving() { _s = campaign.save(camp) }
+}
+
+// ── A canyon ───────────────────────────────────────────────────────────
+
+play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    run = v.run as *Run
+    pd = v.pad as *Pad
+    plan = v.plan as *DemoPlan
+    if (input.pressed(keys, "bl_pause") || input.pressed(keys, "bl_escape")) && run.state == sim.PLAY {
+        v.paused = !v.paused
+    }
+    if v.paused {
+        if input.pressed(keys, "bl_restart") {
+            begin(v, run.level)
+            return
+        }
+        if input.pressed(keys, "bl_levels") {
+            v.sel = num.clamp_int(v.slot, 0, 26)
+            idle(v)
+            v.mode = LEVELS
+            return
+        }
+        show(v, e, 0.0, rig.PLAY)
+        panels.play(e, run, v.chrome as *KitChrome, false, v.t)
+        panels.paused(e)
+        return
+    }
+    if input.pressed(keys, "bl_restart") {
+        begin(v, run.level)
+        return
+    }
+    pd.burn = input.held(keys, "bl_burn") || input.held(keys, "bl_burn2") || input.held(keys, "bl_burn3") || input.held(keys, "bl_burn4") || input.held(keys, "bl_click")
+    pd.vent = input.held(keys, "bl_vent") || input.held(keys, "bl_vent2")
+    pd.auto = false
+    if v.auto { pilot.drive(run, pd) }
+    if plan.number > 0 { demos.step(plan, run, pd, v.run_t) }
+    v.run_t = v.run_t + dt
+    jx = v.juice as *KitJuice
+    steps = debug.fast()
+    s = 0
+    while s < steps {
+        step_dt = juice.scaled(jx, dt) * sim.pace(run)
+        sim.step(run, pd, step_dt)
+        s = s + 1
+    }
+    if debug.log() && v.frames % 60 == 0 {
+        println("balloon: t ${num.fixed(run.t, 1)} x ${num.fixed(run.x, 0)} y ${num.fixed(run.y, 1)} vy ${num.fixed(run.vy, 1)} score ${run.score} hearts ${run.hearts} emb ${run.emb} heat ${num.fixed(run.heat, 2)} fever ${num.fixed(run.fever, 2)}")
+    }
+    show(v, e, dt, rig.PLAY)
+    if debug.hud() { panels.play(e, run, v.chrome as *KitChrome, run.t < 9.0 && !v.auto, v.t) }
+    if run.state != sim.PLAY && juice.count(jx) == 0 { settle(v, run, dt) }
+}
+
+// A flight just ended: a record into the campaign, once; the card comes up
+// after a beat (the beacon's catch, the pop).
+settle(v: *View, run: *Run, dt: float) {
+    if v.recorded { return }
+    v.hint_t = v.hint_t + dt
+    if v.hint_t < 1.2 { return }
+    v.recorded = true
+    v.mode = RESULT
+    camp = camp_of(v)
+    slot = v.slot
+    st = sim.stars(run)
+    if run.state != sim.WON && run.mode != sim.DRIFT { st = 0 }
+    left = 0.0
+    dist = 0
+    if run.mode == sim.DRIFT { dist = num.round(sim.distance(run)) }
+    if run.mode == sim.CANYON && run.state == sim.WON { left = 400.0 - run.t }
+    v.record = campaign.record(camp, slot, st, run.score, left, dist)
+    k = 0
+    names = ""
+    while k < rules.skin_count() {
+        sk = rules.skin_at(k)
+        if campaign.earned(v.record, sk.need) && sk.need > 0 { names = "${names}${sk.name} " }
+        k = k + 1
+    }
+    v.fresh_skins = names
+    plan = v.plan as *DemoPlan
+    if debug.saving() && !v.auto && plan.number == 0 { _s = campaign.save(camp) }
+}
+
+result_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    run = v.run as *Run
+    camp = camp_of(v)
+    pd = v.pad as *Pad
+    pd.burn = false
+    pd.vent = false
+    sim.step(run, pd, dt)
+    show(v, e, dt, rig.RESULT)
+    won = run.state == sim.WON
+    slot = v.slot
+    next_name = ""
+    if won && run.mode == sim.CANYON && slot < 25 && campaign.unlocked(camp, slot + 1, debug.all()) { next_name = rules.level_at(slot + 1).name }
+    drift_best = campaign.goals(camp, DRIFT_SLOT)
+    if debug.hud() { panels.result(e, run, v.record, campaign.best(camp, slot), next_name, v.fresh_skins, drift_best) }
+    if input.pressed(keys, "bl_accept") {
+        next = slot
+        if next_name != "" { next = slot + 1 }
+        v.sel = num.clamp_int(next, 0, 25)
+        if run.mode == sim.DRIFT { begin(v, -1) } else { begin(v, next) }
+    } else if input.pressed(keys, "bl_restart") || input.pressed(keys, "bl_burn") {
+        begin(v, run.level)
+    } else if input.pressed(keys, "bl_levels") || input.pressed(keys, "bl_escape") {
+        v.sel = num.clamp_int(slot, 0, 26)
+        idle(v)
+        v.mode = LEVELS
+    }
+}

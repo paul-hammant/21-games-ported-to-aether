@@ -1,0 +1,476 @@
+// balloon.panels: what is drawn over the canyon (kit.chrome over ae3d.hudvg,
+// in points): the instrument dock (canyon, score, the live rank ladder, the
+// hearts, embers and gates, the burner's heat, the flight bar with a tick at
+// each fifth), the three bounties ticking off, the chain, INFLAME's meter,
+// the warnings (the floor, the surge rising, a siphon latched, the last
+// heart), and the screens: title, the canyon select, the hangar of paint
+// jobs, pause and the card after a flight.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import balloon.rules
+import balloon.rules (Skin, Level)
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Bounty)
+
+extern sin(x: float) -> float
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+hex_colour(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+ink() -> Vec4 { return rgba(1.0, 0.93, 0.82, 1.0) }
+muted() -> Vec4 { return rgba(0.82, 0.68, 0.56, 0.95) }
+amber() -> Vec4 { return rgba(1.0, 0.82, 0.34, 1.0) }
+ember() -> Vec4 { return rgba(1.0, 0.54, 0.24, 1.0) }
+teal() -> Vec4 { return rgba(0.56, 0.94, 0.85, 1.0) }
+coral() -> Vec4 { return rgba(1.0, 0.56, 0.48, 1.0) }
+plate() -> Vec4 { return rgba(0.12, 0.05, 0.05, 0.74) }
+plate_edge() -> Vec4 { return rgba(1.0, 0.72, 0.42, 0.28) }
+card_back() -> Vec4 { return rgba(0.14, 0.06, 0.06, 0.94) }
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+rank_colour(tier: int) -> Vec4 {
+    if tier >= 4 { return rgba(0.56, 0.94, 0.85, 1.0) }
+    if tier == 3 { return rgba(1.0, 0.88, 0.54, 1.0) }
+    if tier == 2 { return rgba(1.0, 0.79, 0.42, 1.0) }
+    if tier == 1 { return rgba(0.88, 0.66, 0.51, 1.0) }
+    return rgba(0.78, 0.60, 0.53, 1.0)
+}
+
+// ── The flight ─────────────────────────────────────────────────────────
+
+play(e: *Engine, r: *Run, ch: *KitChrome, hint: bool, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    c = sim.course_of(r)
+    drift = r.mode == sim.DRIFT
+    lv = sim.level_of(r)
+    title = "${r.level + 1}  ${c.name}"
+    sub = "par ${num.round(lv.par)}s"
+    if drift {
+        title = "THE DRIFT  leg ${r.drift_leg + 1}"
+        sub = "no par  -  fly"
+    }
+    tier = sim.rank_now(r)
+    prog = rules.rank_progress(r.score, sim.target(r))
+    heat_col = amber()
+    if r.cold { heat_col = coral() } else if r.inflame { heat_col = rgba(1.0, 0.95, 0.7, 1.0) }
+    chain_w = 0.0
+    if r.combo > 1 { chain_w = num.clamp(r.combo_t / 3.2, 0.0, 1.0) }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            // the instrument dock
+            panel(14.0, 12.0, 330.0, 108.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                text(14.0, 22.0, 15.0, title) { colour(ink()) }
+                text(316.0, 22.0, 13.0, sub) { right() colour(muted()) }
+                text(14.0, 54.0, 26.0, "${num.thousands(r.score)}") { colour(amber()) }
+                text(316.0, 50.0, 26.0, rules.rank_letter(tier)) { right() colour(rank_colour(tier)) }
+                chrome.meter(14.0, 76.0, 296.0, 6.0, prog, rank_colour(tier))
+                text(14.0, 98.0, 13.0, "EMBERS ${r.emb}/${c.need}") { colour(ink()) }
+                if list.size(c.hoops) > 0 { text(138.0, 98.0, 13.0, "GATES ${r.gates}/${list.size(c.hoops)}") { colour(ink()) } }
+                text(316.0, 98.0, 13.0, "${num.fixed(r.t, 1)}s") { right() colour(muted()) }
+            }
+            // the hearts and the burner
+            x = s.w * 0.5 - 52.0
+            h = 0
+            while h < rules.MAX_HEARTS {
+                hc = rgba(1.0, 0.36, 0.30, 1.0)
+                if h >= r.hearts { hc = rgba(0.30, 0.20, 0.20, 0.9) }
+                circle(x + (h as float) * 36.0 + 16.0, 30.0, 12.0) { fill(hc) }
+                h = h + 1
+            }
+            if r.shield > 0 { chrome.pill(ui, s.k, s.w * 0.5, 54.0, 12.0, "AEGIS", rgba(0.1, 0.25, 0.4, 0.85), rgba(0.75, 0.92, 1.0, 1.0)) }
+            // the flight bar, a tick at each fifth
+            bx = s.w * 0.5 - 300.0
+            by = s.h - 26.0
+            if !drift {
+                chrome.meter(bx, by, 600.0, 8.0, r.x / c.len, amber())
+                k = 1
+                while k < 5 {
+                    panel(bx + 600.0 * (k as float) / 5.0 - 1.0, by - 3.0, 2.0, 14.0) { fill(rgba(1.0, 0.9, 0.7, 0.5)) }
+                    k = k + 1
+                }
+            } else {
+                text(s.w * 0.5, by - 6.0, 18.0, "${num.round(sim.distance(r))} m") { centre() colour(ink()) }
+            }
+            // the burner's heat
+            panel(s.w * 0.5 - 170.0, s.h - 64.0, 340.0, 30.0) {
+                radius(10.0)
+                fill(plate())
+                text(10.0, 15.0, 11.0, "BURNER") { colour(muted()) }
+                chrome.meter(70.0, 10.0, 258.0, 10.0, r.heat, heat_col)
+            }
+        }
+    }
+    bounties(e, s, ui, r)
+    docks(e, s, ui, r, chain_w, t)
+    warnings(e, s, ui, r, t)
+    if hint {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 104.0, 14.0, "SPACE burn   S vent   R restart   M mute   P pause", rgba(0.1, 0.04, 0.04, 0.72), ink())
+            }
+        }
+    }
+}
+
+// The three bounties, ticking off as they are met or lost.
+bounties(e: *Engine, s: KitScreen, ui: *Hud, r: *Run) {
+    n = sim.bounty_count(r)
+    if n == 0 { return }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(14.0, 130.0, 250.0, 14.0 + (n as float) * 24.0) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                k = 0
+                while k < n {
+                    b = sim.bounty_at(r, k)
+                    col = ink()
+                    mark = "o"
+                    if b.met {
+                        col = teal()
+                        mark = "+"
+                    } else if b.gone {
+                        col = rgba(0.78, 0.46, 0.42, 0.8)
+                        mark = "x"
+                    }
+                    y = 18.0 + (k as float) * 24.0
+                    text(12.0, y, 13.0, mark) { colour(col) }
+                    text(30.0, y, 12.0, b.hud) { colour(col) }
+                    text(236.0, y, 12.0, sim.bounty_text(r, b)) { right() colour(col) }
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+// The chain and INFLAME, bottom right.
+docks(e: *Engine, s: KitScreen, ui: *Hud, r: *Run, chain_w: float, t: float) {
+    fcol = ember()
+    label = "INFLAME"
+    if r.inflame {
+        fcol = rgba(1.0, 0.92, 0.6, 1.0)
+        label = "INFLAME  ${num.round(r.fever_t)}s"
+    } else if r.fever >= 0.999 {
+        label = "INFLAME  READY"
+    }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(s.w - 214.0, s.h - 140.0, 200.0, 120.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                text(14.0, 20.0, 12.0, "CHAIN") { colour(muted()) }
+                if r.combo > 1 {
+                    text(186.0, 40.0, 34.0, "x${r.combo}") { right() colour(amber()) }
+                    chrome.meter(14.0, 52.0, 172.0, 6.0, chain_w, amber())
+                } else {
+                    text(186.0, 40.0, 28.0, "-") { right() colour(muted()) }
+                }
+                text(14.0, 82.0, 12.0, label) { colour(fcol) }
+                chrome.meter(14.0, 92.0, 172.0, 12.0, r.fever, fcol)
+            }
+        }
+    }
+}
+
+// What the moment calls for.
+warnings(e: *Engine, s: KitScreen, ui: *Hud, r: *Run, t: float) {
+    if r.state != sim.PLAY { return }
+    if r.warn > 0.30 {
+        a = num.clamp((r.warn - 0.30) * 3.2, 0.0, 1.0)
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                panel(0.0, s.h - 60.0, s.w, 60.0) { fill(rgba(0.8, 0.12, 0.08, r.warn * 0.35)) }
+                text(s.w * 0.5, s.h * 0.72, 30.0, "PULL UP") { centre() colour(rgba(1.0, 0.55, 0.4, a)) outline(3.0, rgba(0.2, 0.0, 0.0, 0.7 * a)) }
+            }
+        }
+    }
+    if r.surge_warn_k > 0.14 {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.pill(ui, s.k, s.w * 0.5, 88.0, 14.0, "THE SURGE IS RISING  -  CLIMB", rgba(0.5, 0.14, 0.04, 0.85), amber())
+                chrome.meter(s.w * 0.5 - 120.0, 120.0, 240.0, 8.0, r.surge_warn_k, ember())
+            }
+        }
+    }
+    if r.latch_k > 0.0 {
+        words = "SIPHON LATCHED  -  HOLD SPACE"
+        if r.burning { words = "SIPHON LATCHED  -  KEEP BURNING" }
+        if r.latch_k > 0.72 { words = "IT IS COOKING  -  HOLD IT" }
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.pill(ui, s.k, s.w * 0.5, 88.0, 14.0, words, rgba(0.04, 0.22, 0.28, 0.88), rgba(0.7, 1.0, 1.0, 1.0))
+                chrome.meter(s.w * 0.5 - 120.0, 120.0, 240.0, 8.0, r.latch_k, rgba(0.56, 0.94, 1.0, 1.0))
+            }
+        }
+    }
+    if r.hearts <= 1 && !r.inflame {
+        pulse = 0.5 + 0.5 * sin(r.t * 6.0)
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                panel(0.0, 0.0, s.w, 14.0) { fill(rgba(0.7, 0.08, 0.06, 0.25 * pulse)) }
+                panel(0.0, s.h - 14.0, s.w, 14.0) { fill(rgba(0.7, 0.08, 0.06, 0.25 * pulse)) }
+            }
+        }
+    }
+    if r.inflame {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                a = 0.14 + 0.06 * sin(r.t * 9.0)
+                panel(0.0, 0.0, s.w, 10.0) { fill(rgba(1.0, 0.6, 0.2, a)) }
+                panel(0.0, s.h - 10.0, s.w, 10.0) { fill(rgba(1.0, 0.6, 0.2, a)) }
+            }
+        }
+    }
+}
+
+// ── The screens ────────────────────────────────────────────────────────
+
+title(e: *Engine, saved: string, ready: float, best_drift: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    pw = 700.0
+    ph = 430.0
+    px = (s.w - pw) * 0.5
+    py = s.h * 0.5 - ph * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, card_back()) {
+                text(pw * 0.5, 62.0, 60.0, "EMBER WINDS") { centre() colour(ember()) outline(3.0, rgba(0.2, 0.06, 0.02, 0.7)) }
+                text(pw * 0.5, 100.0, 17.0, "a paper-cut balloon gauntlet through twenty-six canyons") { centre() colour(muted()) }
+                text(pw * 0.5, 144.0, 14.0, "Hold SPACE to burn and climb, release to sink, S to vent. The burner heats and cools.") { centre() colour(ink()) }
+                text(pw * 0.5, 166.0, 14.0, "Scoop embers, thread the golden gates, fly close to stone for the chain.") { centre() colour(ink()) }
+                text(pw * 0.5, 188.0, 14.0, "Fill the meter and the envelope CATCHES: INFLAME, nine seconds of double score.") { centre() colour(rgba(1.0, 0.72, 0.4, 1.0)) }
+                text(pw * 0.5, 210.0, 14.0, "Three bounties a canyon are your stars. Mind the hounds, the maw, the surge.") { centre() colour(teal()) }
+                text(pw * 0.5, 252.0, 15.0, saved) { centre() colour(amber()) }
+                text(pw * 0.5, 276.0, 13.0, "THE DRIFT, an endless run: best ${best_drift} m") { centre() colour(muted()) }
+                pulse = 0.78 + 0.22 * sin(ready * 3.0)
+                panel(pw * 0.5 - 150.0, 308.0, 300.0, 48.0) {
+                    radius(24.0)
+                    fill(rgba(0.78, 0.32, 0.10, pulse))
+                    text(150.0, 24.0, 19.0, "SPACE or ENTER to fly") { centre() colour(rgba(1.0, 0.96, 0.88, 1.0)) }
+                }
+                text(pw * 0.5, 384.0, 13.0, "L canyons   K balloons   D the Drift   P pause   M mute") { centre() colour(muted()) }
+            }
+        }
+    }
+}
+
+// The canyon select: 26 cards and THE DRIFT, each with its stars and best.
+levels(e: *Engine, camp: *KitCampaign, sel: int, everything: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = rules.level_count()
+    cols = 7
+    cw = 128.0
+    chh = 64.0
+    gap = 8.0
+    pw = (cw + gap) * (cols as float) + gap
+    rows = (n + 1 + cols - 1) / cols
+    ph = (chh + gap) * (rows as float) + gap + 74.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    total = campaign.total_stars(camp)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, card_back()) {
+                text(pw * 0.5, 30.0, 26.0, "CHOOSE YOUR CANYON") { centre() colour(ember()) }
+                text(pw * 0.5, 54.0, 13.0, "${total} stars   arrows to choose   Enter to fly   K balloons") { centre() colour(muted()) }
+                i = 0
+                while i < n + 1 {
+                    col = i % cols
+                    row = i / cols
+                    x = gap + (cw + gap) * (col as float)
+                    y = 70.0 + (chh + gap) * (row as float)
+                    chosen = i == sel
+                    open = true
+                    name = ""
+                    sub = ""
+                    if i < n {
+                        open = campaign.unlocked(camp, i, everything)
+                        name = "${i + 1}  ${rules.level_at(i).name}"
+                        sub = stars_text(campaign.stars(camp, i))
+                        if !open { sub = "locked" }
+                    } else {
+                        name = "THE DRIFT"
+                        sub = "best ${campaign.goals(camp, n)} m"
+                    }
+                    back = rgba(0.20, 0.09, 0.08, 0.9)
+                    if chosen { back = rgba(0.55, 0.24, 0.10, 0.96) }
+                    if !open { back = rgba(0.09, 0.05, 0.05, 0.9) }
+                    panel(x, y, cw, chh) {
+                        radius(10.0)
+                        fill(back)
+                        if chosen { stroke(2.5, amber()) }
+                        text(cw * 0.5, 24.0, 11.0, name) { centre() colour(ink()) }
+                        text(cw * 0.5, 46.0, 14.0, sub) { centre() colour(amber()) }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+}
+
+// The hangar: the six paint jobs and what they cost in stars.
+hangar(e: *Engine, total: int, sel: int, worn: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = rules.skin_count()
+    pw = 560.0
+    ph = 120.0 + (n as float) * 46.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, card_back()) {
+                text(pw * 0.5, 34.0, 28.0, "BALLOON HANGAR") { centre() colour(ember()) }
+                text(pw * 0.5, 58.0, 13.0, "${total} stars earned   up and down to look   Enter to wear   Esc back") { centre() colour(muted()) }
+                k = 0
+                while k < n {
+                    sk = rules.skin_at(k)
+                    y = 76.0 + (k as float) * 46.0
+                    open = sk.need <= total
+                    back = rgba(0.20, 0.09, 0.08, 0.9)
+                    if k == sel { back = rgba(0.55, 0.24, 0.10, 0.96) }
+                    panel(20.0, y, pw - 40.0, 40.0) {
+                        radius(9.0)
+                        fill(back)
+                        if k == worn { stroke(2.0, amber()) }
+                        panel(10.0, 8.0, 16.0, 24.0) { radius(6.0) fill(hex_colour(sk.a, 1.0)) }
+                        panel(30.0, 8.0, 16.0, 24.0) { radius(6.0) fill(hex_colour(sk.b, 1.0)) }
+                        panel(50.0, 8.0, 16.0, 24.0) { radius(6.0) fill(hex_colour(sk.c, 1.0)) }
+                        text(86.0, 12.0, 16.0, sk.name) { colour(ink()) }
+                        right_text = "${sk.need} stars"
+                        if open { right_text = "open" }
+                        if k == worn { right_text = "worn" }
+                        text(pw - 60.0, 12.0, 14.0, right_text) { right() colour(amber()) }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+paused(e: *Engine) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(s.w * 0.5 - 200.0, s.h * 0.5 - 100.0, 400.0, 200.0, card_back()) {
+                text(200.0, 44.0, 32.0, "PAUSED") { centre() colour(ember()) }
+                text(200.0, 92.0, 15.0, "P or Esc  resume") { centre() colour(ink()) }
+                text(200.0, 118.0, 15.0, "R  fly it again") { centre() colour(ink()) }
+                text(200.0, 144.0, 15.0, "L  back to the canyons") { centre() colour(ink()) }
+            }
+        }
+    }
+}
+
+// The card after a flight: the itemised result, the stars, the bounties.
+result(e: *Engine, r: *Run, rec: KitRecord, best: int, next_name: string, fresh_skins: string, drift_best: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    c = sim.course_of(r)
+    lv = sim.level_of(r)
+    won = r.state == sim.WON
+    drift = r.mode == sim.DRIFT
+    tier = sim.rank_now(r)
+    st = sim.stars(r)
+    title_text = "THE BALLOON IS LOST"
+    title_col = coral()
+    if won {
+        title_text = "BEACON LIT"
+        title_col = amber()
+    }
+    if drift {
+        title_text = "THE DRIFT ENDS"
+        title_col = coral()
+    }
+    pw = 600.0
+    ph = 470.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, card_back()) {
+                text(pw * 0.5, 44.0, 36.0, title_text) { centre() colour(title_col) outline(2.0, rgba(0.2, 0.06, 0.02, 0.7)) }
+                if won || drift { text(pw * 0.5, 84.0, 32.0, stars_text(st)) { centre() colour(amber()) } }
+                if !won && !drift { text(pw * 0.5, 80.0, 15.0, "you ran out of hearts at ${num.round(r.x / c.len * 100.0)}% of the canyon") { centre() colour(muted()) } }
+                if r.last_hit != "" && !won { text(pw * 0.5, 100.0, 14.0, "LAST HIT: ${r.last_hit}") { centre() colour(coral()) } }
+                chrome.row(122.0, pw, "Score", "${num.thousands(r.score)}", amber())
+                if won { chrome.row(144.0, pw, "Time", "${num.fixed(r.t, 1)} s   par ${num.round(lv.par)} s   bonus ${r.last_bonus}", ink()) }
+                if drift { chrome.row(144.0, pw, "Distance", "${num.round(sim.distance(r))} m   best ${drift_best} m   legs ${r.legs_cleared}", ink()) }
+                chrome.row(166.0, pw, "Embers", "${r.emb}/${c.need}", ink())
+                if list.size(c.hoops) > 0 { chrome.row(188.0, pw, "Gates", "${r.gates}/${list.size(c.hoops)}", ink()) }
+                chrome.row(210.0, pw, "Rank", rules.rank_letter(tier), rank_colour(tier))
+                if r.inflames > 0 { chrome.row(232.0, pw, "INFLAME", "x${r.inflames}", ember()) }
+                chrome.row(254.0, pw, "Best chain", "x${r.max_combo}", ink())
+                n = sim.bounty_count(r)
+                k = 0
+                while k < n {
+                    b = sim.bounty_at(r, k)
+                    col = rgba(0.78, 0.46, 0.42, 0.9)
+                    mark = "x"
+                    val = "MISSED"
+                    if b.met {
+                        col = teal()
+                        mark = "+"
+                        val = "+${b.bonus}"
+                    }
+                    y = 290.0 + (k as float) * 22.0
+                    text(24.0, y, 13.0, "${mark}  ${b.label}") { colour(col) }
+                    text(pw - 24.0, y, 13.0, val) { right() colour(col) }
+                    k = k + 1
+                }
+                if fresh_skins != "" { text(pw * 0.5, 372.0, 15.0, "NEW BALLOON: ${fresh_skins}") { centre() colour(teal()) } }
+                if rec.new_best { text(pw * 0.5, 394.0, 14.0, "NEW BEST SCORE") { centre() colour(teal()) } } else { text(pw * 0.5, 394.0, 13.0, "best score ${num.thousands(best)}") { centre() colour(muted()) } }
+                nxt = "R fly it again   L canyons"
+                if won && next_name != "" { nxt = "Enter next: ${next_name}   R again   L canyons" }
+                if !won { nxt = "Enter or R fly it again   L canyons" }
+                text(pw * 0.5, 438.0, 15.0, nxt) { centre() colour(teal()) }
+            }
+        }
+    }
+}

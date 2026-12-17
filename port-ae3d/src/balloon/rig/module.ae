@@ -1,0 +1,95 @@
+// balloon.rig: the camera, a function of the flight. It frames the whole
+// corridor, leads the flight a little, and holds the balloon at the same
+// place on the screen whatever it does (the original's screen-space anchor):
+// never below three quarters of the frame, never above the top quarter, so
+// the world scrolls past it. The lens widens a hair under the burner; hits
+// throw the camera.
+
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run)
+
+extern tan(x: float) -> float
+extern atan(x: float) -> float
+extern sin(x: float) -> float
+
+const PLAY = 0
+const MENU = 1
+const RESULT = 2
+
+struct Rig {
+    x: float
+    y: float
+    dist: float
+    fov: float
+    roll: float
+    started: bool
+    px: float
+    py: float
+    pz: float
+}
+
+rig() -> *Rig {
+    r = heap.new(Rig)
+    r.fov = 46.0
+    r.dist = 40.0
+    return r
+}
+
+// The distance at which the corridor (ceiling plus its margin) fills the
+// frame's height at a lens.
+fit(ceiling: float, fov: float, aspect: float) -> float {
+    need = (ceiling + 2.6) / (2.0 * tan(fov * 3.14159265 / 360.0))
+    return num.clamp(need * num.clamp(1.55 / num.most(0.5, aspect), 1.0, 1.5), need * 0.92, need * 1.2)
+}
+
+// The engine's lens is the horizontal angle: the vertical one (the original's
+// 46 degrees) at an aspect.
+horizontal(vfov: float, aspect: float) -> float {
+    return 2.0 * atan(tan(vfov * 3.14159265 / 360.0) * aspect) * 180.0 / 3.14159265
+}
+
+update(rg: *Rig, r: *Run, kind: int, dt: float, sway: float, gen: *KitRng, aspect: float) {
+    c = sim.course_of(r)
+    fov_t = 46.0 + r.lift * 2.2
+    if r.burning { fov_t = fov_t + 0.6 }
+    if kind != PLAY { fov_t = 46.0 }
+    rg.fov = rg.fov + (fov_t - rg.fov) * num.least(1.0, dt * 6.0)
+    want_dist = fit(c.ceiling, rg.fov, aspect)
+    if kind == MENU { want_dist = want_dist * 0.9 }
+    if kind == RESULT { want_dist = want_dist * 0.8 }
+    if !rg.started {
+        rg.started = true
+        rg.x = r.x + 26.0
+        rg.dist = want_dist * 1.45
+        rg.y = r.y
+    }
+    rg.dist = rg.dist + (want_dist - rg.dist) * num.least(1.0, dt * 2.4)
+    // lead the flight, and look where you are about to climb into
+    want_x = r.x + 6.2 + num.clamp(r.vy * 0.09, -1.6, 2.0)
+    fh = 2.0 * rg.dist * tan(rg.fov * 3.14159265 / 360.0)
+    anchor = 0.525
+    want_y = r.y + (anchor - 0.5) * fh + num.clamp(r.vy * 0.07, -0.9, 1.2)
+    want_y = num.least(want_y, c.ceiling + 5.5 - fh * 0.5)
+    want_y = num.most(want_y, course.ground_y(c, r.x) + fh * 0.135)
+    rg.x = rg.x + (want_x - rg.x) * num.least(1.0, dt * 3.8)
+    rg.y = rg.y + (want_y - rg.y) * num.least(1.0, dt * 5.5)
+    // the balloon never leaves its band, whatever the clamps did
+    lo_band = r.y - 0.215 * fh
+    hi_band = r.y + 0.055 * fh
+    rg.y = num.clamp(rg.y, num.least(lo_band, hi_band), num.most(lo_band, hi_band))
+    sx = 0.0
+    sy = 0.0
+    if sway > 0.0 {
+        sx = (rng.unit(gen) - 0.5) * sway * 4.0
+        sy = (rng.unit(gen) - 0.5) * sway * 4.0
+    }
+    rg.roll = rg.roll + ((num.clamp(0.0 - r.vy * 0.0035, -0.035, 0.035) + (rng.unit(gen) - 0.5) * sway * 0.04) - rg.roll) * num.least(1.0, dt * 5.0)
+    rg.px = rg.x + sx
+    rg.py = rg.y + sy
+    rg.pz = rg.dist
+}
