@@ -166,9 +166,15 @@ the bridge (OpenGL), `demo7` the win card (Vulkan), `demo8` the fail card
 (Vulkan), `demo13` the night storm with headlights (both), `demo14` dusk
 at the bridge (OpenGL), `demo18` a cow at a gate (Vulkan), `demo20` a
 ford, a lorry and a kicker in the rain (OpenGL), `demo22` the level
-crossing's train and a fallen bale (OpenGL). The rest were made and not
-opened: of the hazards, a bull charging, a barrier down, black ice and
-sheep scattering have not been seen in a picture by anyone.
+crossing's train and a fallen bale (OpenGL). Also `bull` (a bull met head-on by the gate, Vulkan), `barrier` (two
+farm barriers down across the lane in the rain, OpenGL) and `ice` (three
+sheets of black ice, OpenGL), staged with `HAYRUN_NEAR`. The rest were made
+and not opened; sheep scattering (`sheep`, `demo14`'s flock) has not been
+seen in a picture by anyone.
+
+Frame rate on the last contract (The Frozen Festival, night, rain, 38
+things on the lane; AE3D_PERF over 600 hidden frames at 1280x720): Vulkan
+98 fps, OpenGL 86 fps.
 
 ## Kit wishes
 
