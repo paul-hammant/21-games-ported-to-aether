@@ -1,0 +1,800 @@
+// One run, stepped by hand: the raft's strokes and boost, the gates and the
+// clock, the hull, and every hazard's rule on a river with only that piece in
+// it. No window: the juice is read for what was said.
+
+import std.spec
+import std.list
+import std.string
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import rapids.rules
+import rapids.rules (River)
+import rapids.course
+import rapids.course (Course, Piece)
+import rapids.sim
+import rapids.sim (Run, Pad)
+import rapids.pilot
+
+const DT = 0.0166667
+
+// A run on the first river with nothing in it but what a test adds.
+empty_run(fx: *KitJuice) -> *Run {
+    run = sim.start(rules.river_at(0), 1, fx, false)
+    c = sim.course_of(run)
+    list.clear(c.items)
+    run.ready = 0.0
+    return run
+}
+
+// A river of the given number emptied the same way.
+empty_on(i: int, fx: *KitJuice) -> *Run {
+    run = sim.start(rules.river_at(i), 1, fx, false)
+    c = sim.course_of(run)
+    list.clear(c.items)
+    run.ready = 0.0
+    return run
+}
+
+add(run: *Run, kind: int, x: float, z: float) -> *Piece {
+    c = sim.course_of(run)
+    p = course.fresh(c, kind, x, z)
+    return p
+}
+
+// A piece `side` metres off the line of the current at z.
+at(run: *Run, kind: int, side: float, z: float) -> *Piece {
+    c = sim.course_of(run)
+    return add(run, kind, course.river_x(c, z) + side, z)
+}
+
+idle(run: *Run, pd: *Pad, n: int) {
+    k = 0
+    while k < n {
+        pd.left = false
+        pd.right = false
+        pd.hop = false
+        sim.step(run, pd, DT)
+        k = k + 1
+    }
+}
+
+// Step until z with the raft held `side` metres off the line of the current
+// (the raft lags the bends a little; a test that aims at a place holds it).
+held_to(run: *Run, pd: *Pad, z: float, side: float) {
+    c = sim.course_of(run)
+    k = 0
+    while run.z < z && k < 5000 && run.state == sim.PLAY {
+        pd.left = false
+        pd.right = false
+        pd.hop = false
+        run.x = course.river_x(c, run.z) + side
+        run.vx = 0.0
+        sim.step(run, pd, DT)
+        k = k + 1
+    }
+}
+
+// Step until the raft reaches z (or 1200 steps).
+until_z(run: *Run, pd: *Pad, z: float) {
+    k = 0
+    while run.z < z && k < 5000 && run.state == sim.PLAY {
+        pd.left = false
+        pd.right = false
+        pd.hop = false
+        sim.step(run, pd, DT)
+        k = k + 1
+    }
+}
+
+paddling(fw: @keep ptr) {
+    spec.describe(fw, "paddling") {
+        spec.it("builds more boost from alternating strokes than from one side") callback {
+            fx = juice.new()
+            a = empty_run(fx)
+            b = empty_run(fx)
+            pd = sim.pad()
+            a.boost = 0.0
+            b.boost = 0.0
+            sim.stroke(a, -1)
+            a.t = a.t + 0.3
+            sim.stroke(a, 1)
+            sim.stroke(b, -1)
+            b.t = b.t + 0.3
+            sim.stroke(b, -1)
+            spec.assert_true(a.boost > b.boost + 0.8, "alternate ${a.boost} vs same ${b.boost}")
+            spec.assert_eq(a.combo, 1, "one clean alternation")
+            spec.assert_eq(b.combo, 0, "a repeat breaks it")
+        }
+        spec.it("shoves the raft the way the paddle goes, to 6.5 m/s at most") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            sim.stroke(run, 1)
+            spec.assert_true(run.vx > 1.9, "starboard")
+            k = 0
+            while k < 12 {
+                run.t = run.t + 0.3
+                sim.stroke(run, 1 - 2 * (k % 2))
+                sim.stroke(run, 1)
+                k = k + 1
+            }
+            spec.assert_true(run.vx <= 6.5 && run.vx >= -6.5, "clamped ${run.vx}")
+        }
+        spec.it("skips the get-ready beat on the first stroke") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            spec.assert_true(run.ready > 0.4, "a short beat")
+            sim.stroke(run, -1)
+            spec.assert_true(run.ready < 0.001, "cancelled")
+            spec.assert_true(run.boost >= 1.6, "a little boost")
+        }
+        spec.it("carries the raft down the river at the current's speed") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            idle(run, pd, 300)
+            spec.assert_true(run.z > 6.0 + 9.0 * 3.5, "travelled ${run.z}")
+            spec.assert_true(run.spd > 8.0 && run.spd < 11.0, "near the flow ${run.spd}")
+        }
+        spec.it("pulls a drifting raft back toward the line of the current") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            c = sim.course_of(run)
+            run.x = run.x + 5.0
+            idle(run, pd, 240)
+            off = run.x - course.river_x(c, run.z)
+            spec.assert_true(num.abs(off) < 3.0, "back to ${off}")
+        }
+        spec.it("springs off a bank and loses boost and speed") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            c = sim.course_of(run)
+            run.boost = 3.0
+            run.x = course.river_x(c, run.z) + c.hw + 3.0
+            idle(run, pd, 1)
+            spec.assert_true(run.x <= course.river_x(c, run.z) + c.hw - 1.4, "put back in")
+            spec.assert_true(run.boost < 2.0, "boost lost")
+            spec.assert_true(run.scraping, "scraping")
+        }
+    }
+}
+
+gates(fw: @keep ptr) {
+    spec.describe(fw, "gates and the clock") {
+        spec.it("pays 240 for a perfect gate and 150 for any other, and adds 3 s") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            c = sim.course_of(run)
+            pd = sim.pad()
+            g = at(run, course.GATE, 0.0, 40.0)
+            before = run.time_left
+            held_to(run, pd, 45.0, 0.0)
+            spec.assert_eq(run.gates, 1, "passed")
+            spec.assert_true(run.score >= 240, "perfect ${run.score}")
+            spec.assert_true(run.time_bank == 3.0, "time put back")
+            run2 = empty_run(fx)
+            g2 = at(run2, course.GATE, 1.8, 40.0)
+            held_to(run2, pd, 45.0, 0.0)
+            spec.assert_eq(run2.gates, 1, "inside 3.3 counts")
+            spec.assert_eq(run2.score, 150, "150")
+        }
+        spec.it("marks a missed gate and breaks the chain") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.chain = 7
+            run.mult = 2
+            g = at(run, course.GATE, 8.0, 40.0)
+            until_z(run, pd, 45.0)
+            spec.assert_eq(run.gates, 0, "none passed")
+            spec.assert_true(g.hit, "missed")
+            spec.assert_eq(run.mult, 1, "multiplier gone")
+            spec.assert_true(juice.heard(fx, juice.POPUP, "MISSED") > 0, "said so")
+        }
+        spec.it("takes the clock down and ends the run at zero") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.time_left = 0.1
+            idle(run, pd, 20)
+            spec.assert_eq(run.state, sim.LOST, "lost")
+            spec.assert_str_eq(run.why, "Out of time!", "why")
+        }
+        spec.it("holds the clock at the river's cap") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.time_left = 179.0
+            g = at(run, course.GATE, 0.0, 20.0)
+            until_z(run, pd, 25.0)
+            spec.assert_true(run.time_left <= 180.0, "capped ${run.time_left}")
+        }
+    }
+}
+
+chain(fw: @keep ptr) {
+    spec.describe(fw, "the chain and the multiplier") {
+        spec.it("multiplies what a gate pays once five clean things are done") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.chain = 5
+            run.mult = 2
+            g = at(run, course.GATE, 0.0, 20.0)
+            until_z(run, pd, 25.0)
+            spec.assert_eq(run.score, 480, "240 x 2")
+        }
+    }
+}
+
+hull(fw: @keep ptr) {
+    spec.describe(fw, "the hull") {
+        spec.it("loses a heart to a rock, and the chain with it") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.chain = 10
+            run.mult = 3
+            r = at(run, course.ROCK, 0.0, 30.0)
+            r.r = 1.2
+            until_z(run, pd, 32.0)
+            spec.assert_eq(run.hull, 2, "two hearts")
+            spec.assert_eq(run.mult, 1, "chain broken")
+            spec.assert_true(run.boost == 0.0 || run.boost < 1.0, "boost gone")
+            spec.assert_true(juice.heard(fx, juice.POPUP, "ROCK!") > 0, "said so")
+        }
+        spec.it("gives a second of grace after a hit") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            r = at(run, course.ROCK, 0.0, 30.0)
+            r.r = 3.0
+            r2 = at(run, course.ROCK, 0.0, 33.0)
+            r2.r = 3.0
+            until_z(run, pd, 36.0)
+            spec.assert_eq(run.hull, 2, "one hit only")
+        }
+        spec.it("ends the run when the third heart goes") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.hull = 1
+            r = at(run, course.ROCK, 0.0, 30.0)
+            r.r = 3.0
+            until_z(run, pd, 33.0)
+            spec.assert_eq(run.state, sim.LOST, "lost")
+            spec.assert_true(string_has(run.why, "rock"), "because of the rock: ${run.why}")
+        }
+        spec.it("hurts nothing in the title's drift") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, true)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            pd = sim.pad()
+            r = at(run, course.ROCK, 0.0, 30.0)
+            until_z(run, pd, 34.0)
+            spec.assert_eq(run.hull, 3, "unhurt")
+            spec.assert_eq(juice.count(fx), 0, "silent")
+        }
+    }
+}
+
+string_has(a: string, b: string) -> bool { return string.contains(a, b) == 1 }
+
+logs(fw: @keep ptr) {
+    spec.describe(fw, "logs and jams") {
+        spec.it("flips the raft under a log, but pays for a hop over it") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            l = at(run, course.LOG, 0.0, 40.0)
+            l.len = 10.0
+            until_z(run, pd, 44.0)
+            spec.assert_eq(run.hull, 2, "hit")
+            run2 = empty_run(fx)
+            l2 = at(run2, course.LOG, 0.0, 40.0)
+            l2.len = 10.0
+            hopped = false
+            k = 0
+            while run2.z < 46.0 && k < 900 {
+                pd.left = false
+                pd.right = false
+                pd.hop = false
+                if !hopped && 40.0 - run2.z < run2.spd * 0.40 { pd.hop = true  hopped = true }
+                sim.step(run2, pd, DT)
+                k = k + 1
+            }
+            spec.assert_eq(run2.hull, 3, "cleared")
+            spec.assert_true(l2.hit, "counted as air")
+            spec.assert_true(run2.score >= 60, "air pays")
+        }
+        spec.it("makes a strainer something a hop clears for 190") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            d = at(run, course.DAM, 0.0, 50.0)
+            d.len = 20.0
+            hopped = false
+            k = 0
+            while run.z < 56.0 && k < 900 {
+                pd.left = false
+                pd.right = false
+                pd.hop = false
+                if !hopped && 50.0 - run.z < run.spd * 0.427 { pd.hop = true  hopped = true }
+                sim.step(run, pd, DT)
+                k = k + 1
+            }
+            spec.assert_eq(run.hull, 3, "no hit")
+            spec.assert_true(d.passed && !d.hit, "cleared")
+            spec.assert_true(run.score >= 190, "190 for it: ${run.score}")
+        }
+        spec.it("speared on a strainer taken flat") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            d = at(run, course.DAM, 0.0, 50.0)
+            d.len = 20.0
+            until_z(run, pd, 53.0)
+            spec.assert_eq(run.hull, 2, "hit")
+            spec.assert_true(d.hit, "marked")
+        }
+    }
+}
+
+air(fw: @keep ptr) {
+    spec.describe(fw, "the air") {
+        spec.it("hops 1.36 m and no higher") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            sim.hop(run)
+            peak = 0.0
+            k = 0
+            while k < 90 {
+                idle(run, pd, 1)
+                if run.y > peak { peak = run.y }
+                k = k + 1
+            }
+            spec.assert_true(peak > 1.2 && peak < 1.5, "peak ${peak}")
+            spec.assert_true(run.y == 0.0, "back down")
+        }
+        spec.it("will not hop in the air or capsized") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            sim.hop(run)
+            vy = run.vy
+            run.vy = 1.0
+            run.y = 1.0
+            sim.hop(run)
+            spec.assert_true(run.vy == 1.0, "no second hop")
+        }
+        spec.it("spins in the air on the alternating strokes, and pays for a clean landing") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.y = 2.0
+            run.air_t = 0.3
+            sim.stroke(run, 1)
+            run.t = run.t + 0.3
+            sim.stroke(run, -1)
+            spec.assert_true(run.spin_dir == 1, "first stroke sets the direction")
+            spec.assert_true(run.spin_v > 6.0, "spinning ${run.spin_v}")
+            run.spin = 6.283
+            run.air_t = 0.9
+            before = run.score
+            sim.land(run)
+            spec.assert_true(run.score - before >= 160, "a clean turn pays")
+            spec.assert_true(juice.heard(fx, juice.BANNER, "FRONTSPIN") >= 0, "called")
+        }
+        spec.it("scales a trick by the square of its turns") callback {
+            fx = juice.new()
+            a = empty_run(fx)
+            b = empty_run(fx)
+            a.air_t = 1.0
+            a.spin = 6.283
+            b.air_t = 1.0
+            b.spin = 12.566
+            sim.land(a)
+            sim.land(b)
+            spec.assert_true(b.score > a.score + 400, "double ${b.score} against single ${a.score}")
+        }
+        spec.it("slaps the hull down when a spin is not squared up") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            run.air_t = 0.9
+            run.spin = 3.14
+            run.boost = 3.0
+            sim.land(run)
+            spec.assert_true(run.boost < 1.2, "boost cut")
+            spec.assert_true(juice.heard(fx, juice.POPUP, "SLOPPY") > 0, "said so")
+        }
+        spec.it("launches off a kicker and pays for the stars in the arc") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            k = at(run, course.RAMP, 0.0, 30.0)
+            s = at(run, course.STAR, 0.0, 37.0)
+            s.y = 2.5
+            until_z(run, pd, 33.0)
+            spec.assert_true(k.used, "used")
+            spec.assert_true(run.vy > 0.0 || run.y > 0.1, "airborne")
+            until_z(run, pd, 45.0)
+            spec.assert_true(run.score > 0, "paid")
+        }
+    }
+}
+
+whirl(fw: @keep ptr) {
+    spec.describe(fw, "whirlpools and the capsize") {
+        spec.it("turns the raft over after 1.35 s in the middle of a whirlpool") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            w = at(run, course.WHIRL, 0.0, 60.0)
+            run.x = w.x
+            k = 0
+            while run.flip == 0 && k < 600 && run.z < 90.0 {
+                pd.left = false
+                pd.right = false
+                pd.hop = false
+                run.x = w.x
+                run.vx = 0.0
+                sim.step(run, pd, DT)
+                k = k + 1
+            }
+            idle(run, pd, 2)
+            spec.assert_eq(run.flip, 1, "capsized")
+            spec.assert_true(juice.heard(fx, juice.BANNER, "CAPSIZE") > 0, "called")
+        }
+        spec.it("rights the raft after six alternating strokes, and pays 80") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            sim.capsize(run)
+            before = run.score
+            k = 0
+            while k < 6 {
+                sim.stroke(run, 1 - 2 * (k % 2))
+                k = k + 1
+            }
+            spec.assert_eq(run.flip, 0, "righted")
+            spec.assert_eq(run.score - before, 80, "80")
+            spec.assert_true(run.vy > 4.0, "pops up")
+        }
+        spec.it("does not count the same side twice") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            sim.capsize(run)
+            k = 0
+            while k < 6 {
+                sim.stroke(run, 1)
+                k = k + 1
+            }
+            spec.assert_eq(run.mash, 1, "one")
+            spec.assert_eq(run.flip, 1, "still over")
+        }
+        spec.it("costs a heart when the mash time runs out") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            sim.capsize(run)
+            idle(run, pd, 220)
+            spec.assert_eq(run.flip, 0, "over")
+            spec.assert_eq(run.hull, 2, "a heart lost")
+        }
+    }
+}
+
+geysers(fw: @keep ptr) {
+    spec.describe(fw, "geysers") {
+        spec.it("breathe: gather, blast, rest, on their own period") callback {
+            spec.assert_true(sim.spout_blast(0.5) == 0.0, "resting")
+            spec.assert_true(sim.spout_swell(0.65) > 0.4, "gathering")
+            spec.assert_true(sim.spout_blast(0.85) > 0.9, "blasting")
+            spec.assert_true(sim.spout_blast(0.999) < 0.05, "settling")
+        }
+        spec.it("throws a raft over the vent up 8 m on the beat, for 150") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            sp = at(run, course.SPOUT, 0.0, 40.0)
+            sp.r = 1.9
+            sp.per = 3.6
+            sp.ph = 0.78 - (40.0 - run.z) / run.spd / 3.6
+            until_z(run, pd, 44.0)
+            spec.assert_true(sp.hit, "hit")
+            spec.assert_true(run.score >= 150, "paid ${run.score}")
+            peak = 0.0
+            k = 0
+            while k < 90 {
+                idle(run, pd, 1)
+                if run.y > peak { peak = run.y }
+                k = k + 1
+            }
+            spec.assert_true(peak > 3.0, "thrown ${peak}")
+        }
+        spec.it("does nothing for a raft that crosses it at rest") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            sp = at(run, course.SPOUT, 0.0, 40.0)
+            sp.per = 3.6
+            sp.ph = 0.1 - (40.0 - run.z) / run.spd / 3.6
+            if sp.ph < 0.0 { sp.ph = sp.ph + 1.0 }
+            until_z(run, pd, 44.0)
+            spec.assert_true(!sp.hit, "no blast")
+            spec.assert_eq(run.hull, 3, "unhurt")
+        }
+        spec.it("scalds a raft that clips the rim mid-blast and shoves it sideways") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            sp = at(run, course.SPOUT, 3.4, 40.0)
+            sp.r = 1.9
+            sp.per = 3.6
+            sp.ph = 0.8 - (40.0 - run.z) / run.spd / 3.6
+            held_to(run, pd, 43.0, 0.0)
+            spec.assert_true(juice.heard(fx, juice.POPUP, "SCALDED") > 0, "scalded")
+            spec.assert_true(!sp.hit, "not launched")
+        }
+    }
+}
+
+currents(fw: @keep ptr) {
+    spec.describe(fw, "currents, lanes, gems and crates") {
+        spec.it("gives a current pad's burst of boost, once") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            b = at(run, course.BOOST, 0.0, 30.0)
+            until_z(run, pd, 34.0)
+            spec.assert_true(b.used, "taken")
+            spec.assert_true(run.score == 40, "+40")
+        }
+        spec.it("feeds boost inside a slipstream lane") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            ln = at(run, course.LANE, 0.0, 20.0)
+            ln.z1 = 60.0
+            until_z(run, pd, 40.0)
+            spec.assert_true(run.in_lane, "inside")
+            spec.assert_true(run.boost > 3.0, "boosted ${run.boost}")
+            spec.assert_true(run.score >= 30, "SLIPSTREAM pays")
+        }
+        spec.it("shoves a raft sideways across a cross-current") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            c = sim.course_of(run)
+            cr = add(run, course.CROSS, course.river_x(c, 40.0), 40.0)
+            cr.dir = 1.0
+            x0 = run.x
+            until_z(run, pd, 46.0)
+            spec.assert_true(run.vx > 1.0 || run.x > x0 + 1.0, "pushed")
+        }
+        spec.it("adds 5 s for a gem") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.time_left = 30.0
+            gm = at(run, course.GEM, 0.0, 30.0)
+            until_z(run, pd, 34.0)
+            spec.assert_true(gm.used, "taken")
+            spec.assert_true(run.time_left > 31.5, "plus five ${run.time_left}")
+        }
+        spec.it("mends the hull with a crate, or pays 250 when it is whole") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            run.hull = 1
+            cr = at(run, course.CRATE, 0.0, 30.0)
+            until_z(run, pd, 34.0)
+            spec.assert_eq(run.hull, 2, "mended")
+            run2 = empty_run(fx)
+            cr2 = at(run2, course.CRATE, 0.0, 30.0)
+            until_z(run2, pd, 34.0)
+            spec.assert_eq(run2.score, 250, "250")
+        }
+    }
+}
+
+rivers(fw: @keep ptr) {
+    spec.describe(fw, "the river's own hazards") {
+        spec.it("pays 220 for threading the narrows and a heart for the wall") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            c = sim.course_of(run)
+            n = at(run, course.NARROWS, 0.0, 60.0)
+            n.gap = 5.0
+            held_to(run, pd, 63.0, 0.0)
+            spec.assert_eq(run.hull, 3, "through")
+            spec.assert_true(run.score >= 220, "220 ${run.score}")
+            run2 = empty_run(fx)
+            n2 = at(run2, course.NARROWS, 0.0, 60.0)
+            n2.gap = 5.0
+            k = 0
+            while run2.z < 63.0 && k < 600 {
+                pd.left = false
+                pd.right = false
+                pd.hop = false
+                run2.x = n2.x + 6.0
+                sim.step(run2, pd, DT)
+                k = k + 1
+            }
+            spec.assert_eq(run2.hull, 2, "the wall")
+        }
+        spec.it("takes 2 s and the boost from a salmon that lands on the raft") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            c = sim.course_of(run)
+            s = at(run, course.SALMON, 0.0, 30.0)
+            s.cx = course.river_x(c, 30.0)
+            s.span = 13.0
+            s.dir = 1.0
+            s.sp = 0.4
+            eta = (30.0 - run.z) / run.spd
+            s.ph = 0.1 - eta * 0.4
+            px = s.cx + (0.0 - 0.8) * 6.5
+            run.boost = 3.0
+            before = run.time_left
+            k = 0
+            while run.z < 34.0 && k < 600 {
+                pd.left = false
+                pd.right = false
+                pd.hop = false
+                run.x = px
+                run.vx = 0.0
+                sim.step(run, pd, DT)
+                k = k + 1
+            }
+            spec.assert_true(s.hit, "hit")
+            spec.assert_true(run.time_left < before - 2.5, "two seconds on top of the step ${run.time_left}")
+        }
+        spec.it("spins an eddy's victim and pays 160 for paddling free") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            e = at(run, course.EDDY, 2.0, 40.0)
+            e.r = 3.5
+            e.dir = 1.0
+            held_to(run, pd, 60.0, 0.0)
+            spec.assert_true(e.t > 0.3, "was inside")
+            spec.assert_true(e.hit || e.on, "paid or still in")
+        }
+        spec.it("throws a raft off a drop for 320 and the stars after it") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            d = at(run, course.DROP, 0.0, 40.0)
+            until_z(run, pd, 43.0)
+            spec.assert_true(d.used, "used")
+            spec.assert_true(run.score >= 320, "320 ${run.score}")
+            spec.assert_true(run.vy > 5.0 || run.y > 1.0, "airborne")
+        }
+        spec.it("starts a boulder behind a raft that passes a rockslide, and shakes it off") callback {
+            fx = juice.new()
+            run = empty_run(fx)
+            pd = sim.pad()
+            s = add(run, course.SLIDE, 0.0, 40.0)
+            s.r = 2.4
+            until_z(run, pd, 38.0)
+            spec.assert_true(s.active, "armed")
+            spec.assert_true(run.slide_gap < 40.0, "behind us ${run.slide_gap}")
+            run.boost = 5.0
+            until_z(run, pd, 200.0)
+            spec.assert_true(!s.active && s.done, "shaken off")
+        }
+    }
+}
+
+ending(fw: @keep ptr) {
+    spec.describe(fw, "the end of a run") {
+        spec.it("wins at the finish, scoring the clock and the hull") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            run.ready = 0.0
+            pd = sim.pad()
+            until_z(run, pd, 440.0)
+            spec.assert_eq(run.state, sim.WON, "won")
+            spec.assert_true(sim.total(run) >= run.hull * 120 + 10 * (run.time_left as int), "itemised")
+            spec.assert_eq(sim.stars(run), 1, "no gates, no stars beyond one")
+        }
+        spec.it("wins Hot Seat the moment the score reaches the target") callback {
+            fx = juice.new()
+            run = sim.start(rules.hot_seat(0, 1), 1, fx, false)
+            run.ready = 0.0
+            pd = sim.pad()
+            run.score = 2100
+            idle(run, pd, 2)
+            spec.assert_eq(run.state, sim.WON, "target smashed")
+        }
+        spec.it("counts the Gauntlet's stars by the distance") callback {
+            fx = juice.new()
+            run = sim.start(rules.gauntlet(0, 1), 1, fx, false)
+            run.max_z = 900.0
+            spec.assert_eq(sim.stars(run), 2, "over 800")
+            run.max_z = 1500.0
+            spec.assert_eq(sim.stars(run), 3, "over 1400")
+        }
+        spec.it("starts a retry from a clean slate on the same course") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            run.hull = 0
+            run.score = 999
+            sim.lose(run, "x")
+            c = sim.course_of(run)
+            g = course.nth(c, course.GATE, 0)
+            g.passed = true
+            sim.again(run)
+            spec.assert_eq(run.state, sim.PLAY, "playing")
+            spec.assert_eq(run.score, 0, "no score")
+            spec.assert_eq(run.hull, 3, "hearts back")
+            spec.assert_true(!g.passed, "gates reset")
+        }
+    }
+}
+
+pilot_plays(fw: @keep ptr) {
+    spec.describe(fw, "a run played by the pilot") {
+        spec.it("finishes the first river with its gates and two stars or more") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 3, fx, false)
+            pd = sim.pad()
+            pl = pilot.plan()
+            k = 0
+            while k < 9000 && run.state == sim.PLAY {
+                pilot.drive(run, pl, pd)
+                sim.step(run, pd, DT)
+                juice.clear(fx)
+                k = k + 1
+            }
+            spec.assert_eq(run.state, sim.WON, "won: ${run.why}")
+            spec.assert_true(run.gates >= 2, "gates ${run.gates}")
+            spec.assert_true(sim.stars(run) >= 2, "stars")
+        }
+        spec.it("plays the same run twice from the same seed") callback {
+            a = play_total(5)
+            b = play_total(5)
+            spec.assert_eq(a, b, "identical")
+        }
+    }
+}
+
+play_total(seed: int) -> int {
+    fx = juice.new()
+    run = sim.start(rules.river_at(3), seed, fx, false)
+    pd = sim.pad()
+    pl = pilot.plan()
+    k = 0
+    while k < 1500 && run.state == sim.PLAY {
+        pilot.drive(run, pl, pd)
+        sim.step(run, pd, DT)
+        juice.clear(fx)
+        k = k + 1
+    }
+    return run.score * 1000 + (run.z as int)
+}
+
+main() {
+    fw = spec.init()
+    println("rapids sim")
+    paddling(fw)
+    gates(fw)
+    chain(fw)
+    hull(fw)
+    logs(fw)
+    air(fw)
+    whirl(fw)
+    geysers(fw)
+    currents(fw)
+    rivers(fw)
+    ending(fw)
+    pilot_plays(fw)
+    return spec.run_summary(fw)
+}

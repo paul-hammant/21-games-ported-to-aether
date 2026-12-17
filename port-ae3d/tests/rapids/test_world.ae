@@ -1,0 +1,270 @@
+// The seams between the rules and what shows them, with a headless engine
+// (made and never run): the banks laid down a course, the set pieces put out
+// by the stage (and only those near the raft), the raft in every paint job,
+// and the HUD and every screen drawn from a run's states.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.juice
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.parts
+import kit.parts (KitModel)
+import rapids.rules
+import rapids.course
+import rapids.course (Course)
+import rapids.sim
+import rapids.sim (Run)
+import rapids.place
+import rapids.place (Place)
+import rapids.stage
+import rapids.stage (Stage)
+import rapids.raft
+import rapids.raft (Raft)
+import rapids.panels
+import rapids.mood
+
+const DT = 0.0166667
+
+counts_of(st: *Stage, which: int) -> int {
+    cn = st.counts as int[]
+    return cn[which]
+}
+
+banks(fw: @keep ptr) {
+    spec.describe(fw, "the banks") {
+        e = engine.engine_new()
+        pl = place.place(e)
+        spec.it("make two meshes down the whole course, the profile 15 points wide") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            place.lay_banks(pl, sim.course_of(run))
+            spec.assert_eq(list.size(pl.banks), 2, "a bank each side")
+            m = list.get_raw(pl.banks, 0) as *Model
+            rows = ((430.0 + 120.0) / place.STEP) as int + 2
+            spec.assert_eq(core.mesh_vertex_count(m.mesh), rows * place.PROFILE, "vertices")
+        }
+        spec.it("replace the last river's when another is laid") callback {
+            fx = juice.new()
+            a = sim.start(rules.river_at(0), 1, fx, false)
+            place.lay_banks(pl, sim.course_of(a))
+            b = sim.start(rules.river_at(8), 1, fx, false)
+            place.lay_banks(pl, sim.course_of(b))
+            spec.assert_eq(list.size(pl.banks), 2, "still two")
+            m = list.get_raw(pl.banks, 0) as *Model
+            rows = ((760.0 + 120.0) / place.STEP) as int + 2
+            spec.assert_eq(core.mesh_vertex_count(m.mesh), rows * place.PROFILE, "the new river's")
+        }
+        spec.it("are water level at the edge and rise to a wall, taller where the canyon is") callback {
+            spec.assert_true(place.bank_y(0.0, 100.0, 1.0) < 0.3, "the edge")
+            spec.assert_true(place.bank_y(15.0, 100.0, 1.0) > 4.0, "the wall")
+            spec.assert_true(place.bank_y(15.0, 100.0, 1.0) > place.bank_y(4.0, 100.0, 1.0), "rises")
+            lo = 99.0
+            hi = 0.0
+            z = 0.0
+            while z < 1000.0 {
+                cf = place.canyon(z)
+                if cf < lo { lo = cf }
+                if cf > hi { hi = cf }
+                z = z + 7.0
+            }
+            spec.assert_true(lo >= 0.55 && hi <= 1.3 && hi - lo > 0.3, "the canyon varies ${lo} to ${hi}")
+        }
+        spec.it("carry the water under the raft") callback {
+            place.follow(pl, 4.0, 90.0, DT)
+            m = pl.sea_model as *Model
+            spec.assert_true(m.position.x == 4.0 && m.position.z == 90.0, "the surface follows")
+            h = place.height(pl, 4.0, 90.0)
+            spec.assert_true(h > -0.5 && h < 0.5, "a river's surface ${h}")
+        }
+    }
+}
+
+lights(fw: @keep ptr) {
+    spec.describe(fw, "the five lights") {
+        spec.it("each have a sky hour and a fog") callback {
+            w = 0
+            while w < 5 {
+                m = mood.for_weather(w)
+                spec.assert_true(m.hour > 0.0 && m.fog_to > m.fog_from, "light ${w}")
+                w = w + 1
+            }
+            spec.assert_true(mood.for_weather(rules.STORM).rain > 0.0, "the storm rains")
+            spec.assert_true(mood.for_weather(rules.DAY).rain == 0.0, "day does not")
+            spec.assert_true(mood.for_weather(rules.NIGHT).lamps > 0.0, "night lights its lamps")
+            spec.assert_true(mood.for_weather(rules.NIGHT).hour > 20.0, "night is night")
+        }
+    }
+}
+
+stages(fw: @keep ptr) {
+    spec.describe(fw, "the stage") {
+        e = engine.engine_new()
+        st = stage.build(e)
+        spec.it("puts a gate out as poles, buoys, an arch, a banner and a target bar") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            _g = course.fresh(c, course.GATE, 3.0, 50.0)
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_POLE), 2, "poles")
+            spec.assert_eq(counts_of(st, stage.R_BUOY), 2, "buoys")
+            spec.assert_eq(counts_of(st, stage.R_ARCH), 1, "arch")
+            spec.assert_eq(counts_of(st, stage.R_BANNER), 1, "banner")
+            spec.assert_eq(counts_of(st, stage.R_GLINE), 1, "bar")
+        }
+        spec.it("puts out only the stretch of river near the raft") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            _a = course.fresh(c, course.ROCK, 0.0, 60.0)
+            _b = course.fresh(c, course.ROCK, 0.0, 400.0)
+            _d = course.fresh(c, course.ROCK, 0.0, 3.0)
+            course.sort_by_z(c)
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_ROCK), 2, "the one ahead and the one just behind")
+            run.z = 380.0
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_ROCK), 1, "only the far one now")
+        }
+        spec.it("takes a pickup out of the water once it is taken") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            gm = course.fresh(c, course.GEM, 0.0, 30.0)
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_GEM), 1, "shown")
+            gm.used = true
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_GEM), 0, "gone")
+        }
+        spec.it("grows a geyser's plume with its breath") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            sp = course.fresh(c, course.SPOUT, 0.0, 40.0)
+            sp.t = 0.0
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_PLUME), 0, "resting")
+            sp.t = 0.9
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_PLUME), 2, "blasting")
+        }
+        spec.it("draws a ring where a splash is, and lets it go") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            c = sim.course_of(run)
+            list.clear(c.items)
+            stage.ring_add(st, 1.0, 10.0, 4.0, 0xffffff)
+            stage.frame(st, run, e, DT)
+            spec.assert_eq(counts_of(st, stage.R_RING), 1, "one ring")
+            k = 0
+            while k < 90 {
+                stage.frame(st, run, e, 0.02)
+                k = k + 1
+            }
+            spec.assert_eq(counts_of(st, stage.R_RING), 0, "faded")
+        }
+        spec.it("puts a river's whole course out piece by piece without running over a pool") callback {
+            fx = juice.new()
+            k = 0
+            while k < 23 {
+                run = sim.start(rules.river_at(k), 1, fx, false)
+                z = 6.0
+                while z < (rules.river_at(k).len as float) {
+                    run.z = z
+                    stage.frame(st, run, e, DT)
+                    z = z + 60.0
+                }
+                k = k + 1
+            }
+            spec.assert_true(true, "every river laid")
+        }
+    }
+}
+
+rafts(fw: @keep ptr) {
+    spec.describe(fw, "the raft") {
+        e = engine.engine_new()
+        spec.it("is built in every paint job") callback {
+            k = 0
+            while k < rules.skin_count() {
+                rf = raft.build(e, k)
+                spec.assert_eq(rf.skin, k, "skin")
+                spec.assert_true(rf.model != null, "a model")
+                k = k + 1
+            }
+        }
+        spec.it("lies where the run puts it, rolled over by a capsize") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            rf = raft.build(e, 0)
+            raft.pose(rf, run, 0.0, 0.0)
+            m = rf.model as *KitModel
+            spec.assert_true(m.at.x == run.x && m.at.z == run.z, "at the run")
+            low = m.at.y
+            run.roll = 1.0
+            raft.pose(rf, run, 0.0, 0.0)
+            spec.assert_true(m.at.y < low - 0.2, "sunk by the roll")
+            run.y = 2.0
+            raft.pose(rf, run, 0.0, 0.0)
+            spec.assert_true(m.at.y > 1.5, "in the air")
+        }
+    }
+}
+
+screens(fw: @keep ptr) {
+    spec.describe(fw, "the HUD and the screens") {
+        e = engine.engine_new()
+        spec.it("draw from every state of a run without trouble") callback {
+            fx = juice.new()
+            run = sim.start(rules.river_at(0), 1, fx, false)
+            ch = chrome.new()
+            camp = campaign.fresh("rapids-test", 25)
+            panels.play(e, run, ch, true)
+            run.flip = 1
+            run.y = 2.0
+            run.air_t = 1.0
+            run.spin_v = 3.0
+            run.scraping = true
+            run.slide_gap = 8.0
+            panels.play(e, run, ch, false)
+            panels.title(e, "3 stars earned", 0.5)
+            panels.levels(e, camp, 3, false)
+            panels.shed(e, 12, 2, 0)
+            panels.paused(e)
+            sim.win(run)
+            rec = campaign.record(camp, 0, 3, 5000, 20.0, 0)
+            panels.result(e, run, rec, 5000, true, "RIVER RED ")
+            run2 = sim.start(rules.hot_seat(0, 1), 1, fx, false)
+            panels.play(e, run2, ch, false)
+            run3 = sim.start(rules.gauntlet(0, 1), 1, fx, false)
+            panels.play(e, run3, ch, false)
+            spec.assert_true(true, "drawn")
+        }
+        spec.it("count hearts and stars as words") callback {
+            spec.assert_str_eq(panels.stars_text(3), "* * *", "three")
+            spec.assert_str_eq(panels.stars_text(0), "- - -", "none")
+            spec.assert_str_eq(panels.hearts(2), "# # - ", "two hearts")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("rapids world")
+    banks(fw)
+    lights(fw)
+    stages(fw)
+    rafts(fw)
+    screens(fw)
+    return spec.run_summary(fw)
+}
