@@ -1,0 +1,153 @@
+// hayrun.gates: the checkpoint gates. Each stands across the lane with a
+// perfect line marked a little to one side, further out gate by gate:
+// through the gate pays points and seconds, on the line pays more and
+// builds a streak. Pure.
+
+import std.list
+import kit.num
+import kit.juice
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run)
+import hayrun.things
+import hayrun.things (Thing)
+
+const LINE_HALF = 2.7           // how near the line counts as on it
+const WIDE = 7.6                // how far from the middle still counts as through
+
+struct Gate {
+    i: int                      // the sample it stands at
+    off: float                  // the perfect line's lateral
+    x: float
+    z: float
+    y: float
+    passed: bool
+    perfect: bool
+    missed: bool
+    age: float                  // seconds since it was passed
+}
+
+gate_at(r: *Run, k: int) -> *Gate { return list.get_raw(r.gates, k) as *Gate }
+count(r: *Run) -> int { return list.size(r.gates) }
+
+// How far out gate k's line is: the first down the middle, then wider.
+line_reach(k: int) -> float {
+    if k == 0 { return 0.0 }
+    return num.least(route.ROAD_HALF - 1.4, 0.7 + 0.62 * (k as float))
+}
+
+// The gates stood along the lane, after the contract's things are laid
+// (they draw from the same seeded stream), nudged clear of any ford.
+lay(r: *Run) {
+    l = run.level_of(r)
+    road = run.road_of(r)
+    n = levels.gate_count(l)
+    k = 0
+    while k < n {
+        f = 0.45
+        if n > 1 { f = 0.05 + (k as float) * 0.83 / ((n - 1) as float) }
+        i = num.clamp_int(num.round(f * (route.N as float)), 20, 871)
+        pass = 0
+        moved = true
+        while pass < 8 && moved {
+            moved = false
+            j = 0
+            while j < things.count(r) {
+                h = things.thing_at(r, j)
+                if h.kind == things.FORD && num.abs((h.i - i) as float) < 34.0 {
+                    i = num.clamp_int(h.i + 40, 20, 871)
+                    moved = true
+                }
+                j = j + 1
+            }
+            pass = pass + 1
+        }
+        g = heap.new(Gate)
+        g.i = i
+        sgn = 1.0
+        if k >= 1 && run.draw_between(r, -1.0, 1.0) < 0.0 { sgn = -1.0 }
+        g.off = sgn * line_reach(k)
+        g.x = route.x_at(road, i)
+        g.z = route.z_at(road, i)
+        g.y = route.y_at(road, i)
+        list.add_raw(r.gates, g as ptr)
+        k = k + 1
+    }
+}
+
+// The first gate not yet reached, or null.
+ahead(r: *Run) -> *Gate {
+    k = 0
+    while k < count(r) {
+        g = gate_at(r, k)
+        if !g.passed && !g.missed { return g }
+        k = k + 1
+    }
+    return null
+}
+
+// What a gate pays at a streak: points for through, or for the line.
+worth(perfect: bool, streak: int) -> int {
+    base = 120.0
+    if perfect { base = 320.0 }
+    return num.round(base * (1.0 + (num.least_int(streak, 5) as float) * 0.25))
+}
+
+update(r: *Run, dt: float) {
+    if r.state != run.PLAY { return }
+    l = run.level_of(r)
+    road = run.road_of(r)
+    k = 0
+    while k < count(r) {
+        g = gate_at(r, k)
+        if g.passed || g.missed {
+            g.age = g.age + dt
+        } else if r.road_i >= g.i - 1 {
+            lat = route.lateral(road, g.i, r.x, r.z)
+            if num.abs(lat) >= WIDE {
+                g.missed = true
+                r.gate_streak = 0
+                run.say(r, "GATE MISSED", juice.BAD)
+                run.toast(r, "you missed the gate - stay on the lane", 1.3)
+                run.sound(r, "gate_miss", 1.0)
+            } else {
+                g.passed = true
+                g.perfect = num.abs(lat - g.off) < LINE_HALF
+                r.gates_hit = r.gates_hit + 1
+                gain = worth(g.perfect, r.gate_streak)
+                run.add_score(r, gain)
+                r.gate_bonus = r.gate_bonus + gain
+                secs = l.gate_secs
+                if g.perfect { secs = l.gate_perfect_secs }
+                run.add_time(r, secs)
+                words = "+${gain}  +${num.fixed(secs, 1)}s"
+                if g.perfect {
+                    r.gates_perfect = r.gates_perfect + 1
+                    r.gate_streak = r.gate_streak + 1
+                    r.gate_best = num.most_int(r.gate_best, r.gate_streak)
+                    run.say(r, "${words}  PERFECT LINE", juice.GOOD)
+                    if r.gate_streak > 1 {
+                        run.toast(r, "perfect line x${r.gate_streak}!", 1.0)
+                    } else {
+                        run.toast(r, "perfect line!", 1.0)
+                    }
+                    run.shake(r, 0.4)
+                    run.hit_stop(r, 0.035)
+                    run.sound(r, "gate_perfect", 1.0)
+                    run.burst(r, "gold", 16)
+                } else {
+                    r.gate_streak = 0
+                    run.say(r, words, juice.PLAIN)
+                    run.toast(r, "checkpoint +${num.fixed(secs, 1)}s", 1.0)
+                    run.shake(r, 0.25)
+                    run.sound(r, "gate", 1.0)
+                    run.burst(r, "gold", 8)
+                }
+            }
+        }
+        k = k + 1
+    }
+}

@@ -1,0 +1,389 @@
+// hayrun.drive: the tractor's motion and the trailer's behind it, as the
+// original's numbers. The tractor goes where it points (there is no side
+// slip): the engine against drag, a steering rack that tightens with
+// speed, a handbrake that loosens the yaw, a sprung hop over humps and a
+// real flight off a kicker. The trailer follows its hitch and may swing
+// 0.9 rad before it jackknifes. What the rig hits stops it by how squarely
+// it was hit, and knocks the load. Pure.
+
+import std.list
+import kit.num
+import kit.juice
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Controls)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern exp(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+// How much of the engine reaches the ground: less off the lane, in a ford,
+// on ice.
+grip(r: *Run) -> float {
+    g = 1.0
+    if r.off_road { g = g * 0.74 }
+    if r.in_ford { g = g * 0.72 }
+    if r.on_ice { g = g * 0.4 }
+    return g
+}
+
+// The most the wheels turn at a speed, radians.
+steer_most(speed: float, drifting: bool) -> float {
+    m = num.lerp(0.44, 0.205, num.clamp(speed / run.MAXV, 0.0, 1.0))
+    if drifting { m = m * 1.18 }
+    return m
+}
+
+// Speed and heading for a frame. `can` is false through the countdown and
+// once the run is over.
+motion(r: *Run, c: *Controls, can: bool, dt: float) {
+    w = can && c.thr > 0.05
+    s = can && c.thr < -0.05
+    hand = can && c.hand
+    before = r.v
+    drifting = hand && run.speed(r) > 3.2
+    vr = num.clamp(run.speed(r) / run.MAXV, 0.0, 1.0)
+    acc = 0.0
+    if w { acc = acc + run.ENGINE * grip(r) * (1.0 - num.clamp(r.v / run.MAXV, 0.0, 1.0) * 0.8) * c.thr }
+    if s {
+        if r.v > 0.4 { acc = acc - 11.5 } else { acc = acc - 4.6 }
+    }
+    if hand {
+        if drifting { acc = acc - num.sign(r.v) * 1.9 } else { acc = acc - num.sign(r.v) * 7.0 }
+    }
+    if r.state == run.DELIVER { acc = num.clamp(-3.4 * r.v, -13.0, 6.0) }
+    r.v = r.v + acc * dt
+    if !w && !s { r.v = r.v - r.v * 0.26 * dt }
+    drag = 0.007
+    if r.off_road { drag = 0.055 }
+    r.v = r.v - r.v * num.abs(r.v) * drag * dt
+    if r.in_ford { r.v = r.v - r.v * 0.95 * dt }
+    r.v = num.clamp(r.v, -7.0, run.MAXV)
+    if num.abs(r.v) < 0.03 && !w && !s { r.v = 0.0 }
+    if dt > 0.0 { r.acc = num.lerp(r.acc, (r.v - before) / dt, 0.3) }
+    // the wheel
+    turn = 0.0
+    if can { turn = num.clamp(c.steer, -1.0, 1.0) }
+    rate = 26.0
+    if turn != 0.0 {
+        rate = 20.0
+        if num.sign(turn) == num.sign(r.steer) && r.steer != 0.0 { rate = 13.0 }
+    }
+    r.steer = num.lerp(r.steer, turn * steer_most(run.speed(r), drifting), 1.0 - exp(-rate * dt))
+    want_drift = 0.0
+    if drifting { want_drift = num.clamp(num.abs(r.steer) * 2.4 + num.abs(r.omega) * 0.5, 0.0, 1.0) }
+    r.drift = num.damp(r.drift, want_drift, 7.0, dt)
+    if num.abs(r.v) > 0.05 {
+        om = (r.v / run.WHEELBASE) * tan(r.steer)
+        most = num.lerp(1.0, 0.6, vr)
+        if drifting { most = most * 1.45 }
+        if r.on_ice { most = most * 1.4 }
+        r.a = r.a + num.clamp(om, 0.0 - most, most) * dt
+    }
+    r.x = num.clamp(r.x + sin(r.a) * r.v * dt, -430.0, 430.0)
+    r.z = num.clamp(r.z + cos(r.a) * r.v * dt, -790.0, 60.0)
+    r.slip = num.abs(r.v * r.omega)
+}
+
+// Where the rig is on the lane, and what leaving it costs: a pull back
+// from the verge, a second off the clock for every second out there, and
+// the winch when it is stuck deep in a field.
+lane(r: *Run, dt: float) {
+    road = run.road_of(r)
+    r.road_i = route.nearest(road, r.x, r.z, r.road_i, 60)
+    i = r.road_i
+    r.lat = route.lateral(road, i, r.x, r.z)
+    r.prog = route.progress(road, i)
+    r.on_bridge = route.on_bridge(road, i)
+    near_end = r.prog > 0.965 || r.prog < 0.012
+    r.off_road = !near_end && num.abs(r.lat) > route.EDGE
+    if r.off_road && r.state == run.PLAY {
+        r.off_t = r.off_t + dt
+        r.off_total = r.off_total + dt
+        over = num.abs(r.lat) - route.EDGE
+        if r.off_t > 1.6 {
+            r.off_drain = r.off_drain + dt
+            if r.off_drain >= 1.0 {
+                r.off_drain = r.off_drain - 1.0
+                r.time_left = num.most(0.0, r.time_left - 1.0)
+                r.combo = 1
+                run.say(r, "-1s", juice.BAD)
+                run.sound(r, "drain", 1.0)
+                run.shake(r, 0.3)
+            }
+        }
+        if over < 7.0 {
+            pull = num.clamp(0.9 * over, 0.0, 3.4) * dt * num.clamp(1.4 - run.speed(r) / run.MAXV, 0.35, 1.0)
+            side = num.sign(r.lat)
+            r.x = r.x + route.tz_at(road, i) * pull * side
+            r.z = r.z - route.tx_at(road, i) * pull * side
+            r.stuck_t = 0.0
+        } else {
+            r.stuck_t = r.stuck_t + dt
+        }
+        if r.stuck_t > 3.5 && run.speed(r) < 1.6 {
+            r.stuck_t = 0.0
+            r.x = route.x_at(road, i)
+            r.z = route.z_at(road, i)
+            r.a = 0.35 * route.heading(road, i) + 0.65 * r.a
+            if num.abs(num.wrap_angle(route.heading(road, i) - r.a)) > 1.2 { r.a = route.heading(road, i) }
+            r.v = 0.0
+            r.theta = r.a
+            r.prev_theta = r.a
+            r.time_left = num.most(1.0, r.time_left - 4.0)
+            run.toast(r, "winched back onto the lane  -4s", 1.6)
+            run.say(r, "-4s", juice.BAD)
+            run.sound(r, "winch", 1.0)
+        }
+    } else {
+        r.off_t = 0.0
+        r.stuck_t = 0.0
+        r.off_drain = 0.0
+    }
+    al = sin(r.a) * route.tx_at(road, i) + cos(r.a) * route.tz_at(road, i)
+    if al < -0.25 && r.v > 2.5 {
+        r.wrong_way = r.wrong_way + dt
+    } else {
+        r.wrong_way = num.most(0.0, r.wrong_way - 2.0 * dt)
+    }
+    r.y = route.surface(road, r.x, r.z, i)
+}
+
+// The hop: a spring on the ground, a ballistic flight off a kicker.
+hop(r: *Run, dt: float) {
+    if r.air_t > 0.0 {
+        r.air_t = r.air_t - dt
+        r.air_time = r.air_time + dt
+        r.air_v = r.air_v - 15.0 * dt
+        r.hop = r.hop + r.air_v * dt
+        if r.hop <= 0.0 {
+            impact = num.clamp((0.0 - r.air_v) / 9.0, 0.2, 1.3)
+            r.hop = 0.0
+            r.air_t = 0.0
+            r.hop_v = 0.0
+            run.shake(r, 0.6 * impact)
+            load.jolt(r, run.rr(r, -3.0, 3.0) * impact, run.rr(r, -2.5, 2.5) * impact)
+            run.hit_stop(r, 0.04)
+            run.sound(r, "land", impact)
+            run.burst(r, "dust", 8)
+            if r.air_time > r.best_air { r.best_air = r.air_time }
+            if r.air_time > 0.45 {
+                pay = (120.0 * r.air_time) as int
+                run.add_score(r, pay)
+                run.say(r, "+${pay} BIG AIR", juice.GOOD)
+                run.toast(r, "big air! ${num.fixed(r.air_time, 1)}s", 1.4)
+                run.sound(r, "chime", 2.0)
+            }
+            r.air_time = 0.0
+        }
+        return
+    }
+    r.hop_v = r.hop_v + (-130.0 * r.hop - 14.0 * r.hop_v) * dt
+    r.hop = r.hop + r.hop_v * dt
+    if r.hop < 0.0 {
+        r.hop = 0.0
+        r.hop_v = 0.0
+    }
+    if r.hop > 0.9 {
+        r.hop = 0.9
+        r.hop_v = num.least(r.hop_v, 0.0)
+    }
+}
+
+// The lane's nine humps: a kick up, a little speed lost, the load knocked
+// to the side the wheel is turned.
+bumps(r: *Run, dt: float) {
+    road = run.road_of(r)
+    cool = r.bump_cool as float[]
+    k = 0
+    while k < route.BUMPS {
+        if cool[k] > 0.0 { cool[k] = cool[k] - dt }
+        if cool[k] <= 0.0 && num.hypot(r.x - route.bump_x(road, k), r.z - route.bump_z(road, k)) < route.BUMP_R && r.air_t <= 0.0 {
+            cool[k] = 2.5
+            j = num.clamp(run.speed(r) / run.MAXV, 0.12, 1.0)
+            r.hop_v = r.hop_v + 5.4 * j
+            r.v = r.v * (1.0 - 0.13 * j)
+            run.shake(r, 0.6 * j)
+            kick = -1.0
+            if r.steer > 0.05 {
+                kick = 1.0
+            } else if r.steer >= -0.05 && run.chance(r, 0.5) {
+                kick = 1.0
+            }
+            load.jolt(r, kick * 2.4 * j + run.rr(r, -0.6, 0.6) * j, run.rr(r, -1.5, 1.5) * j)
+            run.sound(r, "thud", j)
+        }
+        k = k + 1
+    }
+}
+
+// What a crash into `h` says, by what it was.
+crash_words(h: *Thing) -> string {
+    if h.kind == things.COW { return "MOO! - that hurt" }
+    if h.kind == things.LOG { return "LOG! - swerve next time" }
+    if h.kind == things.BULL { return "BULL! - honk next time" }
+    return "CRASH!"
+}
+
+// The tractor against one circle: pushed out, slowed by how squarely it
+// hit, turned along it. True if it touched.
+strike(r: *Run, h: *Thing) -> bool {
+    need = h.cr + run.CAR_R
+    dx = r.x - h.x
+    dz = r.z - h.z
+    d = num.hypot(dx, dz)
+    if d >= need { return false }
+    if d < 0.001 {
+        dx = 0.0 - sin(r.a)
+        dz = 0.0 - cos(r.a)
+        d = 1.0
+    }
+    nx = dx / d
+    nz = dz / d
+    gap = need - num.hypot(r.x - h.x, r.z - h.z)
+    r.x = r.x + nx * gap
+    r.z = r.z + nz * gap
+    hit = run.speed(r)
+    face = num.clamp(0.0 - (nx * sin(r.a) + nz * cos(r.a)), 0.0, 1.0)
+    if r.v < 0.0 { face = num.clamp(nx * sin(r.a) + nz * cos(r.a), 0.0, 1.0) }
+    is_hard = things.hard(h.kind)
+    is_soft = things.soft(h.kind)
+    if h.kind == things.TRUCK { h.hit = true }
+    if h.kind == things.SHEEP { things.sheep_down(r, h) }
+    if h.kind == things.BULL && h.state == things.CHARGE {
+        h.state = things.GONE
+        h.t = 0.0
+        h.solid = false
+        juice.popup(run.fx_of(r), "BULL DOWN", h.x, h.y + 3.0, h.z, juice.PLAIN)
+    }
+    if r.hit_cool > 0.0 {
+        r.v = r.v * 0.985
+    } else {
+        keep = num.lerp(0.9, 0.5, face)
+        knock = 0.34
+        if is_hard {
+            keep = num.lerp(0.94, 0.18, face)
+            knock = 0.9
+        } else if is_soft {
+            keep = num.lerp(0.99, 0.8, face)
+            knock = 0.14
+        }
+        r.v = r.v * keep
+        r.hit_cool = 0.4
+        run.shake(r, num.least(1.3, knock * num.clamp(hit / 8.0, 0.2, 1.0) * face * 1.4))
+        if hit > 2.5 {
+            if is_hard && face > 0.3 {
+                run.sound(r, "crunch", 1.0)
+            } else {
+                run.sound(r, "thud", 0.4 + 0.6 * face)
+            }
+        }
+        if hit > 3.0 && face > 0.35 {
+            k = num.clamp(hit / 8.0, 0.3, 1.0)
+            load.jolt(r, run.rr(r, -3.0, 3.0) * k, run.rr(r, -3.0, 3.0) * k)
+            freeze = 0.03
+            n = 4
+            if is_hard {
+                freeze = 0.07
+                n = 14
+            }
+            run.hit_stop(r, freeze)
+            run.burst(r, "chips", n)
+            if h.kind == things.COW { run.sound(r, "moo", 1.0) }
+            if is_hard || h.kind == things.COW {
+                run.break_combo(r)
+                run.say(r, "CRASH", juice.BAD)
+                juice.flash(run.fx_of(r))
+                run.toast(r, crash_words(h), 0.9)
+            }
+        }
+    }
+    r.a = r.a + num.wrap_angle(atan2(nx, nz) - r.a) * 0.14
+    return true
+}
+
+// The tractor against the first thing it overlaps.
+collide(r: *Run) {
+    if r.state != run.PLAY { return }
+    k = 0
+    while k < things.wall_count(r) {
+        h = things.wall_at(r, k)
+        if h.solid && strike(r, h) { return }
+        k = k + 1
+    }
+    k = 0
+    while k < things.count(r) {
+        h = things.thing_at(r, k)
+        if h.on && h.solid && strike(r, h) { return }
+        k = k + 1
+    }
+}
+
+// The trailer swung by its hitch, held inside the jackknife.
+trailer(r: *Run, dt: float) {
+    lat_h = r.v * sin(r.a - r.theta)
+    r.theta = r.theta + (lat_h / run.TRAILER_TL) * dt
+    rel = num.wrap_angle(r.theta - r.a)
+    if num.abs(rel) > run.JACKKNIFE { r.theta = r.a + num.sign(rel) * run.JACKKNIFE }
+    if dt > 0.0 { r.omega = num.lerp(r.omega, num.wrap_angle(r.theta - r.prev_theta) / dt, 0.4) }
+    r.prev_theta = r.theta
+}
+
+// One of the trailer's two circles against one thing. True if it touched.
+clip(r: *Run, h: *Thing, px: float, pz: float) -> bool {
+    need = h.cr + 1.6
+    dx = px - h.x
+    dz = pz - h.z
+    d = num.hypot(dx, dz)
+    if d >= need || d < 0.001 { return false }
+    nx = dx / d
+    nz = dz / d
+    push = (need - d) * 0.55
+    r.x = r.x + nx * push * 0.45
+    r.z = r.z + nz * push * 0.45
+    r.theta = r.theta + num.wrap_angle(atan2(nx, nz) - r.theta) * 0.09
+    r.v = r.v * 0.972
+    if h.kind == things.SHEEP { things.sheep_down(r, h) }
+    if r.hit_cool <= 0.0 && run.speed(r) > 3.0 {
+        r.hit_cool = 0.34
+        run.shake(r, 0.45)
+        load.jolt(r, run.rr(r, -2.2, 2.2), run.rr(r, -1.8, 1.8))
+        run.sound(r, "thud", 0.6)
+        if run.speed(r) > 6.0 && (h.kind == things.TREE || h.kind == things.LOG || h.kind == things.BARN) {
+            run.break_combo(r)
+            run.say(r, "TRAILER CLIPPED", juice.BAD)
+            run.toast(r, "the trailer caught - mind the length", 1.4)
+        }
+    }
+    return true
+}
+
+trailer_collide(r: *Run) {
+    if r.state != run.PLAY { return }
+    t = 0
+    while t < 2 {
+        back = 2.2 + 4.2 * (t as float)
+        px = run.hitch_x(r) - sin(r.theta) * back
+        pz = run.hitch_z(r) - cos(r.theta) * back
+        touched = false
+        k = 0
+        while k < things.wall_count(r) && !touched {
+            h = things.wall_at(r, k)
+            if h.solid { touched = clip(r, h, px, pz) }
+            k = k + 1
+        }
+        k = 0
+        while k < things.count(r) && !touched {
+            h = things.thing_at(r, k)
+            if h.on && h.solid { touched = clip(r, h, px, pz) }
+            k = k + 1
+        }
+        t = t + 1
+    }
+}

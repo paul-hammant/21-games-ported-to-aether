@@ -1,0 +1,1038 @@
+// hayrun.things: what a contract puts on the lane, and what each does: mud,
+// logs and rocks, cattle and the horn, golden bales, sheep, oncoming
+// lorries, jump kickers, windfall bales, bulls, farm barriers, flooded
+// fords, black ice, the level crossing and its train. Pure.
+//
+// A contract's layout is scattered from its own seed with the original's
+// generator and in the original's order of draws, so a lane is learnable:
+// the same contract is the same lane every time.
+
+import std.list
+import kit.num
+import kit.juice
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Bale)
+import hayrun.load
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern fmod(x: float, y: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const MUD = 0
+const LOG = 1
+const ROCK = 2
+const COW = 3
+const PRIZE = 4
+const SHEEP = 5
+const TRUCK = 6
+const RAMP = 7
+const STRAY = 8
+const BULL = 9
+const BARRIER = 10
+const FORD = 11
+const FROST = 12
+const CROSS = 13
+// what stands in the land whatever the contract
+const TREE = 20
+const BARN = 21
+const SOLID = 22
+const FENCE = 23
+const BUSH = 24
+const STRAW = 25
+
+// A bull's states, and a crossing's.
+const IDLE = 0
+const ALERT = 1
+const CHARGE = 2
+const GONE = 3
+const WARN = 1
+const PASS = 2
+
+const BARRIER_CYCLE = 6.4
+const BARRIER_LEN = 13.4
+const TRAIN_PASS = 6.4
+const TRAIN_WARN = 3.6
+
+struct Thing {
+    kind: int
+    on: bool                    // still there
+    solid: bool                 // stops the rig: a circle of `cr`
+    cr: float
+    x: float
+    z: float
+    y: float
+    hx: float                   // its home
+    hz: float
+    i: int                      // the lane sample it stands at
+    fi: float                   // a lorry's place along the lane, in samples
+    r: float                    // a mud patch's radius
+    size: float                 // a tree's scale
+    yaw: float
+    t: float
+    ph: float
+    state: int
+    lat: float
+    spd: float
+    cool: float
+    flung: float
+    ang: float                  // a barrier's or a boom's arm: 1 up, 0 across
+    dir: float                  // a train's way; a bull's charge (dx, dz)
+    dz: float
+    dd: float                   // an ice sheet's half length
+    frac: float                 // a golden bale's share of the lane
+    got: bool
+    fled: bool
+    down: bool
+    near: bool
+    scored: bool
+    hit: bool
+    calm: bool
+    was_side: float
+    inside: bool
+}
+
+struct Scatter {
+    used: ptr                   // int[]: samples already taken
+    n: int
+    o: float                    // the lateral the last spot drew
+}
+
+thing_at(r: *Run, k: int) -> *Thing { return list.get_raw(r.things, k) as *Thing }
+count(r: *Run) -> int { return list.size(r.things) }
+wall_at(r: *Run, k: int) -> *Thing { return list.get_raw(r.walls, k) as *Thing }
+wall_count(r: *Run) -> int { return list.size(r.walls) }
+
+// How many of a kind are still on the lane.
+count_of(r: *Run, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < count(r) {
+        h = thing_at(r, k)
+        if h.kind == kind && h.on { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The k-th of a kind, or null.
+nth(r: *Run, kind: int, k: int) -> *Thing {
+    n = 0
+    j = 0
+    while j < count(r) {
+        h = thing_at(r, j)
+        if h.kind == kind {
+            if n == k { return h }
+            n = n + 1
+        }
+        j = j + 1
+    }
+    return null
+}
+
+// Whether a kind stops the rig dead (hard), barely (soft) or in between.
+hard(kind: int) -> bool {
+    return kind == TREE || kind == BARN || kind == SOLID || kind == LOG || kind == TRUCK || kind == BULL || kind == BARRIER
+}
+
+soft(kind: int) -> bool { return kind == FENCE || kind == BUSH || kind == STRAW }
+
+// ── Laying a contract's lane ───────────────────────────────────────────
+
+add(r: *Run, kind: int, x: float, z: float) -> *Thing {
+    h = heap.new(Thing)
+    h.kind = kind
+    h.on = true
+    h.x = x
+    h.z = z
+    h.hx = x
+    h.hz = z
+    h.y = route.ground(run.road_of(r), x, z)
+    h.size = 1.0
+    list.add_raw(r.things, h as ptr)
+    return h
+}
+
+wall(r: *Run, kind: int, x: float, z: float, cr: float) -> *Thing {
+    h = heap.new(Thing)
+    h.kind = kind
+    h.on = true
+    h.solid = true
+    h.cr = cr
+    h.x = x
+    h.z = z
+    h.y = route.ground(run.road_of(r), x, z)
+    h.size = 1.0
+    list.add_raw(r.walls, h as ptr)
+    return h
+}
+
+taken(sc: *Scatter, i: int, gap: int) -> bool {
+    used = sc.used as int[]
+    k = 0
+    while k < sc.n {
+        d = used[k] - i
+        if d < 0 { d = 0 - d }
+        if d < gap { return true }
+        k = k + 1
+    }
+    return false
+}
+
+take(sc: *Scatter, i: int) {
+    used = sc.used as int[]
+    if sc.n < 600 {
+        used[sc.n] = i
+        sc.n = sc.n + 1
+    }
+}
+
+// A free place along the lane between shares f0 and f1, clear of the
+// bridge, the start and everything already placed; -1 when there is none.
+// `given` is the lateral to stand at, or draw one within the lane.
+spot(r: *Run, sc: *Scatter, f0: float, f1: float, given: bool, off: float, tight: bool) -> int {
+    road = run.road_of(r)
+    pass = 0
+    while pass < 2 {
+        gap = 22
+        tries = 60
+        if tight { gap = 13 }
+        if pass == 1 {
+            gap = 13
+            tries = 50
+        }
+        n = 0
+        while n < tries {
+            f = run.draw_between(r, f0, f1)
+            i = num.clamp_int(num.round(f * (route.N as float)), 0, route.N)
+            if !route.on_bridge(road, i) && i >= 40 && !taken(sc, i, gap) {
+                take(sc, i)
+                sc.o = off
+                if !given { sc.o = run.draw_between(r, -2.4, 2.4) }
+                return i
+            }
+            n = n + 1
+        }
+        pass = pass + 1
+    }
+    return -1
+}
+
+// The original's scatter for the simple kinds: a spot, and the thing stood
+// there (logs and rocks nearer the middle).
+put(r: *Run, sc: *Scatter, kind: int, obstacle: bool) -> *Thing {
+    off = 0.0
+    if obstacle { off = run.draw_between(r, -1.5, 1.5) }
+    i = spot(r, sc, 0.1, 0.93, obstacle, off, false)
+    if i < 0 { return null }
+    road = run.road_of(r)
+    h = add(r, kind, route.side_x(road, i, sc.o), route.side_z(road, i, sc.o))
+    h.i = i
+    h.lat = sc.o
+    return h
+}
+
+// A spot kept clear of the river bridge's approaches (ice, crossings).
+spot_off_river(r: *Run, sc: *Scatter, f0: float, f1: float) -> int {
+    road = run.road_of(r)
+    i = spot(r, sc, f0, f1, false, 0.0, false)
+    tries = 0
+    while i >= 0 && num.abs((i - road.cross) as float) < 46.0 && tries < 10 {
+        i = spot(r, sc, f0, f1, false, 0.0, false)
+        tries = tries + 1
+    }
+    return i
+}
+
+coin(r: *Run) -> bool { return run.draw(r) < 0.5 }
+
+// Everything a contract puts on the lane, from its seed.
+lay(r: *Run) {
+    l = run.level_of(r)
+    road = run.road_of(r)
+    r.lcg = levels.seed(l.id) as float
+    sc = heap.new(Scatter)
+    sc.used = calloc(600, 4)
+    k = 0
+    while k < l.frost {
+        i = spot_off_river(r, sc, 0.12, 0.9)
+        if i >= 0 {
+            h = add(r, FROST, route.x_at(road, i), route.z_at(road, i))
+            h.i = i
+            h.yaw = run.draw_between(r, 0.0, 6.0)
+            h.dd = run.draw_between(r, 5.5, 8.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.cross {
+        i = spot_off_river(r, sc, 0.2, 0.86)
+        if i >= 0 {
+            d = -52
+            while d <= 52 {
+                take(sc, i + d)
+                d = d + 4
+            }
+            h = add(r, CROSS, route.x_at(road, i), route.z_at(road, i))
+            h.i = i
+            h.ph = run.draw_between(r, 2.5, 6.0)
+            h.ang = 1.0
+            h.yaw = route.heading(road, i)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.mud {
+        h = put(r, sc, MUD, false)
+        if h != null {
+            h.r = run.draw_between(r, 3.4, 4.8)
+            h.size = run.draw_between(r, 0.8, 1.2)
+            h.yaw = run.draw_between(r, 0.0, 6.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.logs {
+        h = put(r, sc, LOG, true)
+        if h != null {
+            h.yaw = route.heading(road, h.i) + run.draw_between(r, -0.22, 0.22)
+            h.solid = true
+            h.cr = 2.4
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < num.least_int(2, l.logs) {
+        h = put(r, sc, ROCK, true)
+        if h != null {
+            h.yaw = run.draw_between(r, 0.0, 6.0)
+            h.solid = true
+            h.cr = 1.7
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.cattle {
+        h = put(r, sc, COW, false)
+        if h != null {
+            h.yaw = 0.0
+            if !coin(r) { h.yaw = num.PI }
+            h.yaw = h.yaw + run.draw_between(r, -0.5, 0.5)
+            h.solid = true
+            h.cr = 1.9
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.prize {
+        h = put(r, sc, PRIZE, false)
+        if h != null {
+            _side = coin(r)
+            _far = run.draw_between(r, 4.5, 7.5)
+            h.yaw = run.draw_between(r, 0.0, 6.0)
+            h.frac = (h.i as float) / (route.N as float)
+        }
+        k = k + 1
+    }
+    placed = 0
+    flock = 0
+    while flock < 3 && placed < l.sheep {
+        i = spot(r, sc, 0.12, 0.9, false, 0.0, false)
+        if i >= 0 {
+            n = num.least_int(l.sheep - placed, floor(3.0 + run.draw(r) * 3.0) as int)
+            j = 0
+            while j < n {
+                off = sc.o + run.draw_between(r, -3.4, 3.4)
+                al = run.draw_between(r, -3.4, 3.4)
+                x = route.side_x(road, i, off) + route.tx_at(road, i) * al
+                z = route.side_z(road, i, off) + route.tz_at(road, i) * al
+                h = add(r, SHEEP, x, z)
+                h.i = i
+                h.yaw = 0.0
+                if !coin(r) { h.yaw = num.PI }
+                h.yaw = h.yaw + run.draw_between(r, -0.7, 0.7)
+                h.ph = (j as float) * 1.7
+                h.solid = true
+                h.cr = 1.05
+                j = j + 1
+            }
+            placed = placed + n
+        }
+        flock = flock + 1
+    }
+    k = 0
+    while k < l.traffic {
+        h = add(r, TRUCK, 0.0, 0.0)
+        h.spd = run.draw_between(r, 9.5, 12.5)
+        h.lat = run.draw_between(r, 1.7, 2.7)
+        h.fi = (0.3 + 0.3 * (k as float)) * (route.N as float)
+        h.solid = true
+        h.cr = 2.3
+        truck_place(r, h)
+        k = k + 1
+    }
+    k = 0
+    while k < l.ramps {
+        i = spot(r, sc, 0.18, 0.88, false, 0.0, false)
+        if i >= 0 {
+            yaw = route.heading(road, i) + run.draw_between(r, -0.1, 0.1)
+            off = sc.o + run.draw_between(r, -1.4, 1.4)
+            h = add(r, RAMP, route.side_x(road, i, off), route.side_z(road, i, off))
+            h.i = i
+            h.yaw = yaw
+            h.y = route.y_at(road, i)
+        }
+        k = k + 1
+    }
+    k = 0
+    r.stray_total = 0
+    while k < l.stray {
+        i = spot(r, sc, 0.08, 0.94, false, 0.0, true)
+        if i >= 0 {
+            off = sc.o
+            if k % 3 == 2 {
+                side = -1.0
+                if !coin(r) { side = 1.0 }
+                off = off + side * (route.ROAD_HALF + run.draw_between(r, 3.5, 6.5))
+            } else {
+                off = off + run.draw_between(r, -2.6, 2.6)
+            }
+            h = add(r, STRAY, route.side_x(road, i, off), route.side_z(road, i, off))
+            h.i = i
+            h.yaw = run.draw_between(r, 0.0, 6.28)
+            r.stray_total = r.stray_total + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.bulls {
+        i = spot(r, sc, 0.14, 0.92, false, 0.0, false)
+        if i >= 0 {
+            side = -1.0
+            if !coin(r) { side = 1.0 }
+            off = sc.o + side * (route.ROAD_HALF + run.draw_between(r, 6.0, 11.0))
+            h = add(r, BULL, route.side_x(road, i, off), route.side_z(road, i, off))
+            h.i = i
+            h.yaw = run.draw_between(r, -0.4, 0.4)
+            h.cr = 2.0
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.barriers {
+        i = spot(r, sc, 0.16, 0.9, false, 0.0, false)
+        if i >= 0 {
+            off = sc.o - (route.ROAD_HALF + 1.7)
+            h = add(r, BARRIER, route.side_x(road, i, off), route.side_z(road, i, off))
+            h.i = i
+            h.t = run.draw_between(r, 0.0, 4.0)
+            h.ang = 1.15
+            h.solid = true
+            h.cr = 0.9
+            h.yaw = route.heading(road, i)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < l.ford {
+        i = spot(r, sc, 0.14, 0.9, false, 0.0, false)
+        if i >= 0 {
+            h = add(r, FORD, route.x_at(road, i), route.z_at(road, i))
+            h.i = i
+            h.y = route.y_at(road, i)
+            h.yaw = route.heading(road, i)
+        }
+        k = k + 1
+    }
+    free(sc.used)
+    heap.free(sc)
+}
+
+// What stands in the land on every contract: the barn and its silo, the
+// yard's sign and fences, and the trees along the verges.
+land(r: *Run) {
+    road = run.road_of(r)
+    _a = wall(r, BARN, -6.4, route.BARN_Z, 4.4)
+    _b = wall(r, BARN, -2.2, route.BARN_Z, 4.4)
+    _c = wall(r, BARN, 2.2, route.BARN_Z, 4.4)
+    _d = wall(r, BARN, 6.4, route.BARN_Z, 4.4)
+    _e = wall(r, BARN, 13.5, -717.0, 3.5)
+    _f = wall(r, SOLID, 9.0, -694.0, 0.8)
+    k = 0
+    while k < 6 {
+        z = -691.0 - (k as float) * 5.0
+        _l = wall(r, FENCE, -16.0, z, 0.6)
+        _r = wall(r, FENCE, 16.0, z, 0.6)
+        k = k + 1
+    }
+    // trees: one each side every 14 samples or so, 13 to 30 m out, by a
+    // fixed pattern (the original's forest is not reproduced tree for tree)
+    i = 30
+    n = 0
+    while i < route.N - 30 {
+        side = 1.0
+        if n % 2 == 1 { side = -1.0 }
+        wob = sin((n as float) * 12.9898) * 43758.5453
+        u = wob - floor(wob)
+        off = side * (13.0 + u * 17.0)
+        x = route.side_x(road, i, off)
+        z = route.side_z(road, i, off)
+        j = route.nearest_anywhere(road, x, z)
+        clear = num.abs(route.lateral(road, j, x, z)) > 11.5 || num.abs(route.along(road, j, x, z)) > 11.5
+        dry = route.ground(road, x, z) > route.WATER_Y + 1.2
+        far = num.hypot(x - route.YARD_X, z - route.YARD_Z) > 34.0
+        if clear && dry && far {
+            h = wall(r, TREE, x, z, 1.0)
+            h.size = 0.8 + u * 0.7
+            h.cr = h.size
+            h.yaw = u * 6.28
+            if n % 5 == 3 {
+                h.kind = BUSH
+                h.cr = 0.85
+            }
+        }
+        n = n + 1
+        i = i + 7
+    }
+}
+
+// ── What each does ─────────────────────────────────────────────────────
+
+dist(h: *Thing, r: *Run) -> float { return num.hypot(r.x - h.x, r.z - h.z) }
+
+// Which side of the rig's line a thing is on, as the original chose where
+// an animal runs to.
+flee_side(h: *Thing, r: *Run) -> float {
+    s = (h.x - r.x) * cos(r.a) - (h.z - r.z) * sin(r.a)
+    if s < 0.0 { return -1.0 }
+    return 1.0
+}
+
+truck_place(r: *Run, h: *Thing) {
+    road = run.road_of(r)
+    i = num.clamp_int(floor(h.fi) as int, 0, route.N - 1)
+    u = h.fi - (i as float)
+    cx = num.lerp(route.x_at(road, i), route.x_at(road, i + 1), u)
+    cz = num.lerp(route.z_at(road, i), route.z_at(road, i + 1), u)
+    h.x = cx - route.tz_at(road, i) * h.lat
+    h.z = cz + route.tx_at(road, i) * h.lat
+    h.hx = cx
+    h.hz = cz
+    h.y = route.y_at(road, i)
+    h.yaw = route.heading(road, i) + num.PI
+    h.i = i
+}
+
+sheep_down(r: *Run, h: *Thing) {
+    if h.down { return }
+    h.down = true
+    h.solid = false
+    run.add_score(r, -250)
+    run.break_combo(r)
+    run.say(r, "-250 SHEEP DOWN", juice.BAD)
+    run.toast(r, "a sheep is down! -250", 1.5)
+    run.shake(r, 0.6)
+    run.hit_stop(r, 0.05)
+    run.sound(r, "sheep", 1.0)
+}
+
+// The horn: sheep scatter, a bull turns, cattle move off the lane.
+horn(r: *Run) {
+    if r.state != run.PLAY || r.horn_cool > 0.0 { return }
+    r.horn_cool = 0.7
+    run.sound(r, "horn", 1.0)
+    k = 0
+    while k < count(r) {
+        h = thing_at(r, k)
+        d = dist(h, r)
+        if h.on && h.kind == SHEEP && !h.fled && !h.down && d < 22.0 {
+            h.fled = true
+            h.t = 0.0
+            juice.popup(run.fx_of(r), "HERD CLEAR", h.x, h.y + 2.0, h.z, juice.GOOD)
+        } else if h.on && h.kind == BULL && (h.state == ALERT || h.state == CHARGE) && d < 45.0 {
+            h.calm = true
+            if h.state != CHARGE {
+                h.state = GONE
+                h.t = 0.0
+                h.solid = false
+            }
+            juice.popup(run.fx_of(r), "BULL TURNED", h.x, h.y + 3.0, h.z, juice.GOOD)
+            run.add_score(r, 150)
+            run.toast(r, "the bull peeled off - nice horn", 1.4)
+        } else if h.on && h.kind == COW && !h.fled && d < 26.0 {
+            h.fled = true
+            h.t = 0.0
+            run.sound(r, "moo", 1.0)
+            juice.popup(run.fx_of(r), "+100 CLEARED", h.x, h.y + 3.0, h.z, juice.GOOD)
+            run.add_score(r, 100)
+        }
+        k = k + 1
+    }
+}
+
+mud(r: *Run, h: *Thing, dt: float) {
+    if dist(h, r) >= h.r { return }
+    r.in_mud = true
+    if run.speed(r) > 2.0 {
+        h.t = h.t + dt
+        if h.t > 0.16 {
+            h.t = 0.0
+            run.burst(r, "mud", 2)
+            juice.rumble(run.fx_of(r), 0.2)
+            if run.chance(r, 0.25) { run.sound(r, "mud", 1.0) }
+        }
+    }
+}
+
+cow(r: *Run, h: *Thing, dt: float) {
+    if !h.fled { return }
+    h.t = h.t + dt / 3.2
+    side = flee_side(h, r)
+    tx = h.hx + side * 9.0 * cos(r.a + 1.57)
+    tz = h.hz + side * 9.0 * sin(r.a + 1.57)
+    u = route.smoothstep(h.t)
+    h.x = num.lerp(h.hx, tx, u)
+    h.z = num.lerp(h.hz, tz, u)
+    if h.t >= 1.0 {
+        h.on = false
+        h.solid = false
+    }
+}
+
+prize(r: *Run, h: *Thing, dt: float) {
+    if h.got || dist(h, r) >= 5.0 { return }
+    if run.speed(r) >= 11.0 {
+        if run.chance(r, dt * 3.0) { run.toast(r, "slow down to pick it up", 1.4) }
+        return
+    }
+    if !load.take_on(r, h.x, h.y + 0.7, h.z, true) {
+        if run.chance(r, dt * 2.0) { run.toast(r, "trailer full - no room for gold", 1.4) }
+        return
+    }
+    h.got = true
+    h.on = false
+    r.prize_loaded = r.prize_loaded + 1
+    r.mass = 1.0 + (r.prize_loaded as float) * 0.07
+    run.add_score(r, 400)
+    run.say(r, "+400 GOLDEN BALE", juice.GOOD)
+    run.sound(r, "chime", 3.0)
+    run.burst(r, "gold", 18)
+    run.hit_stop(r, 0.05)
+    run.toast(r, "golden bale loaded - the trailer is heavier now", 1.8)
+}
+
+stray(r: *Run, h: *Thing, dt: float) {
+    if h.got || dist(h, r) >= 4.2 { return }
+    if run.speed(r) >= 13.0 {
+        if run.chance(r, dt * 3.0) { run.toast(r, "slow down to scoop it up", 1.4) }
+        return
+    }
+    if !load.take_on(r, h.x, h.y + 0.7, h.z, false) {
+        if run.chance(r, dt * 2.0) { run.toast(r, "trailer is full - leave the windfalls", 1.4) }
+        return
+    }
+    h.got = true
+    h.on = false
+    r.stray_got = r.stray_got + 1
+    r.mass = 1.0 + ((r.prize_loaded + r.stray_got) as float) * 0.055
+    gain = 150 + r.stray_got * 50
+    run.add_score(r, gain)
+    run.add_time(r, 3.0)
+    run.say(r, "+${gain}  WINDFALL BALE  +3s", juice.GOOD)
+    run.sound(r, "chime", 2.0)
+    run.shake(r, 0.3)
+    run.toast(r, "windfall bale loaded (${r.stray_got}/${r.stray_total})", 1.4)
+}
+
+sheep(r: *Run, h: *Thing, dt: float) {
+    if h.down { return }
+    if h.fled {
+        h.t = h.t + dt / 2.8
+        side = flee_side(h, r)
+        u = route.smoothstep(h.t)
+        h.x = h.hx + side * 11.0 * cos(r.a + 1.57) * u
+        h.z = h.hz + side * 11.0 * sin(r.a + 1.57) * u
+        if h.t >= 1.0 {
+            h.on = false
+            h.solid = false
+        }
+        return
+    }
+    h.ph = h.ph + dt
+    h.x = h.hx + sin(h.ph * 0.31) * 1.5
+    h.z = h.hz + cos(h.ph * 0.24) * 1.2
+    if dist(h, r) < 13.0 + run.speed(r) * 0.9 {
+        h.fled = true
+        h.t = 0.0
+        h.hx = h.x
+        h.hz = h.z
+        run.sound(r, "bleat", 1.0)
+    }
+}
+
+truck(r: *Run, h: *Thing, dt: float) {
+    road = run.road_of(r)
+    h.fi = h.fi - h.spd * dt / road.seg
+    if h.fi < ((r.road_i - 26) as float) || h.fi < 3.0 {
+        ni = r.road_i + 150
+        if ni >= route.N - 3 {
+            h.on = false
+            h.solid = false
+            return
+        }
+        h.fi = ni as float
+        h.near = false
+        h.scored = false
+        h.hit = false
+        h.lat = run.rr(r, 1.7, 2.7)
+        h.spd = run.rr(r, 9.5, 12.5)
+    }
+    truck_place(r, h)
+    if num.hypot(r.x - h.hx, r.z - h.hz) < 15.8 {
+        pl = route.lateral(road, h.i, r.x, r.z)
+        want = pl - 3.6
+        if pl > 0.0 { want = pl + 3.6 }
+        h.lat = num.clamp(h.lat + num.clamp(want - h.lat, -4.0, 4.0) * num.least(1.0, dt * 3.5), -4.2, 4.2)
+        truck_place(r, h)
+    }
+    if dist(h, r) < 7.5 && !h.near {
+        h.near = true
+        if !h.hit {
+            run.sound(r, "lorry_horn", 1.0)
+            run.toast(r, "ONCOMING TRAFFIC!", 0.9)
+        }
+    }
+    if h.near && !h.scored && !h.hit && h.fi < ((r.road_i - 5) as float) {
+        h.scored = true
+        r.near_misses = r.near_misses + 1
+        run.add_score(r, 200)
+        run.say(r, "+200 NEAR MISS", juice.GOOD)
+        run.sound(r, "near_miss", 1.0)
+    }
+}
+
+ramp(r: *Run, h: *Thing, dt: float) {
+    if h.cool > 0.0 { h.cool = h.cool - dt }
+    dx = r.x - h.x
+    dz = r.z - h.z
+    al = dx * sin(h.yaw) + dz * cos(h.yaw)
+    lt = dx * cos(h.yaw) - dz * sin(h.yaw)
+    if h.cool > 0.0 || r.air_t > 0.0 || r.v <= 4.0 || num.abs(al) >= 2.4 || num.abs(lt) >= 2.5 { return }
+    h.cool = 2.5
+    j = num.clamp(r.v / run.MAXV, 0.2, 1.0)
+    r.air_t = 1.0
+    r.air_v = num.clamp(r.v * 0.85, 5.0, 13.0)
+    r.air_time = 0.0
+    r.hop = num.most(r.hop, 0.1)
+    r.hop_v = 0.0
+    r.v = r.v * (1.0 - 0.05 * j)
+    load.jolt(r, run.rr(r, -1.2, 1.2) * j, run.rr(r, -0.8, 0.8) * j)
+    run.shake(r, 0.5 * j)
+    run.sound(r, "ramp", j)
+}
+
+bull(r: *Run, h: *Thing, dt: float) {
+    d = dist(h, r)
+    if h.state == IDLE {
+        h.ph = h.ph + dt
+        h.x = h.hx + sin(h.ph * 0.23) * 2.2
+        h.z = h.hz + cos(h.ph * 0.19) * 1.8
+        if d > 4.0 && d < 30.0 {
+            h.state = ALERT
+            h.t = 0.0
+            juice.popup(run.fx_of(r), "BULL!", h.x, h.y + 3.0, h.z, juice.BAD)
+            run.toast(r, "BULL CHARGING - brake, swerve or honk", 1.6)
+            run.sound(r, "bull", 1.0)
+        }
+    } else if h.state == ALERT {
+        h.t = h.t + dt
+        h.yaw = atan2(r.x - h.x, r.z - h.z)
+        if h.t >= 0.85 {
+            h.state = CHARGE
+            h.t = 0.0
+            h.dir = (r.x - h.x) / num.most(d, 0.01)
+            h.dz = (r.z - h.z) / num.most(d, 0.01)
+            h.solid = true
+        }
+    } else if h.state == CHARGE {
+        h.t = h.t + dt
+        sp = 13.5
+        if h.calm { sp = 7.5 }
+        h.x = h.x + h.dir * sp * dt
+        h.z = h.z + h.dz * sp * dt
+        h.yaw = atan2(h.dir, h.dz)
+        past = h.t > 2.4 && d > 6.0 && ((h.x - h.hx) * h.dir + (h.z - h.hz) * h.dz) > 0.0
+        if h.calm || h.t > 3.4 || past {
+            h.state = GONE
+            h.t = 0.0
+            h.solid = false
+        }
+    } else {
+        h.t = h.t + dt
+        back = num.hypot(h.hx - h.x, h.hz - h.z)
+        if back > 0.2 {
+            h.x = h.x + (h.hx - h.x) / back * 7.0 * dt
+            h.z = h.z + (h.hz - h.z) / back * 7.0 * dt
+            h.yaw = atan2(h.hx - h.x, h.hz - h.z)
+        }
+        if h.t > 4.0 { h.on = false }
+    }
+}
+
+// Where a barrier's arm wants to be at `cyc` seconds into its cycle: 1 up.
+barrier_want(cyc: float) -> float {
+    if cyc < 0.9 { return 1.0 }
+    if cyc < 3.4 { return num.lerp(1.0, 0.06, route.smoothstep((cyc - 0.9) / 0.8)) }
+    if cyc < 5.6 { return 0.06 }
+    return num.lerp(0.06, 1.0, route.smoothstep((cyc - 5.6) / 0.8))
+}
+
+// True while a barrier's amber lamp warns of the drop.
+barrier_lamp(h: *Thing) -> bool {
+    cyc = fmod(h.t, BARRIER_CYCLE)
+    return cyc > 0.2 && cyc < 1.1
+}
+
+barrier(r: *Run, h: *Thing, dt: float) {
+    road = run.road_of(r)
+    h.t = h.t + dt
+    want = barrier_want(fmod(h.t, BARRIER_CYCLE))
+    if h.flung > 0.0 {
+        h.flung = h.flung - dt
+        want = 1.05
+    }
+    if h.cool > 0.0 { h.cool = h.cool - dt }
+    h.ang = h.ang + (want - h.ang) * num.clamp(dt * 9.0, 0.0, 1.0)
+    if h.ang >= 0.45 || h.cool > 0.0 || h.flung > 0.0 { return }
+    // the arm: from the post across the lane
+    ux = 0.0 - route.tz_at(road, h.i)
+    uz = route.tx_at(road, h.i)
+    t = num.clamp((r.x - h.x) * ux + (r.z - h.z) * uz, 0.0, BARRIER_LEN)
+    px = h.x + ux * t
+    pz = h.z + uz * t
+    if num.hypot(r.x - px, r.z - pz) >= 2.1 || r.hop > 3.0 { return }
+    h.cool = 2.2
+    h.flung = 1.6
+    r.v = r.v * 0.35
+    r.hit_cool = 0.5
+    run.shake(r, 0.8)
+    run.hit_stop(r, 0.06)
+    load.jolt(r, run.rr(r, -3.0, 3.0), run.rr(r, -3.0, 3.0))
+    run.break_combo(r)
+    run.say(r, "BARRIER!", juice.BAD)
+    run.toast(r, "the farm gate - watch the amber", 1.4)
+    juice.flash(run.fx_of(r))
+    run.sound(r, "crunch", 0.8)
+}
+
+ford(r: *Run, h: *Thing, dt: float) {
+    road = run.road_of(r)
+    al = route.along(road, h.i, r.x, r.z)
+    lt = route.lateral(road, h.i, r.x, r.z)
+    inside = num.abs(al) < 6.2 && num.abs(lt) < route.ROAD_HALF + 2.6
+    sp = run.speed(r)
+    if inside {
+        r.in_ford = true
+        if !h.inside && sp > 1.4 {
+            run.say(r, "FORD!", juice.PLAIN)
+            run.toast(r, "flooded ford - keep the throttle on", 1.3)
+            run.hit_stop(r, 0.03)
+            run.sound(r, "splash", 1.0)
+        }
+        if sp > 1.4 {
+            h.t = h.t + dt
+            if h.t > 0.055 {
+                h.t = 0.0
+                run.burst(r, "spray", 3)
+                juice.rumble(run.fx_of(r), 0.15)
+                if run.chance(r, 0.3) { run.sound(r, "splash", 0.6) }
+                if run.chance(r, 0.35) { load.jolt(r, run.rr(r, -0.7, 0.7), run.rr(r, -0.9, 0.3)) }
+            }
+        }
+    }
+    h.inside = inside
+}
+
+frost(r: *Run, h: *Thing, dt: float) {
+    road = run.road_of(r)
+    al = route.along(road, h.i, r.x, r.z)
+    lt = route.lateral(road, h.i, r.x, r.z)
+    inside = num.abs(al) <= h.dd && num.abs(lt) <= route.ROAD_HALF + 1.4
+    if inside {
+        r.on_ice = true
+        if !h.inside {
+            r.ice_run = 0.0
+            run.sound(r, "ice", 1.0)
+        }
+        r.ice_run = r.ice_run + dt
+        if run.speed(r) > 1.6 {
+            h.t = h.t + dt
+            if h.t > 0.07 {
+                h.t = 0.0
+                juice.rumble(run.fx_of(r), 0.1)
+                if run.chance(r, 0.2) { load.jolt(r, run.rr(r, -1.0, 1.0), run.rr(r, -1.1, 1.1)) }
+            }
+        }
+    } else if h.inside && r.ice_run > 0.55 {
+        pay = num.round((110.0 + r.ice_run * 60.0) * (r.combo as float))
+        run.add_score(r, pay)
+        run.say(r, "ICE LINE +${pay}", juice.GOOD)
+        run.sound(r, "chime", 2.0)
+        run.toast(r, "clean line on the ice  +${pay}", 1.4)
+        r.ice_run = 0.0
+    }
+    h.inside = inside
+}
+
+// Where the train's nose is along its track, metres from the lane; it
+// runs from -86 to 90 in its pass.
+train_at(h: *Thing) -> float {
+    prog = 1.0 - h.ph / TRAIN_PASS
+    return h.dir * (-86.0 + 176.0 * prog)
+}
+
+crossing(r: *Run, h: *Thing, dt: float) {
+    road = run.road_of(r)
+    al = route.along(road, h.i, r.x, r.z)
+    across = 0.0 - route.lateral(road, h.i, r.x, r.z)
+    sp = run.speed(r)
+    h.ph = h.ph - dt
+    if h.cool > 0.0 { h.cool = h.cool - dt }
+    want = 1.0
+    if h.state == IDLE {
+        if h.ph <= 0.0 {
+            h.state = WARN
+            h.ph = TRAIN_WARN
+            h.dir = -1.0
+            if run.chance(r, 0.5) { h.dir = 1.0 }
+            h.scored = false
+            h.hit = false
+            h.t = 0.0
+            run.sound(r, "train_horn", 1.0)
+            run.toast(r, "level crossing - the train is coming", 1.9)
+        }
+    } else if h.state == WARN {
+        want = 1.0 - 0.96 * route.smoothstep((TRAIN_WARN - h.ph) / 1.5)
+        h.t = h.t + dt
+        if h.t > 0.4 {
+            h.t = 0.0
+            if num.abs(al) < 90.0 { run.sound(r, "bell", 1.0) }
+        }
+        if h.ph <= 0.0 {
+            h.state = PASS
+            h.ph = TRAIN_PASS
+        }
+    } else {
+        want = 0.04
+        nose = train_at(h)
+        lo = nose - 42.0
+        hi = nose + 8.0
+        if h.dir < 0.0 {
+            lo = nose - 8.0
+            hi = nose + 42.0
+        }
+        if num.abs(al) < 16.0 { juice.rumble(run.fx_of(r), (1.0 - num.abs(al) / 16.0) * dt * 6.0) }
+        if !h.hit && num.abs(al) < 3.4 && across > lo - 2.0 && across < hi + 2.0 && sp > 0.0 {
+            h.hit = true
+            r.v = 0.0 - r.v * 0.12
+            r.hit_cool = 1.3
+            run.shake(r, 1.4)
+            run.hit_stop(r, 0.15)
+            k = 0
+            dropped = false
+            while k < run.SLOTS && !dropped {
+                b = run.bale_at(r, k)
+                if b.st == run.B_LOAD {
+                    load.drop(r, b, false)
+                    dropped = true
+                }
+                k = k + 1
+            }
+            run.break_combo(r)
+            run.add_score(r, -300)
+            run.say(r, "HIT BY THE TRAIN", juice.BAD)
+            run.toast(r, "you were on the crossing - that cost you a bale", 2.4)
+            run.sound(r, "train_horn", 1.0)
+            run.sound(r, "crunch", 1.0)
+            juice.flash(run.fx_of(r))
+        }
+        if h.ang < 0.5 && h.cool <= 0.0 && num.abs(al) < 1.7 && num.abs(across) < route.ROAD_HALF + 3.0 && !h.hit {
+            h.cool = 1.6
+            r.v = r.v * -0.2
+            r.hit_cool = 0.4
+            run.shake(r, 0.7)
+            run.hit_stop(r, 0.05)
+            load.jolt(r, run.rr(r, -2.4, 2.4), run.rr(r, -1.2, 1.2))
+            run.break_combo(r)
+            run.say(r, "BOOM!", juice.BAD)
+            run.toast(r, "the boom is down - wait for the train to pass", 1.6)
+            run.sound(r, "thud", 1.0)
+        }
+        if h.ph <= 0.0 {
+            h.state = IDLE
+            h.ph = run.rr(r, 5.5, 9.5)
+        }
+    }
+    h.ang = h.ang + (want - h.ang) * num.clamp(dt * 5.0, 0.0, 1.0)
+    side = 1.0
+    if al < 0.0 { side = -1.0 }
+    if h.state != PASS && h.was_side != 0.0 && side != h.was_side && !h.scored && !h.hit && sp > 2.0 {
+        h.scored = true
+        pay = num.round(180.0 * (r.combo as float))
+        run.add_score(r, pay)
+        run.say(r, "BEAT THE TRAIN +${pay}", juice.GOOD)
+        run.sound(r, "chime", 2.0)
+        run.toast(r, "clear of the line  +${pay}", 1.4)
+    }
+    h.was_side = side
+}
+
+// A frame of everything on the lane. Says what the rig stands in (mud, a
+// ford, ice) for hayrun.drive and hayrun.load to read next.
+update(r: *Run, dt: float) {
+    r.in_mud = false
+    r.in_ford = false
+    r.on_ice = false
+    if r.horn_cool > 0.0 { r.horn_cool = r.horn_cool - dt }
+    if r.state != run.PLAY { return }
+    k = 0
+    while k < count(r) {
+        h = thing_at(r, k)
+        if h.on {
+            if h.kind == MUD {
+                mud(r, h, dt)
+            } else if h.kind == COW {
+                cow(r, h, dt)
+            } else if h.kind == PRIZE {
+                prize(r, h, dt)
+            } else if h.kind == SHEEP {
+                sheep(r, h, dt)
+            } else if h.kind == TRUCK {
+                truck(r, h, dt)
+            } else if h.kind == RAMP {
+                ramp(r, h, dt)
+            } else if h.kind == STRAY {
+                stray(r, h, dt)
+            } else if h.kind == BULL {
+                bull(r, h, dt)
+            } else if h.kind == BARRIER {
+                barrier(r, h, dt)
+            } else if h.kind == FORD {
+                ford(r, h, dt)
+            } else if h.kind == FROST {
+                frost(r, h, dt)
+            } else if h.kind == CROSS {
+                crossing(r, h, dt)
+            }
+        }
+        k = k + 1
+    }
+}

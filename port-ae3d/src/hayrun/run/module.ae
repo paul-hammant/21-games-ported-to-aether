@@ -1,0 +1,386 @@
+// hayrun.run: one run of a contract as numbers: the rig, the bales, the
+// clock, the score and its clean-driving combo, and what the frame said.
+// Pure: no window, no engine. hayrun.drive, load, things, gates and jobs
+// move it on; hayrun.sim steps them in order.
+//
+// Headings are radians with 0 toward +z; the rig starts facing pi (north,
+// -z). Lengths are metres, speeds metres a second.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+
+extern fmod(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const G = 9.8
+const MAXV = 16.5
+const WHEELBASE = 2.9
+const ENGINE = 8.0
+const CAR_R = 1.85              // the tractor's circle
+const HITCH_BACK = 2.6          // the hitch, behind the tractor's middle
+const TRAILER_TL = 6.3          // hitch to the trailer's axle
+const JACKKNIFE = 0.9           // the most the trailer swings from the tractor's line
+const COUNTDOWN = 1.8
+
+// The trailer's deck, in its own frame: x across, z back from the hitch.
+const DECK_HW = 2.42
+const DECK_Z0 = -1.62
+const DECK_Z1 = -7.98
+const DECK_TOP = 1.13
+const BALE_SX = 1.42            // a drum's length, across the deck
+const BALE_D = 1.4              // its diameter
+const HX = 1.71                 // a bale's most |x| before the side rail
+const HZF = -2.32               // the head board
+const HZB = -7.28               // the tail board
+const SLOTS = 11
+
+// Where a bale is.
+const B_NONE = 0                // no bale in this slot
+const B_LOAD = 1                // on the deck
+const B_AIR = 2                 // thrown off, falling
+const B_GROUND = 3              // lying where it fell
+const B_BACK = 4                // flying back to its slot
+const B_WAIT = 5                // at the barn, waiting its turn
+const B_UNLOAD = 6              // flying into the barn
+const B_DONE = 7
+
+// A run's state.
+const MENU = 0
+const PLAY = 1
+const DELIVER = 2
+const OVER = 3
+
+// Why a run failed.
+const FAIL_NONE = 0
+const FAIL_TIME = 1
+const FAIL_BALES = 2
+
+struct Bale {
+    slot: int
+    st: int
+    prize: bool
+    lx: float                   // on the deck: where, and how fast it slides
+    lz: float
+    lvx: float
+    lvz: float
+    warn: float                 // how near the rail it is, 0 to 1
+    x: float                    // off the deck: in the world
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    rest: float                 // seconds lying still
+    t: float                    // a flight's clock
+    wait: float                 // at the barn: when its turn comes
+    fx: float                   // a flight's start
+    fy: float
+    fz: float
+    held: bool                  // moved by something else (the engine's bodies)
+}
+
+struct Controls {
+    thr: float                  // 1 the throttle, -1 the brake and then reverse
+    steer: float                // 1 left, -1 right
+    hand: bool                  // the handbrake
+    horn: bool                  // pressed this frame
+}
+
+struct Run {
+    level: ptr                  // *Level
+    index: int
+    road: ptr                   // *Route
+    fx: ptr                     // *KitJuice
+    rng: ptr                    // *KitRng: everything random while driving
+    lcg: float                  // the original's generator, for the layout
+    state: int
+    // the tractor
+    x: float
+    z: float
+    y: float
+    a: float
+    v: float
+    steer: float
+    hop: float
+    hop_v: float
+    air_t: float
+    air_v: float
+    air_time: float
+    hit_cool: float
+    drift: float
+    acc: float                  // smoothed, what the load feels
+    slip: float
+    // the trailer
+    theta: float
+    prev_theta: float
+    omega: float
+    yaw_s: float
+    // the lane under it
+    road_i: int
+    lat: float
+    prog: float
+    off_road: bool
+    off_t: float
+    off_drain: float
+    off_total: float
+    stuck_t: float
+    wrong_way: float
+    in_mud: bool
+    in_ford: bool
+    on_ice: bool
+    mud_t: float
+    ford_t: float
+    ice_t: float
+    ice_run: float
+    on_bridge: bool
+    // the start
+    cd: float
+    cd_n: int
+    launch: float
+    launched: bool
+    // the clock and the score
+    time_left: float
+    used: float                 // seconds driven since GO
+    age: float                  // seconds since the run opened (menu time too)
+    score: int
+    combo: int
+    max_combo: int
+    smooth_t: float
+    clean_bonus: int
+    dist: float
+    tick_at: int
+    top_speed: float            // km/h
+    best_air: float
+    near_misses: int
+    // the load
+    bales: ptr                  // list of *Bale, one a slot
+    loaded: int
+    lost: int
+    mass: float
+    load_force: float
+    load_warn: float
+    load_side: float
+    slide_count: int
+    danger_count: int
+    rail_t: float
+    creak_t: float
+    prize_loaded: int
+    stray_got: int
+    stray_total: int
+    delivered: int
+    deliver_t: float
+    // hazards and gates
+    things: ptr                 // list of *Thing (hayrun.things)
+    walls: ptr                  // list of *Thing: what stands in the land
+    gates: ptr                  // list of *Gate (hayrun.gates)
+    gate_streak: int
+    gate_best: int
+    gates_hit: int
+    gates_perfect: int
+    gate_bonus: int
+    horn_cool: float
+    train_noise: float
+    bump_cool: ptr              // float[route.BUMPS]
+    // side jobs
+    jobs: ptr                   // list of *Job (hayrun.jobs)
+    job_pay: int
+    // the end
+    fail: int
+    won: bool
+    stars: int
+    rank: string
+    time_bonus: int
+    perfect: bool
+    keep_pay: int
+    carded: bool
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// A slot's place on the deck: three across in three rows, two nestled on top.
+slot_x(k: int) -> float {
+    if k == 6 { return -0.71 }
+    if k == 7 { return 0.71 }
+    c = k
+    if k >= 8 { c = k - 8 }
+    return (((c % 3) - 1) as float) * 1.42
+}
+
+slot_z(k: int) -> float {
+    if k <= 2 { return -6.55 }
+    if k <= 7 { return -4.8 }
+    return -3.05
+}
+
+slot_top(k: int) -> bool { return k == 6 || k == 7 }
+
+slot_y(k: int) -> float {
+    if slot_top(k) { return DECK_TOP + BALE_D * 1.3 }
+    return DECK_TOP + BALE_D * 0.5
+}
+
+// A run of contract `index` opened: the rig at the start with its load,
+// nothing yet on the lane (hayrun.sim.open scatters it).
+fresh(index: int, seed: int) -> *Run {
+    r = heap.new(Run)
+    l = levels.get(index)
+    r.level = l as ptr
+    r.index = l.id
+    r.road = route.get() as ptr
+    r.fx = juice.new() as ptr
+    r.rng = rng.seeded(seed) as ptr
+    r.lcg = levels.seed(l.id) as float
+    r.state = MENU
+    r.x = route.START_X
+    r.z = route.START_Z
+    r.a = num.PI
+    r.theta = num.PI
+    r.prev_theta = num.PI
+    r.y = route.surface(route.get(), r.x, r.z, 0)
+    r.time_left = l.time
+    r.combo = 1
+    r.max_combo = 1
+    r.tick_at = 99
+    r.mass = 1.0
+    r.cd_n = -1
+    r.rank = "-"
+    r.bales = list.new()
+    r.things = list.new()
+    r.walls = list.new()
+    r.gates = list.new()
+    r.jobs = list.new()
+    r.bump_cool = calloc(route.BUMPS, 8)
+    k = 0
+    while k < SLOTS {
+        b = heap.new(Bale)
+        b.slot = k
+        b.lx = slot_x(k)
+        b.lz = slot_z(k)
+        if k < l.load { b.st = B_LOAD }
+        list.add_raw(r.bales, b as ptr)
+        k = k + 1
+    }
+    r.loaded = l.load
+    return r
+}
+
+level_of(r: *Run) -> *Level { return r.level as *Level }
+road_of(r: *Run) -> *Route { return r.road as *Route }
+fx_of(r: *Run) -> *KitJuice { return r.fx as *KitJuice }
+rng_of(r: *Run) -> *KitRng { return r.rng as *KitRng }
+bale_at(r: *Run, k: int) -> *Bale { return list.get_raw(r.bales, k) as *Bale }
+
+// ── Chance ─────────────────────────────────────────────────────────────
+
+// The layout's generator, the original's: a 31-bit LCG worked in doubles,
+// rounding as JavaScript's did, so a contract's lane is laid as it was.
+draw(r: *Run) -> float {
+    d = r.lcg * 1103515245.0
+    d = d + 12345.0
+    d = fmod(d, 4294967296.0)
+    r.lcg = fmod(d, 2147483648.0)
+    return r.lcg / 2147483647.0
+}
+
+draw_between(r: *Run, a: float, b: float) -> float { return a + (b - a) * draw(r) }
+
+// While driving: a number in a..b from the run's own seeded generator.
+rr(r: *Run, a: float, b: float) -> float { return rng.between(rng_of(r), a, b) }
+
+chance(r: *Run, p: float) -> bool { return rng.chance(rng_of(r), p) }
+
+// ── What the rules say ─────────────────────────────────────────────────
+
+add_score(r: *Run, points: int) {
+    r.score = r.score + points
+    if r.score < 0 { r.score = 0 }
+}
+
+// The clean-driving combo lost.
+break_combo(r: *Run) {
+    r.combo = 1
+    r.smooth_t = 0.0
+}
+
+// Seconds onto the clock, never past the contract's own.
+add_time(r: *Run, seconds: float) {
+    r.time_left = num.least(r.time_left + seconds, level_of(r).time)
+}
+
+// Words floating over the rig.
+say(r: *Run, text: string, tone: int) {
+    juice.popup(fx_of(r), text, r.x, r.y + 4.0, r.z, tone)
+}
+
+toast(r: *Run, text: string, seconds: float) { juice.toast(fx_of(r), text, seconds) }
+sound(r: *Run, name: string, amount: float) { juice.sound(fx_of(r), name, amount) }
+shake(r: *Run, amount: float) { juice.shake(fx_of(r), amount) }
+hit_stop(r: *Run, seconds: float) { juice.hit_stop(fx_of(r), seconds) }
+burst(r: *Run, name: string, count: int) { juice.burst(fx_of(r), name, r.x, r.y + 1.2, r.z, count as float) }
+
+// ── The rig's shape in the world ───────────────────────────────────────
+
+speed(r: *Run) -> float { return num.abs(r.v) }
+hitch_x(r: *Run) -> float { return r.x - sin(r.a) * HITCH_BACK }
+hitch_z(r: *Run) -> float { return r.z - cos(r.a) * HITCH_BACK }
+
+// A point of the trailer's own frame (x across to its left, z from the
+// hitch, negative back along the deck) in the world.
+deck_x(r: *Run, lx: float, lz: float) -> float { return hitch_x(r) + sin(r.theta) * lz + cos(r.theta) * lx }
+deck_z(r: *Run, lx: float, lz: float) -> float { return hitch_z(r) + cos(r.theta) * lz - sin(r.theta) * lx }
+
+// The trailer's height: it rides 0.8 of the tractor's hop.
+deck_y(r: *Run) -> float { return r.y + r.hop * 0.8 }
+
+// Bales aboard.
+count_loaded(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < SLOTS {
+        if bale_at(r, k).st == B_LOAD { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// Bales lying on the ground.
+count_down(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < SLOTS {
+        if bale_at(r, k).st == B_GROUND { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The first empty slot: this contract's own first, then the spares; -1 none.
+free_slot(r: *Run) -> int {
+    n = level_of(r).load
+    k = 0
+    while k < n {
+        if bale_at(r, k).st == B_NONE { return k }
+        k = k + 1
+    }
+    k = n
+    while k < SLOTS {
+        if bale_at(r, k).st == B_NONE { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+// Every bale this contract set out with, and the golden ones picked up.
+full_load(r: *Run) -> int { return level_of(r).load + r.prize_loaded }
+
+// Metres of lane still ahead.
+to_barn(r: *Run) -> int { return num.round((1.0 - r.prog) * road_of(r).length) }

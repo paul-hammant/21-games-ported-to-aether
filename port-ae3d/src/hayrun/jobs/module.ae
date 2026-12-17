@@ -1,0 +1,214 @@
+// hayrun.jobs: the two side jobs a run carries, one to keep (not one bale
+// off, stay on the lane, a clean combo of three) and one to get (gates,
+// perfect lines, 50 km/h, windfalls, a golden bale, big air, a close
+// lorry). A job got pays 400 at once; a job kept pays at the card. Pure.
+//
+// Unlike the original the jobs are drawn from the contract's seed, so the
+// menu's preview is what the run carries, and a kept job reads OK after
+// five seconds of driving (the original's never left HOLD and never paid).
+
+import std.list
+import kit.num
+import kit.juice
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.run
+import hayrun.run (Run)
+
+const PAY = 400
+const HOLD_SECONDS = 5.0
+
+const KEEP = 0
+const LANE = 1
+const CLEAN = 2
+const GATES = 3
+const PERF = 4
+const FAST = 5
+const STRAY = 6
+const GOLD = 7
+const AIR = 8
+const NEAR = 9
+const KINDS = 10
+
+struct Job {
+    id: int
+    text: string
+    goal: int
+    keep: bool                  // held all run, paid at the card
+    grow: bool                  // counts up, paid when met
+    cur: int
+    done: bool
+    broke: bool
+}
+
+job_at(r: *Run, k: int) -> *Job { return list.get_raw(r.jobs, k) as *Job }
+count(r: *Run) -> int { return list.size(r.jobs) }
+
+text_of(id: int) -> string {
+    if id == KEEP { return "not one bale off" }
+    if id == LANE { return "stay on the lane" }
+    if id == CLEAN { return "clean combo x3" }
+    if id == GATES { return "clear the gates" }
+    if id == PERF { return "perfect lines" }
+    if id == FAST { return "reach 50 km/h" }
+    if id == STRAY { return "windfall bales" }
+    if id == GOLD { return "bag a golden bale" }
+    if id == AIR { return "big air 1.2 s" }
+    return "pass a lorry close"
+}
+
+// Whether a contract can offer a job at all.
+offered(id: int, l: *Level) -> bool {
+    if id == GATES || id == PERF { return l.gates >= 5 }
+    if id == STRAY { return l.stray >= 3 }
+    if id == GOLD { return l.prize > 0 }
+    if id == AIR { return l.ramps > 0 }
+    if id == NEAR { return l.traffic > 0 }
+    return true
+}
+
+goal_of(id: int, l: *Level) -> int {
+    if id == GATES { return num.most_int(4, num.round((l.gates as float) * 0.7)) }
+    if id == PERF { return num.most_int(2, num.round((l.gates as float) * 0.4)) }
+    if id == STRAY { return num.least_int(l.stray, num.most_int(2, l.stray - 1)) }
+    return 1
+}
+
+// How far a job has got.
+current(r: *Run, id: int) -> int {
+    if id == KEEP {
+        if r.lost == 0 { return 1 }
+        return 0
+    }
+    if id == LANE {
+        if r.off_total < 5.0 { return 1 }
+        return 0
+    }
+    if id == CLEAN {
+        if r.max_combo >= 3 { return 1 }
+        return 0
+    }
+    if id == GATES { return r.gates_hit }
+    if id == PERF { return r.gates_perfect }
+    if id == FAST {
+        if r.top_speed >= 50.0 { return 1 }
+        return 0
+    }
+    if id == STRAY { return r.stray_got }
+    if id == GOLD { return r.prize_loaded }
+    if id == AIR {
+        if r.best_air >= 1.2 { return 1 }
+        return 0
+    }
+    return r.near_misses
+}
+
+job_new(id: int, l: *Level) -> *Job {
+    j = heap.new(Job)
+    j.id = id
+    j.text = text_of(id)
+    j.goal = goal_of(id, l)
+    j.keep = id == KEEP || id == LANE || id == CLEAN
+    j.grow = id >= CLEAN
+    return j
+}
+
+// The n-th job of a set (keep jobs: ids below GATES; the rest get) that the
+// contract offers; -1 past the end.
+nth_offered(l: *Level, keeps: bool, n: int) -> int {
+    seen = 0
+    id = 0
+    while id < KINDS {
+        if (id < GATES) == keeps && offered(id, l) {
+            if seen == n { return id }
+            seen = seen + 1
+        }
+        id = id + 1
+    }
+    return -1
+}
+
+// A run's two jobs drawn: one to keep, one to get.
+pick(r: *Run) {
+    l = run.level_of(r)
+    keeps = 0
+    gets = 0
+    id = 0
+    while id < KINDS {
+        if offered(id, l) {
+            if id < GATES { keeps = keeps + 1 } else { gets = gets + 1 }
+        }
+        id = id + 1
+    }
+    a = num.least_int(keeps - 1, (run.draw(r) * (keeps as float)) as int)
+    list.add_raw(r.jobs, job_new(nth_offered(l, true, a), l) as ptr)
+    b = num.least_int(gets - 1, (run.draw(r) * (gets as float)) as int)
+    list.add_raw(r.jobs, job_new(nth_offered(l, false, b), l) as ptr)
+}
+
+// What a job's row shows beside its words.
+value(r: *Run, j: *Job) -> string {
+    if j.broke { return "BROKEN" }
+    if j.id == CLEAN { return "x${r.max_combo}" }
+    if j.id == FAST { return "${num.round(r.top_speed)} km/h" }
+    if j.id == AIR && r.best_air > 0.0 { return "${num.fixed(r.best_air, 1)}s" }
+    if j.keep {
+        if j.done { return "OK" }
+        return "HOLD"
+    }
+    if j.goal > 1 { return "${num.least_int(j.cur, j.goal)}/${j.goal}" }
+    if j.done { return "OK" }
+    return "-"
+}
+
+update(r: *Run) {
+    if r.state != run.PLAY { return }
+    k = 0
+    while k < count(r) {
+        j = job_at(r, k)
+        j.cur = current(r, j.id)
+        ok = j.cur >= j.goal
+        if j.keep && !j.grow {
+            if !ok && !j.broke {
+                j.broke = true
+                j.done = false
+                run.toast(r, "side job lost: ${j.text}", 1.5)
+                run.sound(r, "job_lost", 1.0)
+            } else if ok && !j.broke && r.used > HOLD_SECONDS {
+                j.done = true
+            }
+        } else if ok && !j.done {
+            j.done = true
+            run.burst(r, "green", 14)
+            run.say(r, "JOB DONE", juice.GOOD)
+            run.sound(r, "chime", 4.0)
+            run.add_score(r, PAY)
+            r.job_pay = r.job_pay + PAY
+        }
+        k = k + 1
+    }
+}
+
+// Jobs done and not broken.
+done(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < count(r) {
+        j = job_at(r, k)
+        if j.done && !j.broke { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// What the kept jobs pay at the card: 400 for each held to the end.
+kept_pay(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < count(r) {
+        j = job_at(r, k)
+        if j.keep && !j.grow && !j.broke && current(r, j.id) >= j.goal { n = n + PAY }
+        k = k + 1
+    }
+    return n
+}

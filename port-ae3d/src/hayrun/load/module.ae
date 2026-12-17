@@ -1,0 +1,388 @@
+// hayrun.load: the bales. On the deck each one is held by friction until
+// the trailer's cornering, the rig's braking or a rough ride pulls harder
+// than the hay grips; then it slides, bounces off the rails, and past a
+// rail fast enough it is over the side. A bale on the ground can be driven
+// over to reload it. Pure; the numbers are the original's.
+//
+// A fallen bale's tumble is stepped here unless something else holds it
+// (`held`: the game gives fallen bales to the engine's rigid bodies and
+// writes where they are back into the bale).
+
+import std.list
+import kit.num
+import kit.juice
+import hayrun.levels
+import hayrun.route
+import hayrun.run
+import hayrun.run (Run, Bale)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+
+const MU_S = 0.78               // what holds a bale still
+const MU_K = 0.95               // what slows one sliding
+const SPILL_X = 2.1             // over a side rail faster than this and it is gone
+const SPILL_Z = 2.35            // and over the tail board
+const FLY_BACK = 0.45           // a reloaded bale's flight
+const UNLOAD_FLIGHT = 0.55
+
+// Every bale aboard knocked: (kx, kz) m/s in the deck's frame, the top
+// pair a quarter harder.
+jolt(r: *Run, kx: float, kz: float) {
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        if b.st == run.B_LOAD {
+            m = 1.0
+            if run.slot_top(k) { m = 1.25 }
+            b.lvx = b.lvx + kx * m
+            b.lvz = b.lvz + kz * m
+        }
+        k = k + 1
+    }
+}
+
+// A bale's height above the ground while it is on the deck.
+aboard_y(r: *Run, b: *Bale) -> float { return run.deck_y(r) + run.slot_y(b.slot) }
+
+// A bale over the rail: off the deck and into the air, and what that costs.
+drop(r: *Run, b: *Bale, back: bool) {
+    out = 1.0
+    if !back { out = num.sign(b.lx) }
+    b.x = run.deck_x(r, b.lx, b.lz)
+    b.z = run.deck_z(r, b.lx, b.lz)
+    b.y = aboard_y(r, b)
+    st = sin(r.theta)
+    ct = cos(r.theta)
+    kx = out * ct * 1.5
+    kz = 0.0 - out * st * 1.5
+    if back {
+        kx = 0.0 - st * 1.5
+        kz = 0.0 - ct * 1.5
+    }
+    b.vx = sin(r.a) * r.v + b.lvx * ct + kx
+    b.vy = 1.5 + num.least(1.6, 0.09 * run.speed(r))
+    b.vz = cos(r.a) * r.v - b.lvx * st + kz
+    b.st = run.B_AIR
+    b.warn = 0.0
+    b.rest = 0.0
+    b.lvx = 0.0
+    b.lvz = 0.0
+    r.lost = r.lost + 1
+    run.break_combo(r)
+    run.add_score(r, -100)
+    run.shake(r, 0.6)
+    run.hit_stop(r, 0.055)
+    juice.popup(run.fx_of(r), "-100", b.x, b.y + 1.0, b.z, juice.BAD)
+    if r.lost == 1 {
+        run.toast(r, "hay bale lost!", 1.4)
+    } else {
+        run.toast(r, "${r.lost} bales lost!", 1.4)
+    }
+    run.sound(r, "bale_lost", 1.0)
+    juice.burst(run.fx_of(r), "straw", b.x, b.y, b.z, 10.0)
+}
+
+// A rail struck at `hard` m/s: the bale's fore-and-aft speed turned, and a
+// knock if it was hard enough.
+rail_hit(r: *Run, b: *Bale, hard: float) {
+    b.lvz = b.lvz * -0.28
+    if hard > 1.1 && r.rail_t <= 0.0 {
+        r.rail_t = 0.16
+        run.shake(r, num.least(0.8, 0.12 * hard))
+        run.sound(r, "thud", num.clamp(hard / 3.0, 0.3, 1.0))
+        juice.burst(run.fx_of(r), "straw", run.deck_x(r, b.lx, b.lz), aboard_y(r, b), run.deck_z(r, b.lx, b.lz), 3.0)
+    }
+}
+
+// A bale from the lane (a golden one, a windfall) into a free slot; false
+// when the trailer is full.
+take_on(r: *Run, x: float, y: float, z: float, prize: bool) -> bool {
+    k = run.free_slot(r)
+    if k < 0 { return false }
+    b = run.bale_at(r, k)
+    b.st = run.B_BACK
+    b.prize = prize
+    b.t = 0.0
+    b.fx = x
+    b.fy = y
+    b.fz = z
+    b.x = x
+    b.y = y
+    b.z = z
+    b.lx = run.slot_x(k)
+    b.lz = run.slot_z(k)
+    b.lvx = 0.0
+    b.lvz = 0.0
+    b.held = false
+    return true
+}
+
+// The deck's bales pushed apart where two of a tier overlap.
+separate(r: *Run) {
+    i = 0
+    while i < run.SLOTS {
+        a = run.bale_at(r, i)
+        j = i + 1
+        while j < run.SLOTS {
+            b = run.bale_at(r, j)
+            if a.st == run.B_LOAD && b.st == run.B_LOAD && run.slot_top(i) == run.slot_top(j) {
+                dx = b.lx - a.lx
+                dz = b.lz - a.lz
+                ox = run.BALE_SX - num.abs(dx)
+                oz = run.BALE_D - num.abs(dz)
+                if ox > 0.0 && oz > 0.0 {
+                    if ox < oz {
+                        s = 1.0
+                        if dx < 0.0 { s = -1.0 }
+                        a.lx = a.lx - s * ox * 0.5
+                        b.lx = b.lx + s * ox * 0.5
+                        a.lvx = a.lvx * 0.4
+                        b.lvx = b.lvx * 0.4
+                    } else {
+                        s2 = 1.0
+                        if dz < 0.0 { s2 = -1.0 }
+                        a.lz = a.lz - s2 * oz * 0.5
+                        b.lz = b.lz + s2 * oz * 0.5
+                        a.lvz = a.lvz * 0.4
+                        b.lvz = b.lvz * 0.4
+                    }
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// The push on the load this frame, and each bale aboard moved by it.
+deck(r: *Run, dt: float) {
+    l = run.level_of(r)
+    wet = levels.wetness(l)
+    sp = run.speed(r)
+    t_speed = r.v * cos(num.wrap_angle(r.a - r.theta))
+    r.yaw_s = num.damp(r.yaw_s, r.omega, 7.0, dt)
+    lat_a = 0.0 - t_speed * r.yaw_s * r.mass * 0.86
+    long_a = 0.0 - r.acc * r.mass
+    rf = num.clamp(sp / run.MAXV, 0.0, 1.0)
+    rough = rf * 0.4 * sin(0.9 * r.z + 0.7 * r.x)
+    if r.off_road { rough = rf * 2.7 * (0.55 + 0.45 * sin(1.9 * r.x + 1.3 * r.z)) }
+    if r.in_mud {
+        rough = rough + 3.0 * rf
+        r.mud_t = r.mud_t + dt
+        if r.mud_t > 0.5 && rf > 0.25 {
+            r.mud_t = 0.0
+            jolt(r, run.rr(r, -1.1, 1.1), run.rr(r, -1.4, 0.4))
+        }
+    }
+    hop_k = 1.0 + num.clamp(2.2 * r.hop, 0.0, 1.4)
+    force = num.hypot(lat_a, long_a + 2.4 * rough) / hop_k
+    r.load_force = num.lerp(r.load_force, force, num.least(1.0, 15.0 * dt))
+    ice_k = 1.0
+    ice_s = 1.0
+    if r.on_ice {
+        ice_k = 0.5
+        ice_s = 0.55
+    }
+    mu_k = MU_K * (1.0 - 0.22 * wet) * ice_k
+    mu_s = MU_S * (1.0 - 0.2 * wet) * ice_s
+    r.slide_count = 0
+    r.danger_count = 0
+    worst = 0.0
+    r.load_side = 0.0
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        if b.st == run.B_LOAD {
+            top = 1.0
+            fric = mu_k
+            if run.slot_top(k) {
+                top = 1.22
+                fric = 0.82 * mu_k
+            }
+            fric = fric * (1.0 - num.clamp(1.6 * r.hop, 0.0, 0.5))
+            ax = lat_a * top + 2.4 * rough
+            az = long_a * top + 1.5 * rough
+            s = num.hypot(b.lvx, b.lvz)
+            pull = num.hypot(ax, az)
+            if s < 0.09 && pull < mu_s * run.G * hop_k {
+                b.lvx = b.lvx * 0.5
+                b.lvz = b.lvz * 0.5
+            } else {
+                b.lvx = b.lvx + ax * dt
+                b.lvz = b.lvz + az * dt
+                s = num.hypot(b.lvx, b.lvz)
+                if s > 0.0001 {
+                    dec = num.least(s, fric * run.G * dt)
+                    b.lvx = b.lvx - b.lvx / s * dec
+                    b.lvz = b.lvz - b.lvz / s * dec
+                }
+            }
+            b.lx = b.lx + b.lvx * dt
+            b.lz = b.lz + b.lvz * dt
+            if b.lz > run.HZF {
+                b.lz = run.HZF
+                rail_hit(r, b, num.abs(b.lvz))
+            }
+            if b.lz < run.HZB {
+                if num.abs(b.lvz) > SPILL_Z {
+                    drop(r, b, true)
+                } else {
+                    b.lz = run.HZB
+                    hard = num.abs(b.lvz)
+                    b.lvz = hard * 0.24
+                    rail_hit(r, b, hard)
+                }
+            }
+            if b.st == run.B_LOAD && num.abs(b.lx) > run.HX {
+                sg = num.sign(b.lx)
+                if num.abs(b.lvx) > SPILL_X {
+                    drop(r, b, false)
+                } else {
+                    hard2 = num.abs(b.lvx)
+                    b.lx = sg * run.HX
+                    b.lvx = 0.0 - sg * hard2 * 0.3
+                    rail_hit(r, b, hard2)
+                }
+            }
+            if b.st == run.B_LOAD {
+                edge = run.HX - num.abs(b.lx)
+                slip = num.clamp(num.abs(b.lvx) / 0.7, 0.0, 1.0)
+                b.warn = num.clamp(1.0 - edge / 0.9, 0.0, 1.0) * (0.35 + 0.65 * slip)
+                if b.warn > 0.5 { r.danger_count = r.danger_count + 1 }
+                if num.abs(b.lvx) > 0.5 { r.slide_count = r.slide_count + 1 }
+                if b.warn > worst {
+                    worst = b.warn
+                    r.load_side = num.sign(b.lx)
+                }
+            }
+        }
+        k = k + 1
+    }
+    separate(r)
+    r.load_warn = num.clamp((r.load_force / (MU_S * run.G * ice_s) - 0.42) / 0.5, 0.0, 1.0)
+    if r.rail_t > 0.0 { r.rail_t = r.rail_t - dt }
+    if r.load_warn > 0.05 {
+        r.creak_t = r.creak_t - dt
+        if r.creak_t <= 0.0 {
+            r.creak_t = num.lerp(0.5, 0.13, r.load_warn)
+            run.sound(r, "creak", r.load_warn)
+        }
+    }
+}
+
+// A fallen bale's own tumble, when nothing else moves it.
+fall(r: *Run, b: *Bale, dt: float) {
+    if b.held { return }
+    b.vy = b.vy - 23.0 * dt
+    b.x = b.x + b.vx * dt
+    b.y = b.y + b.vy * dt
+    b.z = b.z + b.vz * dt
+    floor_y = route.ground(run.road_of(r), b.x, b.z) + 0.7
+    if b.y <= floor_y {
+        b.y = floor_y
+        if b.vy < -2.2 {
+            b.vy = b.vy * -0.3
+            b.vx = b.vx * 0.45
+            b.vz = b.vz * 0.45
+        } else {
+            b.vx = 0.0
+            b.vy = 0.0
+            b.vz = 0.0
+            b.st = run.B_GROUND
+            b.rest = 0.0
+        }
+    }
+}
+
+// Bales off the deck: falling, lying, flying back, going into the barn.
+loose(r: *Run, dt: float) {
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        if b.st == run.B_AIR {
+            fall(r, b, dt)
+        } else if b.st == run.B_GROUND {
+            b.rest = b.rest + dt
+            near = num.hypot(b.x - r.x, b.z - r.z) < 5.4
+            if b.rest > 0.35 && r.state == run.PLAY && near && run.speed(r) < 9.0 {
+                b.st = run.B_BACK
+                b.t = 0.0
+                b.fx = b.x
+                b.fy = b.y
+                b.fz = b.z
+                b.lx = run.slot_x(k)
+                b.lz = run.slot_z(k)
+                b.held = false
+                run.sound(r, "reload", 1.0)
+            }
+        } else if b.st == run.B_BACK {
+            b.t = b.t + dt / FLY_BACK
+            u = num.clamp(b.t, 0.0, 1.0)
+            tx = run.deck_x(r, b.lx, b.lz)
+            tz = run.deck_z(r, b.lx, b.lz)
+            ty = aboard_y(r, b)
+            b.x = num.lerp(b.fx, tx, u)
+            b.z = num.lerp(b.fz, tz, u)
+            b.y = num.lerp(b.fy, ty, u) + 2.4 * 4.0 * u * (1.0 - u)
+            if b.t >= 1.0 {
+                b.st = run.B_LOAD
+                b.lvx = 0.0
+                b.lvz = 0.0
+            }
+        } else if b.st == run.B_WAIT {
+            if r.deliver_t > 0.6 + b.wait {
+                b.st = run.B_UNLOAD
+                b.t = 0.0
+                b.fx = run.deck_x(r, b.lx, b.lz)
+                b.fz = run.deck_z(r, b.lx, b.lz)
+                b.fy = aboard_y(r, b)
+                run.sound(r, "unload", 1.0)
+            }
+        } else if b.st == run.B_UNLOAD {
+            b.t = b.t + dt / UNLOAD_FLIGHT
+            u2 = num.clamp(b.t, 0.0, 1.0)
+            b.x = num.lerp(b.fx, route.BARN_X + (((b.slot % 3) - 1) as float) * 2.2, u2)
+            b.z = num.lerp(b.fz, route.BARN_Z + 7.5, u2)
+            b.y = num.lerp(b.fy, route.ground(run.road_of(r), route.BARN_X, route.BARN_Z) + 0.8 + ((b.slot / 3) as float) * 0.5, u2) + 3.2 * 4.0 * u2 * (1.0 - u2)
+            if b.t >= 1.0 { b.st = run.B_DONE }
+        }
+        k = k + 1
+    }
+}
+
+// A frame of the load. Leaves the count aboard in r.loaded.
+update(r: *Run, dt: float) {
+    if r.state == run.PLAY || r.state == run.DELIVER { deck(r, dt) }
+    loose(r, dt)
+    r.loaded = run.count_loaded(r)
+}
+
+// At the barn: what is aboard is counted and paid, and queues to go in.
+deliver(r: *Run) {
+    n = 0
+    k = 0
+    while k < run.SLOTS {
+        b = run.bale_at(r, k)
+        if b.st == run.B_LOAD {
+            b.st = run.B_WAIT
+            b.wait = (n as float) * 0.26
+            n = n + 1
+        }
+        k = k + 1
+    }
+    r.delivered = n
+    r.loaded = 0
+}
+
+// True when every delivered bale is in the barn.
+unloaded(r: *Run) -> bool {
+    k = 0
+    while k < run.SLOTS {
+        st = run.bale_at(r, k).st
+        if st == run.B_WAIT || st == run.B_UNLOAD { return false }
+        k = k + 1
+    }
+    return true
+}

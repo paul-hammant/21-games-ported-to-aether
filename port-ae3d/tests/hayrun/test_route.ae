@@ -1,0 +1,182 @@
+// hayrun.route and hayrun.levels: the land, the lane and the contracts'
+// table, held to the original's numbers. Pure.
+
+import std.spec
+import kit.num
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.levels
+import hayrun.levels (Level)
+
+land(fw: @keep ptr) {
+    spec.describe(fw, "the land") {
+        spec.it("is flat at the start and at the barn") callback {
+            r = route.get()
+            spec.assert_near(route.ground(r, 0.0, 6.0), 9.38658, 0.001)
+            spec.assert_near(route.ground(r, 4.0, 0.0), 9.38658, 0.001)
+            spec.assert_near(route.ground(r, 0.0, -716.0), 5.47576, 0.001)
+        }
+        spec.it("falls to the river's bed across the valley") callback {
+            r = route.get()
+            spec.assert_near(route.ground(r, 100.0, -250.0), -2.7, 0.001)
+            spec.assert_true(route.ground(r, 100.0, -250.0) < route.WATER_Y)
+        }
+        spec.it("reads the grid, not the hills, between grid points") callback {
+            r = route.get()
+            mid = (route.terrain(200.0, 100.0) + route.terrain(210.0, 100.0)) / 2.0
+            spec.assert_near(route.ground(r, 205.0, 100.0), mid, 0.000001)
+        }
+    }
+}
+
+the_lane(fw: @keep ptr) {
+    spec.describe(fw, "the lane") {
+        spec.it("is 869.6 m from the start to the barn") callback {
+            r = route.get()
+            spec.assert_near(r.length, 869.641, 0.01)
+            spec.assert_near(route.x_at(r, 0), 0.0, 0.0001)
+            spec.assert_near(route.z_at(r, 0), 10.0, 0.0001)
+            spec.assert_near(route.z_at(r, 900), -702.0, 0.0001)
+            spec.assert_near(route.metres(r, 900), 869.79, 0.05)
+        }
+        spec.it("has samples an equal arc apart") callback {
+            r = route.get()
+            i = 1
+            worst = 0.0
+            while i <= 900 {
+                step = route.metres(r, i) - route.metres(r, i - 1)
+                worst = num.most(worst, num.abs(step - r.seg))
+                i = i + 1
+            }
+            spec.assert_true(worst < 0.05)
+        }
+        spec.it("crosses the river at sample 295 on a flat deck") callback {
+            r = route.get()
+            spec.assert_eq(r.cross, 295)
+            spec.assert_near(route.x_at(r, 295), 13.456, 0.01)
+            spec.assert_near(r.deck_y, 3.9003, 0.001)
+            spec.assert_near(route.y_at(r, 295), r.deck_y, 0.000001)
+            spec.assert_near(route.y_at(r, 310), r.deck_y, 0.000001)
+            spec.assert_true(route.on_bridge(r, 315))
+            spec.assert_true(!route.on_bridge(r, 316))
+        }
+        spec.it("heads north at the start (a rig's heading of pi)") callback {
+            r = route.get()
+            spec.assert_near(num.abs(route.heading(r, 0)), num.PI, 0.01)
+        }
+        spec.it("says how far right of the lane a point is") callback {
+            r = route.get()
+            // going north (-z), the driver's right is east (+x)
+            spec.assert_near(route.lateral(r, 0, 3.0, 10.0), 3.0, 0.001)
+            spec.assert_near(route.side_x(r, 0, 3.0), 3.0, 0.001)
+            spec.assert_near(route.along(r, 0, 0.0, 5.0), 5.0, 0.001)
+        }
+        spec.it("finds the nearest sample only inside its window") callback {
+            r = route.get()
+            x = route.x_at(r, 400)
+            z = route.z_at(r, 400)
+            spec.assert_eq(route.nearest(r, x, z, 380, 60), 400)
+            spec.assert_eq(route.nearest(r, x, z, 100, 60), 160)
+            spec.assert_eq(route.nearest_anywhere(r, x, z), 400)
+        }
+        spec.it("rides the deck on the lane and the ground beyond its verge") callback {
+            r = route.get()
+            x = route.side_x(r, 295, 3.0)
+            z = route.side_z(r, 295, 3.0)
+            spec.assert_near(route.surface(r, x, z, 295), r.deck_y, 0.0001)
+            fx = route.side_x(r, 600, 12.0)
+            fz = route.side_z(r, 600, 12.0)
+            spec.assert_near(route.surface(r, fx, fz, 600), route.ground(r, fx, fz), 0.0001)
+        }
+        spec.it("has nine humps, none on the bridge, each within the lane") callback {
+            r = route.get()
+            k = 0
+            while k < route.BUMPS {
+                i = route.nearest_anywhere(r, route.bump_x(r, k), route.bump_z(r, k))
+                spec.assert_true(!route.on_bridge(r, i))
+                spec.assert_true(num.abs(route.lateral(r, i, route.bump_x(r, k), route.bump_z(r, k))) <= 2.21)
+                k = k + 1
+            }
+            spec.assert_near(num.hypot(route.bump_x(r, 0) - 18.33, route.bump_z(r, 0) + 100.05), 0.0, 2.3)
+        }
+    }
+}
+
+contracts(fw: @keep ptr) {
+    spec.describe(fw, "the contracts") {
+        spec.it("are 22 and the Hay Rush") callback {
+            spec.assert_eq(levels.count(), 23)
+            spec.assert_eq(levels.rush_index(), 22)
+            spec.assert_true(levels.get(22).rush)
+            spec.assert_true(!levels.get(21).rush)
+            spec.assert_str_eq(levels.get(0).name, "Morning Milk Run")
+            spec.assert_str_eq(levels.get(21).name, "The Frozen Festival")
+        }
+        spec.it("carry the original's clocks") callback {
+            want = [124, 118, 116, 114, 114, 112, 110, 108, 116, 120, 114, 118, 112, 110, 108, 124, 116, 118, 122, 120, 126, 140, 62]
+            k = 0
+            while k < 23 {
+                spec.assert_near(levels.get(k).time, want[k] as float, 0.0)
+                k = k + 1
+            }
+        }
+        spec.it("ask for no more bales than they load, and load 6 to 8") callback {
+            k = 0
+            while k < levels.count() {
+                l = levels.get(k)
+                spec.assert_true(l.quota <= l.load)
+                spec.assert_true(l.load >= 6 && l.load <= 8)
+                k = k + 1
+            }
+        }
+        spec.it("add up to the original's hazards") callback {
+            mud = 0
+            sheep = 0
+            cross = 0
+            frost = 0
+            k = 0
+            while k < levels.CONTRACTS {
+                l = levels.get(k)
+                mud = mud + l.mud
+                sheep = sheep + l.sheep
+                cross = cross + l.cross
+                frost = frost + l.frost
+                k = k + 1
+            }
+            spec.assert_eq(mud, 85)
+            spec.assert_eq(sheep, 47)
+            spec.assert_eq(cross, 6)
+            spec.assert_eq(frost, 13)
+        }
+        spec.it("never stand more than eight gates") callback {
+            spec.assert_eq(levels.gate_count(levels.get(0)), 8)
+            spec.assert_eq(levels.gate_count(levels.get(12)), 7)
+            spec.assert_eq(levels.gate_count(levels.get(21)), 8)
+            spec.assert_eq(levels.gate_count(levels.get(22)), 8)
+        }
+        spec.it("pay more seconds a gate in the rush") callback {
+            spec.assert_near(levels.get(3).gate_secs, 2.5, 0.0)
+            spec.assert_near(levels.get(3).gate_perfect_secs, 5.0, 0.0)
+            spec.assert_near(levels.get(22).gate_secs, 6.0, 0.0)
+            spec.assert_near(levels.get(22).gate_perfect_secs, 11.0, 0.0)
+        }
+        spec.it("are wet in the rain, damp where there is mud, dry otherwise") callback {
+            spec.assert_near(levels.wetness(levels.get(0)), 0.0, 0.0)
+            spec.assert_near(levels.wetness(levels.get(2)), 0.2, 0.0)
+            spec.assert_near(levels.wetness(levels.get(4)), 1.0, 0.0)
+            spec.assert_near(levels.wetness(levels.get(6)), 0.75, 0.0)
+        }
+        spec.it("seed each layout as the original did") callback {
+            spec.assert_eq(levels.seed(0), 1013904223)
+            spec.assert_eq(levels.seed(1), (1013904223 + 668265263) & 2147483647)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    land(fw)
+    the_lane(fw)
+    contracts(fw)
+    return spec.run_summary(fw)
+}

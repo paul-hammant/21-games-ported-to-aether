@@ -1,0 +1,396 @@
+// hayrun.sim: a run stepped. `open` makes a contract's run with its lane
+// laid, `begin` starts the countdown, `step` moves everything a frame in
+// the original's order: the start, the tractor, the lane under it, the
+// hop, what it hits, what is on the lane, the gates, the trailer, the
+// load, the barn, the clock and the clean-driving combo. Pure.
+//
+// `auto_drive` is the original's in-page autopilot (a heading follower
+// with a speed cap by the bends ahead), given a little more: it aims for
+// the next gate's line, steers round what is solid, sounds the horn and
+// waits at a barrier or a crossing.
+
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Controls, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+import hayrun.gates
+import hayrun.gates (Gate)
+import hayrun.drive
+import hayrun.jobs
+
+extern atan2(y: float, x: float) -> float
+
+// A contract's run, its lane laid from its seed. `seed` is for what is
+// random while driving.
+open(index: int, seed: int) -> *Run {
+    r = run.fresh(index, seed)
+    things.land(r)
+    things.lay(r)
+    gates.lay(r)
+    jobs.pick(r)
+    return r
+}
+
+// The countdown started.
+begin(r: *Run) {
+    l = run.level_of(r)
+    r.state = run.PLAY
+    r.cd = run.COUNTDOWN
+    r.cd_n = -1
+    r.launch = 0.0
+    r.launched = false
+    if l.rush {
+        run.toast(r, "HAY RUSH: ${num.round(l.time)}s on the clock - gates and windfalls buy more", 2.6)
+    } else {
+        run.toast(r, "CONTRACT ${l.id + 1}: deliver ${l.quota} bales in ${num.round(l.time)}s", 2.6)
+    }
+}
+
+// The countdown: 3, 2, 1 at 0.6 s each, the throttle held building the
+// launch, then GO.
+countdown(r: *Run, c: *Controls, dt: float) {
+    if r.cd <= 0.0 { return }
+    r.cd = num.most(0.0, r.cd - dt)
+    n = num.ceil_int(r.cd / 0.6)
+    if n != r.cd_n && n > 0 {
+        r.cd_n = n
+        juice.banner(run.fx_of(r), "${n}", "")
+        run.sound(r, "count", 1.0)
+    }
+    if c.thr > 0.05 {
+        r.launch = num.least(1.0, r.launch + 0.7 * dt)
+    } else {
+        r.launch = num.most(0.0, r.launch - 1.5 * dt)
+    }
+    if r.cd <= 0.0 && !r.launched {
+        r.launched = true
+        p = r.launch
+        juice.banner(run.fx_of(r), "GO!", "")
+        run.sound(r, "go", 1.0)
+        r.v = 1.5 + 5.6 * p
+        r.hop_v = 0.9 + 1.6 * p
+        run.shake(r, 0.4 + 0.4 * p)
+        run.hit_stop(r, 0.03 + 0.05 * p)
+        if p > 0.92 {
+            run.say(r, "PERFECT LAUNCH", juice.GOOD)
+            run.sound(r, "chime", 3.0)
+        } else if p > 0.5 {
+            run.say(r, "GOOD LAUNCH", juice.GOOD)
+            run.sound(r, "chime", 2.0)
+        }
+        r.launch = 0.0
+    }
+}
+
+// The stars a win earns.
+stars_for(r: *Run) -> int {
+    l = run.level_of(r)
+    full = r.delivered >= run.full_load(r)
+    if l.rush {
+        s = 1
+        if r.time_left >= 10.0 { s = 2 }
+        if r.time_left >= 18.0 { s = 3 }
+        if !full { s = num.most_int(1, s - 1) }
+        return s
+    }
+    n = gates.count(r)
+    s = 1
+    if r.delivered >= l.quota + 1 || r.time_left > l.time * 0.25 { s = 2 }
+    whole = full && r.lost == 0
+    if whole && r.time_left > l.time * 0.15 && r.gates_hit >= num.ceil_int((n as float) * 0.75) { s = 3 }
+    if whole && r.time_left > l.time * 0.3 && ((r.gates_hit * 2) >= n) { s = 3 }
+    return s
+}
+
+rank_for(r: *Run, stars: int) -> string {
+    n = gates.count(r)
+    if stars == 3 && r.perfect && r.gates_perfect >= num.ceil_int((n as float) * 0.6) { return "S" }
+    if stars == 3 { return "A" }
+    if stars == 2 { return "B" }
+    return "C"
+}
+
+// The run over: the card's sums made once.
+finish(r: *Run, won: bool, why: int) {
+    if r.state == run.OVER { return }
+    r.state = run.OVER
+    r.won = won
+    r.fail = why
+    r.time_bonus = 0
+    if won { r.time_bonus = num.round(num.most(0.0, r.time_left) * 10.0) }
+    r.perfect = won && r.delivered >= run.full_load(r) && r.lost == 0
+    r.score = r.score + r.time_bonus
+    if r.perfect { r.score = r.score + 600 }
+    r.keep_pay = jobs.kept_pay(r)
+    r.score = r.score + r.keep_pay
+    k = 0
+    while k < jobs.count(r) {
+        j = jobs.job_at(r, k)
+        if j.keep && !j.grow && !j.broke { j.done = true }
+        k = k + 1
+    }
+    r.stars = 0
+    r.rank = "-"
+    if won {
+        r.stars = stars_for(r)
+        r.rank = rank_for(r, r.stars)
+        run.sound(r, "win", r.stars as float)
+        run.burst(r, "confetti", 40)
+    } else {
+        run.sound(r, "fail", 1.0)
+        run.shake(r, 0.8)
+        juice.flash(run.fx_of(r))
+    }
+}
+
+// The card's headline.
+title(r: *Run) -> string {
+    l = run.level_of(r)
+    if !r.won {
+        if r.fail == run.FAIL_TIME { return "Out of time!" }
+        return "Only ${r.delivered} of ${l.quota} bales delivered"
+    }
+    if r.stars == 3 {
+        if l.rush { return "BLISTERING  -  RANK ${r.rank}" }
+        return "Perfect run!  -  RANK ${r.rank}"
+    }
+    if r.stars == 2 { return "Delivered!  -  RANK ${r.rank}" }
+    return "Made it  -  RANK ${r.rank}"
+}
+
+// What the next star wants, for a win short of three; "" otherwise.
+next_star(r: *Run) -> string {
+    l = run.level_of(r)
+    if !r.won || l.rush || r.stars >= 3 { return "" }
+    n = gates.count(r)
+    need = num.ceil_int((n as float) * 0.75)
+    words = ""
+    said = 0
+    if r.delivered < run.full_load(r) {
+        words = "bring the full load (${run.full_load(r)})"
+        said = 1
+    }
+    if r.lost > 0 && said < 2 {
+        if said > 0 { words = "${words} + " }
+        words = "${words}lose no bales"
+        said = said + 1
+    }
+    if r.gates_hit < need && said < 2 {
+        if said > 0 { words = "${words} + " }
+        words = "${words}take ${need} of the ${n} gates"
+        said = said + 1
+    }
+    if r.time_left <= l.time * 0.15 && said < 2 {
+        if said > 0 { words = "${words} + " }
+        words = "${words}arrive with time to spare"
+    }
+    return words
+}
+
+// At the barn's pad: what is aboard is paid by the combo and goes in.
+arrive(r: *Run) {
+    r.state = run.DELIVER
+    r.deliver_t = 0.0
+    n = run.count_loaded(r)
+    pay = num.round((n as float) * 150.0 * (r.combo as float))
+    run.add_score(r, pay)
+    load.deliver(r)
+    if n > 0 {
+        run.say(r, "+${pay}", juice.GOOD)
+        run.sound(r, "chime", 3.0)
+        run.burst(r, "gold", 24)
+    } else {
+        run.toast(r, "the barn... empty handed?", 1.8)
+    }
+}
+
+// The clock, the metres and the clean-driving combo.
+clock(r: *Run, dt: float) {
+    r.used = r.used + dt
+    r.time_left = r.time_left - dt
+    whole = num.ceil_int(r.time_left)
+    if whole <= 10 && whole < r.tick_at && r.time_left > 0.0 {
+        r.tick_at = whole
+        run.sound(r, "tick", 1.0)
+    }
+    if whole > 10 { r.tick_at = 99 }
+    if r.time_left <= 0.0 {
+        r.time_left = 0.0
+        finish(r, false, run.FAIL_TIME)
+        return
+    }
+    if r.v > 0.5 {
+        r.dist = r.dist + r.v * dt
+        if r.dist >= 20.0 {
+            r.dist = r.dist - 20.0
+            run.add_score(r, 5)
+        }
+    }
+    kmh = run.speed(r) * 3.6
+    if kmh > r.top_speed { r.top_speed = kmh }
+    clean = !r.off_road && !r.in_mud && !r.in_ford && r.danger_count == 0 && r.slide_count == 0 && run.speed(r) > 2.0 && r.hit_cool <= 0.0
+    if clean {
+        r.smooth_t = r.smooth_t + dt
+        if r.smooth_t >= 6.0 {
+            r.smooth_t = 0.0
+            if r.combo < 4 { r.combo = r.combo + 1 }
+            r.max_combo = num.most_int(r.max_combo, r.combo)
+            gain = 100 * r.combo
+            run.add_score(r, gain)
+            r.clean_bonus = r.clean_bonus + gain
+            run.say(r, "+${gain} CLEAN", juice.GOOD)
+            run.sound(r, "clean", r.combo as float)
+        }
+    } else {
+        r.smooth_t = num.most(0.0, r.smooth_t - 2.0 * dt)
+    }
+}
+
+// One frame. `real` is the frame's own length; a hit-stop slows the world.
+step(r: *Run, c: *Controls, real: float) {
+    fx = run.fx_of(r)
+    r.age = r.age + real
+    dt = juice.scaled(fx, num.least(real, 0.045))
+    if r.state == run.MENU {
+        load.update(r, dt)
+        return
+    }
+    if r.state == run.PLAY { countdown(r, c, dt) }
+    can = (r.state == run.PLAY && r.cd <= 0.0) || r.state == run.DELIVER
+    if c.horn && can { things.horn(r) }
+    drive.motion(r, c, can, dt)
+    drive.lane(r, dt)
+    drive.hop(r, dt)
+    if can { drive.bumps(r, dt) }
+    drive.collide(r)
+    if r.cd <= 0.0 {
+        things.update(r, dt)
+        gates.update(r, dt)
+    }
+    drive.trailer(r, dt)
+    drive.trailer_collide(r)
+    load.update(r, dt)
+    if r.state == run.PLAY && num.hypot(r.x - route.YARD_X, r.z - route.YARD_Z) < route.YARD_R {
+        arrive(r)
+    } else if r.state == run.DELIVER {
+        r.deliver_t = r.deliver_t + dt
+        if (load.unloaded(r) && r.deliver_t > 1.4) || r.deliver_t > 5.0 {
+            l = run.level_of(r)
+            if r.delivered < l.quota {
+                finish(r, false, run.FAIL_BALES)
+            } else {
+                finish(r, true, run.FAIL_NONE)
+            }
+        }
+    }
+    if r.state == run.PLAY && r.cd <= 0.0 {
+        clock(r, dt)
+        jobs.update(r)
+    }
+    if r.hit_cool > 0.0 { r.hit_cool = r.hit_cool - dt }
+}
+
+// ── The autopilot ──────────────────────────────────────────────────────
+
+struct AutoDrive {
+    on: bool
+    out: ptr                    // *Controls
+    aim: float                  // the lateral it is steering for, eased
+}
+
+auto_new() -> *AutoDrive {
+    a = heap.new(AutoDrive)
+    a.out = heap.new(Controls) as ptr
+    return a
+}
+
+// The sharpest the lane turns over the next 70 samples.
+bend_ahead(r: *Run) -> float {
+    road = run.road_of(r)
+    here = route.heading(road, r.road_i)
+    worst = 0.0
+    k = r.road_i + 8
+    while k <= r.road_i + 70 {
+        worst = num.most(worst, num.abs(num.wrap_angle(route.heading(road, k) - here)))
+        k = k + 6
+    }
+    return worst
+}
+
+// What the autopilot holds down this frame (all off when it is not on).
+auto_drive(a: *AutoDrive, r: *Run, dt: float) -> *Controls {
+    out = a.out as *Controls
+    out.thr = 0.0
+    out.steer = 0.0
+    out.hand = false
+    out.horn = false
+    if !a.on || (r.state != run.PLAY && r.state != run.DELIVER) { return out }
+    road = run.road_of(r)
+    if r.cd > 0.0 {
+        out.thr = 1.0
+        return out
+    }
+    vmax = num.lerp(15.5, 7.5, num.clamp(bend_ahead(r) / 0.55, 0.0, 1.0))
+    want = 0.0
+    g = gates.ahead(r)
+    if g != null && g.i - r.road_i < 70 { want = g.off }
+    wait = false
+    k = 0
+    while k < things.count(r) {
+        h = things.thing_at(r, k)
+        gap = h.i - r.road_i
+        if h.on {
+            if h.solid && h.kind != things.BARRIER && h.kind != things.BULL && gap > -4 && gap < 34 {
+                side = route.lateral(road, h.i, h.x, h.z)
+                if side > want - 5.0 && side < want + 5.0 {
+                    if side > 0.0 { want = side - 5.2 } else { want = side + 5.2 }
+                }
+                if h.kind == things.COW || h.kind == things.SHEEP { out.horn = true }
+            }
+            if h.kind == things.SHEEP && !h.fled && gap > 0 && gap < 24 { out.horn = true }
+            if h.kind == things.BULL && (h.state == things.ALERT || h.state == things.CHARGE) { out.horn = true }
+            if h.kind == things.BARRIER && gap > 2 && gap < 26 && h.ang < 0.8 && h.flung <= 0.0 { wait = true }
+            if h.kind == things.CROSS && gap > 3 && gap < 30 && h.state != things.IDLE { wait = true }
+            if h.kind == things.CROSS && gap > 3 && gap < 30 && h.state == things.IDLE && h.ph < 1.2 { wait = true }
+            if (h.kind == things.PRIZE || h.kind == things.STRAY) && gap > 0 && gap < 40 {
+                side2 = route.lateral(road, h.i, h.x, h.z)
+                if num.abs(side2) < 6.0 && run.free_slot(r) >= 0 {
+                    want = side2
+                    vmax = num.least(vmax, 10.0)
+                }
+            }
+            if h.kind == things.FROST && gap > -8 && gap < 14 { vmax = num.least(vmax, 9.0) }
+            if h.kind == things.RAMP && gap > 0 && gap < 30 {
+                side3 = route.lateral(road, h.i, h.x, h.z)
+                if num.abs(side3 - want) < 4.0 {
+                    if side3 > 0.0 { want = side3 - 4.6 } else { want = side3 + 4.6 }
+                }
+            }
+        }
+        k = k + 1
+    }
+    a.aim = num.damp(a.aim, num.clamp(want, -5.0, 5.0), 3.0, dt)
+    look = num.least_int(route.N, r.road_i + 15)
+    tx = route.side_x(road, look, a.aim)
+    tz = route.side_z(road, look, a.aim)
+    if r.prog > 0.975 {
+        tx = route.YARD_X
+        tz = route.YARD_Z
+    }
+    da = num.wrap_angle(atan2(tx - r.x, tz - r.z) - r.a)
+    out.steer = num.clamp(da * 2.5, -1.0, 1.0)
+    if r.load_warn > 0.5 { vmax = num.least(vmax, run.speed(r) - 0.5) }
+    if wait { vmax = 0.0 }
+    if r.v < vmax { out.thr = 1.0 }
+    if r.v > vmax + 2.5 || (wait && r.v > 0.3) { out.thr = -1.0 }
+    return out
+}

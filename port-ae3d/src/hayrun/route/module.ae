@@ -1,0 +1,349 @@
+// hayrun.route: the land and the lane as numbers. Pure.
+//
+// The land is rolling hills with two flat pads (the start and the barn's
+// yard) and a river valley across it, sampled on a 10 m grid and read back
+// bilinearly, so everything stood on it agrees with the height field the
+// game draws and collides with. The lane is a uniform Catmull-Rom curve
+// through 21 waypoints, walked into 901 samples an equal arc apart; it rides
+// a flat bridge deck over the river. Sample 0 is the start, 900 the barn.
+// A sample's "lateral" is metres to the driver's right going up the lane.
+
+import kit.num
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const N = 900                   // the last sample's index
+const ROAD_HALF = 6.0
+const EDGE = 8.5                // past this from the centre line is off the lane
+const START_X = 0.0
+const START_Z = 6.0
+const BARN_X = 0.0
+const BARN_Z = -716.0
+const YARD_X = 0.0              // the delivery pad
+const YARD_Z = -704.0
+const YARD_R = 11.5
+const RIVER_Z = -250.0
+const RIVER_HALF = 20.0
+const WATER_Y = -1.15
+const BRIDGE_SPAN = 17
+const GRID_X0 = -750.0          // the land's grid: 151 by 191 points, 10 m apart
+const GRID_Z0 = 610.0
+const GRID_STEP = 10.0
+const GRID_NX = 150
+const GRID_NZ = 190
+const WAYPOINTS = 21
+const DIVISIONS = 200           // the curve's arc-length table
+const BUMPS = 9
+const BUMP_R = 3.2
+
+struct Route {
+    grid: ptr                   // float[]: heights, (GRID_NX + 1) by (GRID_NZ + 1)
+    wx: ptr                     // float[]: the waypoints
+    wz: ptr
+    x: ptr                      // float[]: the samples
+    z: ptr
+    tx: ptr                     // unit tangent
+    tz: ptr
+    y: ptr                      // the lane's own height (the bridge deck over the river)
+    cum: ptr                    // metres from the start
+    length: float               // the curve's length
+    seg: float                  // metres a sample
+    cross: int                  // the sample where the lane crosses the river
+    deck_y: float
+    bump_x: ptr                 // float[BUMPS]
+    bump_z: ptr
+    bump_y: ptr
+}
+
+var g_route: ptr = null
+
+// The one route: every contract drives the same lane.
+get() -> *Route {
+    if g_route == null { g_route = build() as ptr }
+    return g_route as *Route
+}
+
+smoothstep(t: float) -> float {
+    u = num.clamp(t, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+}
+
+hills(x: float, z: float) -> float {
+    return 2.7 * sin(0.0161 * x + 0.7) * cos(0.0123 * z) + 1.5 * sin(0.0257 * z + 1.1) + 0.85 * sin(0.041 * x + 2.0) * sin(0.037 * z + 0.4) + 0.5 * sin(0.06 * (x + z)) + 5.6
+}
+
+// The land before the grid: hills, the two pads, the river's channel.
+terrain(x: float, z: float) -> float {
+    h = hills(x, z)
+    d0 = num.hypot(x - START_X, z - START_Z)
+    h = num.lerp(h, hills(START_X, START_Z), 1.0 - smoothstep((d0 - 16.0) / 26.0))
+    d1 = num.hypot(x - BARN_X, z - BARN_Z)
+    h = num.lerp(h, hills(BARN_X, BARN_Z), 1.0 - smoothstep((d1 - 20.0) / 30.0))
+    d = num.abs(z - RIVER_Z)
+    if d < RIVER_HALF + 4.0 { h = num.lerp(h, -2.7, smoothstep((RIVER_HALF + 4.0 - d) / 17.0)) }
+    return h
+}
+
+// The grid's height at point (ix, iz): x = GRID_X0 + 10 ix, z = GRID_Z0 - 10 iz.
+grid_at(r: *Route, ix: int, iz: int) -> float {
+    g = r.grid as float[]
+    return g[iz * (GRID_NX + 1) + ix]
+}
+
+// The ground's height: the grid, bilinearly.
+ground(r: *Route, x: float, z: float) -> float {
+    fx = (x - GRID_X0) / GRID_STEP
+    fz = (GRID_Z0 - z) / GRID_STEP
+    if fx < 0.0 || fz < 0.0 || fx > (GRID_NX as float) || fz > (GRID_NZ as float) { return terrain(x, z) }
+    ix = num.least_int(floor(fx) as int, GRID_NX - 1)
+    iz = num.least_int(floor(fz) as int, GRID_NZ - 1)
+    u = fx - (ix as float)
+    v = fz - (iz as float)
+    a = num.lerp(grid_at(r, ix, iz), grid_at(r, ix + 1, iz), u)
+    b = num.lerp(grid_at(r, ix, iz + 1), grid_at(r, ix + 1, iz + 1), u)
+    return num.lerp(a, b, v)
+}
+
+// One coordinate of the curve at t in 0..1 (`w` the waypoints' x or z).
+curve(w: float[], t: float) -> float {
+    p = t * ((WAYPOINTS - 1) as float)
+    i = floor(p) as int
+    if i >= WAYPOINTS - 1 { i = WAYPOINTS - 2 }
+    if i < 0 { i = 0 }
+    u = p - (i as float)
+    p1 = w[i]
+    p2 = w[i + 1]
+    p0 = 2.0 * p1 - p2
+    if i > 0 { p0 = w[i - 1] }
+    p3 = 2.0 * p2 - p1
+    if i < WAYPOINTS - 2 { p3 = w[i + 2] }
+    t0 = 0.5 * (p2 - p0)
+    t1 = 0.5 * (p3 - p1)
+    return (2.0 * p1 - 2.0 * p2 + t0 + t1) * u * u * u + (0.0 - 3.0 * p1 + 3.0 * p2 - 2.0 * t0 - t1) * u * u + t0 * u + p1
+}
+
+way(r: *Route, k: int, x: float, z: float) {
+    wx = r.wx as float[]
+    wz = r.wz as float[]
+    wx[k] = x
+    wz[k] = z
+}
+
+build() -> *Route {
+    r = heap.new(Route)
+    r.grid = calloc((GRID_NX + 1) * (GRID_NZ + 1), 8)
+    g = r.grid as float[]
+    iz = 0
+    while iz <= GRID_NZ {
+        ix = 0
+        while ix <= GRID_NX {
+            g[iz * (GRID_NX + 1) + ix] = terrain(GRID_X0 + GRID_STEP * (ix as float), GRID_Z0 - GRID_STEP * (iz as float))
+            ix = ix + 1
+        }
+        iz = iz + 1
+    }
+    r.wx = calloc(WAYPOINTS, 8)
+    r.wz = calloc(WAYPOINTS, 8)
+    way(r, 0, 0.0, 10.0)
+    way(r, 1, 0.0, -40.0)
+    way(r, 2, 16.0, -95.0)
+    way(r, 3, 42.0, -140.0)
+    way(r, 4, 54.0, -186.0)
+    way(r, 5, 36.0, -224.0)
+    way(r, 6, 14.0, -250.0)
+    way(r, 7, 0.0, -276.0)
+    way(r, 8, -30.0, -302.0)
+    way(r, 9, -52.0, -332.0)
+    way(r, 10, -40.0, -372.0)
+    way(r, 11, -6.0, -392.0)
+    way(r, 12, 30.0, -412.0)
+    way(r, 13, 44.0, -456.0)
+    way(r, 14, 30.0, -500.0)
+    way(r, 15, -8.0, -526.0)
+    way(r, 16, -40.0, -546.0)
+    way(r, 17, -48.0, -590.0)
+    way(r, 18, -30.0, -632.0)
+    way(r, 19, 0.0, -658.0)
+    way(r, 20, 0.0, -702.0)
+    wx = r.wx as float[]
+    wz = r.wz as float[]
+    // the arc-length table: 200 chords at even t
+    arc = calloc(DIVISIONS + 1, 8) as float[]
+    px = curve(wx, 0.0)
+    pz = curve(wz, 0.0)
+    k = 1
+    while k <= DIVISIONS {
+        t = (k as float) / (DIVISIONS as float)
+        qx = curve(wx, t)
+        qz = curve(wz, t)
+        arc[k] = arc[k - 1] + num.hypot(qx - px, qz - pz)
+        px = qx
+        pz = qz
+        k = k + 1
+    }
+    r.length = arc[DIVISIONS]
+    r.seg = r.length / (N as float)
+    r.x = calloc(N + 1, 8)
+    r.z = calloc(N + 1, 8)
+    r.tx = calloc(N + 1, 8)
+    r.tz = calloc(N + 1, 8)
+    r.y = calloc(N + 1, 8)
+    r.cum = calloc(N + 1, 8)
+    sx = r.x as float[]
+    sz = r.z as float[]
+    stx = r.tx as float[]
+    stz = r.tz as float[]
+    sy = r.y as float[]
+    cum = r.cum as float[]
+    // samples an equal arc apart
+    i = 0
+    d = 0
+    while i <= N {
+        want = r.length * (i as float) / (N as float)
+        while d < DIVISIONS - 1 && arc[d + 1] < want { d = d + 1 }
+        span = arc[d + 1] - arc[d]
+        f = 0.0
+        if span > 0.0 { f = (want - arc[d]) / span }
+        t = ((d as float) + num.clamp(f, 0.0, 1.0)) / (DIVISIONS as float)
+        sx[i] = curve(wx, t)
+        sz[i] = curve(wz, t)
+        i = i + 1
+    }
+    i = 0
+    while i <= N {
+        a = num.most_int(0, i - 1)
+        b = num.least_int(N, i + 1)
+        dx = sx[b] - sx[a]
+        dz = sz[b] - sz[a]
+        l = num.hypot(dx, dz)
+        stx[i] = dx / l
+        stz[i] = dz / l
+        if i > 0 { cum[i] = cum[i - 1] + num.hypot(sx[i] - sx[i - 1], sz[i] - sz[i - 1]) }
+        i = i + 1
+    }
+    // the river crossing and the bridge's deck
+    r.cross = 0
+    i = 1
+    while i <= N && r.cross == 0 {
+        if (sz[i - 1] - RIVER_Z) * (sz[i] - RIVER_Z) <= 0.0 { r.cross = i }
+        i = i + 1
+    }
+    cx = sx[r.cross]
+    r.deck_y = num.most(ground(r, cx, RIVER_Z - (RIVER_HALF + 1.0)), ground(r, cx, RIVER_Z + (RIVER_HALF + 1.0))) + 0.35
+    i = 0
+    while i <= N {
+        sy[i] = ground(r, sx[i], sz[i]) + 0.09
+        gap = i - r.cross
+        if gap < 0 { gap = 0 - gap }
+        if gap < 35 {
+            w = 1.0
+            if gap > BRIDGE_SPAN { w = 1.0 - smoothstep(((gap - BRIDGE_SPAN) as float) / 18.0) }
+            sy[i] = num.lerp(sy[i], r.deck_y, w)
+        }
+        i = i + 1
+    }
+    // nine humps across the lane, each a little to one side
+    r.bump_x = calloc(BUMPS, 8)
+    r.bump_z = calloc(BUMPS, 8)
+    r.bump_y = calloc(BUMPS, 8)
+    bx = r.bump_x as float[]
+    bz = r.bump_z as float[]
+    by = r.bump_y as float[]
+    k = 0
+    while k < BUMPS {
+        s = (bump_share(k) * (N as float)) as int
+        off = 2.2 * sin((k as float) * 2.4 + 0.6)
+        bx[k] = sx[s] - stz[s] * off
+        bz[k] = sz[s] + stx[s] * off
+        by[k] = ground(r, bx[k], bz[k])
+        k = k + 1
+    }
+    return r
+}
+
+bump_share(k: int) -> float {
+    if k == 0 { return 0.13 }
+    if k == 1 { return 0.21 }
+    if k == 2 { return 0.30 }
+    if k == 3 { return 0.38 }
+    if k == 4 { return 0.47 }
+    if k == 5 { return 0.58 }
+    if k == 6 { return 0.66 }
+    if k == 7 { return 0.77 }
+    return 0.86
+}
+
+x_at(r: *Route, i: int) -> float { return (r.x as float[])[num.clamp_int(i, 0, N)] }
+z_at(r: *Route, i: int) -> float { return (r.z as float[])[num.clamp_int(i, 0, N)] }
+tx_at(r: *Route, i: int) -> float { return (r.tx as float[])[num.clamp_int(i, 0, N)] }
+tz_at(r: *Route, i: int) -> float { return (r.tz as float[])[num.clamp_int(i, 0, N)] }
+y_at(r: *Route, i: int) -> float { return (r.y as float[])[num.clamp_int(i, 0, N)] }
+metres(r: *Route, i: int) -> float { return (r.cum as float[])[num.clamp_int(i, 0, N)] }
+
+// The share of the lane behind sample i.
+progress(r: *Route, i: int) -> float { return metres(r, i) / r.length }
+
+// The heading of the lane at sample i (0 is +z, as a rig's heading).
+heading(r: *Route, i: int) -> float { return atan2(tx_at(r, i), tz_at(r, i)) }
+
+on_bridge(r: *Route, i: int) -> bool {
+    gap = i - r.cross
+    if gap < 0 { gap = 0 - gap }
+    return gap <= BRIDGE_SPAN + 3
+}
+
+// The point `off` metres to the right of sample i.
+side_x(r: *Route, i: int, off: float) -> float { return x_at(r, i) - tz_at(r, i) * off }
+side_z(r: *Route, i: int, off: float) -> float { return z_at(r, i) + tx_at(r, i) * off }
+
+// How far (x, z) is to the right of the lane at sample i, and how far past it.
+lateral(r: *Route, i: int, x: float, z: float) -> float {
+    return (x - x_at(r, i)) * (0.0 - tz_at(r, i)) + (z - z_at(r, i)) * tx_at(r, i)
+}
+
+along(r: *Route, i: int, x: float, z: float) -> float {
+    return (x - x_at(r, i)) * tx_at(r, i) + (z - z_at(r, i)) * tz_at(r, i)
+}
+
+// The sample nearest (x, z) among those within `window` of `around`.
+nearest(r: *Route, x: float, z: float, around: int, window: int) -> int {
+    a = num.most_int(0, around - window)
+    b = num.least_int(N, around + window)
+    xs = r.x as float[]
+    zs = r.z as float[]
+    best = a
+    best_d = 1.0e18
+    i = a
+    while i <= b {
+        dx = x - xs[i]
+        dz = z - zs[i]
+        d = dx * dx + dz * dz
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// The nearest sample anywhere on the lane.
+nearest_anywhere(r: *Route, x: float, z: float) -> int { return nearest(r, x, z, N / 2, N) }
+
+// The height wheels ride on at (x, z) near sample `around`: the lane's own
+// on the lane (the bridge deck), easing to the ground beyond its edge.
+surface(r: *Route, x: float, z: float, around: int) -> float {
+    i = nearest(r, x, z, around, 8)
+    al = num.abs(lateral(r, i, x, z))
+    if al < ROAD_HALF { return y_at(r, i) }
+    return num.lerp(y_at(r, i), ground(r, x, z), smoothstep((al - ROAD_HALF) / 2.6))
+}
+
+bump_x(r: *Route, k: int) -> float { return (r.bump_x as float[])[k] }
+bump_z(r: *Route, k: int) -> float { return (r.bump_z as float[])[k] }
+bump_y(r: *Route, k: int) -> float { return (r.bump_y as float[])[k] }
