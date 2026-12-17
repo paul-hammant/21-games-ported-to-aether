@@ -1,0 +1,815 @@
+// ironhorse.run: a run along the top of the train as numbers, with no
+// engine: the rider (lane, height, slide, punch, the dust wall behind), the
+// wagons streamed ahead and the things on them (each a Thing at a world z),
+// hearts, loot, score, combo, adrenaline, the stages and their draft, the
+// warm-up, winning and dying. ironhorse.course writes the wagons,
+// ironhorse.step moves it all a frame. What happens is said through kit.juice
+// (banners, pops, sounds, bursts, rings, flashes) for the view to show. The
+// original's G, P, S and the functions that touch them (index.html), held to
+// by tests/ironhorse.
+//
+// The world: z runs forward along the train (the rider's z grows), x is across
+// it with +x to the rider's right (the original had +x to the left; the deck is
+// symmetric), y is up.
+
+import std.list
+import std.string
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import ironhorse.levels
+import ironhorse.levels (Level)
+
+extern exp(x: float) -> float
+extern floor(x: float) -> float
+extern fabs(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+// ── What a run is doing ────────────────────────────────────────────────
+
+const MENU = 0
+const PLAY = 1
+const PAUSE = 2
+const DRAFT = 3
+const OVER = 4
+
+const CAR_LEN = 14.0
+const GAP = 2.6
+const PITCH = 16.6
+const AHEAD = 230.0                // wagons are written this far ahead
+const FLOOR_Y = 0.0 - 40.0
+
+// What juice events the game adds to kit.juice's own.
+const RING = 20                    // a ring of light on the deck: x, y, z, tone the colour, amount the radius
+
+// ── Wagons ─────────────────────────────────────────────────────────────
+
+const K_FLAT = 0
+const K_TANK = 1
+const K_PIPE = 2
+const K_CRATE = 3
+const K_BREAK = 4
+const K_BAND = 5
+const K_COAL = 6
+const K_OIL = 7
+const K_DRUM = 8
+const K_BOX = 9
+const K_TRESTLE = 10
+const K_SWING = 11
+const K_HOLE = 12
+const K_GUN = 13
+const K_ROT = 14
+const K_CAT = 15
+const K_WIND = 16
+const K_FIRE = 17
+const K_TIMBER = 18
+const K_COUNT = 19
+
+struct Car {
+    ci: int
+    kind: int
+    z0: float
+    len: float
+    plain: bool                    // the last wagon: bare deck
+    lip_a: float                   // a torn deck's hole, metres into the wagon (0 for none)
+    lip_b: float
+    lip_hw: float                  // the narrow walkway down each curb
+}
+
+// ── Things on the wagons ───────────────────────────────────────────────
+
+// obstacles that stand still
+const T_HURDLE = 1
+const T_TANK = 2
+const T_PIPE = 3
+const T_CRATE = 4
+const T_COAL = 5
+const T_MAST = 6
+const T_ROOF = 7
+const T_FIRE = 8
+// obstacles that move or act
+const T_SWING = 10
+const T_MILL = 11
+const T_LOG = 12
+const T_STEER = 13
+const T_DRUM = 14
+const T_GUN = 15
+const T_VENT = 16
+const T_SLICK = 17
+const T_PLANK = 18                 // a rotten plank segment
+const T_HAWK = 19
+// pickups
+const T_LOOT = 30
+const T_GOLD = 31
+const T_WHISKY = 32
+const T_DYN = 33
+// foes
+const T_BANDIT = 40
+const T_BULL = 41
+const T_IRON = 42
+const T_SHARP = 43
+const T_THROWER = 44
+const T_GUNNER = 45
+// things in the air
+const T_BULLET = 50
+const T_BOMB = 51                  // the rider's own stick of dynamite
+const T_GREN = 52                  // the thrower's bundle
+const T_BOOM = 53                  // an explosion: a ball of harm for a moment
+
+struct Thing {
+    kind: int
+    x: float
+    z: float                       // world z
+    y: float                       // a pickup's or a bullet's height
+    hw: float                      // half width, half depth, the metres of height it fills
+    hd: float
+    y0: float
+    y1: float
+    a: float                       // kind-specific numbers (see course)
+    b: float
+    c: float
+    d: float
+    ph: float
+    t: float
+    vx: float
+    vz: float
+    vy: float
+    st: int                        // a state: a plank 0 sound, 1 shaking, 2 gone; a foe's
+    live: bool
+    near: int
+    nair: bool
+    scored: bool
+    wanted: bool
+    stun: float
+    wind: float
+    lunge: float
+    aim: float
+    cool: float
+    hit: float
+    dir: float
+    wind2: float
+    car: int
+}
+
+// ── The run ────────────────────────────────────────────────────────────
+
+struct State {
+    level: int
+    lv: ptr                        // *Level
+    mode: int
+    won: bool
+    cause: string
+    // the rider
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    grounded: bool
+    slide: float
+    punch: float
+    inv: float
+    face: float
+    coyote: float
+    jump_buf: float
+    squash: float
+    stretch: float
+    air_t: float
+    pace: float
+    cam_dip: float
+    // what the player is holding (the view or a demo writes these)
+    in_ax: float
+    in_sprint: bool
+    in_brake: bool
+    in_slide: bool
+    want_jump: bool
+    want_punch: bool
+    want_adr: bool
+    want_dyn: bool
+    want_pick: int                 // a draft card chosen, -1 for none
+    // the run
+    hearts: int
+    max_h: int
+    loot: int
+    score: int
+    combo: int
+    combo_t: float
+    combo_m: int
+    dist: float
+    rear_z: float
+    rear_gap: float
+    danger: float
+    spd: float
+    t: float
+    run_t: float
+    warm: float
+    wind: float
+    wind_t: float
+    wind_dir: float
+    wind_on: float
+    on_oil: bool
+    ts: float                      // slow motion
+    adr: float
+    adr_t: float
+    adr_taught: bool
+    m_score: float
+    bombs: int
+    down: int
+    near_misses: int
+    gold: int
+    dare: int
+    clean: bool
+    sw_used: bool
+    star_n: int
+    shield: int                    // steel plates
+    boon_loot2: bool
+    boon_mag: bool
+    boon_adr: bool
+    boon_swift: bool
+    stage: int
+    st_base: float
+    st_next: float
+    wave_t: float
+    wave: string
+    red: bool
+    bounty_n: int
+    bounty: int
+    bounty_placed: int
+    band_count: int
+    draft_t: float
+    draft_a: int
+    draft_b: int
+    draft_c: int
+    draft_after: int               // the stage to fire when the draft closes
+    done_bits: int                 // the seven side goals met so far
+    best0: int
+    // the world
+    next_car: int
+    cars: ptr                      // list of *Car
+    things: ptr                    // list of *Thing
+    fx: ptr                        // *KitJuice
+    rng: ptr                       // *KitRng
+    // debug and demos
+    pinned_hearts: bool
+    thump_t: float
+    clack_t: float
+    step_t: float
+    hint_t: float
+    peak: float                    // the last endless checkpoint, metres
+}
+
+state_new(seed: int) -> *State {
+    s = heap.new(State)
+    s.cars = list.new()
+    s.things = list.new()
+    s.fx = juice.new() as ptr
+    s.rng = rng.seeded(seed) as ptr
+    s.cause = ""
+    s.wave = ""
+    s.want_pick = 0 - 1
+    s.mode = MENU
+    s.ts = 1.0
+    s.m_score = 1.0
+    launch(s, 0)
+    s.mode = MENU
+    return s
+}
+
+fx(s: *State) -> *KitJuice { return s.fx as *KitJuice }
+gen(s: *State) -> *KitRng { return s.rng as *KitRng }
+rnd(s: *State) -> float { return rng.unit(s.rng as *KitRng) }
+between(s: *State, a: float, b: float) -> float { return rng.between(s.rng as *KitRng, a, b) }
+below(s: *State, n: int) -> int { return rng.below(s.rng as *KitRng, n) }
+chance(s: *State, p: float) -> bool { return rng.chance(s.rng as *KitRng, p) }
+lv(s: *State) -> *Level { return s.lv as *Level }
+playing(s: *State) -> bool { return s.mode == PLAY }
+car_count(s: *State) -> int { return list.size(s.cars) }
+car_at(s: *State, k: int) -> *Car { return list.get_raw(s.cars, k) as *Car }
+thing_count(s: *State) -> int { return list.size(s.things) }
+thing_at(s: *State, k: int) -> *Thing { return list.get_raw(s.things, k) as *Thing }
+halfw(s: *State) -> float { return lv(s).halfw }
+
+// ── Small arithmetic ───────────────────────────────────────────────────
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+damp(a: float, b: float, l: float, dt: float) -> float { return lerp(a, b, 1.0 - exp(0.0 - l * dt)) }
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+mini(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+maxi(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+absf(v: float) -> float { return fabs(v) }
+sign(v: float) -> float {
+    if v > 0.0 { return 1.0 }
+    if v < 0.0 { return 0.0 - 1.0 }
+    return 0.0
+}
+round_i(v: float) -> int { return floor(v + 0.5) as int }
+
+// ── Saying what happened ───────────────────────────────────────────────
+
+pop(s: *State, text: string, x: float, y: float, z: float, tone: int) { juice.popup(fx(s), text, x, y, z, tone) }
+say_sound(s: *State, name: string) { juice.sound(fx(s), name, 1.0) }
+burst(s: *State, name: string, x: float, y: float, z: float, n: int) { juice.burst(fx(s), name, x, y, z, n as float) }
+ring(s: *State, x: float, z: float, radius: float, hex: int) { juice.say(fx(s), RING, "", "", x, 0.1, z, hex, radius) }
+shake(s: *State, amount: float) { juice.shake(fx(s), minf(1.2, fx(s).shake + amount)) }
+banner(s: *State, text: string, sub: string) { juice.banner(fx(s), text, sub) }
+
+// ── Rules of the road ──────────────────────────────────────────────────
+
+combo_mult(s: *State) -> int { return 1 + mini(4, s.combo / 3) }
+
+combo_hit(s: *State) {
+    s.combo = s.combo + 1
+    s.combo_t = 4.2
+}
+
+max_hearts(level: int) -> int {
+    if level < 2 { return 5 }
+    return 4
+}
+// The metres of mercy at the start: a hit costs no heart in them.
+warm_metres(level: int) -> float {
+    if level == 0 { return 330.0 }
+    if level < 3 { return 270.0 }
+    if level < 7 { return 190.0 }
+    if level < 12 { return 150.0 }
+    if level < 20 { return 180.0 }
+    return 250.0
+}
+second_wind(s: *State) -> bool { return s.stage > 0 && s.hearts <= 1 && !s.sw_used }
+
+star_count(s: *State) -> int { return levels.stars_for(lv(s), s.score, s.dist) }
+
+// A score added (doubled by adrenaline and the red line), the star gates checked.
+add_score(s: *State, n: int, x: float, y: float, z: float, text: string, tone: int) {
+    s.score = s.score + round_i((n as float) * s.m_score)
+    if text != "" { pop(s, text, x, y, z, tone) }
+    check_stars(s)
+}
+
+check_stars(s: *State) {
+    n = star_count(s)
+    if n > s.star_n {
+        s.star_n = n
+        say_sound(s, "star")
+        if n == 3 { banner(s, "ALL THREE STARS!", "") } else { banner(s, "STAR ${n} EARNED", "") }
+        shake(s, 0.25)
+        burst(s, "gold", s.x, 2.2, s.z + 2.0, 26)
+        juice.flash(fx(s))
+    } else if n < s.star_n {
+        s.star_n = n
+    }
+}
+
+adr_add(s: *State, n: float) {
+    if s.mode != PLAY || s.adr_t > 0.0 { return }
+    was = s.adr
+    k = 1.0
+    if s.boon_adr { k = 1.6 }
+    s.adr = clampf(was + n * 0.58 * k, 0.0, 1.0)
+    if was < 0.5 && s.adr >= 0.5 && !s.adr_taught {
+        s.adr_taught = true
+        say_sound(s, "star")
+        banner(s, "ADRENALINE", "PRESS C: BLUR THROUGH THE WRECK")
+    }
+}
+
+adr_burst(s: *State) {
+    if s.mode != PLAY || s.adr_t > 0.0 { return }
+    ch = s.adr
+    if ch < 0.4 {
+        pop(s, "NOT ENOUGH ADRENALINE", s.x, s.y + 2.6, s.z, juice.BAD)
+        say_sound(s, "ui")
+        return
+    }
+    s.adr = 0.0
+    k = 1.0
+    if s.boon_adr { k = 1.9 }
+    s.adr_t = (1.3 + 2.1 * ch) * k
+    s.m_score = 2.0
+    // the burst throws the dust wall back and wipes the danger
+    s.rear_gap = clampf(s.rear_gap + 11.0, 1.5, 34.0)
+    s.danger = 0.0
+    say_sound(s, "adr")
+    banner(s, "ADRENALINE", "DOUBLE SCORE - SMASH - OUTRUN THE DUST")
+    pop(s, "ADRENALINE!", s.x, s.y + 2.9, s.z, juice.GOOD)
+    burst(s, "cyan", s.x, 1.1, s.z, 40)
+    ring(s, s.x, s.z, 3.4, 0x8ad8ff)
+    ring(s, s.x, s.z, 1.8, 0xffffff)
+    shake(s, 0.5)
+    juice.hit_stop(fx(s), 0.05)
+}
+
+// ── Hurting ────────────────────────────────────────────────────────────
+
+hurt(s: *State, reason: string) {
+    if s.inv > 0.0 || s.mode != PLAY { return }
+    // a steel plate eats the hit whole
+    if s.shield > 0 && s.warm <= 0.0 {
+        s.shield = s.shield - 1
+        s.inv = 1.5
+        combo_hit(s)
+        add_score(s, 120, s.x, 2.4, s.z + 2.0, "PLATE HELD +120", juice.GOOD)
+        burst(s, "white", s.x, 1.2, s.z, 24)
+        ring(s, s.x, s.z, 2.6, 0xcfe4ff)
+        shake(s, 0.4)
+        juice.hit_stop(fx(s), 0.05)
+        say_sound(s, "clang")
+        return
+    }
+    // the warm-up: a scrape, no heart
+    if s.warm > 0.0 {
+        s.warm = maxf(0.0, s.warm - 40.0)
+        s.combo = 0
+        s.inv = 1.1
+        shake(s, 0.4)
+        if s.x > 0.0 { s.vx = s.vx - 4.5 } else { s.vx = s.vx + 4.5 }
+        burst(s, "spark", s.x, 1.2, s.z, 14)
+        burst(s, "dust", s.x, 0.6, s.z, 8)
+        ring(s, s.x, s.z, 2.4, 0xffcf8a)
+        if s.t - s.hint_t > 2.2 || s.hint_t == 0.0 {
+            s.hint_t = s.t
+            pop(s, "SCRAPED: no heart lost (warm-up)", s.x, 2.7, s.z, juice.PLAIN)
+        }
+        if reason == "FELL OFF" { recover_fall(s) }
+        say_sound(s, "hit")
+        return
+    }
+    if s.clean {
+        s.clean = false
+        pop(s, "FLAWLESS RUN LOST", s.x, 2.9, s.z, juice.BAD)
+    }
+    s.hearts = s.hearts - 1
+    s.combo = 0
+    if s.level < 8 { s.inv = 2.9 } else { s.inv = 4.1 }
+    shake(s, 1.0)
+    juice.hit_stop(fx(s), 0.09)
+    s.cam_dip = 0.85
+    s.rear_gap = maxf(11.0, s.rear_gap - 7.0)
+    say_sound(s, "hit")
+    juice.flash(fx(s))
+    ring(s, s.x, s.z, 3.2, 0xff6a3a)
+    ring(s, s.x, s.z, 1.6, 0xffd166)
+    burst(s, "red", s.x, 1.2, s.z, 20)
+    banner(s, reason, "HEART LOST  -  ${maxi(0, s.hearts)} LEFT")
+    if s.hearts <= 0 {
+        finish(s, false, reason)
+        return
+    }
+    if reason == "FELL OFF" {
+        recover_fall(s)
+    } else {
+        s.vy = 3.2
+        s.z = s.z - 1.1
+    }
+}
+
+// The rider back on the deck after a fall, hit or no.
+recover_fall(s: *State) {
+    s.y = 2.6
+    s.vy = 0.0
+    s.x = 0.0
+    s.grounded = false
+    s.z = maxf(s.z, s.rear_z + 9.0)
+    tries = 0
+    while !ground_at(s, s.z, 0.0) && tries < 80 {
+        s.z = s.z + 1.2
+        tries = tries + 1
+    }
+    s.inv = maxf(s.inv, 1.6)
+    burst(s, "dust", s.x, 0.4, s.z, 18)
+    s.ts = 0.5
+}
+
+fell_off(s: *State) {
+    if s.y < 0.0 - 2.5 { return }
+    hurt(s, "FELL OFF")
+}
+
+// ── Ground ─────────────────────────────────────────────────────────────
+
+// Is there deck under (z, px)? The torn deck has ground only on its two lips,
+// a trestle only on its ties, a rotten wagon only where its planks still hold.
+ground_at(s: *State, z: float, px: float) -> bool {
+    k = list.size(s.cars) - 1
+    while k >= 0 {
+        c = list.get_raw(s.cars, k) as *Car
+        k = k - 1
+        if c.kind == K_HOLE && c.lip_b > 0.0 {
+            if z >= c.z0 + c.lip_a && z <= c.z0 + c.lip_b { return absf(px) >= c.lip_hw }
+        }
+        if c.kind == K_TRESTLE {
+            if z >= c.z0 - 0.3 && z <= c.z0 + c.len + GAP * 0.85 {
+                // ties 1.9 m long every 3.0 m
+                m = z - c.z0
+                if m < 0.0 { return true }
+                n = floor(m / 3.0)
+                return m - n * 3.0 <= 1.9
+            }
+            continue
+        }
+        end = c.z0 + c.len + GAP * 0.85
+        if c.kind == K_BREAK { end = c.z0 + c.len }
+        if z >= c.z0 - 0.3 && z <= end {
+            if c.kind == K_ROT { return plank_holds(s, c, z) }
+            return true
+        }
+    }
+    return false
+}
+
+// A rotten wagon's plank under z holds unless it has dropped.
+plank_holds(s: *State, c: *Car, z: float) -> bool {
+    k = 0
+    while k < list.size(s.things) {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if t.kind != T_PLANK || t.car != c.ci { continue }
+        if z >= t.z - t.hd && z <= t.z + t.hd { return t.st < 2 }
+    }
+    return true
+}
+
+// ── Starting a run ─────────────────────────────────────────────────────
+
+clear_world(s: *State) {
+    k = 0
+    while k < list.size(s.cars) {
+        heap.free(list.get_raw(s.cars, k) as *Car)
+        k = k + 1
+    }
+    list.clear(s.cars)
+    k = 0
+    while k < list.size(s.things) {
+        heap.free(list.get_raw(s.things, k) as *Thing)
+        k = k + 1
+    }
+    list.clear(s.things)
+    s.next_car = 0
+}
+
+// Run `level` begun: everything put back, the first wagons written by the
+// course (the caller calls course.spawn_ahead).
+launch(s: *State, level: int) {
+    L = levels.at(level)
+    clear_world(s)
+    juice.clear(fx(s))
+    s.level = level
+    s.lv = L as ptr
+    s.won = false
+    s.cause = ""
+    s.hearts = max_hearts(level)
+    s.max_h = s.hearts
+    s.loot = 0
+    s.score = 0
+    s.combo = 0
+    s.combo_t = 0.0
+    s.combo_m = 0
+    s.dist = 0.0
+    s.rear_z = 0.0 - 34.0
+    s.rear_gap = 30.0
+    s.danger = 0.0
+    s.spd = L.speed
+    s.t = 0.0
+    s.run_t = 0.0
+    s.wind = 0.0
+    s.wind_t = between(s, 3.0, 6.0)
+    s.wind_dir = 1.0
+    s.wind_on = 0.0
+    s.on_oil = false
+    s.ts = 1.0
+    s.adr = 0.0
+    s.adr_t = 0.0
+    s.adr_taught = false
+    s.m_score = 1.0
+    s.bombs = 1
+    s.down = 0
+    s.near_misses = 0
+    s.gold = 0
+    s.dare = 0
+    s.clean = true
+    s.sw_used = false
+    s.star_n = 0
+    s.shield = 0
+    s.boon_loot2 = false
+    s.boon_mag = false
+    s.boon_adr = false
+    s.boon_swift = false
+    s.stage = 0
+    s.warm = warm_metres(level)
+    st = maxf(s.warm * 0.75 + 30.0, L.dist * 0.18)
+    s.st_base = st
+    s.st_next = st
+    s.wave_t = 0.0
+    if L.waves { s.wave_t = 8.0 }
+    s.wave = ""
+    s.red = false
+    s.bounty = 0
+    s.bounty_placed = 0
+    s.bounty_n = 3
+    if level < 4 { s.bounty_n = 2 }
+    if L.endless { s.bounty_n = 4 }
+    s.band_count = 0
+    s.done_bits = 0
+    s.peak = 0.0
+    s.draft_t = 0.0
+    s.draft_after = 0
+    s.x = 0.0
+    s.y = 0.0
+    s.z = 6.0
+    s.vx = 0.0
+    s.vy = 0.0
+    s.grounded = true
+    s.slide = 0.0
+    s.punch = 0.0
+    s.inv = 0.0
+    s.face = 0.0
+    s.coyote = 0.0
+    s.jump_buf = 0.0
+    s.squash = 0.0
+    s.stretch = 0.0
+    s.air_t = 0.0
+    s.pace = 1.0
+    s.cam_dip = 0.0
+    s.in_ax = 0.0
+    s.in_sprint = false
+    s.in_brake = false
+    s.in_slide = false
+    s.want_jump = false
+    s.want_punch = false
+    s.want_adr = false
+    s.want_dyn = false
+    s.want_pick = 0 - 1
+    s.mode = PLAY
+}
+
+to_menu(s: *State) {
+    clear_world(s)
+    s.mode = MENU
+}
+
+toggle_pause(s: *State) {
+    if s.mode == PLAY { s.mode = PAUSE } else if s.mode == PAUSE { s.mode = PLAY }
+}
+
+// ── Ending ─────────────────────────────────────────────────────────────
+
+// The seven side goals a run offers, as bits: flawless, every bag, the
+// wanted riders, ten near misses, a combo of ten, six takedowns, two gold.
+goals_met(s: *State) -> int {
+    bits = 0
+    L = lv(s)
+    if s.clean { bits = bits | 1 }
+    if s.loot >= L.loot { bits = bits | 2 }
+    if s.bounty >= s.bounty_n { bits = bits | 4 }
+    if s.near_misses >= 10 { bits = bits | 8 }
+    if s.combo_m >= 1 || s.combo >= 10 { bits = bits | 16 }
+    if s.down >= 6 { bits = bits | 32 }
+    if s.gold >= 2 { bits = bits | 64 }
+    return bits
+}
+
+bit_count(b: int) -> int {
+    n = 0
+    k = 0
+    while k < 8 {
+        if (b & (1 << k)) != 0 { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+finish(s: *State, won: bool, cause: string) {
+    s.mode = OVER
+    s.won = won
+    s.cause = cause
+    s.done_bits = goals_met(s)
+    if won {
+        // the flawless bonus
+        if s.clean { s.score = s.score + 2500 }
+        say_sound(s, "win")
+    } else {
+        say_sound(s, "over")
+    }
+}
+
+// What the card at the end of a run says.
+stars(s: *State) -> int { return star_count(s) }
+rank(s: *State) -> string { return levels.rank_of(star_count(s), s.won, bit_count(s.done_bits)) }
+
+// ── The draft ──────────────────────────────────────────────────────────
+
+// Three boons dealt, the world held until one is taken.
+open_draft(s: *State) {
+    if s.mode == DRAFT { return }
+    a = below(s, levels.BOON_COUNT)
+    b = below(s, levels.BOON_COUNT)
+    while b == a { b = below(s, levels.BOON_COUNT) }
+    c = below(s, levels.BOON_COUNT)
+    while c == a || c == b { c = below(s, levels.BOON_COUNT) }
+    s.draft_a = a
+    s.draft_b = b
+    s.draft_c = c
+    s.draft_t = 0.0
+    s.mode = DRAFT
+}
+
+draft_card(s: *State, k: int) -> int {
+    if k == 0 { return s.draft_a }
+    if k == 1 { return s.draft_b }
+    return s.draft_c
+}
+
+pick_draft(s: *State, k: int) {
+    if s.mode != DRAFT { return }
+    id = levels.boon(draft_card(s, k)).id
+    bn = levels.boon(draft_card(s, k))
+    s.mode = PLAY
+    say_sound(s, "gold")
+    if id == "heart" {
+        s.max_h = mini(5, s.max_h + 1)
+        s.hearts = mini(s.max_h, s.hearts + 1)
+    } else if id == "dyn" {
+        s.bombs = mini(5, s.bombs + 2)
+    } else if id == "loot" {
+        s.boon_loot2 = true
+    } else if id == "mag" {
+        s.boon_mag = true
+    } else if id == "vest" {
+        s.shield = s.shield + 1
+    } else if id == "lung" {
+        s.boon_adr = true
+    } else if id == "stride" {
+        s.boon_swift = true
+    } else {
+        s.score = s.score + 1500
+    }
+    banner(s, bn.name, "DRAFTED  -  ${s.stage}/4")
+    pop(s, "${bn.name}!", s.x, 3.0, s.z + 3.0, juice.GOOD)
+    burst(s, "gold", s.x, 2.2, s.z + 1.0, 26)
+    ring(s, s.x, s.z, 3.0, 0xffd166)
+    shake(s, 0.26)
+    check_stars(s)
+}
+
+// Boon names for the HUD's chips.
+boons_text(s: *State) -> string {
+    out = ""
+    if s.boon_loot2 { out = "${out} x2 LOOT" }
+    if s.boon_mag { out = "${out} MAGNET" }
+    if s.shield > 0 { out = "${out} PLATE x${s.shield}" }
+    if s.boon_adr { out = "${out} LUNGS" }
+    if s.boon_swift { out = "${out} STRIDE" }
+    return out
+}
+
+// Where in the run's metres each stage break falls (the endless haul has none).
+stage_distance(s: *State, k: int) -> float {
+    L = lv(s)
+    d = s.st_base
+    step = maxf(90.0, (L.dist - s.st_base) / 4.0)
+    return d + step * (k as float)
+}
+
+// ── Things ─────────────────────────────────────────────────────────────
+
+new_thing(kind: int, x: float, z: float) -> *Thing {
+    t = heap.new(Thing)
+    t.kind = kind
+    t.x = x
+    t.z = z
+    t.live = true
+    return t
+}
+
+add_thing(s: *State, t: *Thing) { list.add_raw(s.things, t as ptr) }
+
+// Things of one kind still alive, for a suite or the view.
+count_kind(s: *State, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.things) {
+        t = list.get_raw(s.things, k) as *Thing
+        if t.kind == kind && t.live { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}

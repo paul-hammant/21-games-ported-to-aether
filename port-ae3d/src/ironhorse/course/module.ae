@@ -1,0 +1,456 @@
+// ironhorse.course: the train written ahead of the rider, wagon by wagon: which
+// kind each wagon is (from the run's mix, a flat wagon between), and the things
+// on it, the original's makeCar and spawnAhead (index.html): hurdles, stacks and
+// steam vents on an open deck, tanks, low pipes, crate stacks, coal, oil,
+// rolling drums, the dark boxcar, the trestle, the swinging wreck, the torn
+// deck, the gun car, rotten planks, the cattle car, the windmill, the flame wall
+// and the timber car; loot, gold, whiskey and dynamite; bandits and the wanted
+// riders; hawks. Wagons behind the rider are retired.
+
+import std.list
+import ironhorse.levels
+import ironhorse.levels (Level)
+import ironhorse.run
+import ironhorse.run (State, Car, Thing)
+
+extern floor(x: float) -> float
+
+kind_of(word: string) -> int {
+    if word == "tank" { return run.K_TANK }
+    if word == "pipe" { return run.K_PIPE }
+    if word == "crate" { return run.K_CRATE }
+    if word == "break" { return run.K_BREAK }
+    if word == "band" { return run.K_BAND }
+    if word == "coal" { return run.K_COAL }
+    if word == "oil" { return run.K_OIL }
+    if word == "drum" { return run.K_DRUM }
+    if word == "box" { return run.K_BOX }
+    if word == "trestle" { return run.K_TRESTLE }
+    if word == "swing" { return run.K_SWING }
+    if word == "hole" { return run.K_HOLE }
+    if word == "gun" { return run.K_GUN }
+    if word == "rot" { return run.K_ROT }
+    if word == "cat" { return run.K_CAT }
+    if word == "wind" { return run.K_WIND }
+    if word == "fire" { return run.K_FIRE }
+    if word == "timber" { return run.K_TIMBER }
+    return run.K_FLAT
+}
+
+kind_name(k: int) -> string {
+    if k == run.K_TANK { return "tank" }
+    if k == run.K_PIPE { return "pipe" }
+    if k == run.K_CRATE { return "crate" }
+    if k == run.K_BREAK { return "break" }
+    if k == run.K_BAND { return "band" }
+    if k == run.K_COAL { return "coal" }
+    if k == run.K_OIL { return "oil" }
+    if k == run.K_DRUM { return "drum" }
+    if k == run.K_BOX { return "box" }
+    if k == run.K_TRESTLE { return "trestle" }
+    if k == run.K_SWING { return "swing" }
+    if k == run.K_HOLE { return "hole" }
+    if k == run.K_GUN { return "gun" }
+    if k == run.K_ROT { return "rot" }
+    if k == run.K_CAT { return "cat" }
+    if k == run.K_WIND { return "wind" }
+    if k == run.K_FIRE { return "fire" }
+    if k == run.K_TIMBER { return "timber" }
+    return "flat"
+}
+
+foe_kind(word: string) -> int {
+    if word == "bull" { return run.T_BULL }
+    if word == "iron" { return run.T_IRON }
+    if word == "sharp" { return run.T_SHARP }
+    if word == "thrower" { return run.T_THROWER }
+    if word == "gunner" { return run.T_GUNNER }
+    return run.T_BANDIT
+}
+
+// Which wagon is number `ci`.
+pick_kind(s: *State, ci: int, prev: int) -> int {
+    L = run.lv(s)
+    last = (ci as float) * run.PITCH >= L.dist - run.PITCH
+    if last { return run.K_FLAT }
+    if ci <= 2 { return run.K_FLAT }
+    n = list.size(L.mix)
+    w, _e = list.get_string(L.mix, run.below(s, n))
+    kind = kind_of(w)
+    // the opening four runs fall back to flat about half the time
+    if s.level < 4 && kind != run.K_FLAT && run.chance(s, 0.5) { kind = run.K_FLAT }
+    // never two of the same set piece back to back
+    if (kind == run.K_BREAK || kind == run.K_TRESTLE || kind == run.K_BOX) && kind == prev { kind = run.K_FLAT }
+    return kind
+}
+
+put(s: *State, t: *Thing) { run.add_thing(s, t) }
+
+// A static block: x, z (world), half width, half depth, floor and top.
+block(s: *State, kind: int, x: float, z: float, hw: float, hd: float, y0: float, y1: float, c: *Car) -> *Thing {
+    t = run.new_thing(kind, x, z)
+    t.hw = hw
+    t.hd = hd
+    t.y0 = y0
+    t.y1 = y1
+    t.car = c.ci
+    put(s, t)
+    return t
+}
+
+// The wagon `ci` and everything on it.
+make_car(s: *State, ci: int, kind: int, plain: bool) -> *Car {
+    L = run.lv(s)
+    hw = L.halfw
+    c = heap.new(Car)
+    c.ci = ci
+    c.kind = kind
+    c.z0 = (ci as float) * run.PITCH
+    c.len = run.CAR_LEN
+    c.plain = plain
+    if kind == run.K_BREAK { c.len = run.CAR_LEN - 6.2 }
+    z0 = c.z0
+    len = c.len
+    if kind == run.K_HOLE {
+        c.lip_a = len * 0.40
+        c.lip_b = len * 0.40 + 4.0
+        c.lip_hw = hw - 0.60
+    }
+    if plain { return c }
+    if kind == run.K_TANK {
+        tl = len * 0.4
+        _t = block(s, run.T_TANK, 0.0, z0 + len * 0.5, 1.15, tl / 2.0, 0.0, 1.3, c)
+    } else if kind == run.K_PIPE {
+        _t = block(s, run.T_PIPE, 0.0, z0 + len * 0.42, hw, 0.45, 1.12, 2.2, c)
+    } else if kind == run.K_CRATE {
+        sd = 1.0
+        if run.chance(s, 0.5) { sd = 0.0 - 1.0 }
+        cx = sd * (hw - 0.78)
+        _t = block(s, run.T_CRATE, cx, z0 + len * run.between(s, 0.35, 0.6), 0.92, 1.9, 0.0, 2.3, c)
+    } else if kind == run.K_COAL {
+        _t = block(s, run.T_COAL, 0.0, z0 + len * 0.5, hw, 1.9, 0.0, 1.06, c)
+    } else if kind == run.K_OIL {
+        t = run.new_thing(run.T_SLICK, 0.0, z0 + len * 0.5)
+        t.hd = 3.9
+        t.car = ci
+        put(s, t)
+    } else if kind == run.K_DRUM {
+        n = 1
+        if ci % 3 == 0 { n = 2 }
+        i = 0
+        while i < n {
+            dz = run.between(s, 9.0, len - 1.2) + (i as float) * 3.4
+            t = run.new_thing(run.T_DRUM, run.between(s, 0.0 - hw * 0.5, hw * 0.5), z0 + dz)
+            t.hw = 0.55
+            t.hd = 0.55
+            t.y1 = 1.1
+            t.ph = run.between(s, 0.0, 6.3)
+            t.car = ci
+            put(s, t)
+            i = i + 1
+        }
+    } else if kind == run.K_BOX {
+        z0d = 3.0
+        z1d = len - 0.6
+        rl = z1d - z0d
+        _p = block(s, run.T_PIPE, 0.0, z0 + z0d, hw, 0.4, 1.02, 2.1, c)
+        _r = block(s, run.T_ROOF, 0.0, z0 + (z0d + z1d) / 2.0, hw, rl / 2.0, 1.95, 2.9, c)
+    } else if kind == run.K_SWING {
+        t = run.new_thing(run.T_SWING, 0.0, z0 + len * 0.5)
+        t.hw = 0.95
+        t.hd = 1.0
+        t.y0 = 0.0
+        t.y1 = 1.9
+        t.ph = run.between(s, 0.0, 6.3)
+        t.a = run.clampf((hw + 0.25) / 3.1, 0.4, 0.95)       // the swing's reach in radians
+        t.b = 3.1                                             // the rope and the ball
+        t.c = run.between(s, 1.35, 1.95)                      // its speed
+        t.car = ci
+        put(s, t)
+    } else if kind == run.K_WIND {
+        zc = z0 + len * 0.5
+        r = minf(hw * 1.02, 3.05)
+        _m = block(s, run.T_MAST, 0.0, zc, 0.26, 0.26, 0.0, 1.06, c)
+        t = run.new_thing(run.T_MILL, 0.0, zc)
+        t.a = r
+        t.ph = run.between(s, 0.0, 6.28)
+        t.b = run.between(s, 1.5, 2.05)
+        if run.chance(s, 0.5) { t.b = 0.0 - t.b }
+        t.car = ci
+        put(s, t)
+    } else if kind == run.K_GUN {
+        t = run.new_thing(run.T_GUN, 0.0, z0 + len * 0.62)
+        t.t = run.between(s, 0.0, 2.0)
+        t.car = ci
+        t.hw = 0.7
+        t.hd = 0.7
+        put(s, t)
+    } else if kind == run.K_ROT {
+        // planks of 1.4 m from 3 m in to 3 m short of the far end
+        ra = 3.0
+        rb = len - 3.0
+        n = floor((rb - ra) / 1.4) as int
+        k = 0
+        while k < n {
+            t = run.new_thing(run.T_PLANK, 0.0, z0 + ra + 0.7 + (k as float) * 1.4)
+            t.hd = 0.7
+            t.car = ci
+            put(s, t)
+            k = k + 1
+        }
+    } else if kind == run.K_FIRE {
+        ghw = 1.0
+        gx = run.between(s, 0.0 - (hw - ghw - 0.5), hw - ghw - 0.5)
+        zw = z0 + len * 0.5
+        t = block(s, run.T_FIRE, 0.0, zw, hw, 0.36, 0.0, 1.5, c)
+        t.a = gx
+        t.b = ghw + 0.16
+    } else if kind == run.K_TIMBER {
+        nl = 2 + (ci % 2)
+        i = 0
+        while i < nl {
+            t = run.new_thing(run.T_LOG, run.between(s, 0.0 - hw * 0.5, hw * 0.5), z0 + len * 0.52 + (i as float) * 3.4 - 2.6)
+            t.hw = run.between(s, 0.44, 0.56)
+            t.hd = 1.7
+            t.y1 = t.hw * 2.0
+            dirn = 1.0
+            if run.chance(s, 0.5) { dirn = 0.0 - 1.0 }
+            t.vx = dirn * run.between(s, 1.5, 2.6)
+            t.ph = run.between(s, 0.0, 6.3)
+            t.car = ci
+            put(s, t)
+            i = i + 1
+        }
+    } else if kind == run.K_CAT {
+        ns = 1 + (ci % 2)
+        i = 0
+        while i < ns {
+            t = run.new_thing(run.T_STEER, run.between(s, 0.0 - hw * 0.45, hw * 0.45), z0 + run.between(s, len * 0.28, len - 2.2))
+            t.hw = 0.7
+            t.hd = 1.0
+            t.y1 = 1.5
+            t.cool = run.between(s, 0.6, 2.4)
+            t.ph = run.between(s, 0.0, 6.3)
+            t.car = ci
+            put(s, t)
+            i = i + 1
+        }
+    }
+    deck_hazards(s, c, hw)
+    return c
+}
+
+// The open wagons are never an empty runway: hurdles, a crate stack, a steam vent.
+deck_hazards(s: *State, c: *Car, hw: float) {
+    k = c.kind
+    open = k == run.K_FLAT || k == run.K_BAND || k == run.K_DRUM || k == run.K_OIL || k == run.K_BREAK
+    if !open || c.plain || c.ci <= 1 { return }
+    L = run.lv(s)
+    ci = c.ci
+    prog = run.clampf((c.z0) / maxf0(400.0, L.dist), 0.0, 1.0)
+    ramp = prog
+    if s.level < 2 { ramp = prog * 0.5 } else if s.level < 5 { ramp = prog * 0.78 }
+    n = 1
+    base = 0.16
+    if s.level >= 3 { base = 0.34 }
+    if run.chance(s, base + ramp * 0.30) { n = n + 1 }
+    if (s.level >= 8 || ramp > 0.66) && run.chance(s, 0.22 + ramp * 0.16) { n = n + 1 }
+    n = run.mini(3, n)
+    kk = 0
+    while kk < n {
+        frac = 0.5
+        if n > 1 { frac = (kk as float) / ((n - 1) as float) }
+        lz = c.len * (0.3 + 0.46 * frac) + run.between(s, 0.0 - 1.1, 1.1)
+        z = c.z0 + lz
+        r = run.rnd(s)
+        // the first wagons teach: hurdle, stack, hurdle
+        if kk == 0 && ci == 2 { r = 0.85 }
+        if kk == 0 && ci == 3 { r = 0.55 }
+        if kk == 0 && ci == 4 { r = 0.85 }
+        if s.level >= 4 && r < 0.36 {
+            sd = 1.0
+            if run.chance(s, 0.5) { sd = 0.0 - 1.0 }
+            t = run.new_thing(run.T_VENT, sd * (hw - 0.2), z)
+            t.a = sd
+            t.t = run.between(s, 0.0, 3.0)
+            t.hw = hw * 0.5
+            t.hd = 0.9
+            t.car = ci
+            put(s, t)
+        } else if r < 0.72 {
+            sd = 1.0
+            if run.chance(s, 0.5) { sd = 0.0 - 1.0 }
+            _t = block(s, run.T_CRATE, sd * (hw - 0.82), z, 0.82, 0.9, 0.0, 2.0, c)
+        } else {
+            _t = block(s, run.T_HURDLE, 0.0, z, hw * 0.9, 0.3, 0.0, 0.68, c)
+        }
+        kk = kk + 1
+    }
+}
+
+maxf0(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// Loot, gold, whiskey and dynamite on a wagon, bandits, the wanted riders, hawks.
+stock(s: *State, c: *Car) {
+    L = run.lv(s)
+    hw = L.halfw
+    ci = c.ci
+    kind = c.kind
+    len = c.len
+    if c.plain { return }
+    // where a bag may lie (not on a tank or under a pipe, not in a hole)
+    lz = 0.0 - 1.0
+    if kind == run.K_HOLE {
+        lz = run.between(s, 0.6, c.lip_a - 0.6)
+    } else if kind == run.K_TANK || kind == run.K_PIPE {
+        lz = 0.0 - 1.0
+    } else {
+        lz = run.between(s, 2.0, len - 2.0)
+    }
+    has = ci < 3 || (ci > 0 && run.chance(s, 0.6))
+    if has && lz > 0.0 {
+        ik = run.T_LOOT
+        if ci >= 3 && run.chance(s, 0.14) { ik = run.T_GOLD }
+        if ci >= 3 && s.hearts < s.max_h && run.chance(s, 0.3) { ik = run.T_WHISKY } else if ci >= 3 && run.chance(s, 0.15) { ik = run.T_DYN }
+        y = 1.05
+        if ik == run.T_GOLD { y = 2.55 }
+        t = run.new_thing(ik, run.between(s, 0.0 - hw * 0.55, hw * 0.55), c.z0 + lz)
+        t.y = y
+        t.car = ci
+        put(s, t)
+    }
+    if kind == run.K_BOX && run.chance(s, 0.7) {
+        t = run.new_thing(run.T_LOOT, run.between(s, 0.0 - hw * 0.4, hw * 0.4), c.z0 + run.between(s, 5.0, len - 1.5))
+        t.y = 1.05
+        t.car = ci
+        put(s, t)
+    }
+    if kind == run.K_FIRE {
+        i = 0
+        while i < 3 {
+            ik = run.T_LOOT
+            if i == 2 { ik = run.T_GOLD }
+            t = run.new_thing(ik, run.between(s, 0.0 - hw * 0.4, hw * 0.4), c.z0 + len * 0.88 + (i as float) * 1.4 - 1.4)
+            t.y = 1.05
+            if ik == run.T_GOLD { t.y = 2.55 }
+            t.car = ci
+            put(s, t)
+            i = i + 1
+        }
+    }
+    // bandits: every third wagon of a run that has them
+    if L.band > 0 && ci > 0 && ci % 3 == 0 && kind != run.K_PIPE && kind != run.K_BOX {
+        n = 1
+        if L.band > 4 && run.chance(s, 0.4) { n = 2 }
+        b = 0
+        while b < n {
+            name = levels.pick_foe(L, run.rnd(s), run.rnd(s))
+            ft = foe_kind(name)
+            bx = run.between(s, 0.0 - hw * 0.6, hw * 0.6)
+            if ft == run.T_SHARP { bx = run.between(s, 0.0 - hw * 0.5, hw * 0.5) }
+            bz = run.between(s, 3.0, len - 3.0)
+            if ft == run.T_THROWER { bz = run.between(s, len * 0.6, len - 1.5) }
+            t = run.new_thing(ft, bx, c.z0 + bz)
+            t.hw = 0.5
+            t.hd = 0.5
+            t.dir = 1.0
+            if run.chance(s, 0.5) { t.dir = 0.0 - 1.0 }
+            t.ph = run.between(s, 0.0, 6.3)
+            t.cool = run.between(s, 1.0, 2.4)
+            t.car = ci
+            put(s, t)
+            b = b + 1
+        }
+        s.band_count = s.band_count + 1
+    }
+    // the wanted riders are spread by distance so a run always pays its whole bounty
+    if L.band > 0 && s.bounty_placed < s.bounty_n {
+        nn = s.bounty_n
+        frac = 0.0
+        if nn > 1 { frac = (s.bounty_placed as float) / ((nn - 1) as float) }
+        at = L.dist * (0.26 + 0.50 * frac)
+        if c.z0 + len * 0.5 >= at {
+            k = 0
+            done = false
+            while k < list.size(s.things) && !done {
+                t = list.get_raw(s.things, k) as *Thing
+                k = k + 1
+                if t.car == ci && t.live && t.kind >= run.T_BANDIT && t.kind <= run.T_GUNNER && !t.wanted {
+                    t.wanted = true
+                    s.bounty_placed = s.bounty_placed + 1
+                    done = true
+                }
+            }
+        }
+    }
+    // hawks ride the slipstream over a wagon
+    if L.hawk > 0.0 && ci > 3 && run.chance(s, L.hawk) && kind != run.K_BOX {
+        n = 1
+        if L.hawk > 0.3 && run.chance(s, 0.4) { n = 2 }
+        i = 0
+        while i < n {
+            t = run.new_thing(run.T_HAWK, 0.0, c.z0 + run.between(s, 0.0, len))
+            t.y = 6.0
+            t.hw = 0.9
+            t.hd = 0.9
+            t.t = run.between(s, 1.0, 3.0)
+            t.car = ci
+            put(s, t)
+            i = i + 1
+        }
+    }
+}
+
+// Wagons written as far ahead as the rider needs, the ones behind retired.
+spawn_ahead(s: *State) {
+    upto = ceil_int((s.dist + run.AHEAD) / run.PITCH)
+    while s.next_car <= upto {
+        ci = s.next_car
+        s.next_car = s.next_car + 1
+        prev = run.K_FLAT
+        n = list.size(s.cars)
+        if n > 0 { prev = (list.get_raw(s.cars, n - 1) as *Car).kind }
+        L = run.lv(s)
+        last = (ci as float) * run.PITCH >= L.dist - run.PITCH
+        kind = pick_kind(s, ci, prev)
+        c = make_car(s, ci, kind, last)
+        stock(s, c)
+        list.add_raw(s.cars, c as ptr)
+    }
+    retire(s)
+}
+
+ceil_int(v: float) -> int {
+    f = floor(v) as int
+    if (f as float) < v { return f + 1 }
+    return f
+}
+
+// Wagons and what stands on them left far behind the rider.
+retire(s: *State) {
+    k = list.size(s.cars) - 1
+    while k >= 0 {
+        c = list.get_raw(s.cars, k) as *Car
+        if c.z0 + run.CAR_LEN < s.dist - 70.0 {
+            list.remove(s.cars, k)
+            heap.free(c)
+        }
+        k = k - 1
+    }
+    k = list.size(s.things) - 1
+    while k >= 0 {
+        t = list.get_raw(s.things, k) as *Thing
+        if t.z < s.z - 75.0 || (!t.live && t.z < s.z - 8.0) {
+            list.remove(s.things, k)
+            heap.free(t)
+        }
+        k = k - 1
+    }
+}

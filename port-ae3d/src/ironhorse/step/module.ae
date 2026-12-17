@@ -1,0 +1,1286 @@
+// ironhorse.step: one frame of a run (the original's update): the rider's
+// strides, jump, slide and the dust wall behind him; the wagons written
+// ahead; every obstacle's collision (and the near misses that pay); the
+// bandits, marksmen, throwers, bulls and ironclads; swinging wrecks,
+// windmills, rolling drums and logs, charging steers, gun cars, steam vents,
+// rotten planks, hawks; bullets, bundles and explosions; pickups; the punch,
+// the stomp, dynamite and adrenaline; the stages and the draft; the finish.
+// The original's index.html, held to by tests/ironhorse.
+
+import std.list
+import ironhorse.levels
+import ironhorse.levels (Level)
+import ironhorse.run
+import ironhorse.run (State, Thing, Car)
+import ironhorse.course
+import kit.juice
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern floor(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const PI = 3.14159265
+const JUMP_V = 11.2
+const GRAV = 24.0
+const DRAFT_SECONDS = 8.0
+
+hit_height(s: *State) -> float { return run.lerp(1.72, 0.85, s.slide) }
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(s: *State, dt0: float) {
+    if s.mode == run.DRAFT {
+        draft_frame(s, dt0)
+        return
+    }
+    if s.mode != run.PLAY { return }
+    dt = juice.scaled(run.fx(s), dt0)
+    s.ts = run.damp(s.ts, 1.0, 5.0, dt0)
+    dt = dt * s.ts
+    juice.settle(run.fx(s), dt0)
+    if dt <= 0.0 { return }
+    s.t = s.t + dt
+    s.run_t = s.run_t + dt
+    L = run.lv(s)
+    if L.endless {
+        s.spd = L.speed + run.minf(16.0, s.dist * 0.0055)
+    } else {
+        s.spd = L.speed
+        if s.red { s.spd = L.speed * 1.14 }
+    }
+    // the draft closes on a pick
+    player(s, dt)
+    if s.mode != run.PLAY { return }
+    course.spawn_ahead(s)
+    waves(s, dt)
+    if s.mode != run.PLAY { return }
+    obstacles(s, dt)
+    if s.mode != run.PLAY { return }
+    actions(s)
+    things(s, dt)
+    if s.mode != run.PLAY { return }
+    finish_line(s)
+}
+
+// ── The rider ──────────────────────────────────────────────────────────
+
+player(s: *State, dt: float) {
+    L = run.lv(s)
+    sp = s.spd
+    ax = s.in_ax
+    pace = 1.0
+    if s.in_sprint { pace = 1.32 } else if s.in_brake { pace = 0.6 }
+    if s.boon_swift { pace = pace * 1.09 }
+    if s.adr_t > 0.0 {
+        s.adr_t = s.adr_t - dt
+        pace = pace + 0.34
+        if s.adr_t <= 0.0 {
+            s.adr_t = 0.0
+            s.m_score = 1.0
+            run.pop(s, "ADRENALINE OUT", s.x, s.y + 2.6, s.z, juice.PLAIN)
+        }
+        if run.chance(s, dt * 50.0) { run.burst(s, "cyan", s.x, 1.0, s.z, 1) }
+    }
+    s.pace = pace
+    slide_held = s.in_slide
+    if slide_held && s.grounded { s.slide = run.lerp(s.slide, 1.0, 1.0 - exp(0.0 - dt / 0.05)) } else { s.slide = run.lerp(s.slide, 0.0, 1.0 - exp(0.0 - dt / 0.05)) }
+    // oil: no grip, you are carried
+    oil = false
+    k = 0
+    while k < list.size(s.things) {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if t.kind == run.T_SLICK && s.z > t.z - t.hd && s.z < t.z + t.hd && s.grounded { oil = true }
+    }
+    s.on_oil = oil
+    if oil && run.chance(s, dt * 5.0) {
+        run.say_sound(s, "skid")
+        run.burst(s, "dust", s.x, 0.06, s.z - 0.4, 2)
+    }
+    // forward
+    slow = 1.0
+    if s.slide > 0.5 { slow = 0.9 }
+    s.z = s.z + sp * pace * slow * dt
+    s.dist = run.maxf(s.dist, s.z - 6.0)
+    // across, with inertia
+    if s.wind_on > 0.0 {
+        s.wind_on = s.wind_on - dt
+        ax = ax + s.wind_dir * s.wind * 1.2
+    }
+    axc = run.clampf(ax, 0.0 - 1.0, 1.0)
+    if oil {
+        tau = 1.4
+        if axc != 0.0 { tau = 0.62 }
+        s.vx = run.lerp(s.vx, axc * 5.6, 1.0 - exp(0.0 - dt / tau))
+    } else {
+        tau = 0.1
+        if axc != 0.0 { tau = 0.05 }
+        s.vx = run.lerp(s.vx, axc * 6.9, 1.0 - exp(0.0 - dt / tau))
+    }
+    s.x = s.x + s.vx * dt
+    lim = L.halfw - 0.46
+    if s.x > lim {
+        s.x = lim
+        if s.vx > 2.5 {
+            s.vx = s.vx * (0.0 - 0.25)
+            run.shake(s, 0.1)
+        }
+    }
+    if s.x < 0.0 - lim {
+        s.x = 0.0 - lim
+        if s.vx < 0.0 - 2.5 {
+            s.vx = s.vx * (0.0 - 0.25)
+            run.shake(s, 0.1)
+        }
+    }
+    s.face = run.lerp(s.face, axc * 0.34, 1.0 - exp(0.0 - dt / 0.08))
+    // up and down
+    solid = run.ground_at(s, s.z, s.x) && run.absf(s.x) <= L.halfw + 0.28
+    if s.grounded {
+        if !solid {
+            s.grounded = false
+            s.vy = run.minf(s.vy, 0.0)
+            s.coyote = 0.11
+        } else {
+            s.coyote = 0.11
+            s.y = 0.0
+            if run.chance(s, dt * 26.0) { run.burst(s, "dust", s.x, 0.06, s.z + 0.5, 1) }
+        }
+    }
+    if !s.grounded {
+        s.air_t = s.air_t + dt
+        s.coyote = run.maxf(0.0, s.coyote - dt)
+        s.vy = s.vy - GRAV * dt
+        s.y = s.y + s.vy * dt
+        if solid && s.y <= 0.0 && s.vy <= 0.0 {
+            s.grounded = true
+            s.y = 0.0
+            s.vy = 0.0
+            run.say_sound(s, "land")
+            s.squash = 0.18
+            s.cam_dip = run.minf(0.75, 0.18 + s.air_t * 0.36)
+            run.burst(s, "dust", s.x, 0.08, s.z, 14)
+            run.burst(s, "spark", s.x, 0.12, s.z, 8)
+            run.ring(s, s.x, s.z, 2.1, 0xffcf8a)
+            run.shake(s, 0.22)
+            juice.hit_stop(run.fx(s), 0.022)
+            if s.air_t > 0.42 {
+                run.add_score(s, 60, s.x, 1.9, s.z + 2.0, "BIG AIR +60", juice.GOOD)
+                run.combo_hit(s)
+                run.say_sound(s, "air")
+                run.adr_add(s, 0.1)
+            }
+            s.air_t = 0.0
+        } else if s.y < 0.0 - 0.5 {
+            run.fell_off(s)
+            if s.mode != run.PLAY { return }
+        }
+    }
+    // the jump, buffered and with coyote time
+    if s.want_jump {
+        s.want_jump = false
+        s.jump_buf = 0.16
+    }
+    s.jump_buf = run.maxf(0.0, s.jump_buf - dt)
+    if s.jump_buf > 0.0 && (s.grounded || s.coyote > 0.0) {
+        s.jump_buf = 0.0
+        s.coyote = 0.0
+        do_jump(s)
+    }
+    s.squash = run.maxf(0.0, s.squash - dt)
+    s.stretch = run.maxf(0.0, s.stretch - dt)
+    s.inv = run.maxf(0.0, s.inv - dt)
+    s.punch = run.maxf(0.0, s.punch - dt)
+    s.cam_dip = run.damp(s.cam_dip, 0.0, 6.0, dt)
+    // the warm-up counts down in metres
+    if s.warm > 0.0 {
+        s.warm = run.maxf(0.0, s.warm - sp * dt)
+        if s.warm <= 0.0 {
+            run.say_sound(s, "warn")
+            run.banner(s, "NO MORE MERCY", "THE TRAIN STARTS TO CARE")
+        }
+    }
+    // the dust wall: sprint opens the gap, braking lets it eat you
+    chase = L.speed * 1.032 + (s.level as float) * 0.09
+    if L.endless { chase = L.speed * (1.02 + run.minf(0.09, s.dist * 0.00005)) }
+    s.rear_gap = s.rear_gap + (sp * pace - chase) * dt * 0.62 - 0.30 * dt
+    s.rear_gap = run.clampf(s.rear_gap, 1.5, 34.0)
+    s.rear_z = s.z - s.rear_gap
+    dg = run.clampf((22.0 - s.rear_gap) / 18.0, 0.0, 1.0)
+    s.danger = run.lerp(s.danger, dg, 1.0 - exp(0.0 - dt / 0.12))
+    if s.danger > 0.05 {
+        if run.chance(s, dt * 3.0 * s.danger) { run.shake(s, 0.16 * s.danger) }
+        s.thump_t = s.thump_t - dt
+        if s.thump_t <= 0.0 {
+            s.thump_t = run.lerp(1.15, 0.34, run.clampf(s.danger, 0.0, 1.0))
+            run.say_sound(s, "thump")
+        }
+        if s.rear_gap < 3.0 {
+            s.rear_gap = 22.0
+            s.inv = 0.0
+            run.hurt(s, "CAUGHT BY THE DUST")
+            if s.mode != run.PLAY { return }
+        }
+    }
+    // gusts
+    if L.wind > 0.0 {
+        s.wind_t = s.wind_t - dt
+        if s.wind_t <= 0.0 && s.wind_on <= 0.0 {
+            s.wind_t = run.between(s, 5.0, 9.0)
+            s.wind_on = 2.4
+            s.wind = L.wind
+            s.wind_dir = 1.0
+            if run.chance(s, 0.5) { s.wind_dir = 0.0 - 1.0 }
+            run.say_sound(s, "wind")
+        }
+    }
+    // the combo runs out
+    if s.combo_t > 0.0 {
+        s.combo_t = s.combo_t - dt
+        if s.combo_t <= 0.0 { s.combo = 0 }
+    }
+    if s.combo >= 10 && s.combo_m == 0 {
+        s.combo_m = s.combo / 10
+        run.add_score(s, 300 * s.combo_m, s.x, 3.2, s.z + 4.0, "COMBO x${s.combo}", juice.GOOD)
+        run.banner(s, combo_name(s.combo_m), "COMBO x${s.combo}")
+        run.say_sound(s, "gold")
+        run.shake(s, 0.35)
+    }
+    if s.combo < 5 { s.combo_m = 0 }
+    // the rhythm under the run: wheel clacks and boots
+    s.clack_t = s.clack_t - dt
+    if s.clack_t <= 0.0 {
+        s.clack_t = run.clampf(9.5 / (sp * pace), 0.1, 0.6)
+        run.say_sound(s, "clack")
+    }
+    if s.grounded && s.slide < 0.4 {
+        s.step_t = s.step_t - dt
+        if s.step_t <= 0.0 {
+            if pace > 1.1 { s.step_t = 0.19 } else { s.step_t = 0.27 }
+            run.say_sound(s, "step")
+        }
+    }
+}
+
+combo_name(m: int) -> string {
+    if m == 1 { return "RIDICULOUS" }
+    if m == 2 { return "UNSTOPPABLE" }
+    return "LEGEND OF THE IRON"
+}
+
+do_jump(s: *State) {
+    v = JUMP_V
+    if s.boon_swift { v = v * 1.09 }
+    s.vy = v
+    s.grounded = false
+    s.coyote = 0.0
+    s.slide = 0.0
+    s.stretch = 0.22
+    run.say_sound(s, "jump")
+    run.burst(s, "dust", s.x, 0.1, s.z, 13)
+    run.burst(s, "spark", s.x, 0.25, s.z, 7)
+    run.ring(s, s.x, s.z, 1.5, 0xffffff)
+    run.shake(s, 0.08)
+}
+
+// ── The stages: a modifier and a draft every fifth of the run ──────────
+
+waves(s: *State, dt: float) {
+    L = run.lv(s)
+    if s.wave_t > 0.0 {
+        s.wave_t = s.wave_t - dt
+        if s.wave_t <= 0.0 { clear_stage(s) }
+    }
+    if L.endless {
+        if s.wave_t <= 0.0 { fire_stage(s, run.below(s, 7), "") }
+        return
+    }
+    if s.st_next <= L.dist - 30.0 && s.dist >= s.st_next {
+        s.stage = s.stage + 1
+        s.st_next = s.st_next + run.maxf(90.0, (L.dist - s.st_base) / 4.0)
+        // a stage break is the fair place to hand back a last heart
+        if run.second_wind(s) {
+            s.sw_used = true
+            s.hearts = run.mini(s.max_h, s.hearts + 1)
+            run.pop(s, "SECOND WIND  +1 HEART", s.x, 3.0, s.z + 2.0, juice.GOOD)
+            run.ring(s, s.x, s.z, 3.4, 0xff6a8a)
+            run.burst(s, "pink", s.x, 1.4, s.z, 26)
+            run.say_sound(s, "heal")
+        }
+        s.draft_after = s.stage
+        run.open_draft(s)
+    }
+}
+
+wave_name(k: int) -> string {
+    if k == 0 { return "DOUBLE OR NOTHING" }
+    if k == 1 { return "GALE HEAD-ON" }
+    if k == 2 { return "POSSE SURGE" }
+    if k == 3 { return "IRON RAIN" }
+    if k == 4 { return "BULL CHARGE" }
+    if k == 5 { return "THE GOLD DROP" }
+    return "RED LINE"
+}
+
+fire_stage(s: *State, k: int, tag: string) {
+    hold = 11.0
+    if k == 0 {
+        s.m_score = 2.0
+        hold = 12.0
+    } else if k == 1 {
+        s.wind_on = 99.0
+        s.wind = 1.5
+        s.wind_dir = 1.0
+        if run.chance(s, 0.5) { s.wind_dir = 0.0 - 1.0 }
+        run.say_sound(s, "wind")
+        hold = 9.0
+    } else if k == 2 {
+        wave_spawn(s, run.T_BANDIT)
+        wave_spawn(s, run.T_BANDIT)
+    } else if k == 3 {
+        wave_spawn(s, run.T_DRUM)
+    } else if k == 4 {
+        wave_spawn(s, run.T_BULL)
+    } else if k == 5 {
+        wave_spawn(s, run.T_GOLD)
+    } else {
+        s.m_score = 1.6
+        s.red = true
+        wave_spawn(s, run.T_BANDIT)
+        hold = 13.0
+    }
+    s.wave = wave_name(k)
+    s.wave_t = hold
+    run.banner(s, wave_name(k), tag)
+    run.say_sound(s, "star")
+    run.shake(s, 0.3)
+    run.add_score(s, 200, s.x, 3.0, s.z + 4.0, "STAGE BONUS +200", juice.GOOD)
+    run.burst(s, "gold", s.x, 2.4, s.z + 2.0, 26)
+}
+
+clear_stage(s: *State) {
+    if s.m_score > 1.0 && s.adr_t <= 0.0 { s.m_score = 1.0 }
+    s.red = false
+    s.wave = ""
+}
+
+// A wave's extra trouble written 30 to 70 m ahead.
+wave_spawn(s: *State, kind: int) {
+    L = run.lv(s)
+    hw = L.halfw
+    z = s.z + run.between(s, 30.0, 70.0)
+    if kind == run.T_GOLD {
+        i = 0
+        while i < 5 {
+            t = run.new_thing(run.T_GOLD, run.between(s, 0.0 - hw * 0.5, hw * 0.5), z + (i as float) * 3.0)
+            t.y = 1.2
+            run.add_thing(s, t)
+            i = i + 1
+        }
+        return
+    }
+    if kind == run.T_DRUM {
+        i = 0
+        while i < 3 {
+            t = run.new_thing(run.T_DRUM, run.between(s, 0.0 - hw * 0.5, hw * 0.5), z + (i as float) * 4.0)
+            t.hw = 0.55
+            t.hd = 0.55
+            t.y1 = 1.1
+            run.add_thing(s, t)
+            i = i + 1
+        }
+        return
+    }
+    t = run.new_thing(kind, run.between(s, 0.0 - hw * 0.5, hw * 0.5), z)
+    t.hw = 0.5
+    t.hd = 0.5
+    t.dir = 1.0
+    t.cool = 1.5
+    run.add_thing(s, t)
+}
+
+draft_frame(s: *State, dt: float) {
+    s.draft_t = s.draft_t + dt
+    if s.want_pick >= 0 {
+        k = s.want_pick
+        s.want_pick = 0 - 1
+        run.pick_draft(s, k)
+    } else if s.draft_t >= DRAFT_SECONDS {
+        run.pick_draft(s, 0)
+    }
+    if s.mode == run.PLAY && s.draft_after > 0 {
+        fire_stage(s, (s.draft_after - 1) % 7, "STAGE ${s.draft_after}")
+        s.draft_after = 0
+    }
+}
+
+// ── Obstacles ──────────────────────────────────────────────────────────
+
+is_block(kind: int) -> bool {
+    if kind >= run.T_HURDLE && kind <= run.T_FIRE { return true }
+    if kind == run.T_SWING || kind == run.T_LOG || kind == run.T_STEER || kind == run.T_DRUM { return true }
+    return false
+}
+
+hurt_name(kind: int) -> string {
+    if kind == run.T_PIPE { return "CLONK!" }
+    if kind == run.T_CRATE { return "CRASH!" }
+    if kind == run.T_FIRE { return "BURNED!" }
+    if kind == run.T_SWING { return "WRECKED!" }
+    if kind == run.T_STEER { return "GORED!" }
+    if kind == run.T_LOG { return "LOGGED!" }
+    if kind == run.T_DRUM { return "BARRELLED!" }
+    return "SPLAT!"
+}
+
+obstacles(s: *State, dt: float) {
+    hgt = hit_height(s)
+    k = 0
+    while k < list.size(s.things) {
+        o = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if !o.live { continue }
+        if !is_block(o.kind) { continue }
+        // the moving ones move first
+        if o.kind == run.T_SWING {
+            o.ph = o.ph + dt * o.c
+            a = sin(o.ph) * o.a
+            o.x = sin(a) * o.b
+        } else if o.kind == run.T_LOG {
+            o.x = o.x + o.vx * dt
+            lim = run.halfw(s) - 0.3
+            if o.x > lim {
+                o.x = lim
+                o.vx = 0.0 - run.absf(o.vx)
+            }
+            if o.x < 0.0 - lim {
+                o.x = 0.0 - lim
+                o.vx = run.absf(o.vx)
+            }
+        } else if o.kind == run.T_DRUM {
+            // rolling toward the rider
+            if o.z - s.z < 40.0 { o.z = o.z - 3.2 * dt }
+        } else if o.kind == run.T_STEER {
+            steer_step(s, o, dt)
+        }
+        if s.inv > 0.0 && s.mode == run.PLAY { 
+            // a flicker still watches near misses
+        }
+        dzp = o.z - s.z
+        gpx = run.absf(s.x - o.x) - o.hw
+        // a near miss: brush past something that would have hurt
+        if dzp > 0.0 - 0.3 && dzp < o.hd + 2.4 && gpx < 1.9 && gpx > 0.0 - 0.3 && s.y < o.y1 + 0.3 {
+            if o.near == 0 {
+                o.near = 1
+                o.nair = s.y > 0.45
+            } else if s.y > 0.45 {
+                o.nair = true
+            }
+        }
+        if !o.scored && dzp < 0.0 - o.hd - 0.7 {
+            o.scored = true
+            if o.near > 0 { near_miss(s, o) }
+            continue
+        }
+        if s.inv > 0.0 { continue }
+        if run.absf(dzp) > o.hd + 0.4 { continue }
+        if gpx > 0.34 { continue }
+        if o.kind == run.T_FIRE && run.absf(s.x - o.a) < o.b { continue }
+        if s.y < o.y1 && s.y + hgt > o.y0 {
+            smash = o.kind == run.T_HURDLE || o.kind == run.T_CRATE || o.kind == run.T_COAL || o.kind == run.T_FIRE
+            if s.adr_t > 0.0 && smash {
+                o.live = false
+                n = 140 * run.combo_mult(s)
+                label = "SMASH +${n}"
+                if o.kind == run.T_FIRE { label = "DOUSED +${n}" }
+                run.add_score(s, n, o.x, 1.4, o.z, label, juice.GOOD)
+                run.burst(s, "cyan", o.x, 1.0, o.z, 22)
+                run.ring(s, o.x, o.z, 2.8, 0x8ad8ff)
+                run.combo_hit(s)
+                run.shake(s, 0.34)
+                juice.hit_stop(run.fx(s), 0.03)
+                run.say_sound(s, "boom")
+                s.vx = s.vx * 0.6
+                continue
+            }
+            run.hurt(s, hurt_name(o.kind))
+            if s.mode != run.PLAY { return }
+        }
+    }
+}
+
+near_miss(s: *State, o: *Thing) {
+    air = o.nair
+    run.combo_hit(s)
+    s.near_misses = s.near_misses + 1
+    n = 70 * run.combo_mult(s)
+    if air { n = 180 * run.combo_mult(s) }
+    word = "CLOSE! +${n}"
+    if air { word = "AIR! +${n}" }
+    side = 1.0
+    if o.x < s.x { side = 0.0 - 1.0 }
+    run.add_score(s, n, s.x + side * 0.6, 1.6, o.z, word, juice.GOOD)
+    run.burst(s, "spark", s.x + side * 0.6, 0.9, o.z, 9)
+    if air { run.burst(s, "cyan", s.x + side * 0.6, 1.9, o.z, 14) }
+    if air { run.shake(s, 0.24) } else { run.shake(s, 0.13) }
+    if air { s.ts = 0.42 } else { s.ts = 0.58 }
+    if air { run.say_sound(s, "air") } else { run.say_sound(s, "near") }
+    if air { run.adr_add(s, 0.16) } else { run.adr_add(s, 0.09) }
+    s.dare = s.dare + 1
+    if s.dare == 10 {
+        s.dare = 0
+        run.add_score(s, 600, s.x, 3.0, s.z + 4.0, "DAREDEVIL x10  +600", juice.GOOD)
+        run.say_sound(s, "gold")
+    }
+}
+
+// A longhorn paws the dust, then charges the length of the deck.
+steer_step(s: *State, o: *Thing, dt: float) {
+    o.t = o.t + dt
+    if o.st == 0 {
+        o.cool = o.cool - dt
+        if o.cool <= 0.0 && o.z - s.z < 26.0 && o.z - s.z > 4.0 {
+            o.st = 1
+            o.t = 0.0
+            run.say_sound(s, "low")
+        }
+    } else if o.st == 1 {
+        if o.t > 0.7 {
+            o.st = 2
+            o.t = 0.0
+        }
+    } else if o.st == 2 {
+        o.z = o.z - 11.0 * dt
+        o.x = o.x + run.clampf(s.x - o.x, 0.0 - 1.0, 1.0) * 1.2 * dt
+        if o.t > 2.2 { o.st = 3 }
+    } else if o.st == 4 {
+        // bolted over the side
+        o.x = o.x + o.vx * dt
+        o.y = o.y + (o.vy - 6.0 * o.t) * dt
+        if o.t > 1.4 { o.live = false }
+    }
+}
+
+// ── Actions: the punch, the stomp, dynamite, adrenaline ────────────────
+
+actions(s: *State) {
+    if s.want_punch {
+        s.want_punch = false
+        do_punch(s)
+    }
+    if s.want_adr {
+        s.want_adr = false
+        run.adr_burst(s)
+    }
+    if s.want_dyn {
+        s.want_dyn = false
+        throw_dyn(s)
+    }
+}
+
+do_punch(s: *State) {
+    if s.punch > 0.0 { return }
+    s.punch = 0.3
+    run.say_sound(s, "punch")
+    fx_ = s.x
+    fz = s.z + 0.7
+    run.burst(s, "spark", fx_, 1.2, fz, 8)
+    run.ring(s, fx_, fz + 0.4, 1.5, 0xffe0a8)
+    run.shake(s, 0.07)
+    hit = false
+    k = 0
+    while k < list.size(s.things) && !hit {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if !t.live { continue }
+        if t.kind >= run.T_BANDIT && t.kind <= run.T_GUNNER {
+            dz = t.z - s.z
+            dx = t.x - s.x
+            if run.absf(dz) < 2.1 && run.absf(dx) < 1.5 {
+                if t.kind == run.T_IRON && t.stun <= 0.0 {
+                    t.stun = 1.3
+                    t.hit = 0.5
+                    s.score = s.score + 80
+                    run.combo_hit(s)
+                    run.pop(s, "CLANG! STOMP HIM", t.x, 2.6, t.z, juice.PLAIN)
+                    run.burst(s, "white", t.x, 1.3, t.z, 22)
+                    run.ring(s, t.x, t.z, 2.4, 0xcfe4ff)
+                    run.shake(s, 0.34)
+                    juice.hit_stop(run.fx(s), 0.05)
+                    run.say_sound(s, "clang")
+                    hit = true
+                } else if t.kind == run.T_BULL && t.stun <= 0.0 {
+                    t.stun = 1.9
+                    t.hit = 0.4
+                    s.score = s.score + 60
+                    run.combo_hit(s)
+                    run.pop(s, "STAGGERED +60", t.x, 2.4, t.z, juice.PLAIN)
+                    run.burst(s, "spark", t.x, 1.5, t.z, 14)
+                    run.ring(s, t.x, t.z, 2.2, 0xff9a4a)
+                    run.shake(s, 0.3)
+                    juice.hit_stop(run.fx(s), 0.05)
+                    run.say_sound(s, "hit")
+                    hit = true
+                } else if t.kind == run.T_IRON || t.kind == run.T_BULL {
+                    // already reeling: nothing
+                } else {
+                    takedown(s, t)
+                    hit = true
+                }
+            }
+        }
+    }
+    // the hawk swatted from the air
+    k = 0
+    while k < list.size(s.things) && !hit {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if t.live && t.kind == run.T_HAWK && t.st < 3 && run.absf(t.z - s.z) < 2.6 && run.absf(t.x - s.x) < 1.9 && t.y < 2.9 {
+            kill_hawk(s, t, true)
+            hit = true
+        }
+    }
+    // a gunner knocked off his mount
+    k = 0
+    while k < list.size(s.things) && !hit {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if t.live && t.kind == run.T_GUN && run.absf(t.z - s.z) < 2.3 && run.absf(t.x - s.x) < 1.8 {
+            t.live = false
+            run.add_score(s, 400 * run.combo_mult(s), t.x, 2.0, t.z, "GUNNER DOWN +${400 * run.combo_mult(s)}", juice.GOOD)
+            run.combo_hit(s)
+            run.adr_add(s, 0.12)
+            run.burst(s, "spark", t.x, 1.0, t.z, 22)
+            run.say_sound(s, "boom")
+            hit = true
+        }
+    }
+    // drums and logs
+    k = 0
+    while k < list.size(s.things) && !hit {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if !t.live || (t.kind != run.T_DRUM && t.kind != run.T_LOG) { continue }
+        ex = 1.6
+        if t.kind == run.T_LOG { ex = 2.5 }
+        dz = t.z - s.z
+        if dz < 2.4 && dz > 0.0 - 1.6 && run.absf(t.x - s.x) < ex {
+            t.live = false
+            if t.kind == run.T_LOG {
+                run.add_score(s, 180, t.x, 1.7, t.z, "SPLIT +180", juice.GOOD)
+                run.burst(s, "wood", t.x, 1.0, t.z, 18)
+                run.say_sound(s, "crack")
+            } else {
+                run.add_score(s, 180, t.x, 1.7, t.z, "BARREL DOWN +180", juice.GOOD)
+                boom(s, t.x, 0.7, t.z, 2.8)
+            }
+            run.combo_hit(s)
+            run.shake(s, 0.35)
+            hit = true
+        }
+    }
+    // a steer bolted over the side
+    k = 0
+    while k < list.size(s.things) && !hit {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if t.live && t.kind == run.T_STEER && t.st < 4 && t.z - s.z < 2.5 && t.z - s.z > 0.0 - 1.8 && run.absf(t.x - s.x) < 1.7 {
+            bolt_steer(s, t, false)
+            hit = true
+        }
+    }
+}
+
+bolt_steer(s: *State, t: *Thing, stomp: bool) {
+    t.st = 4
+    t.t = 0.0
+    t.vx = 8.2
+    if t.x < s.x { t.vx = 0.0 - 8.2 }
+    t.vy = 4.0
+    n = 260 * run.combo_mult(s)
+    word = "BOLTED! +${n}"
+    if stomp {
+        n = 320 * run.combo_mult(s)
+        word = "BULL-DOGGE! +${n}"
+    }
+    run.add_score(s, n, t.x, 2.3, t.z, word, juice.GOOD)
+    run.combo_hit(s)
+    run.adr_add(s, 0.09)
+    run.burst(s, "dust", t.x, 1.1, t.z, 26)
+    run.ring(s, t.x, t.z, 3.4, 0xffcf8a)
+    run.shake(s, 0.45)
+    juice.hit_stop(run.fx(s), 0.06)
+    run.say_sound(s, "boom")
+}
+
+kill_hawk(s: *State, t: *Thing, punched: bool) {
+    t.live = false
+    n = 180
+    word = "MISS +180"
+    if punched {
+        n = 320
+        word = "HAWK DOWN +320"
+    }
+    run.add_score(s, n, t.x, t.y - 0.4, t.z, word, juice.GOOD)
+    run.combo_hit(s)
+    run.adr_add(s, 0.12)
+    run.burst(s, "spark", t.x, t.y, t.z, 22)
+    run.say_sound(s, "punch")
+}
+
+// A bandit down: the wanted rider pays a bounty and drops his bag.
+takedown(s: *State, t: *Thing) {
+    t.live = false
+    s.down = s.down + 1
+    run.combo_hit(s)
+    run.adr_add(s, 0.14)
+    cm = run.combo_mult(s)
+    if t.wanted {
+        bn = 1500 * cm
+        s.bounty = s.bounty + 1
+        juice.hit_stop(run.fx(s), 0.13)
+        s.ts = 0.42
+        run.burst(s, "gold", t.x, 1.5, t.z, 44)
+        run.ring(s, t.x, t.z, 4.0, 0xffd166)
+        run.ring(s, t.x, t.z, 2.0, 0xffffff)
+        hw = run.halfw(s)
+        l = run.new_thing(run.T_LOOT, run.clampf(t.x, 0.0 - hw * 0.55, hw * 0.55), t.z)
+        l.y = 1.0
+        run.add_thing(s, l)
+        w = run.new_thing(run.T_WHISKY, run.clampf(t.x + 0.8, 0.0 - hw * 0.55, hw * 0.55), t.z + 0.6)
+        w.y = 1.0
+        run.add_thing(s, w)
+        i = 0
+        while i < 3 {
+            g = run.new_thing(run.T_GOLD, run.clampf(t.x + run.between(s, 0.0 - 1.4, 1.4), 0.0 - hw * 0.6, hw * 0.6), t.z + run.between(s, 0.0 - 1.0, 1.0) + 1.0)
+            g.y = 2.2
+            run.add_thing(s, g)
+            i = i + 1
+        }
+        run.add_score(s, bn, t.x, 2.6, t.z, "WANTED DOWN! +${bn}", juice.GOOD)
+        run.say_sound(s, "gold")
+        run.adr_add(s, 0.34)
+        run.banner(s, "BOUNTY ${s.bounty}/${s.bounty_n}", "THE WANTED RIDER IS DOWN")
+        if s.bounty >= s.bounty_n {
+            run.add_score(s, 2500, s.x, 3.2, s.z + 4.0, "BOUNTY BOARD CLEARED  +2500", juice.GOOD)
+            run.banner(s, "BOUNTY CLEARED", "+2500 - THE LINE OWES YOU")
+            run.say_sound(s, "star")
+        }
+        return
+    }
+    base = 200
+    if t.kind == run.T_BULL { base = 480 }
+    if t.kind == run.T_IRON { base = 620 }
+    n = base * cm
+    if t.kind == run.T_BULL || t.kind == run.T_IRON { juice.hit_stop(run.fx(s), 0.11) }
+    word = "BONK! +${n}"
+    if t.kind == run.T_IRON { word = "PLATE DOWN! +${n}" }
+    run.burst(s, "spark", t.x, 1.3, t.z, 26)
+    run.burst(s, "dust", t.x, 0.9, t.z, 12)
+    run.add_score(s, n, t.x, 2.2, t.z, word, juice.GOOD)
+    run.shake(s, 0.62)
+    juice.hit_stop(run.fx(s), 0.085)
+    run.say_sound(s, "stomp")
+    run.ring(s, t.x, t.z, 2.6, 0xffd166)
+}
+
+throw_dyn(s: *State) {
+    if s.bombs <= 0 {
+        run.pop(s, "NO DYNAMITE", s.x, 2.6, s.z, juice.BAD)
+        return
+    }
+    s.bombs = s.bombs - 1
+    b = run.new_thing(run.T_BOMB, s.x, s.z + 0.8)
+    b.y = 1.3
+    b.vz = 22.0
+    b.vy = 6.0
+    b.hw = 0.2
+    run.add_thing(s, b)
+    run.say_sound(s, "throw")
+}
+
+// An explosion: a ball of harm that kills the foes in it and hurts the rider.
+boom(s: *State, x: float, y: float, z: float, r: float) {
+    e = run.new_thing(run.T_BOOM, x, z)
+    e.y = y
+    e.a = r
+    e.t = 0.0
+    run.add_thing(s, e)
+    run.burst(s, "ember", x, y, z, 30)
+    run.ring(s, x, z, r, 0xff9a4a)
+    run.shake(s, 0.5)
+    juice.hit_stop(run.fx(s), 0.04)
+    run.say_sound(s, "boom")
+    // the foes and things in it
+    k = 0
+    while k < list.size(s.things) {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if !t.live || t.kind == run.T_BOOM { continue }
+        d = sqrt((t.x - x) * (t.x - x) + (t.z - z) * (t.z - z))
+        if d > r { continue }
+        if t.kind >= run.T_BANDIT && t.kind <= run.T_GUNNER {
+            t.live = false
+            run.add_score(s, 250 * run.combo_mult(s), t.x, 2.0, t.z, "BLOWN UP +${250 * run.combo_mult(s)}", juice.GOOD)
+            run.combo_hit(s)
+            s.down = s.down + 1
+            if t.wanted { s.bounty = s.bounty + 1 }
+        } else if t.kind == run.T_DRUM || t.kind == run.T_CRATE || t.kind == run.T_HURDLE || t.kind == run.T_STEER {
+            t.live = false
+            run.add_score(s, 120, t.x, 1.5, t.z, "", juice.GOOD)
+        } else if t.kind == run.T_HAWK {
+            kill_hawk(s, t, true)
+        }
+    }
+}
+
+// ── The things that act ────────────────────────────────────────────────
+
+things(s: *State, dt: float) {
+    L = run.lv(s)
+    hw = L.halfw
+    hgt = hit_height(s)
+    k = 0
+    while k < list.size(s.things) {
+        t = list.get_raw(s.things, k) as *Thing
+        k = k + 1
+        if !t.live { continue }
+        kind = t.kind
+        if kind >= run.T_LOOT && kind <= run.T_DYN {
+            pickup(s, t, dt)
+        } else if kind >= run.T_BANDIT && kind <= run.T_GUNNER {
+            foe(s, t, dt)
+        } else if kind == run.T_MILL {
+            mill(s, t, dt)
+        } else if kind == run.T_GUN {
+            gun(s, t, dt)
+        } else if kind == run.T_VENT {
+            vent(s, t, dt)
+        } else if kind == run.T_PLANK {
+            plank(s, t, dt)
+        } else if kind == run.T_HAWK {
+            hawk(s, t, dt)
+        } else if kind == run.T_BULLET {
+            bullet(s, t, dt)
+        } else if kind == run.T_GREN {
+            grenade(s, t, dt)
+        } else if kind == run.T_BOMB {
+            bomb(s, t, dt)
+        } else if kind == run.T_BOOM {
+            boom_step(s, t, dt)
+        }
+        if s.mode != run.PLAY { return }
+    }
+}
+
+pickup(s: *State, t: *Thing, dt: float) {
+    dz = t.z - s.z
+    dx = t.x - s.x
+    // the lodden hand pulls loot toward the rider
+    if s.boon_mag && (t.kind == run.T_LOOT || t.kind == run.T_GOLD) && dz < 7.0 && dz > 0.0 - 1.0 && run.absf(dx) < 4.5 {
+        t.x = t.x - dx * run.minf(1.0, dt * 4.0)
+        dx = t.x - s.x
+    }
+    if dx * dx + dz * dz < 1.5 && run.absf(s.y + 0.9 - t.y) < 1.5 {
+        t.live = false
+        if t.kind == run.T_WHISKY {
+            s.hearts = run.mini(s.max_h, s.hearts + 1)
+            run.add_score(s, 80, t.x, t.y + 0.6, t.z, "WHISKEY  +1 HEART", juice.GOOD)
+            run.say_sound(s, "heal")
+            run.burst(s, "green", t.x, t.y, t.z, 18)
+        } else if t.kind == run.T_DYN {
+            s.bombs = run.mini(3, s.bombs + 1)
+            run.add_score(s, 60, t.x, t.y + 0.6, t.z, "DYNAMITE  [E]", juice.GOOD)
+            run.say_sound(s, "gold")
+            run.burst(s, "ember", t.x, t.y, t.z, 14)
+        } else if t.kind == run.T_GOLD {
+            s.gold = s.gold + 1
+            run.combo_hit(s)
+            n = 300 * run.combo_mult(s)
+            run.add_score(s, n, t.x, t.y + 0.6, t.z, "GOLD BAR +${n}", juice.GOOD)
+            run.say_sound(s, "gold")
+            run.burst(s, "gold", t.x, t.y, t.z, 24)
+            juice.flash(run.fx(s))
+        } else {
+            s.loot = s.loot + 1
+            run.combo_hit(s)
+            run.adr_add(s, 0.07)
+            v = 120
+            if s.boon_loot2 { v = 240 }
+            n = v * run.combo_mult(s)
+            run.add_score(s, n, t.x, t.y + 0.6, t.z, "LOOT +${n}", juice.GOOD)
+            run.say_sound(s, "loot")
+            run.burst(s, "gold", t.x, t.y, t.z, 14)
+            if s.loot == run.lv(s).loot {
+                run.pop(s, "QUOTA MET!", s.x, 2.6, s.z + 3.0, juice.GOOD)
+            }
+        }
+    }
+}
+
+// Foes: melee riders lunge, marksmen aim and fire, throwers lob.
+foe(s: *State, t: *Thing, dt: float) {
+    hw = run.halfw(s)
+    dz = s.z - t.z
+    dx = s.x - t.x
+    ad = run.absf(dz)
+    t.t = t.t + dt
+    t.hit = run.maxf(0.0, t.hit - dt)
+    t.stun = run.maxf(0.0, t.stun - dt)
+    if t.z < s.z - 0.6 { return }
+    if t.kind == run.T_SHARP || t.kind == run.T_GUNNER {
+        marksman(s, t, dt, dx, dz, ad)
+        return
+    }
+    if t.kind == run.T_THROWER {
+        t.cool = t.cool - dt
+        if t.wind2 > 0.0 {
+            t.wind2 = t.wind2 - dt
+            if t.wind2 <= 0.0 {
+                lob(s, t)
+                t.cool = run.between(s, 2.8, 4.4)
+            }
+        } else if ad < 52.0 && 0.0 - dz > 9.0 && 0.0 - dz < 48.0 && t.cool <= 0.0 && t.stun <= 0.0 {
+            t.wind2 = 0.7
+        }
+        contact(s, t, ad, dx)
+        return
+    }
+    kw = 1.0
+    if t.kind == run.T_BULL { kw = 1.55 } else if t.kind == run.T_IRON { kw = 1.2 }
+    if t.wanted { kw = kw * 1.3 }
+    if ad < 9.0 * kw && run.absf(dx) < hw * 1.4 && t.stun <= 0.0 {
+        if t.wind > 0.0 {
+            t.wind = t.wind - dt
+            if t.wind <= 0.0 { t.lunge = 0.55 }
+        } else if t.lunge > 0.0 {
+            t.lunge = t.lunge - dt
+            t.z = t.z + run.sign(dz) * 7.2 * kw * dt
+            t.x = t.x + run.sign(dx) * 3.4 * kw * dt
+        } else {
+            t.z = t.z + run.sign(dz) * 2.5 * kw * dt
+            t.x = t.x + run.sign(dx) * 2.0 * kw * dt
+            if ad < 4.6 * kw && s.y < 1.6 {
+                t.wind = 0.42
+                if t.kind == run.T_BULL { t.wind = 0.55 }
+            }
+        }
+    } else {
+        t.wind = 0.0
+        t.lunge = 0.0
+        t.x = t.x + t.dir * 1.6 * dt
+        if run.absf(t.x) > hw * 0.72 {
+            t.dir = 0.0 - t.dir
+            t.x = run.clampf(t.x, 0.0 - hw * 0.72, hw * 0.72)
+        }
+    }
+    t.x = run.clampf(t.x, 0.0 - hw * 0.8, hw * 0.8)
+    contact(s, t, ad, dx)
+}
+
+contact(s: *State, t: *Thing, ad: float, dx: float) {
+    if s.inv <= 0.0 && ad < 0.95 && run.absf(dx) < 0.95 && s.y < 1.5 && t.stun <= 0.0 {
+        t.stun = 2.2
+        t.z = t.z - run.sign(s.z - t.z + 0.001) * 1.6
+        run.hurt(s, "BONKED!")
+        return
+    }
+    // the stomp
+    if !s.grounded && s.vy < 0.0 && ad < 1.1 && run.absf(dx) < 1.1 && s.y > 1.2 && s.y < 2.5 {
+        takedown(s, t)
+        s.vy = 8.4
+        s.grounded = false
+    }
+}
+
+marksman(s: *State, t: *Thing, dt: float, dx: float, dz: float, ad: float) {
+    vis = ad < 46.0 && dz > 0.0 - 4.0
+    t.cool = t.cool - dt
+    if t.aim > 0.0 {
+        t.aim = t.aim - dt
+        if t.aim <= 0.0 {
+            if t.kind == run.T_GUNNER {
+                // a burst of three
+                i = 0
+                while i < 3 {
+                    shoot(s, t.x, 1.32, t.z + (i as float) * 0.9, s.x, s.y + 0.95, s.z, 30.0)
+                    i = i + 1
+                }
+            } else {
+                shoot(s, t.x, 1.32, t.z, s.x, s.y + 0.95, s.z, 30.0)
+            }
+            t.cool = run.between(s, 2.4, 3.6)
+            run.burst(s, "spark", t.x, 1.35, t.z, 8)
+            run.say_sound(s, "shot")
+        }
+    } else {
+        // he shuffles to keep you in his arc
+        t.x = run.clampf(t.x + run.clampf(dx, 0.0 - 1.0, 1.0) * 0.9 * dt, 0.0 - run.halfw(s) * 0.55, run.halfw(s) * 0.55)
+        if vis && t.cool <= 0.0 && t.stun <= 0.0 { t.aim = 0.85 }
+    }
+    contact(s, t, ad, dx)
+}
+
+shoot(s: *State, x: float, y: float, z: float, tx: float, ty: float, tz: float, speed: float) {
+    b = run.new_thing(run.T_BULLET, x, z)
+    b.y = y
+    dx = tx - x
+    dy = ty - y
+    dz = tz - z
+    d = sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.001 { d = 1.0 }
+    b.vx = dx / d * speed
+    b.vy = dy / d * speed
+    b.vz = dz / d * speed
+    b.hw = 0.18
+    b.t = 0.0
+    run.add_thing(s, b)
+}
+
+bullet(s: *State, b: *Thing, dt: float) {
+    b.t = b.t + dt
+    b.x = b.x + b.vx * dt
+    b.y = b.y + b.vy * dt
+    b.z = b.z + b.vz * dt
+    if b.t > 3.0 || b.z < s.z - 6.0 || b.y < 0.0 {
+        b.live = false
+        return
+    }
+    if s.adr_t > 0.0 && run.absf(b.z - s.z) < 1.2 && run.absf(b.x - s.x) < 0.9 {
+        b.live = false
+        run.burst(s, "cyan", b.x, b.y, b.z, 8)
+        return
+    }
+    hgt = hit_height(s)
+    if s.inv <= 0.0 && run.absf(b.z - s.z) < 0.6 && run.absf(b.x - s.x) < 0.55 && b.y > s.y - 0.1 && b.y < s.y + hgt {
+        b.live = false
+        run.hurt(s, "SHOT!")
+    }
+}
+
+// The thrower's bundle: a lob to where the rider will be.
+lob(s: *State, t: *Thing) {
+    g = run.new_thing(run.T_GREN, t.x, t.z)
+    g.y = 1.5
+    flight = 0.9
+    g.a = s.x                                       // where it will land
+    g.b = s.z + s.spd * 0.95
+    g.vz = (g.b - t.z) / flight
+    g.vx = (g.a - t.x) / flight
+    g.vy = (0.5 * GRAV * flight * flight - 1.5) / flight
+    g.t = 0.0
+    run.add_thing(s, g)
+    run.ring(s, g.a, g.b, 3.0, 0xff4a2a)
+    run.say_sound(s, "throw")
+}
+
+grenade(s: *State, g: *Thing, dt: float) {
+    g.t = g.t + dt
+    g.x = g.x + g.vx * dt
+    g.z = g.z + g.vz * dt
+    g.vy = g.vy - GRAV * dt
+    g.y = g.y + g.vy * dt
+    if g.y <= 0.0 {
+        g.live = false
+        boom_foe(s, g.x, g.z)
+    }
+}
+
+// An explosion that hurts the rider, not the foes.
+boom_foe(s: *State, x: float, z: float) {
+    e = run.new_thing(run.T_BOOM, x, z)
+    e.a = 3.0
+    e.b = 1.0                                       // harms the rider
+    run.add_thing(s, e)
+    run.burst(s, "ember", x, 0.5, z, 30)
+    run.ring(s, x, z, 3.0, 0xff9a4a)
+    run.shake(s, 0.4)
+    run.say_sound(s, "boom")
+}
+
+boom_step(s: *State, e: *Thing, dt: float) {
+    e.t = e.t + dt
+    if e.b > 0.0 && e.t < 0.25 && s.inv <= 0.0 {
+        dx = s.x - e.x
+        dz = s.z - e.z
+        if sqrt(dx * dx + dz * dz) < e.a && s.y < 1.6 {
+            e.b = 0.0
+            run.hurt(s, "BLOWN UP!")
+        }
+    }
+    if e.t > 0.5 { e.live = false }
+}
+
+bomb(s: *State, b: *Thing, dt: float) {
+    b.t = b.t + dt
+    b.z = b.z + b.vz * dt
+    b.vy = b.vy - GRAV * dt
+    b.y = b.y + b.vy * dt
+    blow = b.y <= 0.0 || b.t > 1.2
+    if !blow {
+        k = 0
+        while k < list.size(s.things) {
+            t = list.get_raw(s.things, k) as *Thing
+            k = k + 1
+            if t.live && t.kind >= run.T_BANDIT && t.kind <= run.T_GUNNER && run.absf(t.z - b.z) < 1.2 && run.absf(t.x - b.x) < 1.2 { blow = true }
+        }
+    }
+    if blow {
+        b.live = false
+        boom(s, b.x, 0.6, b.z, 3.4)
+    }
+}
+
+// The windmill: three paddles sweeping the lane. Cross on the gap.
+mill(s: *State, m: *Thing, dt: float) {
+    m.ph = m.ph + m.b * dt
+    if s.inv > 0.0 { return }
+    dx = s.x - m.x
+    dz = s.z - m.z
+    r = sqrt(dx * dx + dz * dz)
+    if r > m.a + 0.5 || r < 0.3 { return }
+    hgt = hit_height(s)
+    if s.y > 2.1 || s.y + hgt < 0.1 { return }
+    // the paddles at ph, ph + 120, ph + 240
+    k = 0
+    while k < 3 {
+        a = m.ph + (k as float) * 2.0943951
+        // distance of the rider from the line out along the paddle
+        ux = cos(a)
+        uz = sin(a)
+        proj = dx * ux + dz * uz
+        if proj > 0.24 && proj < m.a {
+            perp = run.absf(dx * (0.0 - uz) + dz * ux)
+            if perp < 0.45 {
+                run.hurt(s, "SWEPT!")
+                return
+            }
+        }
+        k = k + 1
+    }
+}
+
+// The gun car's gunner: spins up, then fires a burst down the lane.
+gun(s: *State, g: *Thing, dt: float) {
+    g.t = g.t + dt
+    dz = g.z - s.z
+    if dz > 44.0 || dz < 0.0 - 3.0 { return }
+    g.x = run.clampf(s.x, 0.0 - run.halfw(s) * 0.6, run.halfw(s) * 0.6)
+    cyc = g.t - floor(g.t / 3.0) * 3.0
+    prev = cyc - dt
+    // a burst of five on the cycle's last 0.6 s, after a muzzle glow
+    g.aim = 0.0
+    if cyc > 1.4 && cyc < 2.2 { g.aim = (cyc - 1.4) / 0.8 }
+    if cyc >= 2.2 && cyc < 2.8 {
+        g.cool = g.cool - dt
+        if g.cool <= 0.0 {
+            g.cool = 0.12
+            b = run.new_thing(run.T_BULLET, g.x, g.z - 1.0)
+            b.y = 0.95
+            b.vz = 0.0 - 26.0
+            b.hw = 0.18
+            run.add_thing(s, b)
+            run.say_sound(s, "shot")
+        }
+    }
+}
+
+vent(s: *State, v: *Thing, dt: float) {
+    v.t = v.t + dt
+    ph = v.t - floor(v.t / 3.0) * 3.0
+    v.aim = 0.0
+    if ph > 1.7 && ph <= 2.28 { v.aim = 1.0 }
+    on = ph > 2.28
+    v.st = 0
+    if on { v.st = 1 }
+    if on && s.inv <= 0.0 && run.absf(v.z - s.z) < 0.9 && s.x * v.a > 0.05 && s.y < 1.7 {
+        run.hurt(s, "STEAMED!")
+    }
+}
+
+// A rotten plank holds a heartbeat under a boot and then lets go.
+plank(s: *State, p: *Thing, dt: float) {
+    if p.st == 0 {
+        if s.grounded && s.z >= p.z - p.hd && s.z <= p.z + p.hd {
+            p.st = 1
+            p.t = 0.0
+            run.say_sound(s, "creak")
+        }
+    } else if p.st == 1 {
+        p.t = p.t + dt
+        if p.t > 0.32 {
+            p.st = 2
+            run.burst(s, "dust", p.x, 0.2, p.z, 10)
+        }
+    }
+}
+
+// The hawk: circles, screams, paints a ring on the planks, dives.
+hawk(s: *State, h: *Thing, dt: float) {
+    hw = run.halfw(s)
+    h.t = h.t + dt
+    dz = h.z - s.z
+    if h.st == 0 {
+        h.ph = h.ph + dt * 2.1
+        h.x = sin(h.ph) * hw * 0.72
+        h.y = 3.5 + sin(h.ph * 1.6) * 0.3
+        h.z = h.z + cos(h.ph) * 0.9 * dt
+        if dz < 34.0 && dz > 4.0 && h.t > 1.1 {
+            h.st = 1
+            h.t = 0.0
+            h.a = run.clampf(s.x, 0.0 - hw * 0.7, hw * 0.7)       // where it will land
+            h.b = s.z + 9.0
+            run.say_sound(s, "screech")
+        }
+    } else if h.st == 1 {
+        h.x = run.lerp(h.x, h.a, 1.0 - exp(0.0 - dt / 0.18))
+        h.y = run.lerp(h.y, 3.0, 1.0 - exp(0.0 - dt / 0.2))
+        h.z = run.lerp(h.z, h.b, 1.0 - exp(0.0 - dt / 0.3))
+        if h.t > 0.55 {
+            h.st = 2
+            h.t = 0.0
+            run.say_sound(s, "dive")
+        }
+    } else if h.st == 2 {
+        h.y = run.maxf(0.85, h.y - 14.0 * dt)
+        h.x = run.lerp(h.x, h.a, 1.0 - exp(0.0 - dt / 0.1))
+        h.z = run.lerp(h.z, h.b, 1.0 - exp(0.0 - dt / 0.1))
+        if s.inv <= 0.0 && h.y < 2.2 && run.absf(h.x - s.x) < 1.15 && run.absf(h.z - s.z) < 1.25 && s.y < 1.9 {
+            h.live = false
+            run.hurt(s, "TALONED!")
+            return
+        }
+        if h.y <= 0.9 && h.t > 0.12 {
+            h.st = 3
+            h.t = 0.0
+            run.burst(s, "dust", h.x, 0.2, h.z, 10)
+        }
+    } else {
+        h.y = h.y + 7.0 * dt
+        h.z = h.z + 6.0 * dt
+        if h.y > 11.0 || h.z < s.z - 8.0 { h.live = false }
+    }
+}
+
+// ── The gate ───────────────────────────────────────────────────────────
+
+finish_line(s: *State) {
+    L = run.lv(s)
+    if L.endless {
+        if s.dist > s.peak + 500.0 {
+            s.peak = floor(s.dist / 500.0) * 500.0
+            n = 400 + (s.peak as int) / 500 * 40
+            run.add_score(s, n, s.x, 2.6, s.z + 4.0, "CHECKPOINT ${s.peak as int} m", juice.GOOD)
+            run.say_sound(s, "gold")
+            s.bombs = run.mini(3, s.bombs + 1)
+        }
+        return
+    }
+    if s.z >= L.dist {
+        run.burst(s, "gold", s.x, 2.0, s.z + 2.0, 60)
+        run.finish(s, true, "THE GREEN GATE")
+    }
+}
