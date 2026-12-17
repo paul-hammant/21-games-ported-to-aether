@@ -96,3 +96,7 @@ room's own walls and ceiling, so no moonlight reaches inside. The original's
 moon fill had no shadow. Workaround: the outer walls, ceiling and beams are
 `model_set_casts_shadow(false)` (src/ghosthunt/mansion `shadowless` looks);
 props still cast. Not a defect, a note for every indoor game.
+
+## Lakefish: small HUD text loses thin stems; additive/alpha instance alpha differs by renderer
+Text at 12 pt or less in `hudvg` drops the stems of i, l, u (hidden 1280x720): "whole" reads "who.e". 13 pt is clean.
+Per-instance alpha (`model_set_instance_alpha`) is honoured on Vulkan and ignored for additive models and for textured alpha models on OpenGL (shadows come out darker). Worked around by folding alpha into instance colour (additive) and one model per strength (alpha).
