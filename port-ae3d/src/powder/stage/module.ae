@@ -1,0 +1,148 @@
+// powder.stage: one mountain standing in the engine: its light, its snow,
+// everything on it, the rider and (in a duel) the rival, the rings of snow
+// and the particles; and the ride on it. Opened for a mountain, closed to
+// make way for the next. A frame of it poses what the ride says.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.skypalette
+import ae3d.skypalette (Palette)
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.sparks
+import kit.sparks (KitSparks)
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run)
+import powder.sim
+import powder.snow
+import powder.snow (Snow)
+import powder.props
+import powder.props (Props)
+import powder.shine
+import powder.figures
+import powder.figures (Pose, Kit)
+import powder.shocks
+import powder.shocks (Shocks)
+import powder.dust
+
+struct Stage {
+    e: ptr
+    m: ptr
+    c: ptr
+    r: ptr
+    fx: ptr
+    snow: ptr
+    props: ptr
+    day: ptr
+    rider: ptr           // *KitModel
+    rival: ptr
+    pose: ptr
+    rpose: ptr
+    shocks: ptr
+    dust: ptr
+    li: int
+    t: float
+    models: ptr          // every KitModel built, to release
+}
+
+// The models of a KitModel taken out of the engine and freed.
+release(e: *Engine, m: *KitModel) {
+    if m == null { return }
+    k = 0
+    while k < parts.MOST_KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            if e != null { engine.engine_remove_model(e, mesh) }
+            core.model_free(mesh)
+        }
+        k = k + 1
+    }
+}
+
+// Mountain `li` opened with its ride. The shared juice `fx` (made once by
+// the caller) and the particle kinds are kept across mountains.
+open(e: *Engine, li: int, duel: bool, fx: *KitJuice, dust: *KitSparks, shocks: *Shocks) -> *Stage {
+    s = heap.new(Stage)
+    s.e = e as ptr
+    s.li = li
+    m = levels.get(li)
+    s.m = m as ptr
+    s.fx = fx as ptr
+    s.dust = dust as ptr
+    s.shocks = shocks as ptr
+    c = course.build(m)
+    s.c = c as ptr
+    s.day = shine.apply(e, m) as ptr
+    s.snow = snow.build(e, m) as ptr
+    snow.edges(e, m, s.snow as *Snow)
+    s.props = props.build(e, m, c) as ptr
+    k = figures.kit(0)
+    figures.pick(k, li)
+    s.rider = figures.rider(e, "Rider", k) as ptr
+    s.pose = figures.pose_new() as ptr
+    if duel {
+        rk = figures.kit(0)
+        figures.set(rk, 0x7b2ce0, 0x5a1ea8, 0x1a2740, 0x6be6ff, 0x141c30, 0xffd23e, 0x12e0ff)
+        s.rival = figures.rider(e, "Rival", rk) as ptr
+        s.rpose = figures.pose_new() as ptr
+    }
+    r = run.open(m, c, fx, duel)
+    s.r = r as ptr
+    sim.begin(r)
+    return s
+}
+
+// The mountain taken away.
+close(s: *Stage) {
+    e = s.e as *Engine
+    run.free(s.r as *Run)
+    release(e, s.rider as *KitModel)
+    if s.rival != null { release(e, s.rival as *KitModel) }
+    props.release(e, s.props as *Props)
+    snow.release(e, s.snow as *Snow)
+    skypalette.palette_free(s.day as *Palette)
+    course.free(s.c as *Course)
+    heap.free(s)
+}
+
+ride(s: *Stage) -> *Run { return s.r as *Run }
+mount(s: *Stage) -> *Mountain { return s.m as *Mountain }
+course_of(s: *Stage) -> *Course { return s.c as *Course }
+
+// A frame of what the ride shows: the props that move, the rider and the
+// rival posed, the rings of snow spread.
+frame(s: *Stage, dt: float) {
+    s.t = s.t + dt
+    r = ride(s)
+    m = mount(s)
+    c = course_of(s)
+    p = s.props as *Props
+    props.animate(p, c, s.t)
+    props.beacons(p, c)
+    props.cats(p, m, c)
+    pose = s.pose as *Pose
+    figures.from_run(pose, r, dt)
+    figures.place(s.rider as *KitModel, pose)
+    if s.rival != null {
+        rp = s.rpose as *Pose
+        rp.x = r.rv_x
+        rp.y = r.rv_y
+        rp.z = r.rv_z
+        rp.yaw = 0.0
+        rp.visible = r.duel && r.rv_z > r.z - 190.0
+        rp.crouch = 0.0
+        rp.scarf = 0.8
+        figures.place(s.rival as *KitModel, rp)
+    }
+    shocks.hear(s.shocks as *Shocks, r.fx as *KitJuice)
+    shocks.step(s.shocks as *Shocks, dt)
+}

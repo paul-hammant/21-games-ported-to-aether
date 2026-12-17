@@ -1,0 +1,914 @@
+// powder.props: what stands on the mountain, as models of coloured parts
+// (kit.parts): the gates and their beacons, kickers and the gold big air
+// ramps, logs, rails, rings, orbs, boost strips, crevasses, the sector
+// gantries, the finish, the snowcats, the forest, the rocks and the ranges
+// beyond. Built once for a course; `frame` moves what moves.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+import powder.course
+import powder.course (Course)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const GATE_BLUE = 0x35a6ff
+const GATE_ORANGE = 0xff7a3e
+
+var g_held: ptr = null
+var g_plain: ptr = null
+
+// A model of parts to be released with the mountain.
+hold(m: *KitModel) {
+    if g_held == null { g_held = list.new() }
+    list.add_raw(g_held, m as ptr)
+}
+
+// A plain model added to the engine, to be released likewise.
+hold_plain(m: *Model) {
+    if g_plain == null { g_plain = list.new() }
+    list.add_raw(g_plain, m as ptr)
+}
+
+struct Props {
+    gates: ptr           // *KitModel: poles, bands, flags
+    beacons: ptr         // *KitModel: a beacon over each gate (a group each)
+    orbs: ptr            // *KitPool
+    halos: ptr           // *KitPool
+    rings_gold: ptr
+    rings_air: ptr
+    cats: ptr            // list of *KitModel
+    sectors: ptr         // *KitModel (poles and banners)
+    sector_glow: ptr
+    lights: ptr          // list of models (kept for a clean free)
+    time: float
+}
+
+struct Place {
+    x: float
+    z: float
+}
+
+gate_colour(i: int) -> int {
+    if i % 2 == 1 { return GATE_ORANGE }
+    return GATE_BLUE
+}
+
+// A colour mixed toward another by t, as sRGB hex.
+mix(a: int, b: int, t: float) -> int {
+    r = num.round(num.lerp(((a >> 16) & 255) as float, ((b >> 16) & 255) as float, t))
+    g = num.round(num.lerp(((a >> 8) & 255) as float, ((b >> 8) & 255) as float, t))
+    bl = num.round(num.lerp((a & 255) as float, (b & 255) as float, t))
+    return (r << 16) | (g << 8) | bl
+}
+
+// ── Shapes ─────────────────────────────────────────────────────────────
+
+// The kicker's ramp: a sheet rising along z as t^2.1 to its lip, 10 m wide
+// and 8.4 long, 2.35 high; local z from -4.2 (flat) to +4.2 (the lip).
+ramp_mesh() -> *Model {
+    md = shapes.empty()
+    w = 10.0
+    l = 8.4
+    h = 2.35
+    n = 14
+    i = 0
+    while i <= n {
+        t = (i as float) / (n as float)
+        pz = 0.0 - l * 0.5 + t * l
+        py = h * pow(t, 2.1)
+        core.mesh_push_vertex(md.mesh, core.vec3(0.0 - w * 0.5, py, pz), 0.0, t * 2.0, core.vec3(0.0, 1.0, 0.0))
+        core.mesh_push_vertex(md.mesh, core.vec3(w * 0.5, py, pz), 1.0, t * 2.0, core.vec3(0.0, 1.0, 0.0))
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        a = i * 2
+        core.mesh_push_triangle(md.mesh, a, a + 1, a + 2)
+        core.mesh_push_triangle(md.mesh, a + 1, a + 3, a + 2)
+        i = i + 1
+    }
+    core.mesh_recalculate_normals(md.mesh)
+    return shapes.done(md)
+}
+
+// ── The gates ──────────────────────────────────────────────────────────
+
+build_gates(e: *Engine, m: *Mountain, c: *Course) -> *KitModel {
+    steel = 0x2c3a55
+    if m.night > 0 { steel = 0x1a2438 }
+    mdl = parts.model(e, "Gates") {
+        i = 0
+        while i < course.gate_count(c) {
+            g = course.gate_at(c, i)
+            col = gate_colour(g.i)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                px = g.x + side * g.gap / 2.0
+                py = land.height(m, px, g.z)
+                cyl(px, py + 2.2, g.z, 0.13, 4.4, steel)
+                cyl(px, py + 0.2, g.z, 0.36, 0.42, 0x1b2b47)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    return mdl
+}
+
+// The coloured parts of the gates of one colour (the blue ones and the
+// orange ones are two models, each lit in its own colour): a band on each
+// pole, a white cap, a pennant, a bar between the poles.
+build_gate_glow(e: *Engine, m: *Mountain, c: *Course, parity: int, hex: int) -> *KitModel {
+    mdl = parts.model(e, "GateGlow${parity}") {
+        i = 0
+        while i < course.gate_count(c) {
+            g = course.gate_at(c, i)
+            if g.i % 2 == parity {
+                s = 0
+                while s < 2 {
+                    side = 0.0 - 1.0
+                    if s == 1 { side = 1.0 }
+                    px = g.x + side * g.gap / 2.0
+                    py = land.height(m, px, g.z)
+                    cyl(px, py + 2.6, g.z, 0.18, 1.5, hex)
+                    box(px + side * 0.75, py + 4.2, g.z, 1.5, 0.45, 0.04, hex)
+                    s = s + 1
+                }
+                py2 = land.height(m, g.x, g.z)
+                cyl_x(g.x, py2 + 4.3, g.z, 0.035, g.gap, hex)
+            }
+            i = i + 1
+        }
+    }
+    parts.glow(mdl, parts.KIND_CYL, hex, 0.9)
+    parts.glow(mdl, parts.KIND_BOX, hex, 0.9)
+    return mdl
+}
+
+// The white caps on the poles.
+build_gate_caps(e: *Engine, m: *Mountain, c: *Course) -> *KitModel {
+    mdl = parts.model(e, "GateCaps") {
+        i = 0
+        while i < course.gate_count(c) {
+            g = course.gate_at(c, i)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                px = g.x + side * g.gap / 2.0
+                ball(px, land.height(m, px, g.z) + 4.52, g.z, 0.23, 0xffffff)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    parts.glow(mdl, parts.KIND_BALL, 0xffffff, 1.0)
+    return mdl
+}
+
+// A beacon over each gate that is a group of its own, hidden when the gate
+// is passed or no longer the next.
+build_beacons(e: *Engine, m: *Mountain, c: *Course) -> *KitModel {
+    mdl = parts.model(e, "Beacons") {
+        i = 0
+        while i < course.gate_count(c) {
+            g = course.gate_at(c, i)
+            col = gate_colour(g.i)
+            py = land.height(m, g.x, g.z)
+            group("b${i}", g.x, py + 6.2, g.z) {
+                ball(0.0, 0.0, 0.0, 0.5, col)
+                cyl(0.0, 0.0 - 2.4, 0.0, 0.12, 4.0, col)
+            }
+            i = i + 1
+        }
+    }
+    parts.glow(mdl, parts.KIND_BALL, 0xffffff, 1.4)
+    parts.glow(mdl, parts.KIND_CYL, 0xffffff, 1.1)
+    return mdl
+}
+
+// ── Kickers and the gold ramps ─────────────────────────────────────────
+
+build_kickers(e: *Engine, m: *Mountain, c: *Course) {
+    ramp = ramp_mesh()
+    body = parts.model(e, "Kickers") {
+        i = 0
+        while i < course.kicker_count(c) {
+            k = course.kicker_at(c, i)
+            y = land.height(m, k.x, k.z) - 0.15
+            shape(ramp, k.x, y, k.z - 4.2, 1.0, 1.0, 1.0, 0xf6faff)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                box_turned(k.x + side * 5.2, y + 0.5, k.z - 4.2, 0.55, 1.3, 7.4, 0xd8e6f7, 0.19, 0.0, 0.0)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    lit = parts.model(e, "KickerLips") {
+        i = 0
+        while i < course.kicker_count(c) {
+            k = course.kicker_at(c, i)
+            y = land.height(m, k.x, k.z) - 0.15
+            box(k.x, y + 2.36, k.z + 0.02, 10.7, 0.18, 0.34, 0x8ff4ff)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                box_turned(k.x + side * 5.08, y + 1.25, k.z - 4.2, 0.17, 0.15, 8.7, 0x8ff4ff, 0.0 - 0.21, 0.0, 0.0)
+                s = s + 1
+            }
+            j = 0
+            while j < 2 {
+                box(k.x, y + 0.14, k.z - 11.0 - (j as float) * 3.8, 3.0, 0.06, 0.5, 0x5ff0ff)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_BOX, 0x5ff0ff, 1.6)
+    hold(body)
+}
+
+build_bigs(e: *Engine, m: *Mountain, c: *Course) {
+    ramp = ramp_mesh()
+    body = parts.model(e, "BigRamps") {
+        i = 0
+        while i < course.big_count(c) {
+            b = course.big_at(c, i)
+            y = land.height(m, b.x, b.z) - 0.2
+            shape(ramp, b.x, y, b.z - 6.8, 1.62, 1.5, 1.62, 0xe8b877)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                box_turned(b.x + side * 8.4, y + 0.75, b.z - 6.8, 0.7, 2.0, 12.0, 0xb98a52, 0.19, 0.0, 0.0)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    lit = parts.model(e, "BigLips") {
+        i = 0
+        while i < course.big_count(c) {
+            b = course.big_at(c, i)
+            y = land.height(m, b.x, b.z) - 0.2
+            box(b.x, y + 3.5, b.z + 0.04, 17.3, 0.24, 0.4, 0xffd76a)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                box_turned(b.x + side * 8.2, y + 1.85, b.z - 6.8, 0.24, 0.2, 13.6, 0xffd76a, 0.0 - 0.21, 0.0, 0.0)
+                s = s + 1
+            }
+            j = 0
+            while j < 3 {
+                box(b.x, y + 0.14, b.z - 15.0 - (j as float) * 5.0, 4.6, 0.06, 0.7, 0xffc84a)
+                j = j + 1
+            }
+            cyl(b.x, y + 11.0, b.z - 6.0, 0.35, 21.0, 0xffc24a)
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_BOX, 0xffa819, 1.8)
+    parts.glow(lit, parts.KIND_CYL, 0xffa819, 0.8)
+    hold(body)
+}
+
+// ── Logs, rails, boost strips, crevasses ───────────────────────────────
+
+build_logs(e: *Engine, m: *Mountain, c: *Course) {
+    snow_hex = 0xe4eefb
+    if m.night > 0 { snow_hex = 0x6f86ab }
+    body = parts.model(e, "Logs") {
+        i = 0
+        while i < course.log_count(c) {
+            l = course.log_at(c, i)
+            y = land.height(m, l.x, l.z)
+            cyl_x(l.x, y + 0.55, l.z, 0.64, l.len, 0x5b452f)
+            cyl_x(l.x, y + 0.98, l.z, 0.36, l.len * 0.985, snow_hex)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                cyl_x(l.x + side * (l.len * 0.5 + 0.01), y + 0.55, l.z, 0.62, 0.05, 0xc79a63)
+                px = l.x + side * (l.len / 2.0 + 0.6)
+                py = land.height(m, px, l.z)
+                cyl(px, py + 1.15, l.z, 0.09, 2.3, 0xffffff)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    lit = parts.model(e, "LogTape") {
+        i = 0
+        while i < course.log_count(c) {
+            l = course.log_at(c, i)
+            y = land.height(m, l.x, l.z)
+            t = 0
+            while t < 9 {
+                off = ((t as float) - 4.0) * l.len / 9.0
+                cyl_x(l.x + off, y + 0.55, l.z, 0.66, 0.9, 0xff7a1e)
+                t = t + 2
+            }
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                px = l.x + side * (l.len / 2.0 + 0.6)
+                py = land.height(m, px, l.z)
+                box(px + side * 0.55, py + 1.85, l.z, 1.1, 0.7, 0.05, 0xff7a1e)
+                s = s + 1
+            }
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_CYL, 0xff5a00, 0.5)
+    parts.glow(lit, parts.KIND_BOX, 0xff5a00, 1.1)
+    hold(body)
+}
+
+build_rails(e: *Engine, m: *Mountain, c: *Course) {
+    body = parts.model(e, "Rails") {
+        i = 0
+        while i < course.rail_count(c) {
+            r = course.rail_at(c, i)
+            phi = atan2(r.y0 - r.y1, r.len)
+            mid = (r.y0 + r.y1) / 2.0 + 1.5
+            cyl_turned(r.x, mid, r.z + r.len / 2.0, 0.26, r.len, 0xbcd4ee, 1.5707963 + phi, 0.0, 0.0)
+            nl = num.most_int(2, num.round(r.len / 6.0))
+            j = 0
+            while j < nl {
+                pz = r.z + (((j as float) + 0.5) / (nl as float)) * r.len
+                py = land.height(m, r.x, pz)
+                top = course.rail_y(r, pz)
+                cyl(r.x, (py + top) / 2.0, pz, 0.13, num.most(0.4, top - py), 0x2b3852)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    lit = parts.model(e, "RailGlow") {
+        i = 0
+        while i < course.rail_count(c) {
+            r = course.rail_at(c, i)
+            phi = atan2(r.y0 - r.y1, r.len)
+            mid = (r.y0 + r.y1) / 2.0 + 1.5
+            box_turned(r.x, mid + 0.36, r.z + r.len / 2.0, 2.2, 0.05, r.len, 0x7ef0ff, phi, 0.0, 0.0)
+            s = 0
+            while s < 2 {
+                side = 0.0 - 1.0
+                if s == 1 { side = 1.0 }
+                box_turned(r.x + side * 1.15, mid + 0.3, r.z + r.len / 2.0, 0.16, 0.16, r.len, 0x9ff8ff, phi, 0.0, 0.0)
+                s = s + 1
+            }
+            ball(r.x, course.rail_y(r, r.z) + 2.4, r.z - 2.0, 0.62, 0x7ef0ff)
+            j = 0
+            while j < 2 {
+                zz = r.z - 6.0 - (j as float) * 3.4
+                box(r.x, land.height(m, r.x, zz) + 0.12, zz, 3.0, 0.05, 0.5, 0x7ef0ff)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_BOX, 0x7ef0ff, 1.5)
+    parts.glow(lit, parts.KIND_BALL, 0x7ef0ff, 2.0)
+    hold(body)
+}
+
+build_boosts(e: *Engine, m: *Mountain, c: *Course) {
+    lit = parts.model(e, "Boosts") {
+        i = 0
+        while i < course.boost_count(c) {
+            b = course.boost_at(c, i)
+            y = land.height(m, b.x, b.z)
+            j = 0
+            while j < 3 {
+                zz = b.z - 1.9 + (j as float) * 1.9
+                box_turned(b.x - 0.95, y + 0.1, zz, 2.3, 0.06, 0.45, 0x2ee89a, 0.0, 0.5, 0.0)
+                box_turned(b.x + 0.95, y + 0.1, zz, 2.3, 0.06, 0.45, 0x2ee89a, 0.0, 0.0 - 0.5, 0.0)
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_BOX, 0x2ee89a, 1.2)
+}
+
+// The crevasses: a ragged rift as three strips lying on the snow: its rim
+// of light snow, the blue walls and the black throat, all models of a shade.
+build_crevs(e: *Engine, m: *Mountain, c: *Course) {
+    rim = core.model_new()
+    wall = core.model_new()
+    deep = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    nseg = 18
+    i = 0
+    while i < course.crev_count(c) {
+        v = course.crev_at(c, i)
+        // the rift's centre line wanders; five rows across, rim to rim
+        j = 0
+        while j <= nseg {
+            t = (j as float) / (nseg as float)
+            cx = v.x + (t - 0.5) * v.w
+            taper = sin(num.least(1.0, t * 3.2) * 1.5707963) * sin(num.least(1.0, (1.0 - t) * 3.2) * 1.5707963)
+            hw = (v.dz * 0.5) * (0.72 + 0.28 * taper)
+            cz = v.z + sin(t * 7.3 + v.x) * 0.7
+            // rows: rim-, wall-, throat-, wall+, rim+ at -1, -.66, 0, .66, 1 of the half width
+            r0 = 0.0 - 1.15
+            r1 = 0.0 - 1.0
+            r2 = 0.0 - 0.66
+            r4 = 0.66
+            r5 = 1.0
+            r6 = 1.15
+            rim_row(rim, m, cx, cz, hw, r0, r1, up)
+            wall_row(wall, m, cx, cz, hw, r1, r2, up)
+            deep_row(deep, m, cx, cz, hw, r2, r4, up)
+            wall_row(wall, m, cx, cz, hw, r4, r5, up)
+            rim_row(rim, m, cx, cz, hw, r5, r6, up)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    finish_strips(e, rim, 2, 0xeaf4ff, "CrevRim")
+    finish_strips(e, wall, 2, 0x4d7cc0, "CrevWall")
+    finish_strips(e, deep, 1, 0x01050f, "CrevDeep")
+}
+
+// One column's slice of a strip: the two vertices at rows a and b across
+// the rift (the strips are joined column to column by finish_strips).
+rim_row(md: *Model, m: *Mountain, cx: float, cz: float, hw: float, a: float, b: float, up: Vec3) { strip_pair(md, m, cx, cz + a * hw, cz + b * hw, up, 0.30) }
+wall_row(md: *Model, m: *Mountain, cx: float, cz: float, hw: float, a: float, b: float, up: Vec3) { strip_pair(md, m, cx, cz + a * hw, cz + b * hw, up, 0.26) }
+deep_row(md: *Model, m: *Mountain, cx: float, cz: float, hw: float, a: float, b: float, up: Vec3) { strip_pair(md, m, cx, cz + a * hw, cz + b * hw, up, 0.22) }
+
+// Two vertices across the rift at x (z at the near edge and the far edge),
+// lifted over the snow.
+strip_pair(md: *Model, m: *Mountain, x: float, z0: float, z1: float, up: Vec3, lift: float) {
+    core.mesh_push_vertex(md.mesh, core.vec3(x, land.height(m, x, z0) + lift, z0), 0.0, 0.0, up)
+    core.mesh_push_vertex(md.mesh, core.vec3(x, land.height(m, x, z1) + lift, z1), 1.0, 1.0, up)
+}
+
+// The strips' triangles: the pairs pushed in order, `sides` pairs a column
+// (the rim has two, the others one), joined column to column. The pairs of
+// different crevasses are told apart by the vertex count: each is 19 columns.
+finish_strips(e: *Engine, md: *Model, sides: int, hex: int, name: string) {
+    per = 19 * 2 * sides                 // vertices to a crevasse
+    total = core.mesh_vertex_count(md.mesh)
+    cr = 0
+    while cr * per < total {
+        base = cr * per
+        s = 0
+        while s < sides {
+            j = 0
+            while j < 18 {
+                a = base + (j * sides + s) * 2
+                b = base + ((j + 1) * sides + s) * 2
+                core.mesh_push_triangle(md.mesh, a, a + 1, b)
+                core.mesh_push_triangle(md.mesh, a + 1, b + 1, b)
+                core.mesh_push_triangle(md.mesh, a, b, a + 1)
+                core.mesh_push_triangle(md.mesh, a + 1, b, b + 1)
+                j = j + 1
+            }
+            s = s + 1
+        }
+        cr = cr + 1
+    }
+    core.model_set_name(md, name)
+    core.model_update_matrix(md)
+    core.model_recalculate_bounds(md)
+    core.model_matte(md, ((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0)
+    core.model_set_emissive(md, ((hex >> 16) & 255) as float / 255.0 * 0.5, ((hex >> 8) & 255) as float / 255.0 * 0.5, (hex & 255) as float / 255.0 * 0.5, 1.0)
+    if total > 0 && e != null {
+        engine.engine_add_model(e, md)
+        hold_plain(md)
+    }
+}
+
+// ── Rings and orbs (pools: they turn, bob, and are taken) ──────────────
+
+build_rings(e: *Engine, m: *Mountain, c: *Course, p: *Props) {
+    n = num.most_int(1, course.ring_count(c))
+    gold = shapes.torus(2.3, 0.17, 28, 10)
+    air = shapes.torus(2.3, 0.17, 28, 10)
+    pg = parts.pool(e, "RingsGold", gold, n)
+    pa = parts.pool(e, "RingsAir", air, n)
+    core.model_set_emissive(gold, 1.0, 0.82, 0.24, 1.3)
+    core.model_set_emissive(air, 0.49, 0.94, 1.0, 1.3)
+    p.rings_gold = pg as ptr
+    p.rings_air = pa as ptr
+    q = core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0))
+    k = 0
+    while k < course.ring_count(c) {
+        r = course.ring_at(c, k)
+        if r.air {
+            parts.put(pa, k, core.vec3(r.x, r.y, r.z), core.vec3(1.0, 1.0, 1.0), q, 0x7ef0ff)
+        } else {
+            parts.put(pg, k, core.vec3(r.x, r.y, r.z), core.vec3(1.0, 1.0, 1.0), q, 0xffd23e)
+        }
+        k = k + 1
+    }
+}
+
+build_orbs(e: *Engine, m: *Mountain, c: *Course, p: *Props) {
+    n = num.most_int(1, course.orb_count(c))
+    gem = shapes.octahedron(0.46)
+    halo = loader_sphere(0.62)
+    po = parts.pool(e, "Orbs", gem, n)
+    ph = parts.pool(e, "OrbHalos", halo, n)
+    core.model_set_emissive(gem, 0.18, 0.83, 1.0, 1.8)
+    core.model_set_emissive(halo, 0.2, 0.78, 1.0, 0.8)
+    core.model_set_alpha(halo, 0.22)
+    p.orbs = po as ptr
+    p.halos = ph as ptr
+}
+
+// Orbs and rings move each frame: spin and bob; a taken orb is dropped.
+animate(p: *Props, c: *Course, t: float) {
+    po = p.orbs as *KitPool
+    ph = p.halos as *KitPool
+    k = 0
+    while k < course.orb_count(c) {
+        o = course.orb_at(c, k)
+        if o.done {
+            parts.drop(po, k)
+            parts.drop(ph, k)
+        } else {
+            bob = sin(t * 2.4 + (k as float) * 0.9) * 0.12
+            q = core.quat_rotate(t * 1.8 + (k as float), core.vec3(0.0, 1.0, 0.0))
+            parts.put(po, k, core.vec3(o.x, o.y + bob, o.z), core.vec3(1.0, 1.0, 1.0), q, 0x2fd4ff)
+            parts.put(ph, k, core.vec3(o.x, o.y + bob, o.z), core.vec3(1.0, 1.0, 1.0), q, 0x35c8ff)
+        }
+        k = k + 1
+    }
+    pg = p.rings_gold as *KitPool
+    pa = p.rings_air as *KitPool
+    q2 = core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0))
+    k = 0
+    while k < course.ring_count(c) {
+        r = course.ring_at(c, k)
+        if r.done {
+            if r.air { parts.drop(pa, k) } else { parts.drop(pg, k) }
+        }
+        k = k + 1
+    }
+    _q = q2
+}
+
+loader_sphere(r: float) -> *Model { return shapes.icosahedron(r) }
+
+// ── Sector gantries, the finish and the start ──────────────────────────
+
+build_sectors(e: *Engine, m: *Mountain, c: *Course, p: *Props) {
+    body = parts.model(e, "SectorPosts") {
+        i = 0
+        while i < course.sector_count(c) {
+            s = course.sector_at(c, i)
+            side = 0
+            while side < 2 {
+                sd = 0.0 - 1.0
+                if side == 1 { sd = 1.0 }
+                px = sd * (m.half + 1.6)
+                py = land.height(m, px, s.z)
+                cyl(px, py + 3.7, s.z, 0.24, 7.4, 0x6b4a12)
+                ball(px, py + 7.6, s.z, 0.34, 0xffe27a)
+                side = side + 1
+            }
+            i = i + 1
+        }
+    }
+    lit = parts.model(e, "SectorGlow") {
+        i = 0
+        while i < course.sector_count(c) {
+            s = course.sector_at(c, i)
+            py = land.height(m, 0.0, s.z)
+            box(0.0, py + 5.8, s.z, m.half * 2.0 + 3.2, 3.1, 0.12, 0xffb62e)
+            i = i + 1
+        }
+    }
+    hold(lit)
+    parts.glow(lit, parts.KIND_BOX, 0xffa820, 0.9)
+    hold(body)
+    p.sectors = body as ptr
+    p.sector_glow = lit as ptr
+}
+
+// The finish gantry and the start: two striped columns and a banner.
+build_gantries(e: *Engine, m: *Mountain, c: *Course) {
+    body = parts.model(e, "Gantries") {
+        ends = 0
+        while ends < 2 {
+            z = 0.0
+            hex = 0xff3e5e
+            if ends == 0 {
+                z = m.len
+            } else {
+                z = 0.0 - 24.0
+                hex = 0x5a6a8c
+            }
+            i = 0
+            while i < 2 {
+                sd = 0.0 - 1.0
+                if i == 1 { sd = 1.0 }
+                px = sd * 10.0
+                py = land.height(m, px, z)
+                k = 0
+                while k < 6 {
+                    col = 0xf4f8ff
+                    if k % 2 == 0 { col = hex }
+                    cyl(px, py + 0.72 + (k as float) * 1.44, z, 0.45, 1.44, col)
+                    k = k + 1
+                }
+                i = i + 1
+            }
+            py2 = land.height(m, 0.0, z)
+            box(0.0, py2 + 7.6, z, 20.0, 3.2, 0.3, 0xffcc33)
+            if ends == 1 { _w = 0 }
+            ends = ends + 1
+        }
+    }
+    hold(body)
+}
+
+// A flat strip across the piste at z, lying on the snow: the sector line.
+build_lines(e: *Engine, m: *Mountain, c: *Course) {
+    md = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    nseg = 26
+    w = m.half * 2.0 + 16.0
+    i = 0
+    while i < course.sector_count(c) {
+        s = course.sector_at(c, i)
+        base = core.mesh_vertex_count(md.mesh)
+        j = 0
+        while j <= nseg {
+            x = 0.0 - w * 0.5 + w * (j as float) / (nseg as float)
+            core.mesh_push_vertex(md.mesh, core.vec3(x, land.height(m, x, s.z - 1.1) + 0.14, s.z - 1.1), 0.0, 0.0, up)
+            core.mesh_push_vertex(md.mesh, core.vec3(x, land.height(m, x, s.z + 1.1) + 0.14, s.z + 1.1), 0.0, 1.0, up)
+            j = j + 1
+        }
+        j = 0
+        while j < nseg {
+            a = base + j * 2
+            core.mesh_push_triangle(md.mesh, a, a + 1, a + 2)
+            core.mesh_push_triangle(md.mesh, a + 1, a + 3, a + 2)
+            core.mesh_push_triangle(md.mesh, a, a + 2, a + 1)
+            core.mesh_push_triangle(md.mesh, a + 1, a + 2, a + 3)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    core.model_set_name(md, "SectorLines")
+    core.model_update_matrix(md)
+    core.model_recalculate_bounds(md)
+    core.model_matte(md, 1.0, 0.82, 0.24)
+    core.model_set_emissive(md, 1.0, 0.8, 0.2, 1.0)
+    if e != null {
+        engine.engine_add_model(e, md)
+        hold_plain(md)
+    }
+}
+
+// ── The snowcats ───────────────────────────────────────────────────────
+
+build_cat(e: *Engine, name: string) -> *KitModel {
+    body = parts.model(e, name) {
+        box(0.0, 1.85, 0.0, 4.6, 1.5, 2.9, 0xff7a1e)
+        box(0.5, 2.5, 0.0, 1.5, 0.8, 2.7, 0xff7a1e)
+        box(0.0 - 0.5, 3.2, 0.0, 1.9, 1.35, 2.5, 0x9fd8ff)
+        box(2.9, 1.5, 0.0, 0.35, 1.5, 3.4, 0xd8e2f2)
+        s = 0
+        while s < 2 {
+            sd = 0.0 - 1.5
+            if s == 1 { sd = 1.5 }
+            box(0.0, 0.75, sd, 5.2, 1.1, 1.0, 0x27324a)
+            s = s + 1
+        }
+        ball(0.0 - 0.5, 4.2, 0.0, 0.42, 0xffc23a)
+    }
+    parts.glow(body, parts.KIND_BALL, 0xffa020, 2.0)
+    return body
+}
+
+// ── The forest, the rocks and the ranges ───────────────────────────────
+
+build_forest(e: *Engine, m: *Mountain, c: *Course) {
+    night = m.night > 0
+    needle = 0x2f5b47
+    snow_hex = 0xc9dcf2
+    trunk = 0x3d2b20
+    if night {
+        needle = 0x0f2236
+        snow_hex = 0x7e96b8
+        trunk = 0x241a14
+    }
+    trees = parts.model(e, "Forest") {
+        jitter(0.22)
+        i = 0
+        while i < course.obstacle_count(c) {
+            o = course.obstacle_at(c, i)
+            if o.tree {
+                y = land.height(m, o.x, o.z) - 0.35
+                w = 0.74 + o.shade * 0.5
+                sy = o.s * (0.82 + o.shade * 0.55)
+                sx = o.s * w
+                cyl(o.x, y + 1.45 * sy, o.z, 0.24 * sx, 2.9 * sy, trunk)
+                cone(o.x, y + 2.05 * sy, o.z, 1.85 * sx, 2.5 * sy, needle)
+                cone(o.x, y + 3.05 * sy, o.z, 1.60 * sx, 2.3 * sy, needle)
+                cone(o.x, y + 4.05 * sy, o.z, 1.30 * sx, 2.1 * sy, needle)
+                cone(o.x, y + 5.05 * sy, o.z, 0.95 * sx, 1.9 * sy, needle)
+                cone(o.x, y + 6.0 * sy, o.z, 0.55 * sx, 1.7 * sy, needle)
+                cone(o.x, y + 6.55 * sy, o.z, 0.40 * sx, 0.62 * sy, snow_hex)
+                cone(o.x, y + 0.16 * sy + 0.35, o.z, 1.7 * sx, 0.55 * sy, snow_hex)
+            }
+            i = i + 1
+        }
+    }
+    rock_hex = 0x7b8799
+    rocks = parts.model(e, "Rocks") {
+        jitter(0.18)
+        i = 0
+        while i < course.obstacle_count(c) {
+            o = course.obstacle_at(c, i)
+            if !o.tree {
+                y = land.height(m, o.x, o.z)
+                blob(o.x, y + o.s * 0.28, o.z, o.s * 1.25, o.s * 0.95, o.s * 1.05, rock_hex)
+                blob(o.x + o.s * 0.15, y + o.s * 0.62, o.z, o.s * 0.7, o.s * 0.3, o.s * 0.66, 0xe8f0fa)
+            }
+            i = i + 1
+        }
+    }
+    hold(trees)
+    hold(rocks)
+}
+
+// The ranges beyond the piste: white-capped cones in rings around the
+// mountain, the nearest bluish and the furthest lost in the fog.
+build_ranges(e: *Engine, m: *Mountain) {
+    rock = mix(m.fogc, 0x5c7ba8, 0.40)
+    if m.night > 0 { rock = m.fogc }
+    cap = mix(0xf2f8ff, m.fogc, 0.20)
+    if m.night > 0 { cap = mix(0x8aa0c8, m.fogc, 0.2) }
+    peaks = parts.model(e, "Ranges") {
+        i = 0
+        ring = 0
+        while ring < 3 {
+            n = 10 + ring * 4
+            k = 0
+            while k < n {
+                a = (((k as float) + 0.5 * (ring as float)) / (n as float)) * 6.2831853 + (hash(i, 1) - 0.5) * 0.18
+                dist = 420.0 + (ring as float) * 380.0 + hash(i, 2) * 160.0
+                px = sin(a) * dist * (1.0 + hash(i, 3) * 0.4)
+                pz = m.len * 0.5 + cos(a) * dist * (1.1 + hash(i, 4) * 0.5)
+                if pz > 0.0 && num.abs(px) < pz * 1.5 { px = (if px < 0.0 { 0.0 - 1.0 } else { 1.0 }) * pz * (1.6 + hash(i, 5) * 0.8) }
+                if num.abs(px) < m.half + 110.0 { px = (if px < 0.0 { 0.0 - 1.0 } else { 1.0 }) * (m.half + 110.0 + hash(i, 6) * 60.0) }
+                h = 130.0 + (ring as float) * 90.0 + hash(i, 7) * 120.0
+                r = 150.0 + (ring as float) * 80.0 + hash(i, 8) * 90.0
+                base = land.height(m, 0.0, pz) - 40.0
+                shade = mix(rock, m.fogc, 0.12 * (ring as float))
+                cone(px, base + h * 0.5, pz, r, h, shade)
+                cone(px, base + h * 0.82, pz, r * 0.38, h * 0.36, cap)
+                i = i + 1
+                k = k + 1
+            }
+            ring = ring + 1
+        }
+    }
+    hold(peaks)
+}
+
+hash(i: int, k: int) -> float {
+    s = ((i * 7919 + k * 104729 + 12345) * 1103515245 + 12345) & 2147483647
+    s = ((s >> 7) ^ s) & 2147483647
+    return ((s >> 5) & 65535) as float / 65536.0
+}
+
+// ── Everything ─────────────────────────────────────────────────────────
+
+build(e: *Engine, m: *Mountain, c: *Course) -> *Props {
+    p = heap.new(Props)
+    p.cats = list.new()
+    p.lights = list.new()
+    p.gates = build_gates(e, m, c) as ptr
+    hold(p.gates as *KitModel)
+    hold(build_gate_glow(e, m, c, 0, GATE_BLUE))
+    hold(build_gate_glow(e, m, c, 1, GATE_ORANGE))
+    hold(build_gate_caps(e, m, c))
+    p.beacons = build_beacons(e, m, c) as ptr
+    hold(p.beacons as *KitModel)
+    build_kickers(e, m, c)
+    build_bigs(e, m, c)
+    build_logs(e, m, c)
+    build_rails(e, m, c)
+    build_boosts(e, m, c)
+    build_crevs(e, m, c)
+    build_rings(e, m, c, p)
+    build_orbs(e, m, c, p)
+    build_sectors(e, m, c, p)
+    build_gantries(e, m, c)
+    build_lines(e, m, c)
+    k = 0
+    while k < course.cat_count(c) {
+        cm = build_cat(e, "Snowcat${k}")
+        hold(cm)
+        list.add_raw(p.cats, cm as ptr)
+        k = k + 1
+    }
+    build_forest(e, m, c)
+    build_ranges(e, m)
+    return p
+}
+
+// The gate beacon shown only over the next gate.
+beacons(p: *Props, c: *Course) {
+    bm = p.beacons as *KitModel
+    nxt = course.next_gate(c)
+    k = 0
+    while k < course.gate_count(c) {
+        g = course.gate_at(c, k)
+        hidden = !(nxt != null && nxt.i == g.i)
+        parts.conceal(bm, "b${k}", hidden)
+        k = k + 1
+    }
+    parts.place(bm, core.vec3(0.0, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+}
+
+// The snowcats set where the course has them.
+cats(p: *Props, m: *Mountain, c: *Course) {
+    k = 0
+    while k < course.cat_count(c) {
+        ct = course.cat_at(c, k)
+        cm = list.get_raw(p.cats, k) as *KitModel
+        y = land.height(m, ct.x, ct.z)
+        a = 0.0
+        if ct.dir < 0.0 { a = 3.14159265 }
+        parts.place(cm, core.vec3(ct.x, y, ct.z), core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)))
+        k = k + 1
+    }
+}
+
+// The models of a KitModel taken out of the engine and freed.
+release_model(e: *Engine, m: *KitModel) {
+    if m == null { return }
+    k = 0
+    while k < parts.MOST_KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            if e != null { engine.engine_remove_model(e, mesh) }
+            core.model_free(mesh)
+        }
+        k = k + 1
+    }
+}
+
+release_pool(e: *Engine, p: *KitPool) {
+    if p == null { return }
+    mesh = parts.pool_mesh(p)
+    if e != null { engine.engine_remove_model(e, mesh) }
+    core.model_free(mesh)
+}
+
+// Everything this module put in the engine taken out again.
+release(e: *Engine, p: *Props) {
+    k = 0
+    while g_held != null && k < list.size(g_held) {
+        release_model(e, list.get_raw(g_held, k) as *KitModel)
+        k = k + 1
+    }
+    if g_held != null { list.clear(g_held) }
+    k = 0
+    while g_plain != null && k < list.size(g_plain) {
+        mesh = list.get_raw(g_plain, k) as *Model
+        if e != null { engine.engine_remove_model(e, mesh) }
+        core.model_free(mesh)
+        k = k + 1
+    }
+    if g_plain != null { list.clear(g_plain) }
+    release_pool(e, p.orbs as *KitPool)
+    release_pool(e, p.halos as *KitPool)
+    release_pool(e, p.rings_gold as *KitPool)
+    release_pool(e, p.rings_air as *KitPool)
+    list.free(p.cats)
+    list.free(p.lights)
+    heap.free(p)
+}

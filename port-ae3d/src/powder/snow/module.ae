@@ -1,0 +1,292 @@
+// powder.snow: the mountain's snow as models: the ground in chunks along
+// the fall line (a grid thinning out beyond the piste, drawn with a painted
+// corduroy and the engine's glitter), the patches of powder and of blue ice
+// that lie on it, and the painted line down both edges of the piste.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.ribbons
+import ae3d.ribbons (Ribbon)
+import kit.num
+import kit.paint
+import kit.look
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(block: ptr)
+
+const SNOW_PICTURE = "powder://snow"
+const CHUNK_ROWS = 80            // grid rows to a chunk of ground
+const STEP_Z = 3.1               // metres between rows
+
+struct Snow {
+    chunks: ptr          // list of *Model
+    patches: ptr         // list of *Model
+    lines: ptr           // list of *Ribbon
+}
+
+var painted = false
+
+// The snow's picture: a bright cool white with corduroy rows, grain and a
+// scattering of glints. It repeats every 3.2 metres.
+paint_snow() {
+    if painted { return }
+    painted = true
+    _n = paint.picture(SNOW_PICTURE, 128, 128) {
+        fill(0xf4f8ff)
+        stripes(16, 0.35, 0xdbe6f7, 0.55)
+        noise(6, 0xc9d9f0, 0.35, 11)
+        noise(20, 0xffffff, 0.35, 5)
+        speckle(0.10, 3)
+    }
+}
+
+// The x positions of the grid: fine on the piste and its banks, coarser
+// out on the hillsides.
+columns(m: *Mountain) -> ptr {
+    xs = list.new()
+    x = 0.0 - m.half - 100.0
+    while x < m.half + 100.0 {
+        p = heap.new(Spot)
+        p.v = x
+        list.add_raw(xs, p as ptr)
+        step = 1.45
+        ax = num.abs(x)
+        if ax > m.half + 8.0 { step = 2.6 }
+        if ax > m.half + 30.0 { step = 5.0 }
+        x = x + step
+    }
+    p2 = heap.new(Spot)
+    p2.v = m.half + 100.0
+    list.add_raw(xs, p2 as ptr)
+    return xs
+}
+
+struct Spot {
+    v: float
+}
+
+// One chunk of ground, rows z0 to z1 of the grid.
+chunk(e: *Engine, m: *Mountain, xs: ptr, z0: float, rows: int, name: string) -> *Model {
+    md = core.model_new()
+    nx = list.size(xs)
+    core.mesh_reserve(md.mesh, nx * (rows + 1), nx * rows * 6)
+    j = 0
+    while j <= rows {
+        z = z0 + (j as float) * STEP_Z
+        i = 0
+        while i < nx {
+            x = (list.get_raw(xs, i) as *Spot).v
+            y = land.height(m, x, z)
+            n = land.normal(m, x, z)
+            core.mesh_push_vertex(md.mesh, core.vec3(x, y, z), x / 3.2, z / 3.2, n)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < rows {
+        i = 0
+        while i < nx - 1 {
+            a = j * nx + i
+            b = a + nx
+            c = a + 1
+            d = b + 1
+            core.mesh_push_triangle(md.mesh, a, b, c)
+            core.mesh_push_triangle(md.mesh, b, d, c)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.model_set_name(md, name)
+    core.model_update_matrix(md)
+    core.model_recalculate_bounds(md)
+    core.model_set_texture(md, SNOW_PICTURE)
+    core.model_matte(md, 1.0, 1.0, 1.0)
+    core.model_set_glitter(md, 0.05, 24.0, 0.5)
+    if e != null { engine.engine_add_model(e, md) }
+    return md
+}
+
+// The ground beyond the flag, coarse and lost in the fog, so the piste does not
+// end at the edge of the world (the engine's sky below the horizon is dark).
+far(e: *Engine, m: *Mountain) -> *Model {
+    md = core.model_new()
+    x0 = 0.0 - 1800.0
+    dx = 60.0
+    nx = 61
+    z0 = m.len + 110.0
+    dz = 60.0
+    nz = 60
+    core.mesh_reserve(md.mesh, nx * (nz + 1), nx * nz * 6)
+    j = 0
+    while j <= nz {
+        z = z0 + (j as float) * dz
+        i = 0
+        while i < nx {
+            x = x0 + (i as float) * dx
+            cx = num.clamp(x, 0.0 - m.half - 60.0, m.half + 60.0)
+            y = land.height(m, cx, z)
+            core.mesh_push_vertex(md.mesh, core.vec3(x, y, z), x / 3.2, z / 3.2, core.vec3(0.0, 1.0, 0.0))
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < nz {
+        i = 0
+        while i < nx - 1 {
+            a = j * nx + i
+            b = a + nx
+            c = a + 1
+            d = b + 1
+            core.mesh_push_triangle(md.mesh, a, b, c)
+            core.mesh_push_triangle(md.mesh, b, d, c)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.mesh_recalculate_normals(md.mesh)
+    core.model_set_name(md, "FarSnow")
+    core.model_update_matrix(md)
+    core.model_recalculate_bounds(md)
+    core.model_matte(md, 1.0, 1.0, 1.0)
+    core.model_set_texture(md, SNOW_PICTURE)
+    if e != null { engine.engine_add_model(e, md) }
+    return md
+}
+
+// The ground of a mountain, from before the start to past the flag.
+build(e: *Engine, m: *Mountain) -> *Snow {
+    paint_snow()
+    s = heap.new(Snow)
+    s.chunks = list.new()
+    s.patches = list.new()
+    s.lines = list.new()
+    xs = columns(m)
+    z = 0.0 - 190.0
+    last = m.len + 120.0
+    k = 0
+    while z < last {
+        rows = CHUNK_ROWS
+        md = chunk(e, m, xs, z, rows, "Snow${k}")
+        list.add_raw(s.chunks, md as ptr)
+        z = z + (rows as float) * STEP_Z
+        k = k + 1
+    }
+    list.add_raw(s.chunks, far(e, m) as ptr)
+    k = 0
+    while k < list.size(xs) {
+        heap.free(list.get_raw(xs, k) as *Spot)
+        k = k + 1
+    }
+    list.free(xs)
+    return s
+}
+
+// A disc of colour lying on the snow, following it: rings of vertices a
+// finger above the ground.
+patch(e: *Engine, m: *Mountain, x: float, z: float, r: float, name: string, lift: float) -> *Model {
+    md = core.model_new()
+    rings = 5
+    sectors = 28
+    core.mesh_reserve(md.mesh, 1 + rings * sectors, sectors * (rings * 2 - 1) * 3)
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_push_vertex(md.mesh, core.vec3(x, land.height(m, x, z) + lift, z), 0.5, 0.5, up)
+    k = 1
+    while k <= rings {
+        rad = r * (k as float) / (rings as float)
+        s = 0
+        while s < sectors {
+            a = 6.2831853 * (s as float) / (sectors as float)
+            px = x + cos(a) * rad
+            pz = z + sin(a) * rad
+            core.mesh_push_vertex(md.mesh, core.vec3(px, land.height(m, px, pz) + lift, pz), 0.5 + cos(a) * 0.5 * (k as float) / (rings as float), 0.5 + sin(a) * 0.5 * (k as float) / (rings as float), up)
+            s = s + 1
+        }
+        k = k + 1
+    }
+    s = 0
+    while s < sectors {
+        core.mesh_push_triangle(md.mesh, 0, 1 + (s + 1) % sectors, 1 + s)
+        s = s + 1
+    }
+    k = 1
+    while k < rings {
+        base = 1 + (k - 1) * sectors
+        outer = base + sectors
+        s = 0
+        while s < sectors {
+            n = (s + 1) % sectors
+            core.mesh_push_triangle(md.mesh, base + s, base + n, outer + s)
+            core.mesh_push_triangle(md.mesh, base + n, outer + n, outer + s)
+            s = s + 1
+        }
+        k = k + 1
+    }
+    core.model_set_name(md, name)
+    core.model_update_matrix(md)
+    core.model_recalculate_bounds(md)
+    core.mesh_recalculate_normals(md.mesh)
+    if e != null { engine.engine_add_model(e, md) }
+    return md
+}
+
+// The ground under a ribbon, for the engine's ribbons.
+ground(context: ptr, x: float, z: float) -> float { return land.height(context as *Mountain, x, z) }
+
+// The painted line down each edge of the piste.
+edges(e: *Engine, m: *Mountain, snow: *Snow) {
+    side = 0
+    while side < 2 {
+        x = 0.0 - m.half
+        if side == 1 { x = m.half }
+        line = ribbons.ribbon(0.55) {
+            ribbon_ground(ground, m as ptr)
+            ribbon_colour(0.34, 0.50, 0.80)
+            ribbon_opacity(0.55)
+            ribbon_feather(0.4)
+            ribbon_step(3.0)
+            ribbon_point(x, 0.0 - 30.0)
+            ribbon_point(x, m.len + 40.0)
+        }
+        engine.engine_add_model(e, ribbons.ribbon_model(line))
+        list.add_raw(snow.lines, line as ptr)
+        side = side + 1
+    }
+}
+
+// The ground and what lies on it taken out of the engine.
+release(e: *Engine, s: *Snow) {
+    k = 0
+    while k < list.size(s.chunks) {
+        mesh = list.get_raw(s.chunks, k) as *Model
+        if e != null { engine.engine_remove_model(e, mesh) }
+        core.model_free(mesh)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.patches) {
+        mesh = list.get_raw(s.patches, k) as *Model
+        if e != null { engine.engine_remove_model(e, mesh) }
+        core.model_free(mesh)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.lines) {
+        rb = list.get_raw(s.lines, k) as *Ribbon
+        if e != null { engine.engine_remove_model(e, ribbons.ribbon_model(rb)) }
+        ribbons.ribbon_free(rb)
+        k = k + 1
+    }
+    list.free(s.chunks)
+    list.free(s.patches)
+    list.free(s.lines)
+    heap.free(s)
+}

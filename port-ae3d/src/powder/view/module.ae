@@ -1,0 +1,124 @@
+// powder.view: the window's side of Powder: one frame of the game: the keys
+// or the pilot read, the ride stepped, the stage posed, the camera set, what
+// the ride said turned into particles, rings and overlays. (The menus and
+// the hud come in powder.panels.)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.sparks
+import kit.sparks (KitSparks)
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+import powder.run
+import powder.run (Run, Controls)
+import powder.sim
+import powder.stage
+import powder.stage (Stage)
+import powder.shocks
+import powder.shocks (Shocks)
+import powder.dust
+import powder.rig
+import powder.rig (Rig)
+import powder.pilot
+import powder.pilot (Pilot)
+import powder.controls
+import powder.debug
+
+struct View {
+    e: ptr
+    st: ptr              // *Stage
+    fx: ptr
+    dust: ptr
+    shocks: ptr
+    chrome: ptr
+    rig: ptr
+    keys: ptr            // *Controls
+    pilot: ptr
+    paused: bool
+    frames: int
+}
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    controls.bind(engine.engine_input(e))
+    v.fx = juice.new() as ptr
+    v.dust = dust.build(e) as ptr
+    v.shocks = shocks.new(e) as ptr
+    v.chrome = chrome.new() as ptr
+    v.rig = rig.rig() as ptr
+    v.keys = sim.keys() as ptr
+    v.pilot = pilot.pilot() as ptr
+    li = debug.level()
+    if li < 0 { li = 0 }
+    open(v, e, li, debug.duel())
+    return v
+}
+
+// Mountain `li` stood up and its ride begun.
+open(v: *View, e: *Engine, li: int, duel: bool) {
+    if v.st != null { stage.close(v.st as *Stage) }
+    st = stage.open(e, li, duel, v.fx as *KitJuice, v.dust as *KitSparks, v.shocks as *Shocks)
+    v.st = st as ptr
+    r = stage.ride(st)
+    r.auto = debug.auto()
+    z = debug.pos()
+    if z >= 0.0 {
+        r.z = z
+        r.prev_z = z
+        r.y = land.height(stage.mount(st), 0.0, z)
+        r.go_timer = 0.0
+    }
+    sp = debug.speed()
+    if sp >= 0.0 { r.speed = sp }
+    (v.rig as *Rig).started = false
+}
+
+frame(v: *View, e: *Engine, dt0: float) {
+    dt = num.least(dt0, 0.05)
+    v.frames = v.frames + 1
+    st = v.st as *Stage
+    r = stage.ride(st)
+    k = v.keys as *Controls
+    keys = engine.engine_input(e)
+    fx = v.fx as *KitJuice
+    if r.auto || debug.auto() {
+        pilot.fly(v.pilot as *Pilot, r, k, dt)
+    } else {
+        controls.read(keys, k)
+    }
+    sim.step(r, k, dt)
+    stage.frame(st, dt)
+    // the rules' words to the screen and the snow
+    chrome.hear(v.chrome as *KitChrome, fx)
+    sparks.hear(v.dust as *KitSparks, fx)
+    chrome.step(v.chrome as *KitChrome, dt)
+    cam_rig = v.rig as *Rig
+    rig.update(cam_rig, r, dt, k.up)
+    cam = engine.engine_camera(e)
+    sway = juice.sway(fx)
+    sx = (wob(v.frames * 7919) - 0.5) * sway
+    sy = (wob(v.frames * 104729) - 0.5) * sway
+    core.camera_set_position(cam, core.vec3(cam_rig.px + sx, cam_rig.py + sy, cam_rig.pz))
+    core.camera_look_at(cam, core.vec3(cam_rig.lx, cam_rig.ly, cam_rig.lz))
+    core.camera_set_roll(cam, cam_rig.roll)
+    core.camera_set_fov(cam, cam_rig.fov)
+    core.camera_set_far(cam, 3400.0)
+    juice.settle(fx, dt)
+    juice.clear(fx)
+    chrome.overlays(v.chrome as *KitChrome, e)
+}
+
+// A repeatable wobble from a counter, 0 to 1.
+wob(n: int) -> float {
+    s = ((n * 1103515245 + 12345) & 2147483647)
+    return ((s >> 8) & 65535) as float / 65536.0
+}

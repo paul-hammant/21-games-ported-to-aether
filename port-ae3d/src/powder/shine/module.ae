@@ -1,0 +1,126 @@
+// powder.shine: the light of a mountain: the hour that puts the engine's sun
+// where the table says (its height and side), the sun's colour pulled toward
+// white, the sky tinted to the mountain's own, the fog from the horizon,
+// the grade, the exposure and the bloom. Night mountains go to the engine's
+// moon with a stronger key.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.sky
+import ae3d.skypalette
+import ae3d.skypalette (Palette)
+import kit.num
+import kit.look
+import powder.levels
+import powder.levels (Mountain)
+
+extern asin(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+pow_of(a: float, b: float) -> float { return pow(a, b) }
+
+ch(h: int, shift: int) -> float { return ((h >> shift) & 255) as float / 255.0 }
+
+lin(h: int, shift: int) -> float {
+    v = ch(h, shift)
+    return v * v * (v * 0.305306011 + 0.682171111) + 0.012522878
+}
+
+// The hour whose sun stands `el` radians high on the side `az` says (a
+// negative azimuth is the afternoon). A night mountain gets an hour when the
+// moon, across the sky from the sun, stands where the sun would.
+hour_of(m: *Mountain) -> float {
+    if m.night > 0 {
+        // the moon is the sun's hour plus twelve: aim it by the same search
+        return 12.0 + sun_hour(m.el, 0.0 - m.az) - 24.0 + 24.0
+    }
+    return sun_hour(m.el, m.az)
+}
+
+// The hour from 6 to 18 whose sun is nearest `el` high, afternoon for a
+// negative azimuth and morning for a positive one.
+sun_hour(el: float, az: float) -> float {
+    want = el
+    best = 12.0
+    err = 99.0
+    h = 6.0
+    while h <= 18.0 {
+        d = sky.sun_direction(h)
+        e2 = num.abs(asin(d.y) - want)
+        after_noon = h > 12.0
+        side_ok = (az < 0.0) == after_noon
+        if side_ok && e2 < err {
+            err = e2
+            best = h
+        }
+        h = h + 0.02
+    }
+    return best
+}
+
+// A hex colour pulled toward another by t.
+mix_channel(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// The light of mountain `m` on the engine. The caller frees the palette
+// with skypalette.palette_free.
+apply(e: *Engine, m: *Mountain) -> *Palette {
+    night = m.night > 0
+    foggy = m.fog > 0
+    hour = hour_of(m)
+    sun_r = lin(m.sun, 16)
+    sun_g = lin(m.sun, 8)
+    sun_b = lin(m.sun, 0)
+    // the key pulled toward white: the amber sun made beige sand of the snow
+    k = 0.34
+    if night { k = 0.26 }
+    sr = pow_of(mix_channel(ch(m.sun, 16), 1.0, k), 2.2)
+    sg = pow_of(mix_channel(ch(m.sun, 8), 1.0, k), 2.2)
+    sb = pow_of(mix_channel(ch(m.sun, 0), 1.0, k), 2.2)
+    strength = core.env_float("POWDER_SUN", 2.0)
+    if foggy && !night { strength = 0.75 }
+    if night { strength = 14.0 }
+    // the fog melts distant snow up into the horizon
+    fr = ch(m.fogc, 16)
+    fg = ch(m.fogc, 8)
+    fb = ch(m.fogc, 0)
+    near = 210.0
+    far = 760.0
+    if foggy { near = 26.0 }
+    if foggy { far = 190.0 }
+    if night { near = 40.0 }
+    if night { far = 190.0 }
+    if !night && !foggy {
+        fr = mix_channel(fr, ch(m.hor, 16), 0.52)
+        fg = mix_channel(fg, ch(m.hor, 8), 0.52)
+        fb = mix_channel(fb, ch(m.hor, 0), 0.52)
+    }
+    sat = 1.14
+    if foggy { sat = 1.05 }
+    if night { sat = 1.16 }
+    con = 1.14
+    if foggy { con = 1.10 }
+    if night { con = 1.18 }
+    day = skypalette.palette() {
+        key(hour) {
+            sun(sr, sg, sb, strength)
+            tint(ch(m.sky, 16), ch(m.sky, 8), ch(m.sky, 0), core.env_float("POWDER_TINT", 0.80))
+            fog(fr, fg, fb)
+            fog_range(near, far)
+            look(m.grade_r, m.grade_g, m.grade_b, sat, con)
+            ambient(0.7, 0.85, 1.0, core.env_float("POWDER_AMB", 0.45))
+        }
+    }
+    engine.engine_set_time_of_day(e, hour)
+    skypalette.palette_apply(day, e, hour)
+    expo = core.env_float("POWDER_EXPO", 0.7)
+    if night { expo = 0.35 }
+    if foggy && !night { expo = 0.0 - 0.1 }
+    engine.engine_set_exposure(e, expo)
+    engine.engine_set_shadow_distance(e, core.env_float("POWDER_SHADOW", 220.0))
+    thr = 5.2
+    inten = 0.5
+    if foggy { inten = 0.35 }
+    if night { inten = 0.85 }
+    engine.engine_set_post(e, true, true, 1.0, inten * 0.8)
+    return day
+}

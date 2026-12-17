@@ -1,0 +1,118 @@
+// powder.shocks: the rings that spread over the snow from a landing, a gate,
+// a ring or a checkpoint: flat bands that grow and darken as they go (a pool
+// of one ring mesh, each copy its own size and colour).
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import kit.juice
+import kit.juice (KitJuice)
+
+const MOST = 40
+const LIFE = 0.55
+
+struct Shocks {
+    pool: ptr            // *KitPool
+    age: float[40]
+    size: float[40]
+    r: float[40]
+    g: float[40]
+    b: float[40]
+    x: float[40]
+    y: float[40]
+    z: float[40]
+    on: bool[40]
+    next: int
+    started: int         // rings begun, for a suite
+}
+
+new(e: *Engine) -> *Shocks {
+    s = heap.new(Shocks)
+    ring = shapes.ring(0.82, 1.0, 36)
+    s.pool = parts.pool(e, "Shocks", ring, MOST) as ptr
+    core.model_set_exposure(ring, 30.0)
+    core.model_set_double_sided(ring, true)
+    return s
+}
+
+// The colour a name stands for, as sRGB hex.
+colour_of(name: string) -> int {
+    if name == "gold" { return 0xffd23e }
+    if name == "cyan" { return 0x7ef0ff }
+    if name == "green" { return 0x6dffb0 }
+    if name == "red" { return 0xff8a6a }
+    if name == "ice" { return 0xbfe8ff }
+    if name == "gate_0" { return 0x35a6ff }
+    if name == "gate_1" { return 0xff7a3e }
+    return 0xffffff
+}
+
+lin(hex: int, shift: int) -> float {
+    v = ((hex >> shift) & 255) as float / 255.0
+    return v * v
+}
+
+// A ring begun: `size` is the radius it grows to.
+start(s: *Shocks, name: string, x: float, y: float, z: float, size: float) {
+    k = s.next
+    s.next = (s.next + 1) % MOST
+    hex = colour_of(name)
+    s.on[k] = true
+    s.age[k] = 0.0
+    s.size[k] = size
+    s.x[k] = x
+    s.y[k] = y + 0.12
+    s.z[k] = z
+    s.r[k] = lin(hex, 16)
+    s.g[k] = lin(hex, 8)
+    s.b[k] = lin(hex, 0)
+    s.started = s.started + 1
+}
+
+// Every ring the rules asked for this frame.
+hear(s: *Shocks, fx: *KitJuice) {
+    i = 0
+    while i < juice.count(fx) {
+        ev = juice.event(fx, i)
+        if ev.kind == juice.BURST && string.starts_with(ev.text, "ring_") == 1 {
+            start(s, string.substring(ev.text, 5, 12), ev.x, ev.y, ev.z, ev.amount)
+        }
+        i = i + 1
+    }
+}
+
+// The rings spread and fade.
+step(s: *Shocks, dt: float) {
+    p = s.pool as *KitPool
+    k = 0
+    while k < MOST {
+        if s.on[k] {
+            s.age[k] = s.age[k] + dt
+            t = s.age[k] / LIFE
+            if t >= 1.0 {
+                s.on[k] = false
+                parts.drop(p, k)
+            } else {
+                rad = s.size[k] * (0.15 + 0.85 * (1.0 - (1.0 - t) * (1.0 - t)))
+                a = 1.0 - t
+                parts.put(p, k, core.vec3(s.x[k], s.y[k], s.z[k]), core.vec3(rad, 1.0, rad), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), 0xffffff)
+                parts.tint(p, k, s.r[k] * a, s.g[k] * a, s.b[k] * a)
+            }
+        }
+        k = k + 1
+    }
+}
+
+active(s: *Shocks) -> int {
+    n = 0
+    k = 0
+    while k < MOST {
+        if s.on[k] { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
