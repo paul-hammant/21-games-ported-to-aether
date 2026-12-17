@@ -1,0 +1,160 @@
+// rapids.rig: the camera as a function of the run: a low chase lens behind
+// the raft that leads the stroke, dips on every clean paddle, climbs with a
+// jump, swings back toward the middle at a gate or a bank, lifts over a rock
+// the hull has just cleared, rolls a little with the raft's lean and widens
+// with boost; and the high wide drift down the canyon behind the title.
+// Pure: tests/rapids/test_rig.ae holds the numbers.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import rapids.course
+import rapids.course (Course, Piece)
+import rapids.sim
+import rapids.sim (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+
+const PLAY = 0
+const MENU = 1
+const RESULT = 2
+
+struct Rig {
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    fov: float
+    roll: float
+    started: bool
+    t: float
+}
+
+rig() -> *Rig {
+    r = heap.new(Rig)
+    r.fov = 62.0
+    return r
+}
+
+// How far the lens must lift to clear what the raft has just passed.
+lens_lift(run: *Run, cx: float, cz: float) -> float {
+    c = sim.course_of(run)
+    lift = 0.0
+    n = course.piece_count(c)
+    i = 0
+    while i < n {
+        p = course.piece_at(c, i)
+        dz = p.z - cz
+        if dz > 12.0 && p.kind != course.SLIDE { i = n }
+        if i < n && dz > -1.5 && dz < 10.0 {
+            rad = 0.0
+            hgt = 0.0
+            ox = p.x
+            oz = p.z
+            if p.kind == course.ROCK { rad = p.r * 1.25  hgt = 3.6 }
+            if p.kind == course.DAM { rad = p.len * 0.5 + 1.5  hgt = 4.2 }
+            if p.kind == course.SLIDE && p.active {
+                rad = p.r + 1.2
+                hgt = 4.6
+                oz = p.zp
+            }
+            if hgt > 0.0 {
+                dzz = oz - cz
+                dx = num.abs(ox - cx)
+                span = rad + 2.6
+                if dx < span && dzz > -1.5 && dzz < 10.0 {
+                    k = (1.0 - num.abs(dzz - 4.0) / 7.0) * (1.0 - dx / span)
+                    if k > 0.0 { lift = num.most(lift, k * hgt) }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return num.least(4.6, lift)
+}
+
+// The camera for this frame, eased from the last.
+update(rg: *Rig, run: *Run, kind: int, dt: float, sway: float, gen: *KitRng) {
+    c = sim.course_of(run)
+    rg.t = rg.t + dt
+    menu = kind != PLAY
+    spd = run.spd
+    yaw = run.yaw
+    sy = sin(yaw)
+    cy = cos(yaw)
+    air_y = num.least(4.2, run.y)
+    dist = 8.7 + spd * 0.115
+    cam_y = 3.15 + spd * 0.022 + air_y * 0.95 - (run.kick * 0.13 + run.squash * 0.06)
+    swing = 0.0
+    follow_x = 12.0
+    follow_y = 9.0
+    if menu {
+        dist = 17.5 + spd * 0.10
+        cam_y = 9.0 + spd * 0.03 + air_y * 0.34
+        swing = sin(rg.t * 0.16) * 4.2
+        follow_x = 7.0
+        follow_y = 5.0
+    }
+    if kind == RESULT {
+        dist = 12.0
+        cam_y = 4.4
+    }
+    // a gate ahead pulls the lens to the middle of the channel
+    gate_pull = 0.0
+    gz = 0.0
+    if !menu {
+        ng = sim.next_gate(run)
+        if ng != null {
+            d2 = ng.z - run.z
+            if d2 > 2.0 && d2 < 34.0 {
+                gate_pull = 1.0 - num.abs(d2 - 16.0) / 20.0
+                gz = ng.x
+            }
+        }
+    }
+    off_n = num.least(1.0, num.abs(run.x - course.river_x(c, run.z)) / (c.hw - 1.45))
+    cxx = (run.x * (0.86 - 0.34 * off_n) + course.river_x(c, run.z - 12.0) * (0.14 + 0.34 * off_n) + swing) * (1.0 - num.most(0.0, gate_pull) * 0.5)
+    cxx = cxx + (gz * 0.5 + course.river_x(c, run.z) * 0.5) * num.most(0.0, gate_pull) * 0.5
+    lead = 0.13
+    if menu { lead = 0.0 }
+    cx2 = cxx - sy * dist + run.vx * lead
+    cz2 = run.z - cy * dist
+    if !menu { cam_y = cam_y + lens_lift(run, cx2, cz2) }
+    jx = 0.0
+    jy = 0.0
+    jz = 0.0
+    if sway > 0.0 {
+        jx = (rng.unit(gen) - 0.5) * sway
+        jy = (rng.unit(gen) - 0.5) * sway * 0.7
+        jz = (rng.unit(gen) - 0.5) * sway
+    }
+    if !rg.started {
+        rg.started = true
+        rg.px = run.x
+        rg.py = 6.2
+        rg.pz = run.z - 11.0
+    }
+    rg.px = rg.px + ((cx2 + jx) - rg.px) * num.least(1.0, dt * follow_x)
+    rg.py = rg.py + ((cam_y + jy) - rg.py) * num.least(1.0, dt * follow_y)
+    rg.pz = rg.pz + ((cz2 + jz) - rg.pz) * num.least(1.0, dt * follow_x)
+    la = 18.0 + spd * 0.34
+    if menu { la = 44.0 + spd * 0.28 }
+    if menu {
+        rg.lx = run.x * 0.7 + course.river_x(c, run.z + la) * 0.3
+        rg.ly = 1.2 + run.y * 0.45
+    } else {
+        rg.lx = run.x * 0.86 + course.river_x(c, run.z + la) * 0.14
+        rg.ly = 1.45 + run.y * 0.72
+    }
+    rg.lz = run.z + la
+    rg.roll = num.clamp(0.0 - run.vx * 0.011 + run.lean * 0.045, -0.16, 0.16)
+    if menu { rg.roll = 0.0 }
+    tf = 62.0 + num.least(14.0, num.most(0.0, run.boost) * 2.4) + run.kick * 9.0
+    if menu { tf = 58.0 }
+    rg.fov = rg.fov + (tf - rg.fov) * num.least(1.0, dt * 4.0)
+}

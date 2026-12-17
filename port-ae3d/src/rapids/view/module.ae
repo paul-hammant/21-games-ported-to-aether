@@ -1,0 +1,568 @@
+// rapids.view: the game on the engine. Each frame: the keys made into a Pad,
+// the run stepped (rapids.sim), what happened played (sounds, bursts and
+// rings, banners and floats), the set pieces laid out (rapids.stage), the
+// raft in the water, the camera settled (rapids.rig), the HUD drawn
+// (rapids.panels). Five modes: the title and the river select and the shed
+// over a slow drift down the canyon, a river in play (or paused), and the
+// card after it.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
+import ae3d.weather
+import ae3d.weather (Weather)
+import ae3d.wakes
+import ae3d.wakes (Wakes)
+import ae3d.ripples (Ripples)
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.sparks
+import kit.sparks (KitSparks)
+import rapids.rules
+import rapids.rules (River)
+import rapids.course
+import rapids.course (Course)
+import rapids.sim
+import rapids.sim (Run, Pad)
+import rapids.pilot
+import rapids.pilot (Plan)
+import rapids.mood
+import rapids.mood (Mood)
+import rapids.place
+import rapids.place (Place)
+import rapids.stage
+import rapids.stage (Stage)
+import rapids.raft
+import rapids.raft (Raft)
+import rapids.rig
+import rapids.rig (Rig)
+import rapids.panels
+import rapids.sound
+import rapids.bits
+import rapids.demos
+import rapids.demos (DemoPlan)
+import rapids.debug
+
+const TITLE = 0
+const LEVELS = 1
+const SHED = 2
+const PLAY = 3
+const RESULT = 4
+
+const GAUNTLET_SLOT = 23
+const HOT_SLOT = 24
+
+struct View {
+    e: ptr
+    mode: int
+    paused: bool
+    place: ptr
+    stage: ptr
+    raft: ptr
+    rig: ptr
+    sfx: ptr
+    sparks: ptr
+    chrome: ptr
+    juice: ptr
+    camp: ptr
+    run: ptr
+    pad: ptr
+    pilot: ptr
+    plan: ptr
+    weather: ptr
+    wakes: ptr
+    mood: ptr
+    gen: ptr
+    pusher: ptr
+    sel: int                   // the river chosen in the select (0 to 24)
+    shed_sel: int
+    skin: int
+    gruns: int
+    hruns: int
+    t: float
+    run_t: float
+    frames: int
+    record: KitRecord
+    fresh_skins: string
+    recorded: bool
+    river_index: int
+    auto: bool
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    bind(engine.engine_input(e))
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.1)
+    core.camera_set_far(cam, 2500.0)
+    pl = place.place(e)
+    v.place = pl as ptr
+    v.stage = stage.build(e) as ptr
+    v.rig = rig.rig() as ptr
+    v.sfx = sound.build(e) as ptr
+    v.sparks = bits.build(e) as ptr
+    v.chrome = chrome.new() as ptr
+    v.juice = juice.new() as ptr
+    v.pad = sim.pad() as ptr
+    v.pilot = pilot.plan() as ptr
+    v.camp = campaign.open("rapids", 25) as ptr
+    v.weather = weather.weather_new(e) as ptr
+    v.gen = rng.seeded(4242) as ptr
+    v.skin = 0
+    if debug.skin() >= 0 { v.skin = num.clamp_int(debug.skin(), 0, rules.skin_count() - 1) }
+    wk = wakes.wakes(pl.waves as *Ripples) {
+        wake_fade(2.2)
+        wake_length(16.0)
+        wake_strength(1.4)
+    }
+    v.wakes = wk as ptr
+    v.pusher = core.pusher(0.0, 0.0, 0.0) {
+        pusher_reach(1.6)
+        pusher_strength(0.0)
+    } as ptr
+    v.raft = raft.build(e, v.skin) as ptr
+    v.plan = demos.plan(debug.demo()) as ptr
+    plan = v.plan as *DemoPlan
+    if plan.number > 0 { println("rapids: demo ${plan.number}: ${plan.words}") }
+    start_screen(v)
+    return v
+}
+
+bind(keys: *Input) {
+    input.bind_key(keys, "rp_left", platform.KEY_A)
+    input.bind_key(keys, "rp_left2", platform.KEY_LEFT)
+    input.bind_key(keys, "rp_right", platform.KEY_D)
+    input.bind_key(keys, "rp_right2", platform.KEY_RIGHT)
+    input.bind_key(keys, "rp_up", platform.KEY_UP)
+    input.bind_key(keys, "rp_down", platform.KEY_DOWN)
+    input.bind_key(keys, "rp_hop", platform.KEY_SPACE)
+    input.bind_key(keys, "rp_pause", platform.KEY_P)
+    input.bind_key(keys, "rp_escape", platform.KEY_ESCAPE)
+    input.bind_key(keys, "rp_accept", platform.KEY_ENTER)
+    input.bind_key(keys, "rp_restart", platform.KEY_R)
+    input.bind_key(keys, "rp_levels", platform.KEY_L)
+    input.bind_key(keys, "rp_hot", platform.KEY_H)
+    input.bind_key(keys, "rp_gauntlet", platform.KEY_G)
+    input.bind_key(keys, "rp_shed", platform.KEY_S)
+    input.bind_mouse(keys, "rp_click", platform.MOUSE_LEFT)
+}
+
+camp_of(v: *View) -> *KitCampaign { return v.camp as *KitCampaign }
+
+// The screen the program opens on: the title, or straight into a river.
+start_screen(v: *View) {
+    camp = camp_of(v)
+    plan = v.plan as *DemoPlan
+    v.sel = campaign.first_playable(camp, debug.all())
+    if v.sel > 22 { v.sel = 22 }
+    want = debug.screen()
+    mode = debug.mode()
+    if plan.number > 0 {
+        begin(v, plan.river)
+    } else if mode == "gauntlet" {
+        begin(v, GAUNTLET_SLOT)
+    } else if mode == "hotseat" {
+        begin(v, HOT_SLOT)
+    } else if debug.level() >= 0 {
+        begin(v, num.clamp_int(debug.level(), 0, rules.river_count() - 1))
+    } else if want == "levels" {
+        idle(v)
+        v.mode = LEVELS
+    } else if want == "shed" {
+        idle(v)
+        v.mode = SHED
+    } else if want == "pause" {
+        begin(v, v.sel)
+        v.paused = true
+    } else if want == "result" {
+        begin(v, v.sel)
+        r = v.run as *Run
+        r.score = 5200
+        r.gates = rules.river_at(v.sel).gates
+        r.time_left = 41.0
+        sim.win(r)
+        v.mode = RESULT
+    } else {
+        idle(v)
+        v.mode = TITLE
+    }
+}
+
+river_for(v: *View, slot: int) -> *River {
+    if slot == GAUNTLET_SLOT { return rules.gauntlet(v.gruns, debug.seed()) }
+    if slot == HOT_SLOT { return rules.hot_seat(v.hruns, debug.seed()) }
+    return rules.river_at(slot)
+}
+
+// A river with nothing played on it, for the title and the menus to drift over.
+idle(v: *View) {
+    r = rules.river_at(num.clamp_int(v.sel, 0, 22))
+    run = sim.start(r, debug.seed(), v.juice as *KitJuice, true)
+    adopt(v, run)
+    v.mode = TITLE
+}
+
+// The run taken up: the course laid out, the light set.
+adopt(v: *View, run: *Run) {
+    e = v.e as *Engine
+    v.run = run as ptr
+    r = sim.river_of(run)
+    c = sim.course_of(run)
+    pl = v.place as *Place
+    w = r.weather
+    if debug.weather() >= 0 { w = num.clamp_int(debug.weather(), 0, 4) }
+    md = mood.for_weather(w)
+    v.mood = md as ptr
+    mood.apply(e, md)
+    place.lay_banks(pl, c)
+    place.tint(pl, md)
+    wx = v.weather as *Weather
+    if md.rain > 0.0 {
+        weather.weather_set(wx, weather.STORM, md.rain)
+    } else {
+        weather.weather_set(wx, weather.CLEAR, 0.0)
+    }
+    chrome.reset(v.chrome as *KitChrome)
+    rg = v.rig as *Rig
+    rg.started = false
+    v.recorded = false
+    v.fresh_skins = ""
+    v.run_t = 0.0
+    v.paused = false
+    if debug.start_z() > 0.0 { sim.place_raft(run, debug.start_z()) }
+}
+
+// A river begun: slot 0 to 22 a river, 23 the Gauntlet, 24 the Hot Seat.
+begin(v: *View, slot: int) {
+    plan = v.plan as *DemoPlan
+    r = river_for(v, slot)
+    if slot == GAUNTLET_SLOT { v.gruns = v.gruns + 1 }
+    if slot == HOT_SLOT { v.hruns = v.hruns + 1 }
+    run = sim.start(r, debug.seed(), v.juice as *KitJuice, false)
+    v.river_index = slot
+    v.auto = debug.auto() || (plan.number > 0 && plan.auto)
+    adopt(v, run)
+    v.mode = PLAY
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    v.frames = v.frames + 1
+    keys = engine.engine_input(e)
+    d = num.least(dt, 0.05)
+    if v.mode == TITLE {
+        title_frame(v, e, keys, d)
+    } else if v.mode == LEVELS {
+        levels_frame(v, e, keys, d)
+    } else if v.mode == SHED {
+        shed_frame(v, e, keys, d)
+    } else if v.mode == PLAY {
+        play_frame(v, e, keys, d)
+    } else {
+        result_frame(v, e, keys, d)
+    }
+}
+
+// The pieces, the raft, the bursts and rings, the sounds, the camera: for a
+// frame of any mode. `kind` is the rig's PLAY, MENU or RESULT.
+show(v: *View, e: *Engine, dt: float, kind: int) {
+    run = v.run as *Run
+    jx = v.juice as *KitJuice
+    st = v.stage as *Stage
+    pl = v.place as *Place
+    ch = v.chrome as *KitChrome
+    rg = v.rig as *Rig
+    rf = v.raft as *Raft
+    k = 0
+    while k < juice.count(jx) {
+        ev = juice.event(jx, k)
+        if ev.kind == juice.BURST {
+            if string.starts_with(ev.text, "ring_") == 1 {
+                stage.ring_add(st, ev.x, ev.z, ev.amount, ring_hex(ev.text))
+                if ev.amount > 3.0 { place.disturb(pl, ev.x, ev.z, 1.2, 0.08) }
+            }
+        }
+        k = k + 1
+    }
+    sfx.hear(v.sfx as *KitSfx, jx)
+    sparks.hear(v.sparks as *KitSparks, jx)
+    chrome.hear(ch, jx)
+    chrome.step(ch, dt)
+    sway = juice.sway(jx)
+    juice.clear(jx)
+    place.follow(pl, run.x, run.z, dt)
+    surface = place.height(pl, run.x, run.z)
+    raft.pose(rf, run, v.t, num.clamp(surface, -0.2, 0.3))
+    core.pusher_move(v.pusher as *Pusher, run.x, 0.0, run.z)
+    rig.update(rg, run, kind, dt, sway, v.gen as *KitRng)
+    cam = engine.engine_camera(e)
+    px = rg.px
+    py = rg.py
+    pz = rg.pz
+    lx = rg.lx
+    ly = rg.ly
+    lz = rg.lz
+    fov = rg.fov
+    if os.getenv("RAPIDS_CAM") != null {
+        px = num_at("RAPIDS_CAM", 0)
+        py = num_at("RAPIDS_CAM", 1)
+        pz = num_at("RAPIDS_CAM", 2)
+        lx = num_at("RAPIDS_CAM", 3)
+        ly = num_at("RAPIDS_CAM", 4)
+        lz = num_at("RAPIDS_CAM", 5)
+        fov = num_at("RAPIDS_CAM", 6)
+    }
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(lx, ly, lz))
+    core.camera_set_fov(cam, fov)
+    core.camera_set_roll(cam, rg.roll)
+    stage.frame(st, run, e, dt)
+    stage.gate_numbers(st, run, e)
+    chrome.overlays(ch, e)
+}
+
+ring_hex(name: string) -> int {
+    if name == "ring_gold" { return 0xffd34a }
+    if name == "ring_green" { return 0x8ef5a5 }
+    if name == "ring_red" { return 0xff8899 }
+    if name == "ring_cyan" { return 0x7fe8ff }
+    return 0xffffff
+}
+
+// Number k of a comma-separated environment variable.
+num_at(name: string, k: int) -> float {
+    text = os.getenv(name)
+    if text == null { return 0.0 }
+    parts = string.split(text, ",")
+    if string.array_size(parts) <= k {
+        string.array_free(parts)
+        return 0.0
+    }
+    v, err = string.to_float(string.array_get(parts, k))
+    string.array_free(parts)
+    if err != "" { return 0.0 }
+    return v
+}
+
+// ── The title, the select and the shed ─────────────────────────────────
+
+drift(v: *View, e: *Engine, dt: float) {
+    run = v.run as *Run
+    pd = v.pad as *Pad
+    pd.left = false
+    pd.right = false
+    pd.hop = false
+    pd.hold_left = false
+    pd.hold_right = false
+    sim.step(run, pd, dt)
+    show(v, e, dt, rig.MENU)
+}
+
+ui_sound(v: *View) { juice.sound(v.juice as *KitJuice, "ui", 0.0) }
+
+title_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    saved = "Earn stars to open the rivers and the paint jobs."
+    if campaign.total_stars(camp) > 0 { saved = "${campaign.total_stars(camp)} stars earned" }
+    panels.title(e, saved, v.t)
+    if input.pressed(keys, "rp_accept") || input.pressed(keys, "rp_click") {
+        ui_sound(v)
+        begin(v, num.clamp_int(v.sel, 0, 22))
+    } else if input.pressed(keys, "rp_levels") {
+        v.mode = LEVELS
+    } else if input.pressed(keys, "rp_shed") {
+        v.mode = SHED
+    } else if input.pressed(keys, "rp_hot") {
+        begin(v, HOT_SLOT)
+    } else if input.pressed(keys, "rp_gauntlet") {
+        begin(v, GAUNTLET_SLOT)
+    } else if input.pressed(keys, "rp_left") || input.pressed(keys, "rp_right") {
+        begin(v, num.clamp_int(v.sel, 0, 22))
+        stroke_first(v, input.pressed(keys, "rp_right"))
+    }
+}
+
+stroke_first(v: *View, right: bool) {
+    run = v.run as *Run
+    if right { sim.stroke(run, 1) } else { sim.stroke(run, -1) }
+}
+
+slot_open(v: *View, i: int) -> bool {
+    if i >= GAUNTLET_SLOT { return true }
+    return campaign.unlocked(camp_of(v), i, debug.all())
+}
+
+levels_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    want = v.sel
+    if input.pressed(keys, "rp_right2") { want = want + 1 }
+    if input.pressed(keys, "rp_left2") { want = want - 1 }
+    if input.pressed(keys, "rp_down") { want = want + 6 }
+    if input.pressed(keys, "rp_up") { want = want - 6 }
+    want = num.clamp_int(want, 0, 24)
+    if want != v.sel && slot_open(v, want) {
+        v.sel = want
+        ui_sound(v)
+    }
+    panels.levels(e, camp, v.sel, debug.all())
+    if input.pressed(keys, "rp_accept") || input.pressed(keys, "rp_click") {
+        ui_sound(v)
+        begin(v, v.sel)
+    } else if input.pressed(keys, "rp_shed") {
+        v.mode = SHED
+    } else if input.pressed(keys, "rp_escape") {
+        v.mode = TITLE
+    }
+}
+
+shed_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    drift(v, e, dt)
+    camp = camp_of(v)
+    total = campaign.total_stars(camp)
+    if debug.all() { total = 999 }
+    n = rules.skin_count()
+    if input.pressed(keys, "rp_down") && v.shed_sel < n - 1 { v.shed_sel = v.shed_sel + 1 }
+    if input.pressed(keys, "rp_up") && v.shed_sel > 0 { v.shed_sel = v.shed_sel - 1 }
+    panels.shed(e, total, v.shed_sel, v.skin)
+    if input.pressed(keys, "rp_accept") && rules.skin_at(v.shed_sel).need <= total {
+        wear(v, v.shed_sel)
+        ui_sound(v)
+    } else if input.pressed(keys, "rp_escape") {
+        v.mode = TITLE
+    }
+}
+
+// The raft in another paint job.
+wear(v: *View, k: int) {
+    e = v.e as *Engine
+    raft.show(v.raft as *Raft, false)
+    v.skin = k
+    v.raft = raft.build(e, k) as ptr
+}
+
+// ── A river ────────────────────────────────────────────────────────────
+
+play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    run = v.run as *Run
+    pd = v.pad as *Pad
+    plan = v.plan as *DemoPlan
+    if (input.pressed(keys, "rp_pause") || input.pressed(keys, "rp_escape")) && run.state == sim.PLAY {
+        v.paused = !v.paused
+    }
+    if v.paused {
+        if input.pressed(keys, "rp_restart") {
+            begin(v, v.river_index)
+            return
+        }
+        if input.pressed(keys, "rp_levels") {
+            v.sel = num.clamp_int(v.river_index, 0, 24)
+            idle(v)
+            v.mode = LEVELS
+            return
+        }
+        show(v, e, 0.0, rig.PLAY)
+        panels.play(e, run, v.chrome as *KitChrome, false)
+        panels.paused(e)
+        return
+    }
+    pd.left = input.pressed(keys, "rp_left") || input.pressed(keys, "rp_left2")
+    pd.right = input.pressed(keys, "rp_right") || input.pressed(keys, "rp_right2")
+    pd.hop = input.pressed(keys, "rp_hop") || input.pressed(keys, "rp_click")
+    pd.hold_left = input.held(keys, "rp_left") || input.held(keys, "rp_left2")
+    pd.hold_right = input.held(keys, "rp_right") || input.held(keys, "rp_right2")
+    if input.pressed(keys, "rp_restart") {
+        begin(v, v.river_index)
+        return
+    }
+    if v.auto { pilot.drive(run, v.pilot as *Plan, pd) }
+    if plan.number > 0 { demos.step(plan, run, pd, v.run_t) }
+    v.run_t = v.run_t + dt
+    jx = v.juice as *KitJuice
+    steps = debug.fast()
+    s = 0
+    while s < steps {
+        step_dt = juice.scaled(jx, dt)
+        sim.step(run, pd, step_dt)
+        pd.left = false
+        pd.right = false
+        pd.hop = false
+        s = s + 1
+    }
+    if debug.log() && v.frames % 60 == 0 {
+        println("rapids: t ${num.fixed(run.t, 1)} z ${num.fixed(run.z, 0)} x ${num.fixed(run.x, 1)} spd ${num.fixed(run.spd, 1)} score ${run.score} hull ${run.hull} gates ${run.gates}")
+    }
+    show(v, e, dt, rig.PLAY)
+    if debug.hud() { panels.play(e, run, v.chrome as *KitChrome, run.elapsed < 9.0 && !v.auto) }
+    if run.state != sim.PLAY { settle(v, run) }
+}
+
+// A run just ended: a record into the campaign, once, and the card comes up.
+settle(v: *View, run: *Run) {
+    if v.recorded { return }
+    v.recorded = true
+    v.mode = RESULT
+    r = sim.river_of(run)
+    camp = camp_of(v)
+    slot = v.river_index
+    score = sim.total(run)
+    st = sim.stars(run)
+    if run.state != sim.WON && !r.gauntlet { st = 0 }
+    if slot == GAUNTLET_SLOT { score = run.max_z as int }
+    before = campaign.total_stars(camp)
+    v.record = campaign.record(camp, slot, st, score, run.time_left, 0)
+    k = 0
+    names = ""
+    while k < rules.skin_count() {
+        sk = rules.skin_at(k)
+        if campaign.earned(v.record, sk.need) && sk.need > 0 { names = "${names}${sk.name} " }
+        k = k + 1
+    }
+    v.fresh_skins = names
+    plan = v.plan as *DemoPlan
+    if debug.saving() && !v.auto && plan.number == 0 { _s = campaign.save(camp) }
+}
+
+result_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    run = v.run as *Run
+    camp = camp_of(v)
+    sim.step(run, v.pad as *Pad, dt)
+    if !v.recorded { settle(v, run) }
+    show(v, e, dt, rig.RESULT)
+    won = run.state == sim.WON
+    slot = v.river_index
+    has_next = won && slot < 22 && campaign.unlocked(camp, slot + 1, debug.all())
+    panels.result(e, run, v.record, campaign.best(camp, slot), has_next, v.fresh_skins)
+    if input.pressed(keys, "rp_accept") {
+        next = slot
+        if has_next { next = slot + 1 }
+        v.sel = num.clamp_int(next, 0, 24)
+        begin(v, next)
+    } else if input.pressed(keys, "rp_restart") || input.pressed(keys, "rp_left") || input.pressed(keys, "rp_right") {
+        begin(v, slot)
+    } else if input.pressed(keys, "rp_levels") || input.pressed(keys, "rp_escape") {
+        v.sel = num.clamp_int(slot, 0, 24)
+        idle(v)
+        v.mode = LEVELS
+    }
+}

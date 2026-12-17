@@ -1,0 +1,439 @@
+// rapids.stage: every set piece of the course on the engine, drawn from the
+// rules' list as instanced pools (one draw a kind): the rocks and their foam
+// collars, the gates (poles, buoys, the arch, the banner and its target bar),
+// the logs, the drifters with their flags, the kickers, the stars and gems,
+// the crates, the whirlpools, eddies, current pads, lanes and cross-currents
+// painted on the water, spikes, the leaping salmon, the rockslide's boulder,
+// the strainers' log walls, the narrows' rock walls, the drops' falls and the
+// geysers' plumes. Only the stretch of river near the raft is put out, as a
+// course streamed past it; the rest stays hidden.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import kit.num
+import kit.parts
+import kit.parts (KitPool)
+import kit.shapes
+import rapids.course
+import rapids.course (Course, Piece)
+import rapids.pictures
+import rapids.sim
+import rapids.sim (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const AHEAD = 170.0
+const BEHIND = 16.0
+const PI = 3.14159265
+
+const R_ROCK = 0
+const R_FOAM = 1
+const R_POLE = 2
+const R_BUOY = 3
+const R_ARCH = 4
+const R_BANNER = 5
+const R_GLINE = 6
+const R_LOG = 7
+const R_RAMP = 8
+const R_STAR = 9
+const R_GEM = 10
+const R_CRATE = 11
+const R_WHIRL = 12
+const R_EDDY = 13
+const R_BOOST = 14
+const R_LANE = 15
+const R_CROSS = 16
+const R_SPIKE = 17
+const R_SALMON = 18
+const R_BOULDER = 19
+const R_PLUME = 20
+const R_VENT = 21
+const R_CURTAIN = 22
+const R_LEDGE = 23
+const R_MARK = 24
+const R_RING = 25
+const R_FLECK = 26
+const R_WALL = 27
+const POOLS = 28
+
+const NORMAL = 0
+const ALPHA = 1
+const ADDITIVE = 2
+
+struct Ring {
+    x: float
+    z: float
+    t: float
+    life: float
+    widest: float
+    hex: int
+}
+
+struct Stage {
+    e: ptr
+    pools: ptr                 // list of *KitPool, by R_*
+    counts: ptr                // int[POOLS]: what is put this frame
+    rings: ptr                 // list of *Ring
+    ring_next: int
+    t: float
+    texts: int
+}
+
+lin(hex: int, shift: int) -> float { return (((hex >> shift) & 255) as float) / 255.0 }
+
+yaw_q(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// The quaternion that lays a model's y axis along x, then turns it by yaw.
+along_x(a: float) -> Quat {
+    return core.quat_mul(yaw_q(a), core.quat_rotate(PI * 0.5, core.vec3(0.0, 0.0, 1.0)))
+}
+
+made(e: *Engine, st: *Stage, name: string, mesh: *Model, picture: string, mode: int, most: int) {
+    if picture != "" { core.model_set_texture(mesh, picture) }
+    if mode == ALPHA {
+        core.model_set_blend(mesh, core.BLEND_ALPHA)
+        core.model_set_casts_shadow(mesh, false)
+        core.model_set_double_sided(mesh, true)
+    } else if mode == ADDITIVE {
+        core.model_set_blend(mesh, core.BLEND_ADD)
+        core.model_set_casts_shadow(mesh, false)
+        core.model_set_double_sided(mesh, true)
+    }
+    p = parts.pool(e, name, mesh, most)
+    if mode == ALPHA { core.model_set_alpha(mesh, 0.8) }
+    list.add_raw(st.pools, p as ptr)
+}
+
+build(e: *Engine) -> *Stage {
+    pictures.paint_all()
+    st = heap.new(Stage)
+    st.e = e as ptr
+    st.pools = list.new()
+    st.counts = calloc(POOLS, 4)
+    st.rings = list.new()
+    made(e, st, "Rocks", shapes.icosahedron(0.5), "", NORMAL, 110)
+    made(e, st, "Foam", shapes.disc(0.5, 24), pictures.FOAM, ADDITIVE, 260)
+    made(e, st, "Gate poles", shapes.frustum(0.5, 0.5, 1.0, 10), "", NORMAL, 24)
+    made(e, st, "Buoys", loader_sphere(), "", NORMAL, 24)
+    made(e, st, "Gate arches", arch_mesh(), "", NORMAL, 12)
+    made(e, st, "Banners", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.BANNER, NORMAL, 24)
+    made(e, st, "Gate bars", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.GATE_LINE, ADDITIVE, 12)
+    made(e, st, "Logs", shapes.frustum(0.5, 0.5, 1.0, 12), "", NORMAL, 160)
+    made(e, st, "Kickers", loader_sphere(), "", NORMAL, 12)
+    made(e, st, "Stars", shapes.octahedron(0.5), "", NORMAL, 48)
+    made(e, st, "Gems", shapes.octahedron(0.5), "", NORMAL, 24)
+    made(e, st, "Crates", shapes.rounded_box(1.0, 1.0, 1.0, 0.08, 2), "", NORMAL, 14)
+    made(e, st, "Whirlpools", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.SWIRL, ALPHA, 16)
+    made(e, st, "Eddies", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.SWIRL, ALPHA, 16)
+    made(e, st, "Boost pads", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.BOOST, ADDITIVE, 16)
+    made(e, st, "Lanes", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.LANE, ADDITIVE, 24)
+    made(e, st, "Cross-currents", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.CROSS, ADDITIVE, 12)
+    made(e, st, "Spikes", shapes.cone(0.5, 1.0, 7), "", NORMAL, 100)
+    made(e, st, "Salmon", loader_sphere(), "", NORMAL, 20)
+    made(e, st, "Boulders", shapes.icosahedron(0.5), "", NORMAL, 8)
+    made(e, st, "Plumes", shapes.frustum_open(0.5, 0.5, 1.0, 14), pictures.CURTAIN, ADDITIVE, 24)
+    made(e, st, "Vents", shapes.disc(0.5, 20), "", NORMAL, 16)
+    made(e, st, "Falls", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.CURTAIN, ALPHA, 12)
+    made(e, st, "Ledges", shapes.rounded_box(1.0, 1.0, 1.0, 0.1, 2), "", NORMAL, 12)
+    made(e, st, "Marks", shapes.cone(0.5, 1.0, 8), "", NORMAL, 12)
+    made(e, st, "Rings", shapes.disc(0.5, 36), pictures.RING, ADDITIVE, 40)
+    made(e, st, "Flecks", shapes.slab(1.0, 1.0, 1.0, 1.0), pictures.FOAM, ADDITIVE, 90)
+    made(e, st, "Walls", shapes.icosahedron(0.5), "", NORMAL, 160)
+    return st
+}
+
+loader_sphere() -> *Model { return kit_ball() }
+
+kit_ball() -> *Model { return shapes.icosahedron(0.5) }
+
+// A half circle of tube, standing: the gate's arch.
+arch_mesh() -> *Model {
+    return shapes.tube(0.17, 8) {
+        at3(-3.15, 0.0, 0.0)
+        at3(-3.0, 1.6, 0.0)
+        at3(-2.55, 2.9, 0.0)
+        at3(-1.7, 3.8, 0.0)
+        at3(-0.7, 4.3, 0.0)
+        at3(0.0, 4.4, 0.0)
+        at3(0.7, 4.3, 0.0)
+        at3(1.7, 3.8, 0.0)
+        at3(2.55, 2.9, 0.0)
+        at3(3.0, 1.6, 0.0)
+        at3(3.15, 0.0, 0.0)
+    }
+}
+
+pool_of(st: *Stage, which: int) -> *KitPool { return list.get_raw(st.pools, which) as *KitPool }
+
+// Put the next copy of pool `which`.
+put(st: *Stage, which: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    cn = st.counts as int[]
+    k = cn[which]
+    p = pool_of(st, which)
+    if k >= p.most { return }
+    parts.put(p, k, core.vec3(x, y, z), core.vec3(sx, sy, sz), q, hex)
+    cn[which] = k + 1
+}
+
+// The same, its colour a share of white (an additive copy fading by its colour).
+glowing(st: *Stage, which: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, r: float, g: float, b: float) {
+    cn = st.counts as int[]
+    k = cn[which]
+    p = pool_of(st, which)
+    if k >= p.most { return }
+    parts.put(p, k, core.vec3(x, y, z), core.vec3(sx, sy, sz), q, 0xffffff)
+    parts.tint(p, k, r, g, b)
+    cn[which] = k + 1
+}
+
+clear_counts(st: *Stage) {
+    cn = st.counts as int[]
+    k = 0
+    while k < POOLS {
+        cn[k] = 0
+        k = k + 1
+    }
+}
+
+finish_counts(st: *Stage) {
+    cn = st.counts as int[]
+    k = 0
+    while k < POOLS {
+        parts.drop_from(pool_of(st, k), cn[k])
+        k = k + 1
+    }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(st: *Stage, run: *Run, e: *Engine, dt: float) {
+    st.t = st.t + dt
+    c = sim.course_of(run)
+    clear_counts(st)
+    up = yaw_q(0.0)
+    n = course.piece_count(c)
+    i = 0
+    while i < n {
+        p = course.piece_at(c, i)
+        dz = p.z - run.z
+        far = p.z1 - run.z
+        if dz > AHEAD && p.kind != course.SLIDE { i = n }
+        if i < n && ((dz > 0.0 - BEHIND) || (p.kind == course.LANE && far > 0.0 - BEHIND) || p.kind == course.SLIDE) {
+            lay(st, run, c, p, dz, e)
+        }
+        i = i + 1
+    }
+    flecks(st, run)
+    rings(st, dt)
+    finish_counts(st)
+}
+
+lay(st: *Stage, run: *Run, c: *Course, p: *Piece, dz: float, e: *Engine) {
+    k = p.kind
+    up = yaw_q(0.0)
+    if k == course.ROCK {
+        s = p.sp
+        put(st, R_ROCK, p.x, s * 0.22, p.z, s * 2.3, s * 1.5 * (0.8 + 0.4 * sin(p.ph)), s * 2.3, yaw_q(p.ph), 0x7f7466)
+        glowing(st, R_FOAM, p.x, 0.14, p.z, s * 4.6, 1.0, s * 4.6, up, 0.75, 0.8, 0.85)
+    } else if k == course.GATE {
+        lay_gate(st, run, p, e)
+    } else if k == course.LOG {
+        put(st, R_LOG, p.x, 0.4, p.z, 0.8, p.len, 0.8, along_x(p.ph), 0x7b5a3a)
+        glowing(st, R_FOAM, p.x, 0.14, p.z, p.len * 1.1, 1.0, 4.4, yaw_q(p.ph), 0.7, 0.75, 0.8)
+    } else if k == course.DRIFT {
+        put(st, R_LOG, p.x, 0.52 + sin(st.t * 3.0 + p.ph) * 0.05, p.z, 1.5, p.len, 1.5, along_x(sin(p.ph) * 0.16), 0x6a4a2c)
+        put(st, R_MARK, p.x, 1.4, p.z, 0.8, 1.3, 0.8, up, 0xff8a2a)
+        glowing(st, R_FOAM, p.x, 0.14, p.z, p.len * 1.2, 1.0, 4.6, yaw_q(sin(p.ph) * 0.16), 0.7, 0.75, 0.8)
+    } else if k == course.RAMP {
+        put(st, R_RAMP, p.x, 0.5, p.z, 5.0, 3.0, 3.8, yaw_q(p.dir), 0x8fd8ea)
+        glowing(st, R_FOAM, p.x, 0.16, p.z - 3.0, 8.0, 1.0, 5.0, yaw_q(p.dir), 0.8, 0.9, 0.95)
+        glowing(st, R_FOAM, p.x, 1.55, p.z - 0.8, 4.2, 1.0, 1.4, yaw_q(p.dir), 0.9, 0.95, 1.0)
+    } else if k == course.STAR && !p.used {
+        put(st, R_STAR, p.x, p.y + sin(st.t * 2.6 + p.z) * 0.16, p.z, 1.3, 1.3, 0.5, yaw_q(st.t * 1.4 + p.z), 0xffd23a)
+    } else if k == course.GEM && !p.used {
+        put(st, R_GEM, p.x, 1.35 + sin(st.t * 2.2 + p.ph) * 0.18, p.z, 1.0, 1.6, 1.0, yaw_q(st.t * 1.1), 0x67e8ff)
+        glowing(st, R_FOAM, p.x, 0.15, p.z, 4.4, 1.0, 4.4, up, 0.3, 0.7, 0.9)
+    } else if k == course.CRATE && !p.used {
+        put(st, R_CRATE, p.x, 0.62 + sin(st.t * 2.4 + p.ph) * 0.1, p.z, 1.3, 1.2, 1.3, yaw_q(st.t * 0.9 + p.ph), 0xb8854a)
+        glowing(st, R_FOAM, p.x, 0.15, p.z, 5.0, 1.0, 5.0, up, 0.8, 0.5, 0.35)
+    } else if k == course.WHIRL {
+        put(st, R_WHIRL, p.x, 0.17, p.z, 11.0, 1.0, 11.0, yaw_q(0.0 - p.t), 0xffffff)
+    } else if k == course.EDDY {
+        put(st, R_EDDY, p.x, 0.18, p.z, p.r * 2.7, 1.0, p.r * 2.7, yaw_q(0.0 - st.t * 1.5), 0xcce8ff)
+    } else if k == course.BOOST && !p.used {
+        put(st, R_BOOST, p.x, 0.2, p.z, 3.4, 1.0, 8.5, up, 0xffffff)
+    } else if k == course.LANE {
+        put(st, R_LANE, p.x, 0.19, (p.z + p.z1) * 0.5, 4.4, 1.0, p.z1 - p.z, up, 0xffffff)
+    } else if k == course.CROSS {
+        put(st, R_CROSS, p.x, 0.19, p.z, (c.hw - 0.6) * 2.0 * (0.0 - p.dir), 1.0, 13.0, up, 0xffffff)
+    } else if k == course.SPIKE {
+        put(st, R_SPIKE, p.x, 0.9, p.z, 1.1, 2.4, 1.1, yaw_q(p.ph), 0x5a5560)
+        put(st, R_SPIKE, p.x + 0.7, 0.6, p.z + 0.4, 0.8, 1.6, 0.8, yaw_q(p.ph + 1.0), 0x4d4a55)
+        put(st, R_SPIKE, p.x - 0.6, 0.55, p.z - 0.5, 0.8, 1.5, 0.8, yaw_q(p.ph + 2.0), 0x57535e)
+        glowing(st, R_FOAM, p.x, 0.15, p.z, 4.0, 1.0, 4.0, up, 0.7, 0.8, 0.85)
+    } else if k == course.SALMON {
+        if p.t2 > 0.06 { put(st, R_SALMON, p.x, p.y, p.z, 0.45, 0.45, 1.3, yaw_q(p.dir * 1.5708), 0xe0705a) }
+    } else if k == course.SLIDE && p.active && run.z - p.zp > 12.0 {
+        put(st, R_BOULDER, p.x, p.r * 0.55, p.zp, p.r * 2.1, p.r * 2.0, p.r * 2.1, yaw_q(p.y), 0x8a7d6c)
+        glowing(st, R_FOAM, p.x, 0.15, p.zp - 1.0, 7.0, 1.0, 9.0, up, 0.9, 0.95, 1.0)
+    } else if k == course.DAM {
+        lay_dam(st, p)
+    } else if k == course.NARROWS {
+        lay_narrows(st, c, p)
+    } else if k == course.DROP {
+        put(st, R_LEDGE, p.x, 0.55, p.z - 0.5, 8.5, 1.1, 1.6, up, 0x8e8a82)
+        put(st, R_CURTAIN, p.x, 1.1, p.z + 0.3, 8.0, 1.0, 2.6, core.quat_rotate(1.1, core.vec3(1.0, 0.0, 0.0)), 0xffffff)
+        glowing(st, R_FOAM, p.x, 0.16, p.z + 2.6, 9.0, 1.0, 5.0, up, 0.9, 0.95, 1.0)
+    } else if k == course.SPOUT {
+        lay_spout(st, p)
+    }
+}
+
+lay_gate(st: *Stage, run: *Run, g: *Piece, e: *Engine) {
+    up = yaw_q(0.0)
+    tone = 0xe8e0d0
+    s = -1.0
+    while s < 2.0 {
+        put(st, R_POLE, g.x + s * 3.15, 1.9, g.z, 0.28, 3.8, 0.28, up, tone)
+        put(st, R_BUOY, g.x + s * 3.15, 0.36, g.z, 1.0, 0.8, 1.0, up, 0xe84a2a)
+        put(st, R_FOAM, g.x + s * 3.15, 0.15, g.z, 3.0, 1.0, 3.0, up, 0xffffff)
+        s = s + 2.0
+    }
+    arch_hex = 0xf2c45a
+    if g.passed { arch_hex = 0x6a8a6a }
+    put(st, R_ARCH, g.x, 0.1, g.z, 1.0, 1.0, 1.0, up, arch_hex)
+    cloth = core.quat_rotate(PI * 0.5, core.vec3(1.0, 0.0, 0.0))
+    put(st, R_BANNER, g.x, 5.1, g.z, 5.0, 1.0, 1.05, cloth, 0xffffff)
+    bar = 0xffffff
+    if g.passed { bar = 0x20301f }
+    put(st, R_GLINE, g.x, 0.2, g.z + 0.4, 6.3, 1.0, 2.6, up, bar)
+}
+
+lay_dam(st: *Stage, p: *Piece) {
+    up = yaw_q(0.0)
+    n = (p.len / 1.5) as int
+    k = 0
+    while k < n {
+        lx = p.x - p.len * 0.5 + 0.75 + (k as float) * 1.5
+        put(st, R_LOG, lx, 0.7, p.z, 1.0, 1.7, 1.0, core.quat_mul(yaw_q(0.0), core.quat_rotate(PI * 0.5, core.vec3(1.0, 0.0, 0.0))), 0x6f5334)
+        put(st, R_LOG, lx + 0.4, 1.35, p.z, 0.9, 1.7, 0.9, core.quat_rotate(PI * 0.5, core.vec3(1.0, 0.0, 0.0)), 0x5f4529)
+        k = k + 1
+    }
+    put(st, R_LOG, p.x, 1.1, p.z + 0.5, 0.9, p.len, 0.9, along_x(0.04), 0x7b5a3a)
+    glowing(st, R_FOAM, p.x, 0.15, p.z + 1.2, p.len, 1.0, 4.0, up, 0.8, 0.9, 0.95)
+}
+
+lay_narrows(st: *Stage, c: *Course, p: *Piece) {
+    up = yaw_q(0.0)
+    inner = p.gap * 0.5
+    outer = c.hw + 3.0
+    s = -1.0
+    while s < 2.0 {
+        t = 0
+        x = inner + 0.8
+        while x < outer {
+            sc = 2.1 - 0.5 * (x - inner) / (outer - inner)
+            put(st, R_WALL, p.x + s * x, sc * 0.5, p.z, sc * 1.6, sc * 1.2, sc * 1.4, yaw_q(x * 1.7), 0x6e665a)
+            x = x + sc * 1.3
+            t = t + 1
+        }
+        s = s + 2.0
+    }
+    put(st, R_POLE, p.x - p.gap * 0.5 - 0.3, 2.2, p.z, 0.3, 4.4, 0.3, up, 0xf2c45a)
+    put(st, R_POLE, p.x + p.gap * 0.5 + 0.3, 2.2, p.z, 0.3, 4.4, 0.3, up, 0xf2c45a)
+    put(st, R_GLINE, p.x, 0.2, p.z, p.gap - 0.2, 1.0, 3.4, up, 0xffffff)
+}
+
+lay_spout(st: *Stage, p: *Piece) {
+    up = yaw_q(0.0)
+    e = p.t
+    bu = p.t2
+    h = e * 8.6 + bu * 0.5
+    put(st, R_VENT, p.x, 0.16, p.z, p.r * 2.0, 1.0, p.r * 2.0, up, 0x20384a)
+    pulse = 0.4 + 0.5 * (0.5 + 0.5 * sin(st.t * (3.4 + bu * 13.0)))
+    glowing(st, R_FOAM, p.x, 0.2, p.z, p.r * 3.4 * (1.0 + bu * 0.4), 1.0, p.r * 3.4 * (1.0 + bu * 0.4), up, 0.3 + pulse * 0.45, 0.5 + pulse * 0.4, 0.55 + pulse * 0.4)
+    if e > 0.01 {
+        w = p.r * (1.05 + e * 0.55) * 2.0
+        glowing(st, R_PLUME, p.x, h * 0.5, p.z, w, num.most(0.02, h), w, up, 0.55 * e, 0.8 * e, 0.9 * e)
+        glowing(st, R_PLUME, p.x, h * 0.44, p.z, w * 0.62, num.most(0.02, h * 0.88), w * 0.62, up, 0.8 * e, 0.95 * e, 1.0 * e)
+    }
+}
+
+// Flecks of foam carried downstream faster than the raft, to read its speed.
+flecks(st: *Stage, run: *Run) {
+    r = sim.river_of(run)
+    c = sim.course_of(run)
+    lap = 120.0
+    k = 0
+    while k < 90 {
+        kf = k as float
+        z0 = frac(kf * 0.6180339) * lap
+        zz = z0 + st.t * r.flow
+        lo = run.z - 28.0
+        m = lo + frac((zz - lo) / lap) * lap
+        side = frac(kf * 0.7548776) * 2.0 - 1.0
+        x = course.river_x(c, m) + side * (c.hw - 1.0)
+        a = 0.14 + 0.16 * frac(kf * 0.5698403)
+        glowing(st, R_FLECK, x, 0.13, m, 0.9, 1.0, 2.5 + 2.0 * frac(kf * 0.3), yaw_q(course.heading(c, m)), a * 0.9, a, a * 1.05)
+        k = k + 1
+    }
+}
+
+frac(v: float) -> float {
+    f = v - (v as int) as float
+    if f < 0.0 { f = f + 1.0 }
+    return f
+}
+
+// ── Rings on the water ─────────────────────────────────────────────────
+
+ring_add(st: *Stage, x: float, z: float, widest: float, hex: int) {
+    r = heap.new(Ring)
+    r.x = x
+    r.z = z
+    r.widest = num.most(1.0, widest)
+    r.life = 0.55 + widest * 0.05
+    r.hex = hex
+    list.add_raw(st.rings, r as ptr)
+    while list.size(st.rings) > 36 { list.remove(st.rings, 0) }
+}
+
+rings(st: *Stage, dt: float) {
+    k = 0
+    while k < list.size(st.rings) {
+        r = list.get_raw(st.rings, k) as *Ring
+        r.t = r.t + dt
+        if r.t >= r.life {
+            list.remove(st.rings, k)
+        } else {
+            u = r.t / r.life
+            a = (1.0 - u) * (1.0 - u)
+            size = r.widest * (0.3 + 0.7 * u) * 1.1
+            glowing(st, R_RING, r.x, 0.2, r.z, size, 1.0, size, yaw_q(0.0), lin(r.hex, 16) * a, lin(r.hex, 8) * a, lin(r.hex, 0) * a)
+            k = k + 1
+        }
+    }
+}
+
+// The gate numbers, as text standing in the world over the banner.
+gate_numbers(st: *Stage, run: *Run, e: *Engine) {
+    c = sim.course_of(run)
+    h = engine.engine_hud(e)
+    n = 0
+    i = 0
+    total = course.count_of(c, course.GATE)
+    while i < course.piece_count(c) {
+        p = course.piece_at(c, i)
+        if p.kind == course.GATE {
+            n = n + 1
+            dz = p.z - run.z
+            if dz > 0.0 - BEHIND && dz < 90.0 {
+                hud.world_text_fixed(h, p.x, 5.1, p.z - 0.04, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.62, "GATE ${n} / ${total}", hud.rgba(1.0, 0.95, 0.75, 1.0))
+            }
+        }
+        i = i + 1
+    }
+}

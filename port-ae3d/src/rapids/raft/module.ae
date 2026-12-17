@@ -1,0 +1,103 @@
+// rapids.raft: the raft and its two paddlers, a model of coloured solids in
+// the paint job the shed has put on it, and how it is laid in the water each
+// frame: bobbing, banked into the stroke, squashed by a clean paddle, rolled
+// over by a capsize, spun in the air; the crew's arms swinging with the
+// stroke.
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import rapids.rules
+import rapids.rules (Skin)
+import rapids.sim
+import rapids.sim (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const SKIN = 0xe0b48c
+const WOOD = 0x8a6038
+const VEST_DARK = 0x2c3a46
+const BLADE = 0x2a2f36
+
+struct Raft {
+    model: ptr                 // *KitModel
+    skin: int
+}
+
+build(e: *Engine, skin: int) -> *Raft {
+    sk = rules.skin_at(skin)
+    rf = heap.new(Raft)
+    rf.skin = skin
+    tube = shapes.torus(1.45, 0.44, 24, 10)
+    tube2 = shapes.torus(1.45, 0.34, 20, 8)
+    rope = shapes.torus(1.9, 0.05, 28, 5)
+    floor = shapes.frustum(1.42, 1.42, 0.16, 20)
+    m = parts.model(e, "Raft") {
+        shape(tube, 0.0, 0.42, 0.0, 1.0, 1.0, 1.0, sk.tube)
+        shape(tube2, 0.0, 0.16, 0.0, 1.0, 1.0, 1.0, sk.dark)
+        shape(floor, 0.0, 0.3, 0.0, 1.0, 1.0, 1.0, sk.dark)
+        shape(rope, 0.0, 0.55, 0.0, 1.0, 1.0, 1.0, 0xe8dcc0)
+        shape(rope, 0.0, 0.28, 0.0, 1.0, 1.0, 1.0, 0xe8dcc0)
+        box(1.2, 0.55, 1.2, 0.3, 0.34, 0.9, WOOD)
+        box(-1.2, 0.55, 1.2, 0.3, 0.34, 0.9, WOOD)
+        box(1.2, 0.55, -1.2, 0.3, 0.34, 0.9, WOOD)
+        box(-1.2, 0.55, -1.2, 0.3, 0.34, 0.9, WOOD)
+        box(0.0, 0.86, 0.0, 3.05, 0.07, 0.07, sk.seam)
+        blob(-0.62, 0.8, 0.35, 0.26, 0.46, 0.26, sk.vest)
+        cyl(-0.62, 0.78, 0.35, 0.30, 0.42, VEST_DARK)
+        ball(-0.62, 1.26, 0.35, 0.22, SKIN)
+        ball(-0.62, 1.32, 0.35, 0.235, sk.helm)
+        cyl(-0.62, 1.29, 0.35, 0.30, 0.035, sk.helm)
+        blob(0.62, 0.8, -0.35, 0.26, 0.46, 0.26, sk.vest2)
+        cyl(0.62, 0.78, -0.35, 0.30, 0.42, VEST_DARK)
+        ball(0.62, 1.26, -0.35, 0.22, SKIN)
+        ball(0.62, 1.32, -0.35, 0.235, sk.helm2)
+        cyl(0.62, 1.29, -0.35, 0.30, 0.035, sk.helm2)
+        group("armL", -0.84, 1.1, 0.35) {
+            box(-0.9, 0.0, 0.0, 1.9, 0.09, 0.09, WOOD)
+            box(-1.95, 0.0, 0.0, 0.55, 0.07, 0.28, BLADE)
+        }
+        group("armR", 0.84, 1.1, -0.35) {
+            box(0.9, 0.0, 0.0, 1.9, 0.09, 0.09, WOOD)
+            box(1.95, 0.0, 0.0, 0.55, 0.07, 0.28, BLADE)
+        }
+    }
+    parts.resize(m, 1.16)
+    rf.model = m as ptr
+    return rf
+}
+
+// Raft pose from the run, laid in the water at height `lift` (the surface).
+pose(rf: *Raft, run: *Run, t: float, lift: float) {
+    m = rf.model as *KitModel
+    bob = sin(t * 3.1) * 0.045 + sin(t * 5.3) * 0.02
+    if run.y > 0.1 { bob = 0.0 }
+    y = 0.02 + run.y + bob - run.roll * 0.26 - run.squash * 0.07 + lift
+    off = run.x - 0.0
+    yaw = run.yaw + run.lean * 0.25 + run.roll * 0.18 + run.spin + run.vx * 0.022
+    roll = 0.0 - run.vx * 0.105 + run.roll * 1.05
+    pitch = 0.0 - run.vy * 0.02 - run.squash * 0.05
+    q = core.quat_mul(core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0)), core.quat_mul(core.quat_rotate(pitch, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(roll, core.vec3(0.0, 0.0, 1.0))))
+    parts.place(m, core.vec3(run.x, y, run.z), q)
+    sw = 0.0
+    if run.stroke_t > 0.0 { sw = sin(num.least(1.0, run.stroke_t / 0.42) * 3.14159) }
+    k = 0
+    while k < 2 {
+        s = -1.0
+        name = "armL"
+        if k == 1 {
+            s = 1.0
+            name = "armR"
+        }
+        ang = 0.0 - s * (0.18 + sw * 0.85)
+        parts.turn(m, name, core.quat_rotate(ang, core.vec3(0.0, 0.0, 1.0)))
+        k = k + 1
+    }
+    parts.resize(m, 1.16 * (1.0 + run.squash * 0.04))
+}
+
+show(rf: *Raft, on: bool) { parts.show(rf.model as *KitModel, on) }

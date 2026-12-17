@@ -1,0 +1,434 @@
+// rapids.panels: what is drawn over the river: the instrument plate (river,
+// gates or distance, the clock, the score and its chain, the hull), the
+// progress line with a tick at each gate, the boost tube with its tier and
+// the A / D rhythm, the call-outs of the moment (the mash after a capsize,
+// the spin in the air, the rockslide behind, the bank scraping), and the
+// screens: title, the river select, the raft shed, pause, and the card after
+// a run. Drawn with kit.chrome over ae3d.hudvg, in points.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import rapids.rules
+import rapids.rules (River, Skin)
+import rapids.course
+import rapids.course (Course)
+import rapids.sim
+import rapids.sim (Run)
+
+extern sin(x: float) -> float
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+hex_colour(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+ink() -> Vec4 { return rgba(0.88, 0.97, 1.0, 1.0) }
+muted() -> Vec4 { return rgba(0.62, 0.78, 0.86, 0.95) }
+aqua() -> Vec4 { return rgba(0.50, 0.96, 0.88, 1.0) }
+amber() -> Vec4 { return rgba(1.0, 0.85, 0.32, 1.0) }
+coral() -> Vec4 { return rgba(1.0, 0.50, 0.42, 1.0) }
+mint() -> Vec4 { return rgba(0.56, 0.96, 0.70, 1.0) }
+plate() -> Vec4 { return rgba(0.03, 0.10, 0.15, 0.72) }
+plate_edge() -> Vec4 { return rgba(0.62, 0.92, 1.0, 0.25) }
+panel_back() -> Vec4 { return rgba(0.04, 0.12, 0.18, 0.94) }
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+hearts(n: int) -> string {
+    s = ""
+    k = 0
+    while k < rules.MAX_HULL {
+        if k < n { s = "${s}# " } else { s = "${s}- " }
+        k = k + 1
+    }
+    return s
+}
+
+// ── The play HUD ───────────────────────────────────────────────────────
+
+chip(_ctx: ptr, x: float, label: string, value: string, colour: Vec4) {
+    a = hudvg.text(_ctx, x, 12.0, 13.0, label)
+    hudvg.colour(a as ptr, muted())
+    b = hudvg.text(_ctx, x, 20.0, 22.0, value)
+    hudvg.colour(b as ptr, colour)
+}
+
+play(e: *Engine, run: *Run, ch: *KitChrome, hint: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    r = sim.river_of(run)
+    c = sim.course_of(run)
+    pw = 800.0
+    px = (s.w - pw) * 0.5
+    clock = kit_clock(run.time_left)
+    clock_col = ink()
+    if run.time_left <= 10.0 { clock_col = coral() }
+    mid_label = "GATES"
+    mid = "${run.gates} / ${r.gates}"
+    if r.gauntlet {
+        mid_label = "DISTANCE"
+        mid = "${num.round(run.z)} m"
+    } else if r.hot {
+        mid_label = "TARGET"
+        mid = "${r.target}"
+    }
+    streak = ""
+    if run.mult > 1 { streak = "CHAIN x${run.mult}" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(px, 10.0, pw, 56.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                chip(18.0, "RIVER", r.name, ink())
+                chip(250.0, mid_label, mid, aqua())
+                chip(400.0, "TIME", clock, clock_col)
+                chip(520.0, "SCORE", "${num.thousands(run.score)}", amber())
+                text(700.0, 18.0, 13.0, "HULL") { colour(muted()) }
+                h = 0
+                while h < rules.MAX_HULL {
+                    hc = rgba(1.0, 0.36, 0.34, 1.0)
+                    if h >= run.hull { hc = rgba(0.25, 0.32, 0.38, 0.9) }
+                    circle(708.0 + (h as float) * 24.0, 42.0, 8.0) { fill(hc) }
+                    h = h + 1
+                }
+            }
+            if streak != "" {
+                chrome.pill(ui, s.k, s.w * 0.5, 74.0, 13.0, streak, rgba(0.45, 0.30, 0.04, 0.82), amber())
+            }
+            // the progress line, a tick at each gate
+            if !r.gauntlet && !r.hot {
+                chrome.meter(px, s.h - 22.0, pw, 8.0, sim.progress(run), aqua())
+                k = 0
+                while k < course.piece_count(c) {
+                    g = course.piece_at(c, k)
+                    if g.kind == course.GATE {
+                        tc = rgba(1.0, 0.9, 0.5, 0.9)
+                        if g.passed && !g.hit { tc = mint() }
+                        panel(px + pw * (g.z / (r.len as float)) - 1.5, s.h - 25.0, 3.0, 14.0) {
+                            fill(tc)
+                        }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+    tube(e, s, ui, run)
+    moments(e, s, ui, run)
+    if hint {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.pill(ui, s.k, s.w * 0.5, s.h - 112.0, 14.0, "Alternate A and D to paddle   Space to hop   P pause", rgba(0.02, 0.07, 0.10, 0.72), ink())
+            }
+        }
+    }
+}
+
+kit_clock(t: float) -> string {
+    return num.clock(num.most(0.0, t))
+}
+
+// The boost tube with its tier, and which side is next.
+tube(e: *Engine, s: KitScreen, ui: *Hud, run: *Run) {
+    share = num.clamp(run.boost / 5.2, 0.07, 1.0)
+    tier = ((run.boost / 1.04) as int) + 1
+    if tier > 5 { tier = 5 }
+    label = "TIER ${tier}"
+    if run.boost >= 5.0 { label = "TIER 5  MAX" }
+    open = run.t - run.last_stroke < 0.85 && run.last_side != 0
+    want_left = open && run.last_side > 0
+    want_right = open && run.last_side < 0
+    tc = aqua()
+    if run.boost >= 4.6 { tc = amber() }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            cx = s.w * 0.5
+            y = s.h - 78.0
+            panel(cx - 215.0, y - 6.0, 430.0, 46.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+            }
+            chrome.meter(cx - 165.0, y + 14.0, 330.0, 18.0, share, tc)
+            text(cx - 165.0, y + 8.0, 11.0, "BOOST") { colour(muted()) }
+            text(cx + 165.0, y + 8.0, 11.0, label) { right() colour(muted()) }
+            lc = rgba(0.10, 0.2, 0.28, 0.85)
+            rc = rgba(0.10, 0.2, 0.28, 0.85)
+            if want_left { lc = rgba(0.20, 0.7, 0.6, 0.95) }
+            if want_right { rc = rgba(0.20, 0.7, 0.6, 0.95) }
+            panel(cx - 210.0, y + 4.0, 38.0, 28.0) {
+                radius(8.0)
+                fill(lc)
+                text(19.0, 14.0, 17.0, "A") { centre() colour(ink()) }
+            }
+            panel(cx + 172.0, y + 4.0, 38.0, 28.0) {
+                radius(8.0)
+                fill(rc)
+                text(19.0, 14.0, 17.0, "D") { centre() colour(ink()) }
+            }
+        }
+    }
+}
+
+// What the moment calls for: the mash, the spin, the rockslide, the bank.
+moments(e: *Engine, s: KitScreen, ui: *Hud, run: *Run) {
+    if run.attract { return }
+    if run.flip > 0 {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                text(s.w * 0.5, s.h * 0.42, 34.0, "MASH A / D!  ${run.mash} / ${run.mash_max}") { centre() colour(rgba(0.5, 0.95, 1.0, 1.0)) outline(3.0, rgba(0.0, 0.1, 0.2, 0.7)) }
+            }
+        }
+    }
+    if run.y > 0.45 && (run.air_t > 0.12 || run.spin_v != 0.0) {
+        deg = num.round(num.abs(run.spin) * 57.2958)
+        frac = (((deg % 360) as float) / 360.0)
+        near = frac > 0.70 && frac < 0.965
+        col = amber()
+        if near { col = mint() }
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.meter(s.w * 0.5 - 90.0, s.h * 0.34, 180.0, 12.0, frac, col)
+                text(s.w * 0.5, s.h * 0.34 - 22.0, 18.0, "${deg} deg") { centre() colour(col) outline(2.0, rgba(0.0, 0.0, 0.0, 0.6)) }
+            }
+        }
+    }
+    if run.slide_gap < 22.0 {
+        near = 1.0 - num.most(0.0, run.slide_gap) / 22.0
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                panel(0.0, s.h - 54.0, s.w, 54.0) { fill(rgba(0.8, 0.12, 0.08, near * near * 0.55)) }
+                text(s.w * 0.5, s.h - 120.0, 22.0, "ROCKSLIDE  ${num.most_int(0, num.round(run.slide_gap))} m") { centre() colour(rgba(1.0, 0.6, 0.45, near + 0.2)) outline(3.0, rgba(0.2, 0.0, 0.0, 0.6)) }
+            }
+        }
+    }
+    if run.scraping && run.state == sim.PLAY {
+        hudvg.draw(ui) {
+            group() {
+                scale(s.k, s.k)
+                chrome.pill(ui, s.k, s.w * 0.5, 100.0, 13.0, "SCRAPING THE BANK - PADDLE OUT", rgba(0.45, 0.1, 0.06, 0.8), amber())
+            }
+        }
+    }
+}
+
+// ── The screens ────────────────────────────────────────────────────────
+
+title(e: *Engine, saved: string, ready: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    pw = 700.0
+    ph = 410.0
+    px = (s.w - pw) * 0.5
+    py = s.h * 0.5 - ph * 0.30
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, panel_back()) {
+                text(pw * 0.5, 54.0, 56.0, "RAPIDS") { centre() colour(aqua()) outline(3.0, rgba(0.0, 0.1, 0.16, 0.7)) }
+                text(pw * 0.5, 90.0, 17.0, "whitewater raft run") { centre() colour(muted()) }
+                text(pw * 0.5, 132.0, 14.0, "Alternate A and D to paddle: clean strokes build boost.") { centre() colour(ink()) }
+                text(pw * 0.5, 154.0, 14.0, "Thread the gates (+3 s each), hop the logs and the strainers, dodge the rocks.") { centre() colour(ink()) }
+                text(pw * 0.5, 176.0, 14.0, "Ride a geyser on the beat, hit a kicker and spin in the air with A / D.") { centre() colour(mint()) }
+                text(pw * 0.5, 198.0, 14.0, "Three hull hearts.  Caught in a whirlpool?  Mash A / D to right the raft.") { centre() colour(rgba(1.0, 0.8, 0.55, 1.0)) }
+                text(pw * 0.5, 240.0, 15.0, saved) { centre() colour(amber()) }
+                text(pw * 0.5, 262.0, 13.0, "23 rivers   the endless Gauntlet   the 60-second Hot Seat   7 paint jobs") { centre() colour(muted()) }
+                pulse = 0.78 + 0.22 * sin(ready * 3.0)
+                panel(pw * 0.5 - 140.0, 296.0, 280.0, 46.0) {
+                    radius(23.0)
+                    fill(rgba(0.12, 0.62, 0.62, pulse))
+                    text(140.0, 23.0, 19.0, "ENTER to launch") { centre() colour(rgba(0.02, 0.1, 0.12, 1.0)) }
+                }
+                text(pw * 0.5, 372.0, 13.0, "A D paddle   Space hop   H hot seat   G gauntlet   R levels   S shed   P pause") { centre() colour(muted()) }
+            }
+        }
+    }
+}
+
+// The river select: every river a card, the Gauntlet and Hot Seat after.
+levels(e: *Engine, camp: *KitCampaign, sel: int, everything: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = rules.river_count()
+    cols = 6
+    cw = 150.0
+    chh = 74.0
+    gap = 10.0
+    pw = (cw + gap) * (cols as float) + gap
+    rows = (n + cols - 1) / cols
+    ph = (chh + gap) * ((rows + 1) as float) + gap + 70.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    total = campaign.total_stars(camp)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, panel_back()) {
+                text(pw * 0.5, 30.0, 26.0, "CHOOSE YOUR RIVER") { centre() colour(aqua()) }
+                text(pw * 0.5, 54.0, 13.0, "${total} stars   arrows to choose   Enter to run   S shed") { centre() colour(muted()) }
+                i = 0
+                while i < n + 2 {
+                    col = i % cols
+                    row = i / cols
+                    x = gap + (cw + gap) * (col as float)
+                    y = 68.0 + (chh + gap) * (row as float)
+                    chosen = i == sel
+                    open = true
+                    name = ""
+                    sub = ""
+                    if i < n {
+                        open = campaign.unlocked(camp, i, everything)
+                        name = "${i + 1}  ${rules.river_at(i).name}"
+                        st = campaign.stars(camp, i)
+                        sub = stars_text(st)
+                        if !open { sub = "locked" }
+                    } else if i == n {
+                        name = "GAUNTLET"
+                        sub = "best ${campaign.best(camp, 23)} m"
+                    } else {
+                        name = "HOT SEAT"
+                        sub = "best ${campaign.best(camp, 24)}"
+                    }
+                    back = rgba(0.06, 0.18, 0.26, 0.9)
+                    if chosen { back = rgba(0.10, 0.45, 0.50, 0.96) }
+                    if !open { back = rgba(0.05, 0.08, 0.10, 0.9) }
+                    panel(x, y, cw, chh) {
+                        radius(10.0)
+                        fill(back)
+                        if chosen { stroke(2.5, amber()) }
+                        text(cw * 0.5, 26.0, 14.0, name) { centre() colour(ink()) }
+                        text(cw * 0.5, 52.0, 14.0, sub) { centre() colour(amber()) }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+    }
+}
+
+shed(e: *Engine, total: int, sel: int, worn: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = rules.skin_count()
+    pw = 560.0
+    ph = 110.0 + (n as float) * 46.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, panel_back()) {
+                text(pw * 0.5, 34.0, 28.0, "RAFT SHED") { centre() colour(aqua()) }
+                text(pw * 0.5, 58.0, 13.0, "${total} stars earned   up and down to look   Enter to wear   Esc back") { centre() colour(muted()) }
+                k = 0
+                while k < n {
+                    sk = rules.skin_at(k)
+                    y = 76.0 + (k as float) * 46.0
+                    open = sk.need <= total
+                    back = rgba(0.06, 0.18, 0.26, 0.9)
+                    if k == sel { back = rgba(0.10, 0.45, 0.50, 0.96) }
+                    panel(20.0, y, pw - 40.0, 40.0) {
+                        radius(9.0)
+                        fill(back)
+                        if k == worn { stroke(2.0, amber()) }
+                        panel(10.0, 8.0, 40.0, 24.0) {
+                            radius(8.0)
+                            fill(hex_colour(sk.tube, 1.0))
+                        }
+                        text(66.0, 12.0, 16.0, sk.name) { colour(ink()) }
+                        right_text = "${sk.need} stars"
+                        if open { right_text = "open" }
+                        if k == worn { right_text = "worn" }
+                        text(pw - 60.0, 12.0, 14.0, right_text) { right() colour(amber()) }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+paused(e: *Engine) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(s.w * 0.5 - 200.0, s.h * 0.5 - 100.0, 400.0, 200.0, panel_back()) {
+                text(200.0, 44.0, 32.0, "PAUSED") { centre() colour(aqua()) }
+                text(200.0, 92.0, 15.0, "P or Esc  resume") { centre() colour(ink()) }
+                text(200.0, 118.0, 15.0, "R  restart the river") { centre() colour(ink()) }
+                text(200.0, 144.0, 15.0, "L  back to the rivers") { centre() colour(ink()) }
+            }
+        }
+    }
+}
+
+// The card after a run: the itemised total, the stars, what is next.
+result(e: *Engine, run: *Run, rec: KitRecord, best: int, next_open: bool, fresh_skins: string) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    r = sim.river_of(run)
+    won = run.state == sim.WON
+    st = sim.stars(run)
+    title_text = "WIPED OUT"
+    title_col = coral()
+    if won {
+        title_text = "FINISH!"
+        if r.hot { title_text = "TARGET SMASHED!" }
+        if r.gauntlet { title_text = "RIVER CONQUERED!" }
+        title_col = amber()
+    }
+    pw = 560.0
+    ph = 420.0
+    px = (s.w - pw) * 0.5
+    py = (s.h - ph) * 0.5
+    time_bonus = (run.time_left as int) * 10
+    hull_bonus = run.hull * 120
+    sub = run.why
+    if won { sub = "${r.name}" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, panel_back()) {
+                text(pw * 0.5, 44.0, 36.0, title_text) { centre() colour(title_col) outline(2.0, rgba(0.0, 0.1, 0.16, 0.7)) }
+                text(pw * 0.5, 80.0, 16.0, sub) { centre() colour(muted()) }
+                if won { text(pw * 0.5, 120.0, 34.0, stars_text(st)) { centre() colour(amber()) } }
+                chrome.row(150.0, pw, "River score", "${num.thousands(run.score)}", ink())
+                chrome.row(172.0, pw, "Time bonus (${kit_clock(run.time_left)} left)", "${time_bonus}", ink())
+                chrome.row(194.0, pw, "Hull bonus (${run.hull} of 3)", "${hull_bonus}", ink())
+                chrome.row(222.0, pw, "TOTAL", "${num.thousands(sim.total(run))}", amber())
+                gate_words = "Gates ${run.gates} / ${r.gates}"
+                if r.gauntlet { gate_words = "Distance ${num.round(run.max_z)} m  ${rules.medal(num.round(run.max_z))}" }
+                text(pw * 0.5, 262.0, 14.0, "${gate_words}   crashes ${run.hits}   time ${kit_clock(run.elapsed)}") { centre() colour(ink()) }
+                text(pw * 0.5, 284.0, 14.0, "best score ${num.thousands(best)}   geysers ${sim.geysers_ridden(run)}   best chain ${run.best_combo}") { centre() colour(muted()) }
+                if fresh_skins != "" { text(pw * 0.5, 312.0, 15.0, "NEW PAINT JOB: ${fresh_skins}") { centre() colour(mint()) } }
+                nxt = "R retry   L rivers"
+                if won && next_open { nxt = "Enter next river   R retry   L rivers" }
+                if !won { nxt = "Enter or R try again   L rivers" }
+                text(pw * 0.5, 372.0, 15.0, nxt) { centre() colour(aqua()) }
+            }
+        }
+    }
+}

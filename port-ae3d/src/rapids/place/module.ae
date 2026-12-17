@@ -1,0 +1,265 @@
+// rapids.place: the river and its canyon, made in code. The engine's water
+// (with its ripples and wakes) laid under the raft and carried along with it;
+// the banks as one mesh down the whole course: a wet shore, sand, scree, then
+// a canyon wall whose height and strata change as the river goes, drawn with
+// a picture painted for it; the far ridges. A light (rapids.mood) tints the
+// water and the banks.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.water
+import ae3d.water (Simulation)
+import ae3d.ripples
+import ae3d.ripples (Ripples)
+import kit.look
+import kit.num
+import kit.paint
+import kit.parts
+import kit.shapes
+import kit.rng
+import rapids.course
+import rapids.course (Course)
+import rapids.mood
+import rapids.mood (Mood)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+
+const PROFILE = 15
+const STEP = 3.0
+const BANK_PICTURE = "rapids://bank"
+const SEA = 150.0
+const RIPPLE_SPAN = 64.0
+
+struct Place {
+    e: ptr
+    sea: ptr                   // *Simulation
+    waves: ptr                 // *Ripples
+    sea_model: ptr
+    banks: ptr                 // list of *Model: the two banks
+    ridges: ptr                // list of *Model
+    course: ptr
+    spans: ptr                 // list of ridge models' base heights, unused
+    lantern: ptr               // *Light: the raft's lamp by night
+    t: float
+}
+
+lin(hex: int) -> Vec3 { return look.colour(hex) }
+
+// ── The bank's shape ───────────────────────────────────────────────────
+
+// Metres out from the water's edge at profile point k, and the height there.
+out_at(k: int) -> float {
+    a = [-2.5, 0.0, 1.0, 2.2, 4.0, 6.0, 8.5, 11.0, 15.0, 22.0, 34.0, 55.0, 90.0, 140.0, 220.0]
+    return a[k]
+}
+
+base_height(k: int) -> float {
+    a = [-0.9, 0.05, 0.30, 0.6, 1.1, 2.0, 4.4, 8.4, 11.5, 13.0, 15.0, 19.0, 30.0, 52.0, 90.0]
+    return a[k]
+}
+
+hash2(x: float, y: float) -> float {
+    n = sin(x * 127.1 + y * 311.7) * 43758.5453
+    return n - floor(n)
+}
+
+smooth_noise(x: float, y: float) -> float {
+    xi = floor(x)
+    yi = floor(y)
+    xf = x - xi
+    yf = y - yi
+    u = xf * xf * (3.0 - 2.0 * xf)
+    v = yf * yf * (3.0 - 2.0 * yf)
+    a = hash2(xi, yi)
+    b = hash2(xi + 1.0, yi)
+    c = hash2(xi, yi + 1.0)
+    d = hash2(xi + 1.0, yi + 1.0)
+    t = a + (b - a) * u
+    s = c + (d - c) * u
+    return t + (s - t) * v
+}
+
+// How tall the canyon is down the river: 0.55 to 1.3 of the profile.
+canyon(z: float) -> float {
+    return 0.55 + 0.75 * smooth_noise(z * 0.012, 3.7)
+}
+
+// The height of the ground `out` metres from the water's edge at z.
+bank_y(out: float, z: float, side: float) -> float {
+    // find the segment
+    k = 0
+    while k < PROFILE - 2 && out > out_at(k + 1) { k = k + 1 }
+    t = (out - out_at(k)) / (out_at(k + 1) - out_at(k))
+    t = num.clamp(t, 0.0, 1.0)
+    y = base_height(k) + (base_height(k + 1) - base_height(k)) * t
+    if out > 2.0 {
+        y = y * canyon(z)
+        y = y + (smooth_noise(out * 0.35 + side * 9.0, z * 0.09) - 0.5) * 1.6 * num.clamp(out / 12.0, 0.0, 1.0)
+    }
+    return y
+}
+
+// ── The picture of the bank ────────────────────────────────────────────
+
+paint_bank() -> string {
+    return paint.picture(BANK_PICTURE, 256, 256) {
+        // top to bottom across the bank: wet shore, sand, scree, the wall, the top
+        gradient(0x5c4c34, 0x6f8a46)
+        stripes(3, 0.07, 0x3a2e20, 0.5)
+        stripes(9, 0.045, 0xd8c08a, 0.55)
+        noise(24, 0x2a1f12, 0.28, 5)
+        blotches(60, 0.05, 0xa88a60, 0.35, 3)
+        blotches(40, 0.04, 0x4a3a28, 0.4, 8)
+        speckle(0.10, 11)
+    }
+}
+
+// ── Building ───────────────────────────────────────────────────────────
+
+place(e: *Engine) -> *Place {
+    pl = heap.new(Place)
+    pl.e = e as ptr
+    pl.banks = list.new()
+    pl.ridges = list.new()
+    sea(e, pl)
+    lamp = core.light_point(core.vec3(0.0, 3.0, 0.0), lin(0x9fe0ff), 0.0, 34.0)
+    engine.engine_add_light(e, lamp)
+    pl.lantern = lamp as ptr
+    return pl
+}
+
+sea(e: *Engine, pl: *Place) {
+    s = water.simulation_new(SEA, 0.03)
+    water.simulation_set_wave_scale(s, 55.0)
+    water.simulation_set_color(s, 0.01, 0.12, 0.2)
+    water.simulation_set_sky_capture(s, true)
+    water.simulation_set_reflection(s, 0.55)
+    water.simulation_set_normal_strength(s, 1.6)
+    water.simulation_set_opacity(s, 1.0)
+    water.simulation_set_shore(s, 0.4, 0.9)
+    water.simulation_set_foam(s, true, 0.5)
+    waves = ripples.ripples_new(256, RIPPLE_SPAN, 0.0, 0.0)
+    water.simulation_set_ripples(s, waves)
+    surface = water.simulation_build(s, 256)
+    if surface != null {
+        engine.engine_add_model(e, surface)
+        pl.sea = s as ptr
+        pl.waves = waves as ptr
+        pl.sea_model = surface as ptr
+    }
+}
+
+// The banks of a course, built once for a river (any earlier ones removed).
+lay_banks(pl: *Place, c: *Course) {
+    e = pl.e as *Engine
+    k = 0
+    while k < list.size(pl.banks) {
+        m = list.get_raw(pl.banks, k) as *Model
+        engine.engine_remove_model(e, m)
+        k = k + 1
+    }
+    list.clear(pl.banks)
+    pl.course = c as ptr
+    name = paint_bank()
+    side = 0
+    while side < 2 {
+        sf = 1.0
+        if side == 0 { sf = -1.0 }
+        m = core.model_new()
+        rows = ((c.len + 120.0) / STEP) as int + 2
+        core.mesh_reserve(m.mesh, rows * PROFILE, rows * (PROFILE - 1) * 6)
+        up = core.vec3(0.0, 1.0, 0.0)
+        r = 0
+        while r < rows {
+            z = (r as float) * STEP - 60.0
+            cx = course.river_x(c, z)
+            j = 0
+            while j < PROFILE {
+                out = out_at(j)
+                y = bank_y(out, z, sf)
+                x = cx + sf * (c.hw + out)
+                v = (j as float) / ((PROFILE - 1) as float)
+                core.mesh_push_vertex(m.mesh, core.vec3(x, y, z), z / 40.0, v, up)
+                j = j + 1
+            }
+            r = r + 1
+        }
+        r = 0
+        while r < rows - 1 {
+            j = 0
+            while j < PROFILE - 1 {
+                a = r * PROFILE + j
+                b = a + 1
+                cc = a + PROFILE
+                d = cc + 1
+                if side == 0 {
+                    core.mesh_push_triangle(m.mesh, a, b, cc)
+                    core.mesh_push_triangle(m.mesh, b, d, cc)
+                } else {
+                    core.mesh_push_triangle(m.mesh, a, cc, b)
+                    core.mesh_push_triangle(m.mesh, b, cc, d)
+                }
+                j = j + 1
+            }
+            r = r + 1
+        }
+        core.mesh_recalculate_normals(m.mesh)
+        core.model_set_texture(m, name)
+        core.model_set_pbr(m, 0.0, 0.95)
+        core.model_set_double_sided(m, true)
+        core.model_set_casts_shadow(m, true)
+        core.model_set_name(m, "Bank")
+        core.model_update_matrix(m)
+        core.model_recalculate_bounds(m)
+        engine.engine_add_model(e, m)
+        list.add_raw(pl.banks, m as ptr)
+        side = side + 1
+    }
+}
+
+// The water and the bank tinted for a light.
+tint(pl: *Place, md: *Mood) {
+    s = pl.sea as *Simulation
+    d = lin(md.deep)
+    sh = lin(md.shallow)
+    water.simulation_set_color(s, (d.x + sh.x) * 0.55, (d.y + sh.y) * 0.55, (d.z + sh.z) * 0.55)
+    water.simulation_set_reflection(s, md.reflect)
+    (pl.lantern as *Light).intensity = md.lamps * 1.8
+    b = lin(md.bank)
+    k = 0
+    while k < list.size(pl.banks) {
+        core.model_matte(list.get_raw(pl.banks, k) as *Model, b.x, b.y, b.z)
+        k = k + 1
+    }
+}
+
+// ── Each frame ─────────────────────────────────────────────────────────
+
+// The water carried along under the raft, the ripples with it (the river's
+// own frame: the water and the raft go downstream together).
+follow(pl: *Place, x: float, z: float, dt: float) {
+    m = pl.sea_model as *Model
+    if m == null { return }
+    core.model_set_position(m, x, 0.0, z)
+    core.model_update_matrix(m)
+    (pl.lantern as *Light).position = core.vec3(x, 3.2, z - 2.0)
+    w = pl.waves as *Ripples
+    w.x0 = x - RIPPLE_SPAN * 0.5
+    w.z0 = z - RIPPLE_SPAN * 0.5
+    water.simulation_update(pl.sea as *Simulation, dt)
+    pl.t = pl.t + dt
+}
+
+// The surface's height under (x, z).
+height(pl: *Place, x: float, z: float) -> float {
+    return water.simulation_height_at(pl.sea as *Simulation, x, z)
+}
+
+// A stir in the water (a stroke's splash, a hit).
+disturb(pl: *Place, x: float, z: float, size: float, depth: float) {
+    ripples.ripples_disturb(pl.waves as *Ripples, x, z, size, depth)
+}

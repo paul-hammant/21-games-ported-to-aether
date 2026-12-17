@@ -1,0 +1,193 @@
+// rapids.demos: what RAPIDS_DEMO=n does, as one table. A demo says which
+// river it plays, how long it runs for a shot, where it starts (down the
+// river, or beside the first of a kind of set piece), whether the pilot
+// paddles, and what happens when (seconds since the run began): a hop, a
+// run of alternating strokes, a capsize and the mash that rights it. The
+// commands drive the real rules (the same Pad the keys make), so a demo is a
+// played game with no keyboard, and what the tests and coverage run.
+//
+//     RAPIDS_DEMO=3 ./shoot.sh rapids kicker      (the plan sets its own river)
+
+import std.list
+import std.string
+import kit.num
+import rapids.rules
+import rapids.course
+import rapids.course (Course, Piece)
+import rapids.sim
+import rapids.sim (Run, Pad)
+
+struct Cmd {
+    at: float
+    verb: string
+    arg: float
+    done: bool
+}
+
+struct DemoPlan {
+    number: int
+    words: string
+    frames: int                // how long it runs for a shot
+    river: int                 // 0 to 22; 23 the Gauntlet, 24 the Hot Seat
+    auto: bool
+    beside: int                // a course kind to start before, or -1
+    back: float                // how far before it
+    weather: int
+    hud: bool
+    cmds: ptr                  // list of *Cmd
+}
+
+var g_plan: ptr = null
+var g_plan_number: int = -1
+
+plan(number: int) -> *DemoPlan {
+    if g_plan != null && g_plan_number == number { return g_plan as *DemoPlan }
+    p = table(number)
+    g_plan = p as ptr
+    g_plan_number = number
+    return p
+}
+
+count() -> int { return 14 }
+
+demo_list(number: int) -> ptr {
+    p = heap.new(DemoPlan)
+    p.number = number
+    p.words = ""
+    p.frames = 600
+    p.beside = -1
+    p.back = 38.0
+    p.weather = -1
+    p.cmds = list.new()
+    return p as ptr
+}
+
+// Demo `n`: its block fills the plan when it is the chosen one, and is
+// ignored otherwise (its setters are given nothing).
+demo(_ctx: @into ptr, n: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p == null || p.number != n { return null }
+    p.words = string.copy(words)
+    return p as ptr
+}
+
+frames(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).frames = n } }
+on_river(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).river = n - 1 } }
+in_mode(_ctx: ptr, slot: int) { if _ctx != null { (_ctx as *DemoPlan).river = slot } }
+plays_itself(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).auto = true } }
+lit_as(_ctx: ptr, w: int) { if _ctx != null { (_ctx as *DemoPlan).weather = w } }
+starts_before(_ctx: ptr, kind: int, back: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    p.beside = kind
+    p.back = back
+}
+
+add(_ctx: ptr, at: float, verb: string, arg: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    c = heap.new(Cmd)
+    c.at = at
+    c.verb = verb
+    c.arg = arg
+    list.add_raw(p.cmds, c as ptr)
+}
+hops(_ctx: ptr, at: float) { add(_ctx, at, "hop", 0.0) }
+strokes(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "alt", seconds) }
+leans_left(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "left", seconds) }
+leans_right(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "right", seconds) }
+capsizes(_ctx: ptr, at: float) { add(_ctx, at, "capsize", 0.0) }
+mashes(_ctx: ptr, at: float, seconds: float) { add(_ctx, at, "mash", seconds) }
+
+table(number: int) -> *DemoPlan {
+    return demo_list(number) {
+        demo(1, "the first strokes: alternate A and D, the boost builds, the first gate") {
+            on_river(1)  frames(600)  plays_itself()
+        }
+        demo(2, "a full run of the first river by the pilot") {
+            on_river(1)  frames(3000)  plays_itself()
+        }
+        demo(3, "a kicker: the raft launched over the star arc") {
+            on_river(2)  frames(420)  plays_itself()  starts_before(course.RAMP, 40.0)
+        }
+        demo(4, "a geyser on its beat: thrown eight metres up, the spin in the air") {
+            on_river(20)  frames(480)  plays_itself()  starts_before(course.SPOUT, 55.0)
+        }
+        demo(5, "a whirlpool: capsized, A and D mashed until she is righted") {
+            on_river(4)  frames(540)  starts_before(course.WHIRL, 20.0)
+            strokes(0.2, 0.9)
+            capsizes(1.2)
+            mashes(1.7, 2.4)
+        }
+        demo(6, "a log hopped, then a strainer: Space at the right moment") {
+            on_river(17)  frames(480)  plays_itself()  starts_before(course.DAM, 40.0)
+        }
+        demo(7, "the narrows: threaded through the one gap") {
+            on_river(15)  frames(480)  plays_itself()  starts_before(course.NARROWS, 45.0)
+        }
+        demo(8, "a drop: the ledge throws the raft and the stars follow") {
+            on_river(19)  frames(480)  plays_itself()  starts_before(course.DROP, 45.0)
+        }
+        demo(9, "an eddy: spun, dragged, and paddled free") {
+            on_river(18)  frames(520)  plays_itself()  starts_before(course.EDDY, 45.0)
+        }
+        demo(10, "the rockslide: the boulder hunting down the canyon") {
+            on_river(16)  frames(560)  plays_itself()  starts_before(course.SLIDE, 20.0)
+        }
+        demo(11, "the Gauntlet: an endless river that refills the clock") {
+            in_mode(23)  frames(900)  plays_itself()
+        }
+        demo(12, "Hot Seat: sixty seconds for a number") {
+            in_mode(24)  frames(900)  plays_itself()
+        }
+        demo(13, "night on the river") {
+            on_river(5)  frames(500)  plays_itself()  lit_as(rules.NIGHT)
+        }
+        demo(14, "a storm") {
+            on_river(6)  frames(500)  plays_itself()  lit_as(rules.STORM)
+        }
+    }
+}
+
+// The run set down before the first piece of the demo's kind.
+setup(p: *DemoPlan, run: *Run) {
+    if p.number <= 0 || p.beside < 0 { return }
+    c = sim.course_of(run)
+    n = course.nth(c, p.beside, 0)
+    if n == null { return }
+    z = n.z - p.back
+    if p.beside == course.SLIDE { z = n.z + 3.0 }
+    if z < 6.0 { z = 6.0 }
+    sim.place_raft(run, z)
+    // a gate or hazard behind the raft is behind it
+    k = 0
+    while k < course.piece_count(c) {
+        g = course.piece_at(c, k)
+        if g.z < z - 2.0 && g.kind == course.GATE { g.passed = true }
+        k = k + 1
+    }
+}
+
+// The pad for this moment of the run, from the commands that have come due.
+step(p: *DemoPlan, run: *Run, pd: *Pad, t: float) {
+    k = 0
+    while k < list.size(p.cmds) {
+        c = list.get_raw(p.cmds, k) as *Cmd
+        if t >= c.at && t < c.at + c.arg + 0.02 || (c.arg == 0.0 && t >= c.at && !c.done) {
+            if c.verb == "hop" && !c.done { pd.hop = true }
+            if c.verb == "capsize" && !c.done { sim.capsize(run) }
+            if c.verb == "left" { pd.hold_left = true }
+            if c.verb == "right" { pd.hold_right = true }
+            if c.verb == "alt" || c.verb == "mash" {
+                gap = 0.34
+                if c.verb == "mash" { gap = 0.14 }
+                if run.t - run.pilot_at >= gap {
+                    run.pilot_at = run.t
+                    if run.last_side > 0 { pd.left = true } else { pd.right = true }
+                }
+            }
+            if c.arg == 0.0 { c.done = true }
+        }
+        k = k + 1
+    }
+}
