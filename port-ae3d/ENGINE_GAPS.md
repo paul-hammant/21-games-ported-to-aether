@@ -137,7 +137,8 @@ renderers.
   is its own code (`hayrun.drive`). Not tried and failed: read and judged.
   A kinematic "bicycle" car with a hitch for a trailer would serve Hay Run,
   Harvest Day's combine and the sheepdog's quad alike.
-- **Seen, not run to ground:** in `shots/hayrun/first-vk.png` the trees and
-  the rig cast shadows on the ground; in `first-gl.png`, the same frame on
-  OpenGL, they cast none. Both are instanced models (`kit.parts`) over a
-  `heightfield_draw` ground. One pair of shots, no smaller program.
+- **Seen, not run to ground:** in `shots/hayrun/first-vk.png` (frame 300)
+  the trees and the rig cast shadows on the ground; in `first-gl.png`, the
+  same frame on OpenGL, they cast none. Later OpenGL frames have them
+  (`demo14-gl.png`, frame 1800), so it may be the first seconds only. One
+  pair of shots, no smaller program.
