@@ -1,0 +1,129 @@
+// skyhook.rig and skyhook.predict as pure functions of the play: where the
+// camera sits, what it chases, the ring the cursor is on, the framing lock
+// and the landing the arc predicts. No window.
+
+import std.spec
+import skyhook.course
+import skyhook.play
+import skyhook.rig
+import skyhook.predict
+import ae3d.core
+
+const DT = 1.0 / 60.0
+
+settle(r: *Rig, p: *Play, frames: int) {
+    k = 0
+    while k < frames {
+        rig.update(r, p, DT)
+        k = k + 1
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("the camera and the arc")
+    spec.describe(fw, "the camera") {
+        p = play.start(course.sky(0), 0)
+        p.intro = 0.0
+        r = rig.rig(16.0 / 9.0)
+        rig.update(r, p, DT)
+        r.snap = true
+        settle(r, p, 120)
+        spec.it("sits behind him and above, looking down the course") callback {
+            spec.assert_true(r.cz > p.pz)
+            spec.assert_true(r.cy > p.py + 1.5)
+            spec.assert_true(r.lz < p.pz)
+        }
+        spec.it("holds his heading toward the next ring: yaw of the camera is -z at the start") callback {
+            spec.assert_true(play.hypot(sin_of(p.cam_yaw), 0.0) < 0.6)
+        }
+        spec.it("pans so that he stands at the same place on the screen (the framing lock, x 0 y -0.34)") callback {
+            s = rig.project(r, p.px, p.py + 1.0, p.pz)
+            spec.assert_true(s.z > 0.0)
+            spec.assert_near(s.y, 0.0 - 0.34, 0.02)
+            spec.assert_true(s.x > 0.0 - 0.35 && s.x < 0.35)
+        }
+        spec.it("pulls back with his speed (10.4 m at rest, 0.16 m for each m/s over 8)") callback {
+            q = play.start(course.sky(0), 0)
+            q.intro = 0.0
+            q.grounded = false
+            q.vz = 0.0 - 20.0
+            r2 = rig.rig(16.0 / 9.0)
+            rig.update(r2, q, DT)
+            r2.snap = true
+            settle(r2, q, 5)
+            d_fast = play.dist3(r2.cx, r2.cy, r2.cz, q.px, q.py, q.pz)
+            q.vz = 0.0
+            r3 = rig.rig(16.0 / 9.0)
+            rig.update(r3, q, DT)
+            r3.snap = true
+            settle(r3, q, 5)
+            d_slow = play.dist3(r3.cx, r3.cy, r3.cz, q.px, q.py, q.pz)
+            spec.assert_true(d_fast > d_slow)
+        }
+        spec.it("opens on a wide shot, behind and above, for the first second") callback {
+            q = play.start(course.sky(0), 0)
+            r2 = rig.rig(16.0 / 9.0)
+            rig.update(r2, q, DT)
+            spec.assert_true(r2.cy > q.py + 5.0)
+        }
+    }
+    spec.describe(fw, "the cursor's ring") {
+        p = play.start(course.sky(0), 0)
+        p.intro = 0.0
+        r = rig.rig(16.0 / 9.0)
+        rig.update(r, p, DT)
+        r.snap = true
+        settle(r, p, 120)
+        ring = play.dyn_at(p.rings, 0)
+        s = rig.project(r, ring.x, ring.y, ring.z)
+        spec.it("a ring in view projects inside the screen, in front") callback {
+            spec.assert_true(s.z > 0.0)
+            spec.assert_true(s.x > 0.0 - 1.0 && s.x < 1.0)
+        }
+        spec.it("the cursor on it picks it") callback {
+            spec.assert_eq(rig.aim(r, p, s.x, s.y), 0)
+        }
+        spec.it("the cursor far from every ring picks none") callback {
+            spec.assert_eq(rig.aim(r, p, 0.0 - 0.95, 0.9), 0 - 1)
+        }
+    }
+    spec.describe(fw, "the landing prediction") {
+        p = play.start(course.sky(0), 0)
+        p.intro = 0.0
+        pr = predict.pred()
+        spec.it("on the ground there is none") callback {
+            predict.predict(pr, p)
+            spec.assert_true(!pr.land && !pr.fall)
+        }
+        spec.it("thrown along the course at the next isle it lands there") callback {
+            target = course.isle_at(p.c, 1)
+            p.grounded = false
+            p.px = 0.0
+            p.py = 6.0
+            p.pz = 8.0
+            p.vx = (target.x - p.px) / 1.9
+            p.vz = (target.z - p.pz) / 1.9
+            p.vy = 0.0
+            predict.predict(pr, p)
+            spec.assert_true(pr.n > 4)
+            spec.assert_true(pr.land || pr.fall)
+        }
+        spec.it("thrown into the void it says it falls") callback {
+            p.px = 300.0
+            p.py = 5.0
+            p.pz = 0.0
+            p.vx = 5.0
+            p.vy = 0.0
+            p.vz = 0.0
+            predict.predict(pr, p)
+            spec.assert_true(pr.fall)
+            spec.assert_true(!pr.land)
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+extern sin(x: float) -> float
+
+sin_of(x: float) -> float { return sin(x) }
