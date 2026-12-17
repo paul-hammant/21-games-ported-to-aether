@@ -1,0 +1,557 @@
+// lakefish.fish: the fish of the lake and how they come to the lure: a
+// wanderer, a shadow that is drawn in, the nibbles, the strike, the lurker
+// that lies under the bobber, the fish that bolts. And the wait: the
+// candidate picked for the cast, the driftwood snag, the twitch, the spook.
+// Pure.
+
+import std.list
+import kit.num
+import kit.juice
+import lakefish.rules
+import lakefish.rules (Species, Trip, Lure, Spawn)
+import lakefish.board
+import lakefish.board (Run, Fish)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const PI = 3.14159265358979
+
+// ── Making and retiring ────────────────────────────────────────────────
+
+// The first retired fish's slot, or null.
+free_slot(r: *Run) -> *Fish {
+    k = 0
+    while k < board.fish_count(r) {
+        o = board.fish_at(r, k)
+        if o.state == board.F_GONE { return o }
+        k = k + 1
+    }
+    return null
+}
+
+// The first fish of a kind that is wandering or lying in wait, or null.
+find_idle(r: *Run, species: int) -> *Fish {
+    k = 0
+    while k < board.fish_count(r) {
+        o = board.fish_at(r, k)
+        if o.species == species && (o.state == board.F_WANDER || o.state == board.F_LURK) { return o }
+        k = k + 1
+    }
+    return null
+}
+
+// A fish of `species` at (x, z): in a slot a retired fish left, or a new one.
+spawn_at(r: *Run, species: int, x: float, z: float) -> *Fish {
+    f = free_slot(r)
+    if f == null {
+        f = heap.new(Fish)
+        list.add_raw(r.fish, f as ptr)
+    }
+    f.serial = f.serial + 1
+    f.species = species
+    f.state = board.F_WANDER
+    f.x = x
+    f.z = z
+    f.hdg = board.between(r, 0.0, 6.0)
+    f.spd = board.between(r, 1.0, 1.8)
+    if rules.species_at(species).key == "cat" { f.spd = f.spd * 0.7 }
+    f.spd_base = 0.0
+    f.t = board.between(r, 0.0, 9.0)
+    f.nib = 0
+    f.ph = board.between(r, 0.0, 6.0)
+    f.twitch = 0
+    f.leap = 0.0
+    f.strike_t = 0.0
+    f.y_off = -0.35
+    f.scale = 1.0
+    f.shadow = 0.0
+    f.flopping = 0.0
+    f.tail = 0.0
+    f.roll = 0.0
+    f.pitch = 0.0
+    return f
+}
+
+// A fish at a random place of the open water.
+spawn_random(r: *Run, species: int) -> *Fish {
+    a = board.between(r, 0.0, 6.2832)
+    d = board.between(r, 14.0, 48.0)
+    return spawn_at(r, species, cos(a) * d, sin(a) * d)
+}
+
+// A fish of one of the trip's species, by chance.
+spawn_of_trip(r: *Run) -> *Fish {
+    t = board.trip_of(r)
+    n = list.size(t.spawns)
+    sp = (list.get_raw(t.spawns, board.gen_below(r, n)) as *Spawn).species
+    return spawn_random(r, sp)
+}
+
+retire(r: *Run, f: *Fish) {
+    if f == null { return }
+    f.state = board.F_GONE
+    f.shadow = 0.0
+    if r.candidate == (f as ptr) { r.candidate = null }
+    if r.bite_fish == (f as ptr) { r.bite_fish = null }
+}
+
+// The lake of a trip: every fish gone, then the trip's own.
+populate(r: *Run, t: *Trip) {
+    k = 0
+    while k < board.fish_count(r) {
+        board.fish_at(r, k).state = board.F_GONE
+        board.fish_at(r, k).shadow = 0.0
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(t.spawns) {
+        sp = list.get_raw(t.spawns, k) as *Spawn
+        i = 0
+        while i < sp.count {
+            _f = spawn_random(r, sp.species)
+            i = i + 1
+        }
+        k = k + 1
+    }
+}
+
+// How many fish are in the water now.
+alive(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < board.fish_count(r) {
+        if board.fish_at(r, k).state != board.F_GONE { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The nearest fish that is neither fleeing nor hooked, or null.
+nearest(r: *Run, x: float, z: float) -> *Fish {
+    best = null
+    bd = 1000000.0
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state != board.F_GONE && f.state != board.F_FLEE && f.state != board.F_HOOKED && f.state != board.F_LANDED {
+            d = (f.x - x) * (f.x - x) + (f.z - z) * (f.z - z)
+            if d < bd {
+                bd = d
+                best = f
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// How far a fish is from the lure.
+from_lure(r: *Run, f: *Fish) -> float {
+    return num.hypot(f.x - r.lure_x, f.z - r.lure_z)
+}
+
+approaching(f: *Fish) -> bool {
+    return f.state == board.F_ATTRACT || f.state == board.F_INSPECT || f.state == board.F_BITE || f.state == board.F_LURK
+}
+
+// ── The strike ─────────────────────────────────────────────────────────
+
+start_bite(r: *Run, f: *Fish) {
+    f.state = board.F_BITE
+    f.x = r.lure_x + board.between(r, -0.3, 0.3)
+    f.z = r.lure_z + board.between(r, -0.3, 0.3)
+    r.state = board.S_BITE
+    r.bite_fish = f as ptr
+    r.bite_t = 0.0
+    s = board.species_of(f)
+    r.bite_window = rules.bite_window(r.trip, board.lure_of(r).win, r.frenzy > 0.0, s.lurk)
+    r.last_bite = r.t
+    r.bob_dip = 0.3
+    board.sound(r, "bite", 0.0)
+    board.wave(r, r.lure_x, r.lure_z, 2.6, 1.1)
+    board.wave(r, r.lure_x, r.lure_z, 1.6, 0.6)
+    board.burst(r, "spray", r.lure_x, 0.2, r.lure_z, 20)
+    board.hint(r, "")
+    board.shake(r, 0.26)
+    board.hit_stop(r, 0.05)
+    board.sound(r, "tick", 0.0)
+}
+
+// The Mud Lurker is under the bobber when it lands: a bold shadow, no
+// approach, a strike window half the size. A twitch spooks it.
+plant_lurker(r: *Run) {
+    t = board.trip_of(r)
+    lurker = rules.species_named("lurker")
+    if !rules.has_species(t, lurker) { return }
+    f = find_idle(r, lurker)
+    if f == null { f = spawn_at(r, lurker, r.lure_x + board.between(r, -3.0, 3.0), r.lure_z + board.between(r, -3.0, 3.0)) }
+    a = board.between(r, 0.0, 6.28)
+    f.x = r.lure_x + cos(a) * 1.3
+    f.z = r.lure_z + sin(a) * 1.3
+    f.state = board.F_LURK
+    f.t = 0.0
+    f.strike_t = board.between(r, 1.5, 3.8)
+    f.twitch = 0
+    r.candidate = f as ptr
+    r.pick_t = 1000000000.0
+    board.ripple(r, f.x, f.z, 2.4, 1.0, "ripple_green")
+    board.burst(r, "silt", f.x, 0.1, f.z, 10)
+    board.hint(r, "A Mud Lurker is lying under the lure: WAIT, do not twitch")
+}
+
+// ── The fish's frame ───────────────────────────────────────────────────
+
+update(r: *Run, dt: float) {
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state != board.F_GONE { step_fish(r, f, dt) }
+        k = k + 1
+    }
+}
+
+step_fish(r: *Run, f: *Fish, dt: float) {
+    s = board.species_of(f)
+    f.t = f.t + dt
+    st = f.state
+    if st == board.F_WANDER {
+        f.hdg = f.hdg + sin(f.t * 0.6 + f.ph) * 0.9 * dt
+        f.x = f.x + cos(f.hdg) * f.spd * dt
+        f.z = f.z + sin(f.hdg) * f.spd * dt
+        rr = num.hypot(f.x, f.z)
+        if rr > 50.0 { f.hdg = atan2(0.0 - f.z, 0.0 - f.x) + board.between(r, -0.5, 0.5) }
+        if rr < 11.0 { f.hdg = atan2(f.z, f.x) + board.between(r, -0.5, 0.5) }
+        // never through the pier nor past the lens
+        dpz = num.hypot(f.x, f.z - board.PIERZ)
+        dcp = num.hypot(f.x - r.cam_x, f.z - r.cam_z)
+        if dpz < 10.0 || dcp < 7.0 {
+            f.hdg = atan2(f.z - board.PIERZ + board.between(r, -2.0, 2.0), f.x + board.between(r, -2.0, 2.0))
+        }
+    } else if st == board.F_LURK {
+        f.x = f.x + sin(f.t * 1.7 + f.ph) * 0.10 * dt
+        f.z = f.z + cos(f.t * 1.3 + f.ph) * 0.10 * dt
+        if board.chance(r, dt * 9.0) {
+            board.burst(r, "silt", f.x + board.between(r, -0.6, 0.6), 0.06, f.z + board.between(r, -0.6, 0.6), 1)
+        }
+        if board.chance(r, dt * 1.6) { board.ripple(r, f.x, f.z, 1.8, 0.9, "ripple_green") }
+        f.hdg = atan2(r.lure_z - f.z, r.lure_x - f.x) + sin(f.t * 2.2) * 0.5
+        if f.strike_t <= 0.0 { f.strike_t = board.between(r, 1.4, 3.6) }
+        if f.t > f.strike_t && from_lure(r, f) < 2.6 { start_bite(r, f) }
+    } else if st == board.F_ATTRACT {
+        dx = r.lure_x - f.x
+        dz = r.lure_z - f.z
+        d = num.hypot(dx, dz)
+        f.hdg = atan2(dz, dx)
+        if d > 0.9 {
+            sp = num.least(4.2, f.spd * 1.7)
+            f.x = f.x + dx / d * sp * dt
+            f.z = f.z + dz / d * sp * dt
+            if board.chance(r, dt * 1.5) { board.burst(r, "spray", f.x, 0.05, f.z, 1) }
+        } else {
+            f.state = board.F_INSPECT
+            f.t = 0.0
+            f.nib = 0
+            f.nib_t = board.between(r, 0.5, 1.1)
+            f.nib_start = 0.0
+            f.nib_gap = num.most(0.2, f.nib_t)
+            board.sound(r, "plop", 0.0)
+        }
+    } else if st == board.F_INSPECT {
+        a = atan2(f.z - r.lure_z, f.x - r.lure_x) + dt * 1.2
+        rr = num.hypot(f.x - r.lure_x, f.z - r.lure_z)
+        f.x = r.lure_x + cos(a) * num.most(rr, 0.8)
+        f.z = r.lure_z + sin(a) * num.most(rr, 0.8)
+        f.hdg = a + PI / 2.0
+        if f.t > f.nib_t {
+            if f.nib < 2 {
+                f.nib = f.nib + 1
+                r.bob_dip = 0.30
+                board.sound(r, "tick", 0.0)
+                board.wave(r, r.lure_x, r.lure_z, 1.5, 0.7)
+                board.burst(r, "spray", r.lure_x, 0.1, r.lure_z, 6)
+                gap = board.between(r, 0.62, 1.25)
+                if r.frenzy > 0.0 { gap = gap * 0.62 }
+                f.nib_gap = gap
+                f.nib_start = f.t
+                f.nib_t = f.t + gap
+                if f.nib == 1 {
+                    board.popup(r, "NIBBLE...", r.lure_x, 1.9, r.lure_z, juice.PLAIN)
+                } else {
+                    board.popup(r, "ONE MORE...", r.lure_x, 1.9, r.lure_z, juice.PLAIN)
+                }
+            } else {
+                start_bite(r, f)
+            }
+        }
+    } else if st == board.F_FLEE {
+        f.x = f.x + cos(f.hdg) * f.spd * 3.0 * dt
+        f.z = f.z + sin(f.hdg) * f.spd * 3.0 * dt
+        if f.t > 2.2 {
+            f.state = board.F_WANDER
+            f.t = 0.0
+        }
+        rr = num.hypot(f.x, f.z)
+        if rr > 52.0 {
+            f.x = f.x * 0.96
+            f.z = f.z * 0.96
+            f.hdg = f.hdg + PI
+        }
+    }
+    // what the view draws: depth, heading, the tail's swing
+    if f.state != board.F_LANDED && f.state != board.F_HOOKED {
+        dep = 0.34 + s.size * 0.22
+        if f.state == board.F_BITE || f.state == board.F_INSPECT || f.state == board.F_ATTRACT { dep = 0.09 + s.size * 0.05 }
+        f.y_off = 0.0 - dep
+        f.yaw = 0.0 - f.hdg
+        f.roll = sin(f.t * 6.0 + f.ph) * 0.06
+        f.pitch = 0.0
+        f.tail = sin(f.t * 8.0 + f.ph) * 0.55
+        if f.scale > 1.001 { f.scale = num.lerp(f.scale, 1.0, num.least(1.0, dt * 3.0)) }
+    }
+    shade(r, f, s, dt)
+    if s.glow != 0 && f.state != board.F_LANDED && board.chance(r, dt * 8.0) {
+        board.burst(r, "gold", f.x + board.between(r, -0.4, 0.4), 0.1, f.z + board.between(r, -0.4, 0.4), 1)
+    }
+}
+
+// The dark shape of the fish on the water: a hint while it wanders, bold
+// while it comes for the lure, bold always while it is on.
+shade(r: *Run, f: *Fish, s: *Species, dt: float) {
+    dy = num.most(0.0, f.y_off)
+    k = num.clamp(1.15 - dy * 1.5, 0.0, 1.0)
+    near = num.clamp(1.0 - from_lure(r, f) / 24.0, 0.0, 1.0)
+    op = 0.04
+    if f.state != board.F_LANDED { op = op + 0.38 * k }
+    if f.state == board.F_HOOKED { op = 0.60 }
+    if approaching(f) {
+        want = 0.26 + 0.46 * near
+        if f.state == board.F_LURK { want = 0.62 }
+        op = num.most(op, want)
+        if board.chance(r, dt * 7.0) { board.burst(r, "spray", f.x + board.between(r, -0.5, 0.5), 0.05, f.z + board.between(r, -0.5, 0.5), 1) }
+    }
+    dcam = num.hypot(f.x - r.cam_x, f.z - r.cam_z)
+    op = op * num.clamp((dcam - 4.0) / 7.0, 0.0, 1.0)
+    f.shadow = num.least(op, 0.72)
+    sw = s.size
+    if approaching(f) { sw = sw * 1.35 }
+    if f.state == board.F_HOOKED { sw = sw * 1.5 }
+    f.shadow_size = sw
+}
+
+// ── Who comes ──────────────────────────────────────────────────────────
+
+// The fish that will come for a cast: the nearest in a score that favours
+// the goal's species, deep water for trophies, chum, rises, the lure.
+pick_biter(r: *Run) -> *Fish {
+    best = null
+    bs = -1000000000.0
+    t = board.trip_of(r)
+    lu = board.lure_of(r)
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        ok = f.state != board.F_GONE && f.state != board.F_FLEE && f.state != board.F_HOOKED && f.state != board.F_LANDED && f.state != board.F_BITE
+        if ok {
+            d = from_lure(r, f)
+            if d <= 42.0 {
+                s = board.species_of(f)
+                want = 0.0
+                if t.goal_type == rules.GOAL_SPECIES && t.goal_species == f.species { want = 18.0 }
+                cast_d = num.hypot(r.lure_x, r.lure_z - board.PIERZ)
+                big = s.pts >= 420 && !s.junk
+                far = 0.0
+                if cast_d > 15.0 { far = 1.0 }
+                deep = 0.0
+                if big { deep = far * 22.0 } else { deep = far * -4.0 }
+                if big {
+                    reach = 0.55
+                    if cast_d > 15.0 { reach = 1.0 }
+                    deep = deep + lu.big * reach
+                }
+                sc = 0.0 - d + want + deep + board.between(r, 0.0, 6.0)
+                if r.chum_t > 0.0 && d < 18.0 {
+                    sc = sc + 26.0
+                    if big { sc = sc + 22.0 }
+                    if s.junk { sc = sc + 14.0 }
+                }
+                if r.rise_hot > 0.0 && d < 12.0 {
+                    sc = sc + 14.0
+                    if big { sc = sc + 12.0 }
+                }
+                if s.junk { sc = sc - 8.0 * (lu.junk - 1.0) }
+                if lu.dark > 0.0 && (t.pal == rules.NIGHT || t.pal == rules.FOG) { sc = sc + 6.0 }
+                if s.boss { sc = sc + 40.0 }
+                if sc > bs {
+                    bs = sc
+                    best = f
+                }
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// ── The wait ───────────────────────────────────────────────────────────
+
+update_wait(r: *Run, dt: float) {
+    r.wait_t = r.wait_t + dt
+    t = board.trip_of(r)
+    if r.snag_on {
+        r.snag_t = r.snag_t - dt
+        r.snag_shake = num.most(0.0, r.snag_shake - dt * 0.5)
+        if board.chance(r, dt * 9.0) { board.burst(r, "brown", r.lure_x + board.between(r, -0.4, 0.4), 0.12, r.lure_z + board.between(r, -0.4, 0.4), 1) }
+        if r.snag_t <= 0.0 {
+            r.snag_on = false
+            board.sound(r, "snap", 0.0)
+            board.shake(r, 0.28)
+            board.popup(r, "LINE SNAGGED ON A LOG!", r.lure_x, 1.0, r.lure_z, juice.BAD)
+            board.hint(r, "The driftwood tore it free: recast somewhere clear")
+            board.reel_in(r)
+            return
+        }
+        if r.snag_shake >= 1.0 {
+            r.snag_on = false
+            board.sound(r, "splash", 0.0)
+            board.burst(r, "spray", r.lure_x, 0.3, r.lure_z, 24)
+            board.wave(r, r.lure_x, r.lure_z, 3.4, 0.9)
+            board.popup(r, "WRENCHED FREE!", r.lure_x, 1.0, r.lure_z, juice.GOOD)
+            r.score = r.score + 20
+            board.hint(r, "Clean. Now wait for the strike")
+        }
+    }
+    if r.t - r.last_bite < 0.8 { return }
+    r.pick_t = r.pick_t - dt
+    f = board.candidate_of(r)
+    if f == null || (f.state != board.F_ATTRACT && f.state != board.F_INSPECT && f.state != board.F_BITE) {
+        if r.pick_t <= 0.0 {
+            f = pick_biter(r)
+            // nothing to look at for eight seconds is dead time: bring one in
+            if f == null || num.hypot(f.x - r.lure_x, f.z - r.lure_z) > 24.0 {
+                n = list.size(t.spawns)
+                sp = (list.get_raw(t.spawns, board.gen_below(r, n)) as *Spawn).species
+                if t.goal_type == rules.GOAL_SPECIES && board.chance(r, 0.45) { sp = t.goal_species }
+                a = atan2(r.lure_z - board.PIERZ, r.lure_x) + board.between(r, -1.1, 1.1)
+                rd = board.between(r, 15.0, 21.0)
+                nx = r.lure_x + cos(a) * rd
+                nz = r.lure_z + sin(a) * rd
+                rr = num.hypot(nx, nz)
+                if rr > 47.0 {
+                    nx = nx * 47.0 / rr
+                    nz = nz * 47.0 / rr
+                }
+                f = spawn_at(r, sp, nx, nz)
+            }
+            r.candidate = f as ptr
+            r.pick_t = 1000000000.0
+            f.state = board.F_ATTRACT
+        }
+    }
+    f = board.candidate_of(r)
+    if f != null && (f.state == board.F_ATTRACT || f.state == board.F_INSPECT) {
+        lu = board.lure_of(r)
+        dark = 0.0
+        if lu.dark > 0.0 && (t.pal == rules.NIGHT || t.pal == rules.FOG) { dark = lu.dark }
+        rush = lu.bite * (1.0 + dark)
+        if r.frenzy > 0.0 { rush = rush * 0.42 }
+        if r.chum_t > 0.0 { rush = rush * 0.55 }
+        if r.rise_hot > 0.0 { rush = rush * 0.72 }
+        if f.spd_base <= 0.0 { f.spd_base = f.spd }
+        f.spd = f.spd_base * (1.0 + num.clamp(r.wait_t * 0.12, 0.0, 0.9)) * num.clamp(rush, 0.3, 1.4)
+        if f.state == board.F_ATTRACT && from_lure(r, f) < 10.0 && board.chance(r, dt * 0.7) { board.wave(r, f.x, f.z, 1.2, 0.7) }
+    }
+    // the golden koi is shy anywhere but its own trip
+    if f != null && board.species_of(f).key == "gold" && r.trip != 2 && f.state == board.F_ATTRACT {
+        if board.chance(r, dt * 0.35 * board.lure_of(r).shy) {
+            board.flee(r, f)
+            r.pick_t = 2.0
+            board.hint(r, "The Golden Koi darts away... stay still")
+        }
+    }
+    if board.chance(r, dt * 0.9) { board.wave(r, r.lure_x, r.lure_z, 1.1, 0.8) }
+}
+
+// A click while you wait jerks the lure; over driftwood it wrenches.
+twitch(r: *Run) {
+    if r.snag_on {
+        r.snag_shake = num.least(1.0, r.snag_shake + 0.26)
+        r.bob_dip = 0.5
+        board.sound(r, "plop", 0.0)
+        board.wave(r, r.lure_x, r.lure_z, 2.2, 0.6)
+        board.burst(r, "brown", r.lure_x, 0.2, r.lure_z, 6)
+        board.shake(r, 0.08)
+        if r.snag_shake < 1.0 { board.hint(r, "Keep tapping! ${num.round(r.snag_shake * 100.0)}%") }
+        return
+    }
+    if r.t - r.twitch_t < 0.45 { return }
+    r.twitch_t = r.t
+    r.bob_dip = 0.42
+    board.sound(r, "plop", 0.0)
+    board.wave(r, r.lure_x, r.lure_z, 1.9, 0.7)
+    board.wave(r, r.lure_x, r.lure_z, 3.2, 1.0)
+    board.burst(r, "spray", r.lure_x, 0.12, r.lure_z, 8)
+    f = board.candidate_of(r)
+    if f != null && f.state == board.F_LURK {
+        f.twitch = f.twitch + 1
+        if f.twitch >= 2 {
+            board.flee(r, f)
+            r.pick_t = board.between(r, 3.0, 5.0)
+            board.popup(r, "YOU SPOOKED THE LURKER", r.lure_x, 1.0, r.lure_z, juice.BAD)
+            board.hint(r, "Too restless: an ambush hunter wants a still line")
+        } else {
+            board.hint(r, "It is right under the bobber... stop moving")
+        }
+        return
+    }
+    if f != null && (f.state == board.F_ATTRACT || f.state == board.F_INSPECT) {
+        f.twitch = f.twitch + 1
+        if f.spd_base > 0.0 { f.spd = f.spd_base * 1.35 } else { f.spd = f.spd * 1.35 }
+        if f.state == board.F_ATTRACT && board.chance(r, 0.5) {
+            f.state = board.F_INSPECT
+            f.t = 0.0
+            f.nib = 0
+            f.nib_t = board.between(r, 0.35, 0.7)
+        }
+        if f.twitch >= 2 && board.chance(r, 0.35) { board.hint(r, "Careful: it is spooked by the twitching") }
+    } else if board.chance(r, 0.4) {
+        board.hint(r, "Nothing interested... wait for the shadow")
+    }
+}
+
+// Clicking while the fish is working the bait scares it off: the fish and
+// the streak are lost, never a line.
+spook(r: *Run) -> bool {
+    f = board.candidate_of(r)
+    if f == null { return false }
+    board.flee(r, f)
+    r.candidate = null
+    r.pick_t = board.between(r, 1.3, 2.3)
+    board.burst(r, "spray", r.lure_x, 0.22, r.lure_z, 20)
+    board.wave(r, r.lure_x, r.lure_z, 3.4, 0.9)
+    board.wave(r, r.lure_x, r.lure_z, 2.0, 0.6)
+    board.popup(r, "SPOOKED IT!", r.lure_x, 1.2, r.lure_z, juice.BAD)
+    if r.combo >= 2 { board.popup(r, "STREAK LOST", r.lure_x, 2.1, r.lure_z, juice.BAD) }
+    r.combo = 0
+    board.sound(r, "snap", 0.0)
+    board.shake(r, 0.18)
+    board.hit_stop(r, 0.03)
+    board.hint(r, "It only NIBBLED: wait for the ring to close RED, then click")
+    return true
+}
+
+// The tell ring over the bobber: 0 far from the bite to 1 it is going now;
+// -1 when there is nothing to show.
+tell(r: *Run) -> float {
+    f = board.candidate_of(r)
+    if r.state != board.S_WAIT || f == null || r.snag_on { return -1.0 }
+    if f.state != board.F_INSPECT && f.state != board.F_ATTRACT { return -1.0 }
+    d = from_lure(r, f)
+    if d > 15.0 { return -1.0 }
+    if f.state == board.F_ATTRACT { return num.clamp(1.0 - d / 15.0, 0.0, 1.0) * 0.20 }
+    gap = num.most(0.2, f.nib_gap)
+    if gap <= 0.0 { gap = 0.8 }
+    return num.clamp(((f.nib as float) + num.clamp((f.t - f.nib_start) / gap, 0.0, 1.0)) / 3.0, 0.0, 1.0) * 0.80 + 0.14
+}

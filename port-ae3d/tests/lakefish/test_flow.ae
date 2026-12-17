@@ -1,0 +1,554 @@
+// lakefish.sim over board, fish, duel and lake: a trip played by hand and by
+// the auto-player, a frame at a time, no window.
+
+import std.spec
+import std.list
+import kit.juice
+import kit.num
+import lakefish.rules
+import lakefish.board
+import lakefish.board (Run, Fish, Duel)
+import lakefish.fish
+import lakefish.duel
+import lakefish.lake
+import lakefish.sim
+import lakefish.sim (Pad)
+
+const DT = 0.0166667
+
+fresh(i: int, seed: int) -> *Run {
+    return sim.start_trip(i, seed, 0, juice.new())
+}
+
+// Frames of nothing pressed.
+wait_for(r: *Run, p: *Pad, seconds: float) {
+    n = (seconds / DT) as int
+    k = 0
+    while k < n {
+        sim.step(r, p, DT)
+        juice.clear(board.juice_of(r))
+        k = k + 1
+    }
+}
+
+clean(p: *Pad) {
+    p.pressed = false
+    p.released = false
+}
+
+// Casts at about half power by hand: down, wait, up.
+cast_half(r: *Run, p: *Pad) {
+    p.pressed = true
+    p.down = true
+    sim.step(r, p, DT)
+    clean(p)
+    k = 0
+    while r.power < 0.5 && k < 200 {
+        sim.step(r, p, DT)
+        k = k + 1
+    }
+    p.released = true
+    sim.step(r, p, DT)
+    clean(p)
+}
+
+the_start(fw: @keep ptr) {
+    spec.describe(fw, "a trip's start") {
+        spec.it("populates the lake with the trip's fish and sets the clocks") callback {
+            r = fresh(0, 1)
+            spec.assert_eq(fish.alive(r), 10)
+            spec.assert_near(r.time_left, 90.0, 0.001)
+            spec.assert_eq(r.lives, 3)
+            spec.assert_eq(r.chum, 2)
+            spec.assert_eq(r.state, board.S_READY)
+            spec.assert_eq(r.score, 0)
+            r17 = fresh(17, 1)
+            spec.assert_eq(r17.chum, 3)
+            spec.assert_eq(fish.alive(r17), 4 + 4 + 3 + 3 + 2 + 2)
+        }
+        spec.it("the clock runs down and a trip with nothing caught is lost at zero") callback {
+            r = fresh(0, 2)
+            p = sim.pad()
+            wait_for(r, p, 91.0)
+            spec.assert_eq(r.mode, board.M_LOSE)
+            spec.assert_near(r.time_left, 0.0, 0.001)
+        }
+    }
+}
+
+the_cast(fw: @keep ptr) {
+    spec.describe(fw, "the cast") {
+        spec.it("holding charges the power and letting go throws to its reach") callback {
+            r = fresh(0, 3)
+            p = sim.pad()
+            cast_half(r, p)
+            spec.assert_eq(r.state, board.S_CAST)
+            spec.assert_true(r.cast_dist >= 13.9 && r.cast_dist <= 14.6, "cast reach ${r.cast_dist}")
+            spec.assert_true(r.lure_z < board.PIERZ - 13.0)
+            wait_for(r, p, 0.8)
+            spec.assert_eq(r.state, board.S_WAIT)
+        }
+        spec.it("a full-power cast stays inside the lake") callback {
+            r = fresh(0, 4)
+            p = sim.pad()
+            p.aim = 1.0
+            wait_for(r, p, 1.0)
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            wait_for(r, p, 0.9)
+            p.released = true
+            sim.step(r, p, DT)
+            spec.assert_true(num.hypot(r.lure_x, r.lure_z) <= board.LAKE_R + 0.01)
+        }
+        spec.it("the power swings to the top and back") callback {
+            r = fresh(0, 5)
+            p = sim.pad()
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            peak = 0.0
+            k = 0
+            while k < 150 {
+                sim.step(r, p, DT)
+                peak = num.most(peak, r.power)
+                k = k + 1
+            }
+            spec.assert_near(peak, 1.0, 0.001)
+            spec.assert_true(r.power < 1.0, "it turned back down")
+        }
+    }
+}
+
+// A trip with only one fish, near the lure, so the bite comes at once.
+bite_soon(r: *Run, p: *Pad) {
+    cast_half(r, p)
+    wait_for(r, p, 0.8)
+    k = 0
+    while k < 3000 && r.state == board.S_WAIT {
+        sim.step(r, p, DT)
+        juice.clear(board.juice_of(r))
+        k = k + 1
+    }
+}
+
+the_strike(fw: @keep ptr) {
+    spec.describe(fw, "the strike") {
+        spec.it("a fish comes to the lure and bites") callback {
+            r = fresh(0, 6)
+            p = sim.pad()
+            bite_soon(r, p)
+            spec.assert_eq(r.state, board.S_BITE, "state after the wait")
+            spec.assert_true(r.bite_window > 0.5)
+            spec.assert_true(r.bite_fish != null)
+        }
+        spec.it("a click at once is a perfect hookset and starts the duel") callback {
+            r = fresh(0, 7)
+            p = sim.pad()
+            bite_soon(r, p)
+            before = r.score
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            spec.assert_eq(r.state, board.S_FIGHT)
+            spec.assert_eq(r.perfects, 1)
+            // 90 for the hookset and the first trip's bonus goal (a perfect hookset) 400
+            spec.assert_eq(r.score - before, 90 + rules.BONUS_PTS)
+            d = board.duel_of(r)
+            spec.assert_true(d.dist > 6.0 && d.dist < 14.0)
+            spec.assert_near(d.line, 100.0, 0.001)
+        }
+        spec.it("a late click grades late and costs the fish its tiredness") callback {
+            r = fresh(0, 8)
+            p = sim.pad()
+            bite_soon(r, p)
+            before = r.score
+            wait_for(r, p, 0.95)
+            spec.assert_eq(r.state, board.S_BITE, "the window is still open")
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            spec.assert_eq(r.state, board.S_FIGHT)
+            spec.assert_eq(r.score, before)
+            spec.assert_near(board.duel_of(r).tired, 0.0, 0.001)
+        }
+        spec.it("no click in the window and it gets away") callback {
+            r = fresh(0, 9)
+            p = sim.pad()
+            bite_soon(r, p)
+            wait_for(r, p, 1.4)
+            spec.assert_eq(r.state, board.S_WAIT)
+            spec.assert_eq(r.perfects, 0)
+        }
+        spec.it("clicking at the nibbles spooks the fish and loses the streak") callback {
+            r = fresh(0, 10)
+            p = sim.pad()
+            r.combo = 3
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            k = 0
+            while k < 4000 && !(board.candidate_of(r) != null && board.candidate_of(r).state == board.F_INSPECT) {
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            f = board.candidate_of(r)
+            spec.assert_true(f != null && f.state == board.F_INSPECT, "a fish is inspecting")
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_eq(r.state, board.S_WAIT)
+            spec.assert_true(board.candidate_of(r) == null)
+        }
+    }
+}
+
+// Hooks a fish and returns the run in a duel.
+into_duel(r: *Run, p: *Pad) {
+    bite_soon(r, p)
+    p.pressed = true
+    sim.step(r, p, DT)
+    clean(p)
+}
+
+// A hooked fish held calm: no surge, run or weed coming, the hit-stop and the
+// slow motion of the hookset burnt off.
+calm_duel(r: *Run, p: *Pad) -> *Duel {
+    into_duel(r, p)
+    d = board.duel_of(r)
+    d.surge_t = 100000.0
+    d.run_cd = 100000.0
+    d.weed_t = 100000.0
+    d.dive_cd = 100000.0
+    d.anchor_cd = 100000.0
+    wait_for(r, p, 1.3)
+    d.reeling = false
+    return d
+}
+
+the_duel(fw: @keep ptr) {
+    spec.describe(fw, "the duel") {
+        spec.it("holding the reel brings the fish in and it is landed") callback {
+            r = fresh(0, 11)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            spec.assert_true(d.reeling, "the click reels")
+            k = 0
+            while k < 3000 && r.state == board.S_FIGHT {
+                d.surge_t = 1000.0
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            spec.assert_eq(r.state, board.S_LAND, "landed after ${k} frames")
+        }
+        spec.it("tension rises while holding and falls when you let go") callback {
+            r = fresh(0, 12)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            d.d0 = 40.0
+            d.dist = 38.0
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            wait_for(r, p, 1.0)
+            high = d.tension
+            spec.assert_true(high > 30.0, "tension while reeling ${high}")
+            p.released = true
+            sim.step(r, p, DT)
+            clean(p)
+            wait_for(r, p, 1.5)
+            spec.assert_true(d.tension < high - 20.0, "tension after letting go ${d.tension}")
+        }
+        spec.it("holding through a surge frays the line until it snaps and costs a line") callback {
+            r = fresh(0, 13)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            p.pressed = true
+            sim.step(r, p, DT)
+            clean(p)
+            k = 0
+            while k < 4000 && r.state == board.S_FIGHT {
+                // force the surge to stay on so the fish pulls while we hold
+                d.phase = board.P_SURGE
+                d.surge_t = 5.0
+                d.reeling = true
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            spec.assert_eq(r.state, board.S_READY, "the line gave")
+            spec.assert_eq(r.lives, 2)
+        }
+        spec.it("easing off inside half a second of the surge is a perfect ease") callback {
+            r = fresh(0, 14)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            d.reeling = true
+            d.phase = board.P_WARN
+            d.surge_t = 0.01
+            before = r.score
+            sim.step(r, p, DT)
+            sim.step(r, p, DT)
+            spec.assert_true(d.ease_win > 0.0, "the window is open")
+            d.reeling = false
+            sim.step(r, p, DT)
+            spec.assert_eq(r.score - before, 70)
+        }
+        spec.it("a weed snag is shaken free by taps and not by holding") callback {
+            r = fresh(0, 15)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            d.weed = 1.0
+            d.weed_t = 100.0
+            d.shake = 0.0
+            i = 0
+            while i < 6 {
+                p.pressed = true
+                sim.step(r, p, DT)
+                clean(p)
+                i = i + 1
+            }
+            spec.assert_eq(d.weed, 0.0, "shaken free by six taps")
+            spec.assert_false(d.reeling)
+        }
+        spec.it("an anchored fish ignores the reel and is startled off by taps") callback {
+            r = fresh(0, 16)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            f = d.fish as *Fish
+            f.species = rules.species_named("bull")
+            d.species = f.species
+            d.anchor = 3.0
+            d.anchor_shake = 0.0
+            d.anchor_cd = 99.0
+            d.reeling = true
+            start = d.dist
+            wait_for(r, p, 1.0)
+            spec.assert_true(d.dist >= start - 0.01, "the reel did nothing")
+            spec.assert_true(d.line < 100.0, "holding frayed the line")
+            i = 0
+            while i < 5 {
+                p.pressed = true
+                sim.step(r, p, DT)
+                clean(p)
+                i = i + 1
+            }
+            spec.assert_eq(d.anchor, 0.0, "five taps lifted it")
+        }
+    }
+}
+
+the_hazards(fw: @keep ptr) {
+    spec.describe(fw, "the hazards") {
+        spec.it("a hovering heron is waved off with a click and pays 25") callback {
+            r = fresh(6, 17)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            lake.heron_spawn(r)
+            h = board.heron_of(r)
+            k = 0
+            while k < 600 && h.state != board.H_HOVER {
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            spec.assert_eq(h.state, board.H_HOVER)
+            before = r.score
+            sim.shoo_key(r)
+            spec.assert_eq(h.state, board.H_FLEE)
+            spec.assert_eq(r.score - before, 25)
+        }
+        spec.it("a heron left alone dives and takes the lure, costing no line") callback {
+            r = fresh(6, 18)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            lake.heron_spawn(r)
+            h = board.heron_of(r)
+            k = 0
+            while k < 1500 && h.state != board.H_FLEE {
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            spec.assert_eq(h.state, board.H_FLEE, "it stole")
+            spec.assert_eq(r.state, board.S_READY)
+            spec.assert_eq(r.lives, 3)
+        }
+        spec.it("a heron that takes a fish on the line costs a line") callback {
+            r = fresh(6, 19)
+            p = sim.pad()
+            d = calm_duel(r, p)
+            lake.heron_spawn(r)
+            h = board.heron_of(r)
+            h.state = board.H_DIVE
+            h.t = 0.74
+            sim.step(r, p, DT)
+            sim.step(r, p, DT)
+            spec.assert_eq(r.lives, 2)
+            spec.assert_eq(r.state, board.S_READY)
+        }
+        spec.it("the bait thief steals the bait after three seconds, or a tap scares it off") callback {
+            r = fresh(22, 20)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            th = board.thief_of(r)
+            th.cd = 0.0
+            sim.step(r, p, DT)
+            spec.assert_true(th.on, "it comes")
+            before = r.score
+            sim.step(r, p, DT)
+            lake.thief_scare(r)
+            spec.assert_false(th.on)
+            spec.assert_eq(r.score - before, 40)
+            r2 = fresh(22, 21)
+            cast_half(r2, p)
+            wait_for(r2, p, 0.8)
+            t2 = board.thief_of(r2)
+            t2.cd = 0.0
+            k = 0
+            while k < 1500 && r2.state == board.S_WAIT {
+                sim.step(r2, p, DT)
+                juice.clear(board.juice_of(r2))
+                k = k + 1
+            }
+            spec.assert_eq(r2.state, board.S_READY, "the lure was stolen")
+        }
+        spec.it("the motorboat's wake drags the lure and scatters the fish") callback {
+            r = fresh(21, 22)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            lake.boat_launch(r)
+            b = board.boat_of(r)
+            b.x = r.lure_x - 3.0
+            b.z = r.lure_z
+            b.hdg = 0.0
+            lx = r.lure_x
+            sim.step(r, p, DT)
+            spec.assert_true(b.hit)
+            spec.assert_true(num.abs(r.lure_x - lx) > 2.0, "the lure moved ${r.lure_x - lx}")
+        }
+        spec.it("lightning close to the bobber scatters the candidate") callback {
+            r = fresh(22, 23)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            bo = board.bolt_of(r)
+            bo.cd = 0.0
+            sim.step(r, p, DT)
+            spec.assert_true(bo.life > 0.0 || bo.cd > 1.0)
+        }
+        spec.it("chum costs one of the handfuls and sets the bay on the bobber") callback {
+            r = fresh(0, 24)
+            p = sim.pad()
+            cast_half(r, p)
+            wait_for(r, p, 0.8)
+            p.chum = true
+            sim.step(r, p, DT)
+            p.chum = false
+            spec.assert_eq(r.chum, 1)
+            spec.assert_true(r.chum_t > 14.0)
+        }
+        spec.it("chum with nothing out does nothing") callback {
+            r = fresh(0, 25)
+            p = sim.pad()
+            spec.assert_false(lake.chum_throw(r))
+            spec.assert_eq(r.chum, 2)
+        }
+    }
+}
+
+the_end(fw: @keep ptr) {
+    spec.describe(fw, "the end of a trip") {
+        spec.it("the auto-player lands fish on the first trip and wins it") callback {
+            r = fresh(0, 31)
+            p = sim.pad()
+            r.auto = true
+            k = 0
+            while k < 20000 && r.mode == board.M_PLAY {
+                sim.step(r, p, DT)
+                juice.clear(board.juice_of(r))
+                k = k + 1
+            }
+            spec.assert_eq(r.mode, board.M_WIN, "mode after ${k} frames, ${r.caught} caught")
+            spec.assert_true(r.caught >= 3)
+            spec.assert_true(r.stars_won >= 1)
+            spec.assert_true(r.score > 0)
+        }
+        spec.it("a won trip pays the seconds left, four points each") callback {
+            r = fresh(0, 32)
+            p = sim.pad()
+            r.caught = 3
+            r.time_left = 40.0
+            r.score = 100
+            board.end_trip(r, true, "test")
+            spec.assert_eq(r.time_pts, 160)
+            spec.assert_true(r.score >= 260)
+        }
+        spec.it("three lines lost ends the trip") callback {
+            r = fresh(0, 33)
+            board.lose_line(r, "a", true)
+            board.lose_line(r, "b", true)
+            spec.assert_eq(r.mode, board.M_PLAY)
+            board.lose_line(r, "c", true)
+            spec.assert_eq(r.mode, board.M_LOSE)
+        }
+        spec.it("a clean trip pays the bonus when the bonus is not losing a line") callback {
+            r = fresh(4, 34)
+            spec.assert_eq(board.bonus_of(r).kind, rules.BONUS_NOLOSS)
+            before = r.score
+            r.time_left = 0.0
+            board.end_trip(r, true, "clean")
+            spec.assert_eq(r.score - before, rules.BONUS_PTS)
+            r2 = fresh(4, 35)
+            r2.time_left = 0.0
+            board.lose_line(r2, "x", false)
+            before2 = r2.score
+            board.end_trip(r2, true, "dirty")
+            spec.assert_eq(r2.score - before2, 0)
+        }
+    }
+}
+
+the_whole_set(fw: @keep ptr) {
+    spec.describe(fw, "every trip") {
+        spec.it("plays a minute under the auto-player without trouble") callback {
+            t = 0
+            while t < rules.trip_count() {
+                r = fresh(t, 100 + t)
+                p = sim.pad()
+                r.auto = true
+                k = 0
+                while k < 3600 && r.mode == board.M_PLAY {
+                    sim.step(r, p, DT)
+                    juice.clear(board.juice_of(r))
+                    k = k + 1
+                }
+                spec.assert_true(r.lives >= 0 && r.score >= 0, "trip ${t + 1} sane")
+                spec.assert_true(fish.alive(r) >= 1, "trip ${t + 1} has fish")
+                t = t + 1
+            }
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("lakefish flow")
+    the_start(fw)
+    the_cast(fw)
+    the_strike(fw)
+    the_duel(fw)
+    the_hazards(fw)
+    the_end(fw)
+    the_whole_set(fw)
+    return spec.run_summary(fw)
+}

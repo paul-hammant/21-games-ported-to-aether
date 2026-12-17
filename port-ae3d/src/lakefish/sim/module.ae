@@ -1,0 +1,376 @@
+// lakefish.sim: a trip played, one frame at a time: the pad's click and keys
+// made into the verbs (charge and cast, wait and twitch, strike, the duel,
+// the landing), the lake's own life stepped beside them, the clock, the
+// goal, the end. Pure: the window's mouse and keys come in as a Pad, and
+// what happens comes out through kit.juice and the run's own numbers.
+
+import std.list
+import ae3d.core
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import lakefish.rules
+import lakefish.rules (Trip, Species)
+import lakefish.board
+import lakefish.board (Run, Fish, Duel)
+import lakefish.fish
+import lakefish.duel
+import lakefish.lake
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+// What the player did this frame.
+struct Pad {
+    pressed: bool               // the button (or space) went down
+    down: bool                  // and is held
+    released: bool              // and let go
+    aim: float                  // the pointer across the frame, -1 to 1
+    steer: float                // A / D, -1 to 1
+    chum: bool                  // E went down
+    shoo: bool                  // S went down
+    reel_in: bool               // R went down
+}
+
+pad() -> *Pad { return heap.new(Pad) }
+
+// A trip begun: the lake populated, the clocks set, the lines and chum in
+// hand, the bonus chosen.
+start_trip(i: int, seed: int, lure_id: int, fx: *KitJuice) -> *Run {
+    r = board.new_run(i, seed, fx)
+    r.lure_id = lure_id
+    t = board.trip_of(r)
+    r.time_left = t.time
+    r.auto = false
+    r.bonus = rules.bonus_for(i) as ptr
+    fish.populate(r, t)
+    lake.reset(r, t)
+    r.pick_t = 0.0
+    r.hint = "Hold to charge a cast with the ${board.lure_of(r).name}, release to throw"
+    b = board.bonus_of(r)
+    r.hint = "${r.hint}   BONUS: ${b.words} +${rules.BONUS_PTS}"
+    return r
+}
+
+// ── Input ──────────────────────────────────────────────────────────────
+
+start_cast(r: *Run) {
+    duel.clear_trophy(r)
+    r.state = board.S_CHARGE
+    r.power = 0.0
+    r.pw_dir = 1.0
+    board.hint(r, "")
+}
+
+// The cast's landing spot at a power and an aim, kept inside the lake.
+target_of(power: float, aim: float) -> Vec2 {
+    d = rules.cast_dist(power)
+    x = sin(aim) * d
+    z = board.PIERZ - cos(aim) * d
+    rr = num.hypot(x, z)
+    if rr > board.LAKE_R {
+        x = x * board.LAKE_R / rr
+        z = z * board.LAKE_R / rr
+    }
+    return Vec2 { x: x, z: z }
+}
+
+struct Vec2 {
+    x: float
+    z: float
+}
+
+release_cast(r: *Run) {
+    r.cast_dist = rules.cast_dist(r.power)
+    g = target_of(r.power, r.aim)
+    r.lure_x = g.x
+    r.lure_z = g.z
+    r.cast_t = 0.0
+    r.state = board.S_CAST
+    r.candidate = null
+    r.pick_t = board.between(r, 1.0, 2.2)
+    board.sound(r, "cast", 0.0)
+    r.wait_t = 0.0
+    r.last_bite = r.t
+    fish.plant_lurker(r)
+    if board.chance(r, 0.5) { lake.rise_spawn(r, true) }
+}
+
+// The bobber in flight: the arc from the rod's tip to the water.
+cast_arc(r: *Run) -> Vec3 {
+    k = num.clamp(r.cast_t, 0.0, 1.0)
+    x = num.lerp(r.tip_x, r.lure_x, k)
+    z = num.lerp(r.tip_z, r.lure_z, k)
+    y = num.lerp(r.tip_y, 0.05, k) + sin(k * 3.14159265) * (0.45 + r.cast_dist * 0.035)
+    return core.vec3(x, y, z)
+}
+
+// A click while you wait: the thief first, then the heron, then the fish
+// that is working the bait (it spooks), else a twitch.
+wait_tap(r: *Run) {
+    th = board.thief_of(r)
+    if th.on {
+        lake.thief_scare(r)
+        return
+    }
+    if lake.hunting(r) {
+        lake.heron_shoo(r)
+        return
+    }
+    f = board.candidate_of(r)
+    if f != null && f.state == board.F_INSPECT {
+        _s = fish.spook(r)
+        return
+    }
+    fish.twitch(r)
+}
+
+pointer_down(r: *Run) {
+    if r.mode != board.M_PLAY { return }
+    if r.state == board.S_READY {
+        start_cast(r)
+    } else if r.state == board.S_BITE {
+        duel.hook_fish(r)
+    } else if r.state == board.S_WAIT {
+        wait_tap(r)
+    } else if r.state == board.S_FIGHT {
+        if !duel.shake_tap(r) { board.duel_of(r).reeling = true }
+    }
+}
+
+pointer_up(r: *Run) {
+    if r.mode != board.M_PLAY { return }
+    if r.state == board.S_CHARGE {
+        release_cast(r)
+    } else if r.state == board.S_FIGHT {
+        board.duel_of(r).reeling = false
+    }
+}
+
+// S: the heron while you fish, or a twitch while you wait.
+shoo_key(r: *Run) {
+    if r.mode != board.M_PLAY { return }
+    if r.state == board.S_WAIT {
+        wait_tap(r)
+    } else if lake.hunting(r) {
+        lake.heron_shoo(r)
+    }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// The clock as the game feels it: a hit-stop and slow motion on top of dt.
+feel(r: *Run, dt: float) -> float {
+    fx = board.juice_of(r)
+    sdt = juice.scaled(fx, dt)
+    if fx.hit_stop > 0.0 { sdt = 0.0 }
+    if r.slow > 0.0 {
+        r.slow = num.most(0.0, r.slow - dt)
+        sdt = sdt * num.lerp(0.28, 1.0, 1.0 - r.slow / 1.5)
+    }
+    return sdt
+}
+
+// The lake alone: what goes on in a menu and after a trip.
+idle(r: *Run, dt: float) {
+    r.t = r.t + dt
+    fish.update(r, dt)
+    lake.update_rises(r, dt)
+    r.bob_dip = num.lerp(r.bob_dip, 0.0, num.least(1.0, dt * 4.0))
+    ambient(r, dt)
+    duel.update_trophy(r, dt)
+    if r.state == board.S_LAND { duel.update_land(r, dt) }
+}
+
+// A fish breaks the surface somewhere out there.
+ambient(r: *Run, dt: float) {
+    r.amb_t = r.amb_t - dt
+    if r.amb_t <= 0.0 {
+        r.amb_t = board.between(r, 2.6, 6.5)
+        a = board.between(r, 0.0, 6.2832)
+        d = board.between(r, 12.0, 46.0)
+        jx = cos(a) * d
+        jz = sin(a) * d
+        if num.hypot(jx - r.cam_x, jz - r.cam_z) < 70.0 {
+            board.wave(r, jx, jz, 2.4, 1.2)
+            board.wave(r, jx, jz, 4.0, 1.7)
+            board.burst(r, "spray", jx, 0.15, jz, 10)
+        }
+    }
+}
+
+step(r: *Run, p: *Pad, raw_dt: float) {
+    dt = feel(r, num.least(raw_dt, 0.05))
+    if r.mode != board.M_PLAY {
+        idle(r, dt)
+        return
+    }
+    r.t = r.t + dt
+    r.pad_aim = p.aim
+    r.bob_dip = num.lerp(r.bob_dip, 0.0, num.least(1.0, dt * 4.0))
+    t = board.trip_of(r)
+    // the storm's thunder
+    if t.pal == rules.STORM {
+        r.thunder_t = r.thunder_t - dt
+        if r.thunder_t <= 0.0 {
+            r.thunder_t = board.between(r, 7.0, 16.0)
+            board.sound(r, "thunder", 0.0)
+            board.flash(r)
+            board.shake(r, 0.25)
+        }
+    }
+    ambient(r, dt)
+    // the clock
+    if !t.endless {
+        r.time_left = r.time_left - dt
+        if r.time_left <= 0.0 {
+            r.time_left = 0.0
+            board.end_trip(r, false, "The sun set before you finished the trip.")
+            return
+        }
+    } else {
+        stage = num.floor_int(r.elapsed / 45.0)
+        if stage != r.end_stage {
+            r.end_stage = stage
+            if stage > 0 {
+                h = board.heron_of(r)
+                h.cd = num.most(6.0, h.cd - 6.0)
+                k = 0
+                while k < board.fish_count(r) {
+                    f = board.fish_at(r, k)
+                    if f.state == board.F_WANDER { f.spd = f.spd * 1.06 }
+                    k = k + 1
+                }
+                board.announce(r, "THE NIGHT DEEPENS", 0.0, 4.2, board.PIERZ, juice.PLAIN)
+                board.hint(r, "Stage ${stage + 1}: the lake gets meaner")
+                board.sound(r, "combo", 4.0)
+                board.flash(r)
+            }
+        }
+    }
+    lake.update(r, dt, p.steer)
+    if r.auto { bot(r, dt) }
+    fish.update(r, dt)
+    // the player's verbs
+    if p.pressed { pointer_down(r) }
+    if p.released { pointer_up(r) }
+    if p.shoo { shoo_key(r) }
+    if p.chum { _c = lake.chum_throw(r) }
+    if p.reel_in { board.reel_in(r) }
+    if r.mode != board.M_PLAY { return }
+    // the state of the cast
+    if r.state == board.S_READY {
+        r.aim = num.lerp(r.aim, num.clamp(p.aim, -1.0, 1.0) * 0.85, num.least(1.0, dt * 6.0))
+    } else if r.state == board.S_CHARGE {
+        r.power = r.power + r.pw_dir * dt / 0.85
+        r.elapsed = r.elapsed + dt
+        if r.power > 1.0 {
+            r.power = 1.0
+            r.pw_dir = -1.0
+        }
+        if r.power < 0.0 {
+            r.power = 0.0
+            r.pw_dir = 1.0
+        }
+        r.aim = num.lerp(r.aim, num.clamp(p.aim, -1.0, 1.0) * 0.85, num.least(1.0, dt * 10.0))
+    } else if r.state == board.S_CAST {
+        r.cast_t = r.cast_t + dt / 0.62
+        if r.cast_t >= 1.0 {
+            r.state = board.S_WAIT
+            r.wait_t = 0.0
+            r.last_bite = r.t
+            duel.splash(r, r.lure_x, r.lure_z, false)
+            lg = lake.snag_log(r)
+            if lg >= 0 {
+                r.snag_on = true
+                r.snag_t = 3.0
+                r.snag_shake = 0.0
+                r.snag_log = lg
+                board.shake(r, 0.2)
+                board.sound(r, "weed", 0.0)
+                board.burst(r, "brown", r.lure_x, 0.25, r.lure_z, 18)
+                board.ripple(r, r.lure_x, r.lure_z, 3.0, 1.0, "ripple_brown")
+                board.hint(r, "CAUGHT IN THE DRIFTWOOD: TAP FAST to wrench it free!")
+            } else {
+                board.hint(r, "Watch the RING over your bobber: it shrinks and turns RED. CLICK on red. Click while it is green and you SPOOK the fish")
+            }
+        }
+    } else if r.state == board.S_WAIT {
+        fish.update_wait(r, dt)
+    } else if r.state == board.S_BITE {
+        r.bite_t = r.bite_t + dt
+        if r.bite_t > r.bite_window {
+            board.flee(r, r.bite_fish as *Fish)
+            r.bite_fish = null
+            board.popup(r, "It got away...", r.lure_x, 0.8, r.lure_z, juice.BAD)
+            r.state = board.S_WAIT
+            r.wait_t = 4.0
+            r.last_bite = r.t
+            board.hint(r, "Too slow! Click the instant you see STRIKE")
+        }
+    } else if r.state == board.S_FIGHT {
+        duel.update_fight(r, dt)
+    } else if r.state == board.S_LAND {
+        duel.update_land(r, dt)
+    }
+    duel.update_trophy(r, dt)
+    if r.goal_timer > 0.0 {
+        r.goal_timer = r.goal_timer - dt
+        if r.goal_timer <= 0.0 {
+            r.goal_timer = 0.0
+            if r.mode == board.M_PLAY { board.end_trip(r, true, "Goal complete!") }
+        }
+    }
+}
+
+// ── The auto-player ────────────────────────────────────────────────────
+
+// Plays the real verbs: casts, strikes, eases off the surges, taps the
+// weeds and the anchored fish, scares the thief and the heron. What the
+// demos and the frame-rate runs use.
+bot(r: *Run, dt: float) {
+    if r.bot_state != r.state {
+        r.bot_state = r.state
+        if r.state == board.S_READY {
+            r.bot_t = board.between(r, 0.3, 0.9)
+        } else if r.state == board.S_BITE {
+            r.bot_t = 0.0
+        } else {
+            r.bot_t = 0.4
+        }
+        r.bot_charge = board.between(r, 0.45, 0.8)
+    }
+    r.bot_t = r.bot_t - dt
+    if r.state == board.S_READY {
+        if r.bot_t <= 0.0 { start_cast(r) }
+    } else if r.state == board.S_CHARGE {
+        if r.power >= r.bot_charge {
+            r.pw_dir = 0.0
+            release_cast(r)
+            r.bot_t = board.between(r, 2.5, 4.5)
+        }
+    } else if r.state == board.S_BITE {
+        duel.hook_fish(r)
+    } else if r.state == board.S_WAIT {
+        if board.thief_of(r).on {
+            lake.thief_scare(r)
+            return
+        }
+        if r.snag_on {
+            fish.twitch(r)
+            return
+        }
+        if lake.hunting(r) { lake.heron_shoo(r) }
+    } else if r.state == board.S_FIGHT {
+        d = board.duel_of(r)
+        if d.anchor > 0.0 {
+            d.anchor_shake = num.least(1.0, d.anchor_shake + dt * 1.6)
+            return
+        }
+        if d.weed > 0.0 {
+            d.shake = num.least(1.0, d.shake + dt * 1.6)
+            return
+        }
+        d.reeling = !d.surging && !d.warning && d.tension < 78.0
+    }
+}

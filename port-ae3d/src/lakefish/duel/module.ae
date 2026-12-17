@@ -1,0 +1,714 @@
+// lakefish.duel: the hookset and the tension duel, then the landing: hold to
+// reel, ease off on the surge (and the run), tap out a weed snag or an
+// anchored fish, pump a diving one; the line frays in the red; a landed fish
+// leaps into the net and pays out. Pure.
+
+import std.list
+import kit.num
+import kit.juice
+import lakefish.rules
+import lakefish.rules (Species, Trip, Lure)
+import lakefish.board
+import lakefish.board (Run, Fish, Duel, Landing)
+import lakefish.fish
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern exp(x: float) -> float
+
+// ── The hookset ────────────────────────────────────────────────────────
+
+// The click at the strike: the fish is hooked, and the duel begins.
+hook_fish(r: *Run) {
+    f = r.bite_fish as *Fish
+    if f == null { return }
+    grade = rules.hook_grade(r.bite_t)
+    if grade == 2 {
+        r.perfects = r.perfects + 1
+        _b = board.check_bonus(r, 0)
+    }
+    f.state = board.F_HOOKED
+    f.leap = 0.0
+    f.scale = 1.28
+    s = board.species_of(f)
+    r.state = board.S_FIGHT
+    real_d = num.hypot(r.lure_x, r.lure_z - board.PIERZ)
+    d0 = num.clamp(real_d * 0.55, 6.5, 10.0) + s.size
+    splash(r, r.lure_x, r.lure_z, true)
+    d = board.duel_of(r)
+    d.species = f.species
+    d.fish = f as ptr
+    d.dist = d0
+    d.d0 = d0
+    d.tension = 18.0
+    d.line = 100.0
+    d.prog = 0.0
+    d.phase = board.P_CALM
+    d.surging = false
+    d.warning = false
+    d.reeling = false
+    d.surge_t = board.between(r, 0.9, 1.5)
+    d.weed = 0.0
+    d.weed_t = 1000000000.0
+    if board.trip_of(r).weeds { d.weed_t = board.between(r, 2.2, 4.5) }
+    d.shake = 0.0
+    d.entry = num.clamp(real_d - d0, 1.5, 16.0)
+    d.et = 0.0
+    d.dive = 0.0
+    d.dw = 0.0
+    d.dive_cd = board.between(r, 3.5, 6.5)
+    d.tired = rules.hook_tired(grade)
+    d.run = 0.0
+    d.run_cd = board.between(r, 2.0, 3.6)
+    d.ease_win = 0.0
+    d.ease_done = false
+    d.anchor = 0.0
+    d.anchor_shake = 0.0
+    d.anchor_cd = 0.0
+    d.wake_t = 0.0
+    d.frays = false
+    d.lane_x = 0.0
+    d.lane_z = board.PIERZ - d0
+    pts = rules.hook_bonus(grade)
+    if pts > 0 {
+        r.score = r.score + pts
+        tone = juice.GOOD
+        board.popup(r, "${rules.hook_name(grade)}  +${pts}", r.lure_x, 1.5, r.lure_z, tone)
+        if grade == 2 {
+            board.shake(r, 0.42)
+            board.hit_stop(r, 0.07)
+            board.slow_motion(r, 0.35)
+            board.flash(r)
+            board.sound(r, "perfect", 0.0)
+            board.burst(r, "mint", r.lure_x, 0.6, r.lure_z, 26)
+        } else {
+            board.sound(r, "hookset", 0.0)
+            board.shake(r, 0.22)
+        }
+    }
+    if grade == 0 { board.popup(r, rules.hook_name(0), r.lure_x, 1.5, r.lure_z, juice.BAD) }
+    board.sound(r, "hook", 0.0)
+    board.shake(r, 0.32)
+    board.hit_stop(r, 0.06)
+    board.hint(r, "")
+}
+
+// A splash at a place: sound, rings, spray.
+splash(r: *Run, x: float, z: float, big: bool) {
+    board.sound(r, "splash", 0.0)
+    if big { board.sound(r, "splash_big", 0.0) }
+    wide = 1.4
+    wider = 2.2
+    n = 16
+    if big {
+        wide = 2.2
+        wider = 3.4
+        n = 26
+    }
+    board.wave(r, x, z, wide, 0.8)
+    board.wave(r, x, z, wider, 1.2)
+    board.burst(r, "spray", x, 0.15, z, n)
+    if big { board.shake(r, 0.15) }
+}
+
+// The duel is over (landed, snapped, stolen): its fish put right.
+end_fight(r: *Run) {
+    d = board.duel_of(r)
+    d.reeling = false
+    d.surging = false
+    d.warning = false
+    d.frays = false
+    r.state = board.S_READY
+}
+
+// The line gave: the fish is gone, a line lost.
+snap_line(r: *Run) {
+    d = board.duel_of(r)
+    f = d.fish as *Fish
+    board.sound(r, "snap", 0.0)
+    end_fight(r)
+    if f != null {
+        f.scale = 1.0
+        board.flee(r, f)
+    }
+    d.fish = null
+    board.burst(r, "red", r.lure_x, 0.3, r.lure_z, 26)
+    board.wave(r, r.lure_x, r.lure_z, 5.0, 1.0)
+    board.shake(r, 0.45)
+    board.hit_stop(r, 0.05)
+    board.flash(r)
+    board.lose_line(r, "LINE SNAPPED!", true)
+    if r.mode == board.M_PLAY { board.hint(r, "The line snapped: ease off earlier on the red bar") }
+}
+
+// A tap while the duel runs: shakes a weed snag, or startles an anchored
+// fish; false when there is nothing to shake and the click is the reel's.
+shake_tap(r: *Run) -> bool {
+    d = board.duel_of(r)
+    if d.anchor > 0.0 {
+        d.anchor_shake = num.least(1.0, d.anchor_shake + 0.24)
+        board.sound(r, "weed", 0.0)
+        board.sound(r, "tick", 0.0)
+        board.burst(r, "brown", r.lure_x, 0.18, r.lure_z, 5)
+        board.ripple(r, r.lure_x, r.lure_z, 1.8, 0.6, "ripple_brown")
+        board.shake(r, 0.12)
+        return true
+    }
+    if d.weed <= 0.0 { return false }
+    d.shake = num.least(1.0, d.shake + 0.2)
+    board.sound(r, "weed", 0.0)
+    board.burst(r, "green", r.lure_x, 0.2, r.lure_z, 4)
+    board.shake(r, 0.10)
+    return true
+}
+
+// ── The duel's frame ───────────────────────────────────────────────────
+
+update_fight(r: *Run, dt: float) {
+    d = board.duel_of(r)
+    f = d.fish as *Fish
+    s = rules.species_at(d.species)
+    erm = 1.0
+    if s.erratic > 0.0 { erm = s.erratic }
+    // the entry: the fish is pulled from where it was into the fight lane
+    lane_x = 0.0
+    lane_z = board.PIERZ - d.dist
+    if d.et < 1.0 {
+        d.et = num.least(1.0, d.et + dt / 1.1)
+        k = 1.0 - (1.0 - d.et) * (1.0 - d.et)
+        lane_x = num.lerp(f.x, sin(r.t * 0.5 + f.ph) * 1.2, k)
+        lane_z = num.lerp(f.z, board.PIERZ - d.dist, k)
+    }
+    // the weed snag: tap to shake free before the line chokes
+    if d.weed > 0.0 {
+        d.weed_t = d.weed_t - dt
+        // the taps are checked before the weed's pull undoes them: the
+        // original undid them first and the snag could never be shaken free
+        freed = d.shake >= 1.0
+        if !freed { d.shake = num.most(0.0, d.shake - dt * 0.55) }
+        if board.chance(r, dt * 10.0) { board.burst(r, "green", lane_x + board.between(r, -0.5, 0.5), 0.12, lane_z + board.between(r, -0.5, 0.5), 1) }
+        if d.weed_t <= 0.0 {
+            d.weed = 0.0
+            d.weed_t = 1000000000.0
+            d.line = d.line - 34.0
+            board.shake(r, 0.3)
+            board.sound(r, "weed", 0.0)
+            board.sound(r, "snap", 0.0)
+            board.popup(r, "WEEDS DRAGGED THE LINE!", lane_x, 1.0, lane_z, juice.BAD)
+            board.hint(r, "Too slow: tap to shake the weeds off!")
+        } else if freed {
+            d.weed = 0.0
+            d.weed_t = 1000000000.0
+            board.sound(r, "splash", 0.0)
+            board.burst(r, "green", lane_x, 0.3, lane_z, 22)
+            board.ripple(r, lane_x, lane_z, 3.0, 0.8, "ripple_green")
+            board.popup(r, "SHOOK FREE!", lane_x, 1.0, lane_z, juice.GOOD)
+            r.score = r.score + 15
+        }
+    } else {
+        d.weed_t = d.weed_t - dt
+        if d.weed_t <= 0.0 && r.state == board.S_FIGHT {
+            d.weed = 1.0
+            d.weed_t = 2.6
+            d.shake = 0.0
+            board.sound(r, "weed", 0.0)
+            board.hint(r, "SNAGGED ON WEEDS: TAP to shake free!")
+            board.burst(r, "green", lane_x, 0.1, lane_z, 12)
+        }
+    }
+    // the run: a long peel of line; do not hold
+    if d.run > 0.0 {
+        d.run = d.run - dt
+        d.dist = num.least(d.d0 + 4.0, d.dist + dt * 1.7)
+        if board.chance(r, dt * 30.0) { board.burst(r, "white", f.x, 0.2, f.z, 3) }
+        if board.chance(r, dt * 8.0) { board.ripple(r, f.x, f.z, 2.2, 0.7, "ripple_cyan") }
+        if d.run <= 0.0 {
+            d.phase = board.P_CALM
+            d.surge_t = board.between(r, 0.7, 1.4)
+            board.hint(r, "It spent itself: reel!")
+        }
+    } else {
+        d.run_cd = d.run_cd - dt
+        if d.run_cd <= 0.0 && d.prog > 0.10 && d.prog < 0.92 && d.phase == board.P_CALM && d.weed <= 0.0 {
+            d.run = num.clamp(board.between(r, 1.0, 1.5) + s.size * 0.25, 1.0, 2.3) / (1.0 + (r.trip as float) * 0.02)
+            d.run_cd = board.between(r, 4.5, 8.5)
+            board.sound(r, "run", 0.0)
+            board.shake(r, 0.3)
+            board.hit_stop(r, 0.04)
+            board.popup(r, "RUN!", f.x, 1.1, f.z, juice.PLAIN)
+            board.hint(r, "IT IS RUNNING: LET THE LINE PEEL, DO NOT HOLD")
+        }
+    }
+    // the dive: the surge rule inverts; hold to pump, the line shreds
+    if s.dive > 0.0 && d.run <= 0.0 {
+        if d.dive > 0.0 {
+            d.dive = d.dive - dt
+            if board.chance(r, dt * 24.0) { board.burst(r, "white", f.x, 0.15, f.z, 2) }
+            if board.chance(r, dt * 6.0) { board.ripple(r, f.x, f.z, 2.6, 0.8, "ripple_cyan") }
+            if d.reeling {
+                d.line = d.line - dt * (9.0 + s.dive * 5.0)
+                d.frays = true
+                d.fray_now = true
+                if board.chance(r, dt * 16.0) { board.burst(r, "white", r.lure_x, 0.25, r.lure_z, 2) }
+            }
+            if d.dive <= 0.0 {
+                d.phase = board.P_CALM
+                d.surge_t = board.between(r, 0.7, 1.3)
+                board.hint(r, "It surfaced: now the surge rules")
+                board.sound(r, "splash", 0.0)
+            }
+        } else if d.dw > 0.0 {
+            d.dw = d.dw - dt
+            if d.dw <= 0.0 {
+                d.dive = board.between(r, 1.2, 2.0) * s.dive
+                board.sound(r, "run", 0.0)
+                board.shake(r, 0.26)
+                board.hit_stop(r, 0.03)
+                board.popup(r, "IT IS DIVING!", f.x, 1.0, f.z, juice.PLAIN)
+                board.hint(r, "IT IS DIVING: HOLD to pump it up, but the LINE will shred")
+                board.burst(r, "white", f.x, 0.2, f.z, 18)
+            }
+        } else {
+            d.dive_cd = d.dive_cd - dt
+            if d.dive_cd <= 0.0 && d.prog > 0.12 && d.prog < 0.90 && d.phase == board.P_CALM && d.weed <= 0.0 {
+                d.dw = 0.62
+                d.dive_cd = board.between(r, 5.5, 9.5)
+                board.sound(r, "tick", 0.0)
+                board.hint(r, "Something heavy is taking soundings...")
+                board.ripple(r, f.x, f.z, 2.0, 0.7, "ripple_cyan")
+            }
+        }
+    }
+    diving = d.dive > 0.0
+    // the anchor: the fish wedges on the bottom; only taps move it
+    if s.anchor > 0.0 && d.run <= 0.0 && !diving {
+        if d.anchor > 0.0 {
+            d.anchor = d.anchor - dt
+            if board.chance(r, dt * 14.0) { board.burst(r, "brown", f.x, 0.12, f.z, 1) }
+            if board.chance(r, dt * 4.0) { board.ripple(r, f.x, f.z, 2.0, 0.7, "ripple_brown") }
+            if d.reeling {
+                d.line = d.line - dt * (5.0 + s.anchor * 4.0)
+                d.frays = true
+                d.fray_now = true
+                if board.chance(r, dt * 10.0) { board.burst(r, "brown", r.lure_x, 0.2, r.lure_z, 2) }
+            }
+            if d.anchor_shake >= 1.0 {
+                d.anchor = 0.0
+                d.anchor_shake = 0.0
+                d.anchor_cd = board.between(r, 4.5, 7.5)
+                board.sound(r, "splash", 0.0)
+                board.shake(r, 0.22)
+                board.burst(r, "brown", f.x, 0.25, f.z, 24)
+                board.ripple(r, f.x, f.z, 3.2, 0.9, "ripple_brown")
+                board.popup(r, "IT LET GO OF THE BOTTOM!", f.x, 1.0, f.z, juice.GOOD)
+                board.hint(r, "It is off the floor: reel while it swims")
+            } else if d.anchor <= 0.0 {
+                d.anchor_cd = board.between(r, 4.0, 7.0)
+                board.hint(r, "It settled again: TAP to startle it")
+            }
+        } else {
+            if d.anchor_cd <= 0.0 { d.anchor_cd = board.between(r, 4.0, 7.0) }
+            d.anchor_cd = d.anchor_cd - dt
+            if d.anchor_cd <= 0.0 && d.prog > 0.10 && d.prog < 0.92 && d.phase == board.P_CALM && d.weed <= 0.0 {
+                d.anchor = board.between(r, 2.6, 3.6)
+                d.anchor_shake = 0.0
+                board.sound(r, "run", 0.0)
+                board.shake(r, 0.24)
+                board.popup(r, "IT IS ANCHORED!", f.x, 1.0, f.z, juice.PLAIN)
+                board.hint(r, "IT HAS WEDGED ON THE BOTTOM: TAP to startle it (do NOT hold)")
+                board.burst(r, "brown", f.x, 0.15, f.z, 18)
+            }
+        }
+    }
+    if d.anchor > 0.0 { d.anchor_shake = num.most(0.0, d.anchor_shake - dt * 0.30) }
+    // the fish tires as it loses ground
+    tired_k = 1.0 + num.clamp(d.prog * 1.15, 0.0, 1.15) + d.tired * 0.6
+    // the surge scheduler: calm, then the warning, then the surge
+    surge_mul = 1.0
+    if s.surge > 0.0 { surge_mul = s.surge }
+    if d.weed > 0.0 { surge_mul = surge_mul * 1.4 }
+    surge_mul = surge_mul / tired_k
+    if !diving { d.surge_t = d.surge_t - dt }
+    if d.surge_t <= 0.0 && !diving {
+        if d.phase == board.P_CALM {
+            d.phase = board.P_WARN
+            wind = 1.0
+            if s.erratic > 0.0 { wind = 1.35 }
+            d.surge_t = 0.62 / wind
+            board.sound(r, "tick", 0.0)
+            board.ripple(r, f.x, f.z, 1.7, 0.6, "ripple_red")
+            board.hint(r, "")
+        } else if d.phase == board.P_WARN {
+            d.phase = board.P_SURGE
+            d.surge_t = board.between(r, 0.55, 0.85 + s.size * 0.28) * surge_mul
+            // holding when it was telegraphed: ease off inside half a second
+            if d.reeling && !d.ease_done { d.ease_win = 0.5 }
+            board.sound(r, "splash", 0.0)
+            board.burst(r, "spray", f.x, 0.25, f.z, 16)
+            board.wave(r, f.x, f.z, 2.4, 0.9)
+            board.shake(r, 0.22)
+            f.leap = 0.55
+        } else {
+            d.phase = board.P_CALM
+            slowness = s.pull
+            if s.erratic > 0.0 { slowness = s.pull * 0.75 }
+            d.surge_t = board.between(r, 0.9, 1.9) / slowness
+        }
+    }
+    d.surging = d.phase == board.P_SURGE && !diving
+    d.warning = d.phase == board.P_WARN && !diving
+    // the ease: let go inside the window and the lake pays you
+    if d.ease_win > 0.0 {
+        d.ease_win = d.ease_win - dt
+        if !d.reeling {
+            d.ease_win = 0.0
+            d.ease_done = true
+            r.score = r.score + 70
+            board.popup(r, "PERFECT EASE  +70", f.x, 1.25, f.z, juice.GOOD)
+            board.burst(r, "mint", f.x, 0.5, f.z, 22)
+            board.ripple(r, f.x, f.z, 2.6, 0.8, "ripple_green")
+            board.sound(r, "perfect", 0.0)
+            board.hit_stop(r, 0.045)
+            board.shake(r, 0.20)
+            board.flash(r)
+            d.tired = d.tired + 0.25
+            board.hint(r, "That is how you fight a fish: ease on the surge, pump on the calm")
+        } else if d.ease_win <= 0.0 {
+            d.ease_win = 0.0
+            d.ease_done = true
+            board.popup(r, "EASED TOO LATE", f.x, 1.1, f.z, juice.BAD)
+        }
+    }
+    if f.leap > 0.0 { f.leap = num.most(0.0, f.leap - dt) }
+    // the tension
+    snagged = d.weed > 0.0
+    running = d.run > 0.0
+    target = 0.0
+    if diving {
+        if d.reeling { target = 128.0 } else { target = 6.0 }
+    } else if d.reeling {
+        if running {
+            target = 165.0
+        } else if d.surging {
+            target = 140.0
+        } else if snagged {
+            target = 70.0
+        } else {
+            target = 30.0 + s.pull * 14.0
+        }
+    } else {
+        if running {
+            target = 25.0
+        } else if d.surging {
+            target = -10.0
+        }
+    }
+    rate = 95.0
+    if diving {
+        if d.reeling { rate = 150.0 } else { rate = 120.0 }
+    } else if d.surging || running {
+        if d.reeling { rate = 300.0 } else { rate = 170.0 }
+    } else if d.reeling {
+        rate = 115.0
+    }
+    d.tension = d.tension + num.clamp(target - d.tension, 0.0 - rate * dt, rate * dt)
+    d.tension = num.clamp(d.tension, 0.0, 120.0)
+    // the line frays in the red
+    if d.tension >= 98.0 || (running && d.reeling && d.tension > 70.0) {
+        wear = 21.0
+        if s.armor { wear = 26.0 }
+        if running && d.reeling { wear = wear + 17.0 }
+        d.line = d.line - dt * wear
+        d.frays = true
+        if board.chance(r, dt * 14.0) { board.burst(r, "red", r.lure_x, 0.25, r.lure_z, 2) }
+    } else if d.fray_now {
+        // holding a diving or an anchored fish shreds the line: no mending
+        d.frays = true
+    } else {
+        d.line = num.least(100.0, d.line + dt * 16.0)
+        d.frays = d.line < 70.0
+    }
+    d.fray_now = false
+    if d.line <= 0.0 {
+        snap_line(r)
+        return
+    }
+    // the distance: the reel is slow; a surge takes line even if you let go
+    reel_spd = (2.85 - s.size * 0.42) * tired_k
+    if s.armor { reel_spd = reel_spd / 1.35 }
+    if s.slim > 0.0 { reel_spd = reel_spd * 0.9 }
+    if d.anchor > 0.0 {
+        d.dist = num.least(d.d0 + 3.0, d.dist + dt * 0.10)
+    } else if diving {
+        if d.reeling { d.dist = d.dist - dt * reel_spd * 0.58 } else { d.dist = d.dist + dt * 0.45 }
+    } else if d.reeling && !d.surging && !snagged && !running {
+        d.dist = d.dist - dt * reel_spd
+    } else if d.reeling && (d.surging || snagged) {
+        d.dist = d.dist + dt * (1.15 + s.pull * 0.30)
+    } else if d.surging {
+        d.dist = d.dist + dt * (0.55 + s.pull * 0.28)
+    } else if !running {
+        d.dist = d.dist + dt * 0.22
+    }
+    d.dist = num.clamp(d.dist, 4.6, d.d0 + 6.0)
+    d.prog = num.clamp(1.0 - d.dist / d.d0, 0.0, 1.0)
+    // the fish and the line's end: swims toward the pier on a lazy arc
+    thrash = 0.0
+    if d.reeling && !d.surging { thrash = sin(r.t * 9.5 + f.ph) * 0.5 }
+    side = sin(r.t * 1.15 * erm + f.ph) * num.least(4.8 * erm, d.dist * 0.34) + thrash
+    z = num.clamp(board.PIERZ - d.dist, 3.0, 60.0)
+    x = lane_x + 1.7
+    if d.et >= 1.0 { x = x + side * 0.5 }
+    f.x = x
+    f.z = z
+    leap_h = 0.0
+    if f.leap > 0.0 { leap_h = sin((1.0 - f.leap / 0.55) * 3.14159265) * 1.5 }
+    surf = 0.0
+    if diving { surf = surf - 0.20 }
+    if d.anchor > 0.0 { surf = surf - 0.34 }
+    up = 0.0
+    if d.surging { up = 0.12 }
+    f.y_off = surf + 0.17 + s.size * 0.09 + leap_h + up
+    // the head points along local +x; broadside to the lens, down-lake
+    cvx = x - r.cam_x
+    cvz = z - r.cam_z
+    cl = num.most(num.hypot(cvx, cvz), 0.001)
+    px2 = 0.0 - cvz / cl
+    pz2 = cvx / cl
+    if pz2 > 0.0 {
+        px2 = 0.0 - px2
+        pz2 = 0.0 - pz2
+    }
+    sw_rate = 2.1
+    sw_amp = 0.34
+    if d.surging {
+        sw_rate = 5.0
+        sw_amp = 0.46
+    }
+    swing = sin(r.t * sw_rate + f.ph) * sw_amp
+    d.broad = atan2(0.0 - pz2, px2)
+    f.yaw = d.broad + swing
+    if diving {
+        f.pitch = 0.62
+    } else if leap_h > 0.0 {
+        f.pitch = 0.0 - leap_h * 0.5
+    } else {
+        rate_p = 7.0
+        if d.surging { rate_p = 13.0 }
+        f.pitch = sin(r.t * rate_p) * num.least(0.45, 0.16 * erm)
+    }
+    tail_rate = 11.0
+    if d.surging { tail_rate = 24.0 }
+    f.tail = sin(r.t * tail_rate) * 0.75
+    f.roll = 0.0
+    r.lure_x = x
+    r.lure_z = z
+    d.lane_x = lane_x
+    d.lane_z = lane_z
+    wob = 0.0
+    if d.surging { wob = 0.35 } else if d.reeling { wob = 0.1 }
+    r.bob_dip = num.lerp(r.bob_dip, wob, num.least(1.0, dt * 8.0))
+    // the fish's wake, so it is never lost
+    d.wake_t = d.wake_t - dt
+    if d.wake_t <= 0.0 {
+        d.wake_t = 0.09
+        sc = num.most(0.6, s.size * 1.6)
+        board.burst(r, "white", x, 0.05, z, 1)
+        if board.chance(r, 0.5) { board.wave(r, x, z, 1.3 + sc * 0.3, 0.7) }
+    }
+    if d.surging && board.chance(r, dt * 26.0) { board.burst(r, "spray", x, 0.3, z, 3) }
+    if d.reeling && !d.surging && board.chance(r, dt * 10.0) { board.wave(r, x + board.between(r, -0.6, 0.6), z + board.between(r, -0.6, 0.6), 1.2, 0.6) }
+    if d.dist <= 4.7 { land_fish(r) }
+}
+
+// ── The landing ────────────────────────────────────────────────────────
+
+land_fish(r: *Run) {
+    d = board.duel_of(r)
+    f = d.fish as *Fish
+    l = board.landing_of(r)
+    l.t = 0.0
+    l.phase = 0
+    l.broad = d.broad
+    l.from_x = r.lure_x
+    l.from_z = r.lure_z
+    l.fish = f as ptr
+    l.species = d.species
+    end_fight(r)
+    f.state = board.F_LANDED
+    r.state = board.S_LAND
+    splash(r, r.lure_x, r.lure_z, true)
+    board.shake(r, 0.3)
+    board.hit_stop(r, 0.07)
+    board.slow_motion(r, 1.5)
+    board.burst(r, "spray", r.lure_x, 0.4, r.lure_z, 34)
+    board.wave(r, r.lure_x, r.lure_z, 7.0, 1.3)
+}
+
+// The landing's frame: the arc into the net, then the flop; the card pays out.
+update_land(r: *Run, dt: float) {
+    l = board.landing_of(r)
+    f = l.fish as *Fish
+    if l.phase == 0 {
+        l.t = l.t + dt / 1.25
+        k = num.clamp(l.t, 0.0, 1.0)
+        a = 1.0 - k
+        // the quadratic arc from the water to the net, peaking over the deck
+        f.x = l.from_x * a * a + 0.9 * 2.0 * a * k + board.NETX * k * k
+        f.z = l.from_z * a * a + (board.PIERZ + 1.4) * 2.0 * a * k + board.NETZ * k * k
+        f.y_off = 5.6 * 2.0 * a * k + board.NETY * k * k + 0.2 * a * a
+        f.yaw = (l.broad) * (1.0 - k) + (0.95 - k * 0.9) * k
+        f.pitch = 0.0 - k * 3.2
+        f.roll = sin(k * 16.0) * 0.34
+        f.scale = 1.28 - k * 0.32
+        if board.chance(r, dt * 45.0) { board.burst(r, "spray", f.x, f.y_off, f.z, 2) }
+        if k > 0.55 && board.chance(r, dt * 30.0) { board.burst(r, "gold", f.x, f.y_off, f.z, 1) }
+        if k >= 1.0 {
+            l.phase = 1
+            l.t = 0.0
+            f.x = board.NETX
+            f.z = board.NETZ
+            f.y_off = board.NETY + 0.11
+            f.yaw = 0.95
+            f.pitch = 0.0
+            f.roll = 0.0
+            board.sound(r, "splash", 0.0)
+            board.sound(r, "splash_big", 0.0)
+            board.sound(r, "tick", 0.0)
+            board.shake(r, 0.34)
+            board.hit_stop(r, 0.06)
+            board.flash(r)
+            board.burst(r, "spray", board.NETX, board.NETY + 0.1, board.NETZ, 30)
+            board.wave(r, l.from_x, l.from_z, 4.0, 1.0)
+        }
+    } else {
+        l.t = l.t + dt
+        s = exp(0.0 - l.t * 3.2)
+        th = sin(l.t * 22.0) * s
+        f.flopping = th
+        f.scale = 0.98
+        f.x = board.NETX + th * 0.05
+        f.y_off = board.NETY + 0.11 + num.abs(th) * 0.05
+        f.roll = th * 0.22
+        f.yaw = 0.95 + th * 0.5
+        f.tail = th * 1.2
+        if board.chance(r, dt * 22.0) { board.burst(r, "spray", board.NETX + board.between(r, -0.3, 0.3), board.NETY - 0.05, board.NETZ + board.between(r, -0.3, 0.3), 1) }
+        if l.t > 1.15 { finish_catch(r) }
+    }
+}
+
+// A fish on the net: weighed, scored, the streak, the records, the card.
+finish_catch(r: *Run) {
+    l = board.landing_of(r)
+    sp = l.species
+    s = rules.species_at(sp)
+    f = l.fish as *Fish
+    cm = rules.length_cm(s, board.rnd(r))
+    kg = rules.weight_kg(cm)
+    streak = r.combo
+    pts = rules.catch_points(s, cm, streak, board.lure_of(r), r.frenzy > 0.0)
+    mult = rules.combo_mult(streak) * board.lure_of(r).pts
+    if r.frenzy > 0.0 { mult = mult * 2.0 }
+    r.score = r.score + pts
+    if !s.junk {
+        r.caught = r.caught + 1
+        r.combo = r.combo + 1
+        r.best_combo = num.most_int(r.best_combo, r.combo)
+    }
+    board.add_landed(r, sp)
+    t = board.trip_of(r)
+    if !s.junk {
+        r.kg = r.kg + kg
+        if t.goal_type == rules.GOAL_WEIGHT {
+            board.popup(r, "${num.fixed(r.kg, 2)} KG ON THE SCALES", 0.0, 3.9, board.PIERZ, juice.GOOD)
+            if !board.goal_done(r) {
+                board.hint(r, "Keep going: ${num.fixed(num.most(0.0, t.goal_n - r.kg), 2)} kg to go")
+            }
+        }
+    }
+    if t.goal_type == rules.GOAL_SET && (t.set_a == sp || t.set_b == sp || t.set_c == sp) && board.landed(r, sp) == 1 {
+        r.score = r.score + 150
+        board.popup(r, "${s.name} counted  +150", 0.0, 3.6, board.PIERZ, juice.GOOD)
+        board.sound(r, "combo", 3.0)
+        board.slow_motion(r, 0.35)
+    }
+    r.last_species = sp
+    r.last_cm = cm
+    r.last_kg = kg
+    r.last_pts = pts
+    // the personal best of the species, and the trophy shelf
+    pbs = r.pb as int[]
+    is_record = !s.junk && cm > pbs[sp]
+    if is_record { pbs[sp] = cm }
+    shelf = r.journal as int[]
+    shelf[sp] = shelf[sp] + 1
+    r.save_dirty = true
+    r.record = is_record
+    _b = board.check_bonus(r, cm)
+    if s.junk {
+        board.sound(r, "lose", 0.0)
+        board.popup(r, "UGH: JUNK!", 0.0, 3.1, board.PIERZ, juice.BAD)
+        r.combo = 0
+    } else {
+        board.sound(r, "catch", (r.combo as float))
+        board.flash(r)
+    }
+    if s.junk {
+        board.burst(r, "brown", board.NETX, board.NETY + 0.4, board.NETZ, 12)
+    } else {
+        board.burst(r, "gold", board.NETX, board.NETY + 0.4, board.NETZ, 46)
+        board.burst(r, "confetti", board.NETX, board.NETY + 0.6, board.NETZ, 26)
+    }
+    board.burst(r, "spray", board.NETX, board.NETY + 0.3, board.NETZ, 24)
+    if r.combo >= 2 && !s.junk {
+        board.popup(r, "COMBO x${num.fixed(mult, 2)}  (${r.combo} in a row)", 0.0, 4.0, board.PIERZ, juice.GOOD)
+        board.burst(r, "mint", 0.0, 3.4, board.PIERZ, 30)
+        board.sound(r, "combo", (r.combo as float))
+    }
+    if is_record {
+        board.popup(r, "NEW LAKE RECORD!", 0.0, 4.8, board.PIERZ, juice.GOOD)
+        board.slow_motion(r, 0.5)
+        board.sound(r, "record", 0.0)
+    }
+    board.popup(r, "+${pts}", 0.0, 3.1, board.PIERZ, juice.PLAIN)
+    // the fish stays on the net a while for the photo
+    r.trophy = f as ptr
+    r.trophy_t = 0.0
+    _nf = fish.spawn_of_trip(r)
+    r.state = board.S_READY
+    r.aim = 0.0
+    if board.goal_done(r) {
+        r.ended_words = "Goal complete!"
+        board.hint(r, "Goal complete!")
+        r.goal_timer = 1.4
+    } else {
+        board.hint(r, "Nice catch! Hold to cast again")
+    }
+}
+
+// The fish lying on the net, until the next cast or three and a half seconds.
+update_trophy(r: *Run, dt: float) {
+    if r.trophy == null { return }
+    f = r.trophy as *Fish
+    r.trophy_t = r.trophy_t + dt
+    s = exp(0.0 - r.trophy_t * 1.1)
+    th = sin(r.trophy_t * 13.0) * s
+    f.flopping = th
+    f.roll = th * 0.16
+    f.tail = th * 0.9
+    f.x = board.NETX
+    f.z = board.NETZ
+    f.y_off = board.NETY + 0.11
+    f.yaw = 0.95
+    f.pitch = 0.0
+    f.scale = 0.98
+    if board.chance(r, dt * 8.0) { board.burst(r, "spray", board.NETX + board.between(r, -0.3, 0.3), board.NETY - 0.04, board.NETZ + board.between(r, -0.3, 0.3), 1) }
+    if r.trophy_t > 3.4 { clear_trophy(r) }
+}
+
+clear_trophy(r: *Run) {
+    if r.trophy == null { return }
+    fish.retire(r, r.trophy as *Fish)
+    r.trophy = null
+}

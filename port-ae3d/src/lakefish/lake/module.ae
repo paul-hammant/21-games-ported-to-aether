@@ -1,0 +1,808 @@
+// lakefish.lake: what happens on the water beside the fish: the heron that
+// comes for your lure, the feeding frenzy, the chum, the rising fish and
+// their rings, the drifting logs, the motorboat's wake, the lightning, the
+// bait thief, and your own steering of the lure. Pure.
+
+import std.list
+import kit.num
+import kit.juice
+import lakefish.rules
+import lakefish.rules (Trip, Spawn)
+import lakefish.board
+import lakefish.board (Run, Fish, Rise, Leaper, Log, Heron, Boat, Bolt, Thief)
+import lakefish.fish
+import lakefish.duel
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const PI = 3.14159265358979
+const TAU = 6.2831853
+
+// A trip's water: the logs laid out, every hazard's clock set.
+reset(r: *Run, t: *Trip) {
+    // logs
+    list.clear(r.logs)
+    k = 0
+    while k < t.drift {
+        g = heap.new(Log)
+        g.len = board.between(r, 2.4, 4.6)
+        a = board.between(r, 0.0, TAU)
+        d = board.between(r, 14.0, 36.0)
+        g.x = cos(a) * d
+        g.z = sin(a) * d
+        g.hdg = board.between(r, 0.0, 6.28)
+        g.spd = board.between(r, 0.10, 0.30)
+        g.ph = board.between(r, 0.0, 6.28)
+        g.rip = board.between(r, 0.0, 2.0)
+        list.add_raw(r.logs, g as ptr)
+        k = k + 1
+    }
+    r.snag_on = false
+    r.snag_log = -1
+    // the frenzy
+    r.frenzy = 0.0
+    r.frenzy_warned = false
+    r.frenzy_cd = 1000000000.0
+    if t.frenzy || t.endless { r.frenzy_cd = board.between(r, 13.0, 20.0) }
+    r.chum = rules.chum_start(t)
+    r.chum_t = 0.0
+    r.rise_hot = 0.0
+    r.ride_on = false
+    r.on_rise = false
+    r.rise_t = board.between(r, 1.0, 2.2)
+    k = 0
+    while k < board.RISES {
+        board.rise_at(r, k).t = -1.0
+        board.rise_at(r, k).life = 0.0
+        k = k + 1
+    }
+    k = 0
+    while k < board.LEAPS {
+        board.leaper_at(r, k).t = -1.0
+        k = k + 1
+    }
+    h = board.heron_of(r)
+    h.state = board.H_NONE
+    h.cd = board.between(r, 10.0, 16.0)
+    b = board.boat_of(r)
+    b.on = false
+    b.cd = board.between(r, 4.0, 9.0)
+    b.hit = false
+    th = board.thief_of(r)
+    th.on = false
+    th.cd = board.between(r, 9.0, 17.0)
+    bo = board.bolt_of(r)
+    bo.cd = board.between(r, 6.0, 12.0)
+    bo.life = 0.0
+    r.steer = 0.0
+    r.thunder_t = 8.0
+    r.amb_t = board.between(r, 2.0, 5.0)
+}
+
+// One frame of everything on the water.
+update(r: *Run, dt: float, steer: float) {
+    update_heron(r, dt)
+    update_drift(r, dt)
+    update_frenzy(r, dt)
+    update_rises(r, dt)
+    update_chum(r, dt)
+    update_boat(r, dt)
+    update_bolt(r, dt)
+    update_thief(r, dt)
+    update_steer(r, dt, steer)
+}
+
+// ── The heron ──────────────────────────────────────────────────────────
+
+hunting(r: *Run) -> bool {
+    h = board.heron_of(r)
+    return h.state == board.H_HOVER || h.state == board.H_DIVE
+}
+
+heron_spawn(r: *Run) {
+    h = board.heron_of(r)
+    h.state = board.H_IN
+    h.t = 0.0
+    a = board.between(r, 0.0, TAU)
+    h.x = cos(a) * 40.0
+    h.z = sin(a) * 40.0 + 20.0
+    h.y = 13.0
+    board.hint(r, "A heron is circling...")
+    board.sound(r, "bird", 0.0)
+}
+
+heron_shoo(r: *Run) {
+    h = board.heron_of(r)
+    h.state = board.H_FLEE
+    h.t = 0.0
+    board.sound(r, "bird", 0.0)
+    board.popup(r, "SHOO!", h.x, h.y + 1.0, h.z, juice.GOOD)
+    r.score = r.score + 25
+    board.burst(r, "white", h.x, h.y, h.z, 10)
+}
+
+// The heron's dive reaches the line: the lure goes, or the fish.
+heron_steal(r: *Run) {
+    h = board.heron_of(r)
+    board.sound(r, "splash", 0.0)
+    board.sound(r, "splash_big", 0.0)
+    board.shake(r, 0.4)
+    board.flash(r)
+    board.burst(r, "spray", r.lure_x, 0.4, r.lure_z, 26)
+    board.wave(r, r.lure_x, r.lure_z, 5.0, 1.1)
+    h.state = board.H_FLEE
+    h.t = 0.0
+    if r.state == board.S_FIGHT {
+        d = board.duel_of(r)
+        f = d.fish as *Fish
+        duel.end_fight(r)
+        board.flee(r, f)
+        d.fish = null
+        r.state = board.S_READY
+        r.aim = 0.0
+        board.lose_line(r, "THE HERON STOLE YOUR FISH", true)
+    } else {
+        board.flee(r, r.bite_fish as *Fish)
+        r.bite_fish = null
+        r.state = board.S_READY
+        r.aim = 0.0
+        board.lose_line(r, "THE HERON STOLE YOUR LURE", false)
+    }
+    if r.mode == board.M_PLAY { board.hint(r, "Wave it off with CLICK or S next time!") }
+}
+
+update_heron(r: *Run, dt: float) {
+    h = board.heron_of(r)
+    dx = r.lure_x
+    dz = r.lure_z - board.PIERZ
+    ln = num.most(num.hypot(dx, dz), 0.001)
+    ux = dx / ln
+    uz = dz / ln
+    px = 0.0 - uz
+    pz = ux
+    t = board.trip_of(r)
+    if h.state == board.H_NONE {
+        if r.mode != board.M_PLAY { return }
+        line_out = (r.state == board.S_WAIT || r.state == board.S_BITE || r.state == board.S_FIGHT)
+        if line_out { h.cd = h.cd - dt } else { h.cd = h.cd - dt * 0.35 }
+        if h.cd <= 0.0 && (t.heron || t.endless) && line_out {
+            heron_spawn(r)
+            h.cd = board.between(r, 16.0, 26.0)
+        }
+        return
+    }
+    h.t = h.t + dt
+    tx = r.lure_x
+    tz = r.lure_z
+    if h.state == board.H_IN {
+        a = atan2(h.z - 46.0, h.x) + dt * 0.75
+        k = num.clamp(h.t / 3.2, 0.0, 1.0)
+        rr = num.lerp(24.0, 9.0, k)
+        nx = cos(a) * rr
+        nz = 46.0 + sin(a) * rr * 0.6 - 6.0
+        h.hdg = atan2(0.0 - (nz - h.z), nx - h.x)
+        h.x = nx
+        h.z = nz
+        h.y = num.lerp(7.5, 3.4, k)
+        if h.t > 3.2 {
+            h.state = board.H_HOVER
+            h.t = 0.0
+            board.sound(r, "bird", 0.0)
+            board.hint(r, "HERON OVER THE BOBBER: CLICK or press S to wave it off!")
+        }
+    } else if h.state == board.H_HOVER {
+        h.x = num.lerp(h.x, tx + ux * 4.2 + px * 1.3 + sin(r.t * 1.6) * 0.6, num.least(1.0, dt * 2.2))
+        h.z = num.lerp(h.z, tz + uz * 4.2 + pz * 1.3 + cos(r.t * 1.3) * 0.5, num.least(1.0, dt * 2.2))
+        h.y = num.lerp(h.y, 2.9 + sin(r.t * 3.0) * 0.25, num.least(1.0, dt * 3.0))
+        h.hdg = atan2(0.0 - (tz - h.z), tx - h.x)
+        if h.t > 3.0 {
+            h.state = board.H_DIVE
+            h.t = 0.0
+            board.sound(r, "bird", 0.0)
+        }
+    } else if h.state == board.H_DIVE {
+        k = num.clamp(h.t / 0.75, 0.0, 1.0)
+        h.x = num.lerp(h.x, tx, k * 0.30)
+        h.z = num.lerp(h.z, tz, k * 0.30)
+        h.y = num.lerp(2.9, 0.4, k * k)
+        h.hdg = atan2(0.0 - (tz - h.z), tx - h.x)
+        if k >= 1.0 { heron_steal(r) }
+    } else if h.state == board.H_FLEE {
+        h.y = h.y + dt * 7.0
+        h.x = h.x + cos(h.t * 1.2) * dt * 14.0
+        h.z = h.z + sin(h.t * 1.2) * dt * 14.0
+        if h.t > 2.6 {
+            h.state = board.H_NONE
+            h.cd = board.between(r, 14.0, 24.0)
+        }
+    }
+    if h.state != board.H_NONE && board.chance(r, dt * 3.0) { board.burst(r, "white", h.x, h.y - 0.4, h.z, 1) }
+}
+
+// ── Driftwood ──────────────────────────────────────────────────────────
+
+update_drift(r: *Run, dt: float) {
+    k = 0
+    while k < list.size(r.logs) {
+        d = board.log_at(r, k)
+        d.hdg = d.hdg + sin(r.t * 0.13 + d.ph) * 0.22 * dt
+        d.x = d.x + cos(d.hdg) * d.spd * dt
+        d.z = d.z + sin(d.hdg) * d.spd * dt
+        rr = num.hypot(d.x, d.z)
+        if rr > 42.0 { d.hdg = atan2(0.0 - d.z, 0.0 - d.x) + board.between(r, -0.4, 0.4) }
+        if d.z > board.PIERZ - 4.0 && num.abs(d.x) < 5.0 { d.hdg = atan2(board.PIERZ - 14.0 - d.z, 0.0 - d.x) }
+        d.rip = d.rip - dt
+        if d.rip <= 0.0 {
+            d.rip = board.between(r, 0.9, 2.2)
+            board.wave(r, d.x, d.z, 1.4, 0.9)
+        }
+        k = k + 1
+    }
+}
+
+// The log the lure lies on, or -1.
+snag_log(r: *Run) -> int {
+    k = 0
+    while k < list.size(r.logs) {
+        d = board.log_at(r, k)
+        if num.hypot(d.x - r.lure_x, d.z - r.lure_z) < d.len * 0.42 + 0.7 { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+// ── The frenzy ─────────────────────────────────────────────────────────
+
+frenzy_start(r: *Run) {
+    r.frenzy = 11.0
+    r.frenzy_cd = board.between(r, 17.0, 26.0)
+    board.sound(r, "record", 0.0)
+    board.flash(r)
+    board.shake(r, 0.22)
+    board.hint(r, "THEY ARE BOILING: every fish is x2 and bites instantly!")
+    i = 0
+    while i < 7 {
+        a = board.between(r, 0.0, TAU)
+        d = board.between(r, 9.0, 15.0)
+        nx = r.lure_x + cos(a) * d
+        nz = r.lure_z + sin(a) * d
+        rr = num.hypot(nx, nz)
+        if rr > 46.0 {
+            nx = nx * 46.0 / rr
+            nz = nz * 46.0 / rr
+        }
+        t = board.trip_of(r)
+        n = list.size(t.spawns)
+        sp = (list.get_raw(t.spawns, board.gen_below(r, n)) as *Spawn).species
+        _f = fish.spawn_at(r, sp, nx, nz)
+        i = i + 1
+    }
+    i = 0
+    while i < 26 {
+        a = board.between(r, 0.0, TAU)
+        d = board.between(r, 2.0, 13.0)
+        board.wave(r, r.lure_x + cos(a) * d, r.lure_z + sin(a) * d, board.between(r, 1.5, 3.4), 1.0)
+        i = i + 1
+    }
+    board.burst(r, "spray", r.lure_x, 0.3, r.lure_z, 30)
+}
+
+update_frenzy(r: *Run, dt: float) {
+    t = board.trip_of(r)
+    if !t.frenzy && !t.endless { return }
+    if r.mode != board.M_PLAY { return }
+    if r.frenzy > 0.0 {
+        r.frenzy = r.frenzy - dt
+        if board.chance(r, dt * 8.0) {
+            a = board.between(r, 0.0, TAU)
+            d = board.between(r, 1.0, 10.0)
+            board.wave(r, r.lure_x + cos(a) * d, r.lure_z + sin(a) * d, board.between(r, 1.2, 2.6), 0.8)
+        }
+        if r.frenzy <= 0.0 {
+            r.frenzy = 0.0
+            board.hint(r, "The school has moved on.")
+        }
+    } else {
+        r.frenzy_cd = r.frenzy_cd - dt
+        if r.frenzy_cd <= 2.5 && !r.frenzy_warned {
+            r.frenzy_warned = true
+            board.sound(r, "bird", 0.0)
+            board.hint(r, "Something is stirring out in the bay...")
+            i = 0
+            while i < 5 {
+                a = board.between(r, 0.0, TAU)
+                d = board.between(r, 16.0, 26.0)
+                board.wave(r, cos(a) * d, sin(a) * d, 2.4, 1.4)
+                i = i + 1
+            }
+        }
+        if r.frenzy_cd <= 0.0 {
+            frenzy_start(r)
+            r.frenzy_warned = false
+        }
+    }
+}
+
+// ── Chum ───────────────────────────────────────────────────────────────
+
+// E: a handful over the bobber. The bay turns on it, the junk and the heron
+// with it.
+chum_throw(r: *Run) -> bool {
+    if r.mode != board.M_PLAY { return false }
+    if r.state != board.S_WAIT && r.state != board.S_BITE {
+        if r.state == board.S_READY { board.hint(r, "Cast out first: you cannot chum dry land") }
+        return false
+    }
+    if r.chum <= 0 {
+        board.sound(r, "ui", 0.0)
+        board.hint(r, "The chum bucket is empty")
+        board.popup(r, "NO CHUM LEFT", r.lure_x, 1.2, r.lure_z, juice.BAD)
+        return false
+    }
+    r.chum = r.chum - 1
+    r.chum_t = 15.0
+    r.chum_x = r.lure_x
+    r.chum_z = r.lure_z
+    board.sound(r, "splash", 0.0)
+    board.sound(r, "plop", 0.0)
+    board.burst(r, "bread", r.lure_x, 0.5, r.lure_z, 44)
+    i = 0
+    while i < 5 {
+        board.ripple(r, r.lure_x + board.between(r, -1.4, 1.4), r.lure_z + board.between(r, -1.4, 1.4), board.between(r, 1.8, 3.4), 0.9, "ripple_brown")
+        i = i + 1
+    }
+    board.popup(r, "CHUMMED!", r.lure_x, 1.4, r.lure_z, juice.PLAIN)
+    board.shake(r, 0.10)
+    h = board.heron_of(r)
+    h.cd = num.least(h.cd, board.between(r, 1.6, 3.4))
+    f = board.candidate_of(r)
+    if f != null && (f.state == board.F_ATTRACT || f.state == board.F_INSPECT) {
+        base = f.spd
+        if f.spd_base > 0.0 { base = f.spd_base }
+        f.spd = base * 1.7
+    }
+    r.pick_t = num.least(r.pick_t, 0.35)
+    board.hint(r, "Chum is sinking: everything nearby is coming. The heron smells it too.")
+    return true
+}
+
+update_chum(r: *Run, dt: float) {
+    if r.chum_t <= 0.0 { return }
+    r.chum_t = r.chum_t - dt
+    k = num.clamp(r.chum_t / 15.0, 0.0, 1.0)
+    s = 4.6 + (1.0 - k) * 3.6
+    if board.chance(r, dt * 30.0) {
+        a = board.between(r, 0.0, TAU)
+        rr = board.between(r, 0.4, s * 0.44)
+        board.burst(r, "bread", r.chum_x + cos(a) * rr, 0.1, r.chum_z + sin(a) * rr, 1)
+    }
+    if board.chance(r, dt * 3.0) { board.ripple(r, r.chum_x + board.between(r, -1.6, 1.6), r.chum_z + board.between(r, -1.6, 1.6), board.between(r, 1.2, 2.4), 0.8, "ripple_brown") }
+    if r.chum_t <= 0.0 { board.hint(r, "The chum cloud has drifted away.") }
+}
+
+// ── Rises ──────────────────────────────────────────────────────────────
+
+free_rise(r: *Run) -> *Rise {
+    k = 0
+    while k < board.RISES {
+        o = board.rise_at(r, k)
+        if o.t < 0.0 { return o }
+        k = k + 1
+    }
+    return null
+}
+
+rise_spawn(r: *Run, near_lure: bool) {
+    s = free_rise(r)
+    if s == null { return }
+    x = 0.0
+    z = 0.0
+    if near_lure {
+        a = board.between(r, 0.0, TAU)
+        rd = board.between(r, 1.2, 2.6)
+        x = r.lure_x + cos(a) * rd
+        z = r.lure_z + sin(a) * rd
+    } else {
+        a = board.between(r, 0.0, TAU)
+        rd = board.between(r, 11.0, 46.0)
+        x = cos(a) * rd
+        z = sin(a) * rd
+    }
+    if num.hypot(x, z - board.PIERZ) < 7.0 { return }
+    s.x = x
+    s.z = z
+    s.t = 0.0
+    s.life = 0.0
+    s.slick = board.between(r, 4.2, 6.4)
+    s.popped = false
+}
+
+leap_fish(r: *Run, x: float, z: float) {
+    k = 0
+    while k < board.LEAPS {
+        l = board.leaper_at(r, k)
+        if l.t < 0.0 {
+            l.t = 0.0
+            l.x = x
+            l.z = z
+            l.hdg = board.between(r, 0.0, 6.28)
+            l.h = board.between(r, 0.9, 1.7)
+            return
+        }
+        k = k + 1
+    }
+}
+
+update_rises(r: *Run, dt: float) {
+    r.rise_t = r.rise_t - dt
+    if r.rise_t <= 0.0 {
+        r.rise_t = board.between(r, 2.2, 4.4)
+        rise_spawn(r, false)
+    }
+    k = 0
+    while k < board.RISES {
+        s = board.rise_at(r, k)
+        if s.t >= 0.0 {
+            s.t = s.t + dt
+            if s.life <= 0.0 {
+                if s.t >= 1.15 {
+                    // it rises
+                    leap_fish(r, s.x, s.z)
+                    s.life = 1.45
+                    s.t = 0.0
+                    s.popped = true
+                    board.wave(r, s.x, s.z, 3.0, 1.2)
+                    board.wave(r, s.x, s.z, 4.8, 1.6)
+                    board.wave(r, s.x, s.z, 2.0, 0.7)
+                    board.burst(r, "spray", s.x, 0.12, s.z, 14)
+                    if board.chance(r, 0.5) && num.hypot(s.x - r.cam_x, s.z - r.cam_z) < 32.0 { board.sound(r, "plop", 0.0) }
+                    if r.mode == board.M_PLAY && (r.state == board.S_WAIT || r.state == board.S_BITE) {
+                        if num.hypot(s.x - r.lure_x, s.z - r.lure_z) < 3.4 {
+                            r.rise_hot = 4.0
+                            board.popup(r, "RISING WATER!", s.x, 0.9, s.z, juice.GOOD)
+                            r.score = r.score + 25
+                            h = board.heron_of(r)
+                            if h.state == board.H_NONE { h.cd = num.least(h.cd, board.between(r, 4.0, 8.0)) }
+                            f = fish.nearest(r, r.lure_x, r.lure_z)
+                            if f != null && (f.state == board.F_WANDER || f.state == board.F_FLEE) {
+                                f.state = board.F_ATTRACT
+                                f.spd = f.spd * 1.5
+                                r.candidate = f as ptr
+                            }
+                        }
+                    }
+                }
+            } else if s.t / s.life >= 1.0 {
+                s.t = -1.0
+                s.life = 0.0
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < board.LEAPS {
+        l = board.leaper_at(r, k)
+        if l.t >= 0.0 {
+            l.t = l.t + dt
+            if l.t / 0.95 >= 1.0 { l.t = -1.0 }
+        }
+        k = k + 1
+    }
+    if r.rise_hot > 0.0 { r.rise_hot = r.rise_hot - dt }
+}
+
+// ── The motorboat ──────────────────────────────────────────────────────
+
+boat_launch(r: *Run) {
+    b = board.boat_of(r)
+    dir = 1.0
+    if board.chance(r, 0.5) { dir = -1.0 }
+    b.x = 0.0 - dir * 56.0
+    b.z = board.between(r, 24.0, 36.0)
+    b.hdg = 0.0
+    if dir < 0.0 { b.hdg = PI }
+    b.spd = board.between(r, 5.4, 7.4)
+    b.on = true
+    b.wake = 0.0
+    board.announce(r, "MOTORBOAT ON THE LAKE", 0.0, 4.6, board.PIERZ, juice.PLAIN)
+    board.hint(r, "A motorboat is crossing: its WAKE will take your lure. Cast clear.")
+    board.sound(r, "splash_big", 0.0)
+}
+
+update_boat(r: *Run, dt: float) {
+    t = board.trip_of(r)
+    b = board.boat_of(r)
+    if !t.boat {
+        b.on = false
+        return
+    }
+    if !b.on {
+        b.cd = b.cd - dt
+        if b.cd <= 0.0 { boat_launch(r) }
+        return
+    }
+    b.x = b.x + cos(b.hdg) * b.spd * dt
+    b.z = b.z + sin(b.hdg) * b.spd * dt
+    b.wake = b.wake - dt
+    if b.wake <= 0.0 {
+        b.wake = 0.07
+        bx = b.x - cos(b.hdg) * 2.4
+        bz = b.z - sin(b.hdg) * 2.4
+        board.ripple(r, bx, bz, 2.6, 0.9, "ripple")
+        board.burst(r, "white", bx, 0.12, bz, 2)
+        board.burst(r, "spray", b.x + cos(b.hdg) * 2.4, 0.1, b.z + sin(b.hdg) * 2.4, 3)
+    }
+    // the wake scares the fish and drags the lure
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state != board.F_GONE && f.state != board.F_FLEE && f.state != board.F_HOOKED && f.state != board.F_LANDED {
+            if num.hypot(f.x - b.x, f.z - b.z) < 9.0 { board.flee(r, f) }
+        }
+        k = k + 1
+    }
+    dl = num.hypot(r.lure_x - b.x, r.lure_z - b.z)
+    if dl < 4.2 && !b.hit {
+        b.hit = true
+        b.hit_t = 0.5
+        board.sound(r, "splash_big", 0.0)
+        board.shake(r, 0.3)
+        board.flash(r)
+        board.burst(r, "spray", r.lure_x, 0.2, r.lure_z, 26)
+        board.wave(r, r.lure_x, r.lure_z, 4.4, 1.0)
+        if r.state == board.S_WAIT {
+            k = 0
+            while k < board.fish_count(r) {
+                f = board.fish_at(r, k)
+                if f.state == board.F_ATTRACT || f.state == board.F_INSPECT { board.flee(r, f) }
+                k = k + 1
+            }
+            r.candidate = null
+            r.pick_t = board.between(r, 1.6, 2.8)
+            r.wait_t = num.most(0.0, r.wait_t - 2.0)
+            a = atan2(r.lure_z - b.z, r.lure_x - b.x)
+            r.lure_x = r.lure_x + cos(a) * 3.4
+            r.lure_z = r.lure_z + sin(a) * 3.4
+            board.popup(r, "THE WAKE TORE YOUR LURE ASIDE!", r.lure_x, 1.1, r.lure_z, juice.BAD)
+            board.hint(r, "The wake scattered everything: wait for a new shadow")
+        } else if r.state == board.S_FIGHT {
+            d = board.duel_of(r)
+            d.line = num.most(1.0, d.line - 9.0)
+            d.dist = d.dist + 1.2
+            d.frays = true
+            board.popup(r, "THE WAKE SHOOK THE FISH!", r.lure_x, 1.1, r.lure_z, juice.BAD)
+        }
+    }
+    if b.hit {
+        b.hit_t = b.hit_t - dt
+        if b.hit_t <= 0.0 { b.hit = false }
+    }
+    if num.abs(b.x) > 58.0 || b.z > 44.0 || b.z < 8.0 {
+        b.on = false
+        b.cd = board.between(r, 11.0, 20.0)
+    }
+}
+
+// ── Lightning ──────────────────────────────────────────────────────────
+
+bolt_strike(r: *Run) {
+    bo = board.bolt_of(r)
+    x = 0.0
+    z = 0.0
+    if r.state == board.S_WAIT && board.chance(r, 0.55) {
+        a = board.between(r, 0.0, 6.28)
+        rd = board.between(r, 2.5, 7.0)
+        x = r.lure_x + cos(a) * rd
+        z = r.lure_z + sin(a) * rd
+    } else {
+        a = board.between(r, 0.0, 6.28)
+        rd = board.between(r, 12.0, 44.0)
+        x = cos(a) * rd
+        z = sin(a) * rd
+    }
+    if num.hypot(x, z - board.PIERZ) < 8.0 {
+        x = x * 1.4
+        z = z * 1.4
+    }
+    bo.x = x
+    bo.z = z
+    bo.life = 0.20
+    board.flash(r)
+    board.sound(r, "thunder", 0.0)
+    board.shake(r, 0.4)
+    board.burst(r, "white", x, 0.2, z, 30)
+    board.wave(r, x, z, 5.5, 1.3)
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state != board.F_GONE && f.state != board.F_HOOKED && f.state != board.F_LANDED && num.hypot(f.x - x, f.z - z) < 22.0 { board.flee(r, f) }
+        k = k + 1
+    }
+    dl = num.hypot(r.lure_x - x, r.lure_z - z)
+    if dl < 5.0 && (r.state == board.S_WAIT || r.state == board.S_FIGHT) {
+        if r.state == board.S_FIGHT {
+            d = board.duel_of(r)
+            d.line = num.most(1.0, d.line - 16.0)
+            d.frays = true
+            board.popup(r, "IT STRUCK THE WATER!", x, 1.4, z, juice.PLAIN)
+            board.hint(r, "Lightning: hold on, the fish is in a panic")
+        } else {
+            board.popup(r, "IT STRUCK THE WATER!", x, 1.4, z, juice.PLAIN)
+            board.hint(r, "Lightning struck close: every fish has scattered. Recast or wait it out.")
+            r.candidate = null
+            r.pick_t = board.between(r, 2.4, 4.0)
+        }
+    } else if dl < 26.0 {
+        board.popup(r, "LIGHTNING", x, 3.2, z, juice.PLAIN)
+    }
+}
+
+update_bolt(r: *Run, dt: float) {
+    t = board.trip_of(r)
+    bo = board.bolt_of(r)
+    if !t.bolt {
+        bo.life = 0.0
+        return
+    }
+    if bo.life > 0.0 { bo.life = bo.life - dt }
+    bo.cd = bo.cd - dt
+    if bo.cd <= 0.0 {
+        bo.cd = board.between(r, 7.0, 15.0)
+        bolt_strike(r)
+    }
+}
+
+// ── The bait thief ─────────────────────────────────────────────────────
+
+thief_spawn(r: *Run) {
+    t = board.trip_of(r)
+    th = board.thief_of(r)
+    if !t.thief || r.state != board.S_WAIT { return }
+    a = board.between(r, 0.0, 6.28)
+    rd = board.between(r, 9.0, 13.0)
+    th.x = r.lure_x + cos(a) * rd
+    th.z = r.lure_z + sin(a) * rd
+    th.on = true
+    th.t = 0.0
+    th.nib = 0.0
+    th.warned = false
+    board.sound(r, "plop", 0.0)
+}
+
+// A tap yanks the thief off: a small reward.
+thief_scare(r: *Run) {
+    th = board.thief_of(r)
+    th.on = false
+    th.cd = board.between(r, 14.0, 24.0)
+    board.sound(r, "splash", 0.0)
+    board.burst(r, "spray", r.lure_x, 0.3, r.lure_z, 22)
+    board.wave(r, r.lure_x, r.lure_z, 3.2, 0.9)
+    board.popup(r, "SCARED IT OFF!  +40", r.lure_x, 1.0, r.lure_z, juice.GOOD)
+    r.score = r.score + 40
+    board.hint(r, "Bait safe: now wait for the STRIKE")
+}
+
+thief_steal(r: *Run) {
+    th = board.thief_of(r)
+    th.on = false
+    th.cd = board.between(r, 16.0, 26.0)
+    board.sound(r, "snap", 0.0)
+    board.shake(r, 0.25)
+    board.burst(r, "spray", r.lure_x, 0.25, r.lure_z, 18)
+    board.popup(r, "IT STOLE YOUR BAIT!", r.lure_x, 1.0, r.lure_z, juice.BAD)
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state == board.F_ATTRACT || f.state == board.F_INSPECT { board.flee(r, f) }
+        k = k + 1
+    }
+    r.candidate = null
+    r.pick_t = 2.0
+    board.reel_in(r)
+    board.hint(r, "Gone: the thief took the whole lure. Recast.")
+}
+
+update_thief(r: *Run, dt: float) {
+    t = board.trip_of(r)
+    th = board.thief_of(r)
+    if !t.thief {
+        th.on = false
+        return
+    }
+    if !th.on {
+        if r.state == board.S_WAIT && !r.snag_on {
+            th.cd = th.cd - dt
+            if th.cd <= 0.0 { thief_spawn(r) }
+        }
+        return
+    }
+    th.t = th.t + dt
+    dx = r.lure_x - th.x
+    dz = r.lure_z - th.z
+    d = num.most(num.hypot(dx, dz), 0.001)
+    th.hdg = atan2(dz, dx)
+    if d > 1.1 {
+        sp = num.least(6.5, 3.2 + d * 0.5)
+        th.x = th.x + dx / d * sp * dt
+        th.z = th.z + dz / d * sp * dt
+        if board.chance(r, dt * 7.0) { board.wave(r, th.x, th.z, 1.1, 0.5) }
+    } else {
+        th.nib = th.nib + dt
+        r.bob_dip = num.most(r.bob_dip, 0.10 + num.abs(sin(r.t * 16.0)) * 0.16)
+        if board.chance(r, dt * 10.0) { board.wave(r, r.lure_x + board.between(r, -0.4, 0.4), r.lure_z + board.between(r, -0.4, 0.4), 1.0, 0.5) }
+        if !th.warned {
+            th.warned = true
+            board.hint(r, "A BAIT THIEF is at your lure: TAP to yank it off!")
+            board.popup(r, "SOMETHING IS AT YOUR BAIT", r.lure_x, 1.0, r.lure_z, juice.BAD)
+            board.sound(r, "tick", 0.0)
+        }
+        if th.nib > 3.1 { thief_steal(r) }
+    }
+}
+
+// ── Steering ───────────────────────────────────────────────────────────
+
+// A / D walk the lure sideways across a slow current; landing on a rise
+// ring pays and makes the bites fast.
+update_steer(r: *Run, dt: float, k: float) {
+    t = board.trip_of(r)
+    if r.state != board.S_WAIT {
+        r.steer = num.lerp(r.steer, 0.0, num.least(1.0, dt * 4.0))
+        return
+    }
+    cur = 0.62
+    if t.drift > 0 { cur = 1.0 }
+    if t.pal == rules.STORM { cur = cur * 1.5 }
+    ca = r.t * 0.09 + (r.trip as float) * 1.7
+    vx = cos(ca) * cur * 0.26
+    vz = sin(ca * 0.7) * cur * 0.18
+    dx = r.lure_x
+    dz = r.lure_z - board.PIERZ
+    dl = num.most(num.hypot(dx, dz), 0.001)
+    px = 0.0 - dz / dl
+    pz = dx / dl
+    if k != 0.0 {
+        vx = vx + px * k * 3.1
+        vz = vz + pz * k * 3.1
+        r.steer = num.lerp(r.steer, k, num.least(1.0, dt * 7.0))
+        if board.chance(r, dt * 9.0) {
+            board.wave(r, r.lure_x - px * k * 0.5, r.lure_z, 0.9, 0.5)
+            board.burst(r, "spray", r.lure_x, 0.10, r.lure_z, 1)
+        }
+    } else {
+        r.steer = num.lerp(r.steer, 0.0, num.least(1.0, dt * 5.0))
+    }
+    r.lure_x = r.lure_x + vx * dt
+    r.lure_z = r.lure_z + vz * dt
+    rr = num.hypot(r.lure_x, r.lure_z)
+    if rr > 46.0 {
+        r.lure_x = r.lure_x * 46.0 / rr
+        r.lure_z = r.lure_z * 46.0 / rr
+    }
+    if r.lure_z > board.PIERZ - 3.2 { r.lure_z = board.PIERZ - 3.2 }
+    if k != 0.0 { r.bob_dip = num.lerp(r.bob_dip, 0.06, num.least(1.0, dt * 4.0)) } else { r.bob_dip = num.lerp(r.bob_dip, 0.0, num.least(1.0, dt * 4.0)) }
+    r.on_rise = false
+    i = 0
+    while i < board.RISES {
+        s = board.rise_at(r, i)
+        if s.t >= 0.0 && !r.on_rise {
+            d = num.hypot(s.x - r.lure_x, s.z - r.lure_z)
+            if d < s.slick * 0.62 {
+                if !r.ride_on {
+                    r.ride_on = true
+                    r.score = r.score + 25
+                    board.sound(r, "plop", 0.0)
+                    board.popup(r, "ON THE RISE  +25", r.lure_x, 1.0, r.lure_z, juice.GOOD)
+                    board.burst(r, "spray", r.lure_x, 0.2, r.lure_z, 16)
+                    board.hint(r, "Fish air is all around you: bites will come fast")
+                }
+                r.rise_hot = num.most(r.rise_hot, 1.2)
+                r.on_rise = true
+            }
+        }
+        i = i + 1
+    }
+    if !r.on_rise { r.ride_on = false }
+}

@@ -1,0 +1,611 @@
+// lakefish.state: what a trip is made of, and the small acts every other
+// module of the rules shares: the structs (the run, a fish, the duel, the
+// heron, the boat, the bolt, the thief, a rise ring, a log), the things the
+// rules say to the screen and the speakers (through kit.juice), the lines
+// lost and the trip ended. Pure: nothing here knows of a window.
+
+import std.list
+import ae3d.core
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import lakefish.rules
+import lakefish.rules (Species, Lure, Trip, Bonus)
+
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+// The pier: the angler stands at (0, PIERZ) and fishes toward -z.
+const PIERZ = 46.6
+const LAKE_R = 46.0
+// The landing net on the deck, where every fish lands.
+const NETX = 0.80
+const NETY = 1.12
+const NETZ = 47.85
+
+const M_PLAY = 0
+const M_WIN = 1
+const M_LOSE = 2
+
+const S_READY = 0
+const S_CHARGE = 1
+const S_CAST = 2
+const S_WAIT = 3
+const S_BITE = 4
+const S_FIGHT = 5
+const S_LAND = 6
+
+const F_WANDER = 0
+const F_ATTRACT = 1
+const F_INSPECT = 2
+const F_BITE = 3
+const F_LURK = 4
+const F_HOOKED = 5
+const F_LANDED = 6
+const F_FLEE = 7
+const F_GONE = 8
+
+const P_CALM = 0
+const P_WARN = 1
+const P_SURGE = 2
+
+const H_NONE = 0
+const H_IN = 1
+const H_HOVER = 2
+const H_DIVE = 3
+const H_FLEE = 4
+
+const RISES = 10
+const LEAPS = 8
+
+struct Fish {
+    species: int
+    serial: int                 // bumped each time the slot holds a new fish
+    state: int
+    x: float
+    z: float
+    hdg: float
+    spd: float
+    spd_base: float
+    t: float
+    nib: int
+    nib_t: float
+    nib_start: float
+    nib_gap: float
+    ph: float
+    strike_t: float
+    twitch: int
+    leap: float
+    // what the view draws
+    y_off: float                // height of its middle over the surface (negative: under)
+    yaw: float
+    pitch: float
+    roll: float
+    tail: float
+    scale: float
+    shadow: float               // the dark shape on the water, 0 to 0.72
+    shadow_size: float
+    flopping: float             // 0..1 squash on the net
+    view: ptr
+    view_species: int
+    view_serial: int
+}
+
+struct Duel {
+    species: int
+    fish: ptr                   // *Fish
+    dist: float
+    d0: float
+    tension: float
+    line: float
+    prog: float
+    phase: int
+    surge_t: float
+    surging: bool
+    warning: bool               // the wind-up before a surge
+    reeling: bool
+    weed: float
+    weed_t: float
+    shake: float
+    entry: float
+    et: float
+    dive: float
+    dw: float
+    dive_cd: float
+    tired: float
+    run: float
+    run_cd: float
+    ease_win: float
+    ease_done: bool
+    anchor: float
+    anchor_shake: float
+    anchor_cd: float
+    wake_t: float
+    broad: float
+    lane_x: float
+    lane_z: float
+    frays: bool
+    fray_now: bool              // the line was shredded this frame
+}
+
+struct Landing {
+    t: float
+    phase: int                  // 0 the leap, 1 the flop
+    from_x: float
+    from_z: float
+    broad: float
+    fish: ptr
+    species: int
+}
+
+struct Heron {
+    state: int
+    t: float
+    x: float
+    y: float
+    z: float
+    hdg: float
+    cd: float
+}
+
+struct Boat {
+    on: bool
+    x: float
+    z: float
+    hdg: float
+    spd: float
+    cd: float
+    wake: float
+    hit: bool
+    hit_t: float
+}
+
+struct Bolt {
+    cd: float
+    life: float
+    x: float
+    z: float
+    y: float
+}
+
+struct Thief {
+    on: bool
+    t: float
+    x: float
+    z: float
+    hdg: float
+    cd: float
+    nib: float
+    warned: bool
+}
+
+struct Rise {
+    x: float
+    z: float
+    t: float                    // -1: not alive
+    life: float                 // 0 while it swells, then the pop's length
+    slick: float
+    popped: bool
+}
+
+struct Leaper {
+    t: float                    // -1: not alive
+    x: float
+    z: float
+    hdg: float
+    h: float
+}
+
+struct Log {
+    x: float
+    z: float
+    len: float
+    hdg: float
+    spd: float
+    ph: float
+    rip: float
+}
+
+struct Run {
+    trip: int
+    lure_id: int                // the lure in the tackle box
+    cam_x: float                // where the lens is (set by the view)
+    cam_z: float
+    mode: int
+    state: int
+    time_left: float
+    t: float
+    elapsed: float
+    score: int
+    caught: int
+    kg: float
+    counts: ptr                 // int[species]: landed this trip
+    pb: ptr                     // int[species]: the longest ever landed, in cm
+    journal: ptr                // int[species]: how many ever landed
+    save_dirty: bool            // the shelf changed: write it
+    combo: int
+    best_combo: int
+    lost: int
+    perfects: int
+    lives: int
+    chum: int
+    // the cast
+    power: float
+    pw_dir: float
+    aim: float
+    pad_aim: float              // the pointer, -1..1
+    lure_x: float
+    lure_z: float
+    tip_x: float                // the rod's tip, set by the view
+    tip_y: float
+    tip_z: float
+    cast_t: float
+    cast_dist: float
+    // the wait and the bite
+    candidate: ptr              // *Fish
+    pick_t: float
+    bite_fish: ptr              // *Fish
+    bite_t: float
+    bite_window: float
+    wait_t: float
+    last_bite: float
+    twitch_t: float
+    bob_dip: float
+    snag_on: bool
+    snag_t: float
+    snag_shake: float
+    snag_log: int
+    // the duel and the landing
+    duel: ptr                   // *Duel
+    landing: ptr                // *Landing
+    trophy: ptr                 // *Fish on the net
+    trophy_t: float
+    // the lake
+    fish: ptr                   // list of *Fish
+    heron: ptr
+    boat: ptr
+    bolt: ptr
+    thief: ptr
+    rises: ptr                  // list of *Rise
+    leapers: ptr                // list of *Leaper
+    logs: ptr                   // list of *Log
+    rise_t: float
+    rise_hot: float
+    ride_on: bool
+    on_rise: bool
+    frenzy: float               // seconds of frenzy left (0: none)
+    frenzy_cd: float
+    frenzy_warned: bool
+    chum_t: float
+    chum_x: float
+    chum_z: float
+    thunder_t: float
+    amb_t: float
+    steer: float
+    end_stage: int
+    // the bonus
+    bonus: ptr                  // *Bonus
+    bonus_done: bool
+    bonus_fail: bool
+    last_species: int
+    // for the weigh-in and the end panel
+    last_cm: int
+    last_kg: float
+    last_pts: int
+    record: bool
+    new_best: bool
+    stars_won: int
+    time_pts: int
+    ended_words: string
+    // the clock's
+    slow: float
+    goal_timer: float           // seconds until a met goal ends the trip (0: none)
+    hint: string
+    pops: int                   // popups recently said, for the cap of two
+    pop_t: float
+    pop_t2: float
+    auto: bool
+    bot_state: int              // the auto-player's own memory
+    bot_t: float
+    bot_charge: float
+    pad_steer: float
+    fx: ptr                     // *KitJuice
+    gen: ptr                    // *KitRng
+}
+
+// A run of trip `i`, nothing yet on the water.
+new_run(i: int, seed: int, fx: *KitJuice) -> *Run {
+    r = heap.new(Run)
+    r.trip = i
+    r.fx = fx as ptr
+    r.gen = rng.seeded(seed) as ptr
+    r.counts = calloc(rules.species_count() + 1, 4)
+    r.pb = calloc(rules.species_count() + 1, 4)
+    r.journal = calloc(rules.species_count() + 1, 4)
+    r.fish = list.new()
+    r.rises = list.new()
+    r.leapers = list.new()
+    r.logs = list.new()
+    r.duel = heap.new(Duel) as ptr
+    r.landing = heap.new(Landing) as ptr
+    r.heron = heap.new(Heron) as ptr
+    r.boat = heap.new(Boat) as ptr
+    r.bolt = heap.new(Bolt) as ptr
+    r.thief = heap.new(Thief) as ptr
+    k = 0
+    while k < RISES {
+        s = heap.new(Rise)
+        s.t = -1.0
+        list.add_raw(r.rises, s as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < LEAPS {
+        lp = heap.new(Leaper)
+        lp.t = -1.0
+        list.add_raw(r.leapers, lp as ptr)
+        k = k + 1
+    }
+    r.hint = ""
+    r.ended_words = ""
+    r.mode = M_PLAY
+    r.state = S_READY
+    r.lure_x = 0.0
+    r.lure_z = 30.0
+    r.tip_x = 0.55
+    r.tip_y = 2.7
+    r.tip_z = PIERZ - 1.4
+    r.pw_dir = 1.0
+    r.thunder_t = 8.0
+    r.last_species = -1
+    r.snag_log = -1
+    r.lives = rules.MAX_LIVES
+    r.cam_x = 2.2
+    r.cam_z = 52.0
+    return r
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+juice_of(r: *Run) -> *KitJuice { return r.fx as *KitJuice }
+gen_of(r: *Run) -> *KitRng { return r.gen as *KitRng }
+trip_of(r: *Run) -> *Trip { return rules.trip_at(r.trip) }
+duel_of(r: *Run) -> *Duel { return r.duel as *Duel }
+landing_of(r: *Run) -> *Landing { return r.landing as *Landing }
+heron_of(r: *Run) -> *Heron { return r.heron as *Heron }
+boat_of(r: *Run) -> *Boat { return r.boat as *Boat }
+bolt_of(r: *Run) -> *Bolt { return r.bolt as *Bolt }
+thief_of(r: *Run) -> *Thief { return r.thief as *Thief }
+bonus_of(r: *Run) -> *Bonus { return r.bonus as *Bonus }
+fish_count(r: *Run) -> int { return list.size(r.fish) }
+fish_at(r: *Run, k: int) -> *Fish { return list.get_raw(r.fish, k) as *Fish }
+rise_at(r: *Run, k: int) -> *Rise { return list.get_raw(r.rises, k) as *Rise }
+leaper_at(r: *Run, k: int) -> *Leaper { return list.get_raw(r.leapers, k) as *Leaper }
+log_at(r: *Run, k: int) -> *Log { return list.get_raw(r.logs, k) as *Log }
+candidate_of(r: *Run) -> *Fish { return r.candidate as *Fish }
+species_of(f: *Fish) -> *Species { return rules.species_at(f.species) }
+
+rnd(r: *Run) -> float { return rng.unit(gen_of(r)) }
+gen_below(r: *Run, n: int) -> int { return rng.below(gen_of(r), n) }
+between(r: *Run, a: float, b: float) -> float { return rng.between(gen_of(r), a, b) }
+chance(r: *Run, p: float) -> bool { return rng.chance(gen_of(r), p) }
+
+lure_of(r: *Run) -> *Lure { return rules.lure_at(r.lure_id) }
+
+// ── What the rules say ─────────────────────────────────────────────────
+
+hint(r: *Run, words: string) { r.hint = words }
+
+sound(r: *Run, name: string, amount: float) { juice.sound(juice_of(r), name, amount) }
+
+// A burst of `n` bits of the kind `name` ("spray", "gold", "green", "red",
+// "brown", "silt", "white", "mint", "bread") at a place.
+burst(r: *Run, name: string, x: float, y: float, z: float, n: int) {
+    juice.burst(juice_of(r), name, x, y, z, n as float)
+}
+
+// A ring on the water: `kind` ("ripple", "ripple_red", "ripple_gold",
+// "ripple_green", "ripple_cyan", "ripple_brown"), its widest radius in
+// metres and how long it lives.
+ripple(r: *Run, x: float, z: float, widest: float, life: float, kind: string) {
+    juice.burst(juice_of(r), kind, x, life, z, widest)
+}
+
+wave(r: *Run, x: float, z: float, widest: float, life: float) { ripple(r, x, z, widest, life, "ripple") }
+
+// A floating word. Two at a time: the rest are dropped, as the original did.
+popup(r: *Run, words: string, x: float, y: float, z: float, tone: int) {
+    if r.t - r.pop_t < 1.4 && r.t - r.pop_t2 < 1.4 { return }
+    r.pop_t2 = r.pop_t
+    r.pop_t = r.t
+    juice.popup(juice_of(r), words, x, y, z, tone)
+}
+
+// A banner-sized word that is never dropped.
+announce(r: *Run, words: string, x: float, y: float, z: float, tone: int) {
+    juice.popup(juice_of(r), words, x, y, z, tone)
+}
+
+flash(r: *Run) { juice.flash(juice_of(r)) }
+shake(r: *Run, amount: float) { juice.shake(juice_of(r), amount) }
+hit_stop(r: *Run, seconds: float) { juice.hit_stop(juice_of(r), seconds) }
+
+slow_motion(r: *Run, seconds: float) {
+    if seconds > r.slow { r.slow = seconds }
+}
+
+// ── Fish acts every module uses ────────────────────────────────────────
+
+// Turns a fish away from the lure and sends it off.
+flee(r: *Run, f: *Fish) {
+    if f == null { return }
+    f.state = F_FLEE
+    f.t = 0.0
+    f.hdg = atan2(f.z - r.lure_z, f.x - r.lure_x)
+    if r.candidate == (f as ptr) {
+        r.candidate = null
+        r.pick_t = between(r, 1.5, 3.0)
+    }
+}
+
+// One kind of fish landed this trip: how many.
+landed(r: *Run, species: int) -> int { return (r.counts as int[])[species] }
+
+add_landed(r: *Run, species: int) {
+    c = r.counts as int[]
+    c[species] = c[species] + 1
+}
+
+species_landed(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < rules.species_count() {
+        if landed(r, k) > 0 && !rules.species_at(k).junk { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── The goal ───────────────────────────────────────────────────────────
+
+goal_done(r: *Run) -> bool {
+    t = trip_of(r)
+    if t.goal_type == rules.GOAL_COUNT { return (r.caught as float) >= t.goal_n }
+    if t.goal_type == rules.GOAL_SPECIES { return (landed(r, t.goal_species) as float) >= t.goal_n }
+    if t.goal_type == rules.GOAL_SET {
+        return landed(r, t.set_a) > 0 && landed(r, t.set_b) > 0 && landed(r, t.set_c) > 0
+    }
+    if t.goal_type == rules.GOAL_WEIGHT { return r.kg >= t.goal_n }
+    return (r.score as float) >= t.goal_n
+}
+
+// "2/3 fish", "1/1 Golden Koi", "1/3 species", "4.20/9 kg", "1200/3200 pts".
+goal_progress(r: *Run) -> string {
+    t = trip_of(r)
+    n = num.round(t.goal_n)
+    if t.goal_type == rules.GOAL_COUNT { return "${r.caught}/${n} fish" }
+    if t.goal_type == rules.GOAL_SPECIES { return "${landed(r, t.goal_species)}/${n} ${rules.species_at(t.goal_species).name}" }
+    if t.goal_type == rules.GOAL_SET {
+        have = 0
+        if landed(r, t.set_a) > 0 { have = have + 1 }
+        if landed(r, t.set_b) > 0 { have = have + 1 }
+        if landed(r, t.set_c) > 0 { have = have + 1 }
+        return "${have}/3 species"
+    }
+    if t.goal_type == rules.GOAL_WEIGHT { return "${num.fixed(r.kg, 2)}/${n} kg" }
+    return "${r.score}/${n} pts"
+}
+
+// The bonus objective's progress line.
+bonus_line(r: *Run) -> string {
+    b = bonus_of(r)
+    if r.bonus_done { return "${b.words}  DONE" }
+    if b.kind == rules.BONUS_PERFECT { return "BONUS ${r.perfects}/${b.n} - ${b.words}" }
+    if b.kind == rules.BONUS_COMBO { return "BONUS x${r.best_combo}/${b.n} - ${b.words}" }
+    if b.kind == rules.BONUS_SPECIES { return "BONUS ${species_landed(r)}/${b.n} - ${b.words}" }
+    if b.kind == rules.BONUS_NOLOSS {
+        if r.bonus_fail { return "BONUS LOST" }
+        return "BONUS ${b.words}"
+    }
+    return "BONUS ${b.words}"
+}
+
+// Called after every scored event: the bonus objective, paid once.
+check_bonus(r: *Run, cm: int) -> bool {
+    if r.bonus_done || r.mode != M_PLAY { return false }
+    b = bonus_of(r)
+    ok = false
+    if b.kind == rules.BONUS_PERFECT { ok = r.perfects >= b.n }
+    if b.kind == rules.BONUS_COMBO { ok = r.best_combo >= b.n }
+    if b.kind == rules.BONUS_SPECIES { ok = species_landed(r) >= b.n }
+    if b.kind == rules.BONUS_BIG && cm > 0 && r.last_species >= 0 {
+        ok = cm >= b.cm && !rules.species_at(r.last_species).junk
+    }
+    if !ok { return false }
+    r.bonus_done = true
+    r.score = r.score + rules.BONUS_PTS
+    announce(r, "BONUS COMPLETE!  +${rules.BONUS_PTS}", 0.0, 5.4, PIERZ, juice.GOOD)
+    burst(r, "gold", 0.0, 4.2, PIERZ, 34)
+    slow_motion(r, 0.35)
+    shake(r, 0.24)
+    sound(r, "record", 0.0)
+    return true
+}
+
+// ── Losing a line, and the end of a trip ───────────────────────────────
+
+// A line lost: the streak with it, and one of the three lines unless the
+// reason costs none. Ends the trip at the last line.
+lose_line(r: *Run, reason: string, costs: bool) {
+    popup(r, reason, r.lure_x, 1.6, r.lure_z, juice.BAD)
+    if r.combo >= 2 { popup(r, "COMBO LOST", r.lure_x, 2.4, r.lure_z, juice.BAD) }
+    r.combo = 0
+    r.lost = r.lost + 1
+    b = bonus_of(r)
+    if b.kind == rules.BONUS_NOLOSS && !r.bonus_done && !r.bonus_fail {
+        r.bonus_fail = true
+        popup(r, "BONUS LOST", r.lure_x, 3.0, r.lure_z, juice.BAD)
+    }
+    if costs {
+        r.lives = r.lives - 1
+        shake(r, 0.4)
+        if r.lives <= 0 {
+            end_trip(r, false, "You ran out of lines. The lake won.")
+            return
+        }
+        w = "lines"
+        if r.lives == 1 { w = "line" }
+        hint(r, "${r.lives} ${w} left - ${reason}")
+    } else {
+        hint(r, reason)
+    }
+}
+
+// The trip over, won or lost: the bonuses, the stars, the words.
+end_trip(r: *Run, win: bool, why: string) {
+    if r.mode != M_PLAY { return }
+    r.state = S_READY
+    r.ended_words = why
+    r.lure_x = 0.0
+    r.lure_z = 30.0
+    r.pick_t = 0.0
+    if win {
+        r.mode = M_WIN
+        r.time_pts = rules.time_bonus(r.time_left)
+        r.score = r.score + r.time_pts
+        b = bonus_of(r)
+        if b.kind == rules.BONUS_NOLOSS && !r.bonus_done && !r.bonus_fail {
+            r.bonus_done = true
+            r.score = r.score + rules.BONUS_PTS
+            announce(r, "CLEAN TRIP BONUS  +${rules.BONUS_PTS}", 0.0, 4.2, PIERZ, juice.GOOD)
+        }
+        r.stars_won = rules.stars_for(trip_of(r), r.score)
+        sound(r, "win", (r.stars_won as float))
+        flash(r)
+        shake(r, 0.5)
+        hit_stop(r, 0.08)
+    } else {
+        r.mode = M_LOSE
+        sound(r, "lose", 0.0)
+        shake(r, 0.35)
+    }
+}
+
+// The empty line wound in: the waiting fish go, the line is out of the water.
+reel_in(r: *Run) {
+    if r.state != S_WAIT && r.state != S_BITE { return }
+    if r.bite_fish != null { flee(r, r.bite_fish as *Fish) }
+    r.bite_fish = null
+    k = 0
+    while k < fish_count(r) {
+        f = fish_at(r, k)
+        if f.state == F_ATTRACT || f.state == F_INSPECT { flee(r, f) }
+        k = k + 1
+    }
+    r.state = S_READY
+    r.snag_on = false
+    hint(r, "Hold to cast again")
+    sound(r, "ui", 0.0)
+}
