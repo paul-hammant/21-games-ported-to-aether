@@ -1,0 +1,156 @@
+// powder.tricks: what a jump was worth: the spins counted in half turns,
+// the flips in whole ones, the grab held, the hang. And how square the
+// landing is. Pure.
+
+import std.string
+import kit.num
+
+extern floor(x: float) -> float
+
+const SPIN_PTS = 0
+const GRAB_NONE = 0
+const GRAB_MELON = 1          // up
+const GRAB_STALEFISH = 2      // down
+const GRAB_METHOD = 3         // left
+const GRAB_JAPAN = 4          // right
+
+struct Trick {
+    n: int               // half turns of spin
+    nf: int              // whole flips
+    pts: int
+    spin_deg: float
+    flip_deg: float
+    words: string        // "FS 360 + MELON GRAB"
+    parts: int
+}
+
+fresh() -> *Trick {
+    t = heap.new(Trick)
+    t.words = ""
+    return t
+}
+
+// What a spin of n half turns scores: 0, 120, 300, 560, 900, 1350, 1800.
+spin_points(n: int) -> int {
+    if n <= 0 { return 0 }
+    if n == 1 { return 120 }
+    if n == 2 { return 300 }
+    if n == 3 { return 560 }
+    if n == 4 { return 900 }
+    if n == 5 { return 1350 }
+    return 1800
+}
+
+// The grab's name by the key held with it.
+grab_name(k: int) -> string {
+    if k == GRAB_MELON { return "MELON" }
+    if k == GRAB_STALEFISH { return "STALEFISH" }
+    if k == GRAB_METHOD { return "METHOD" }
+    if k == GRAB_JAPAN { return "JAPAN" }
+    return "INDY"
+}
+
+// x modulo m as a positive number (JavaScript's % is signed).
+modp(x: float, m: float) -> float { return x - floor(x / m) * m }
+
+join(a: string, b: string) -> string {
+    if a == "" { return b }
+    return "${a} + ${b}"
+}
+
+// The trick in the air now, from its spin and flip (radians), the time the
+// grab has been held, the grab and the best hang so far.
+read(t: *Trick, spin: float, flip: float, grab_t: float, grab_key: int, air_max: float) {
+    sd = spin * 57.29577951
+    fd = flip * 57.29577951
+    t.spin_deg = sd
+    t.flip_deg = fd
+    t.n = num.round(num.abs(sd) / 180.0)
+    t.nf = num.round(num.abs(fd) / 360.0)
+    t.pts = 0
+    t.parts = 0
+    t.words = ""
+    if t.n >= 1 {
+        deg = t.n * 180
+        t.pts = t.pts + spin_points(t.n)
+        side = "BS"
+        if sd > 0.0 { side = "FS" }
+        t.words = join(t.words, "${side} ${deg}")
+        t.parts = t.parts + 1
+    }
+    if t.nf >= 1 && modp(num.abs(fd), 360.0) < 70.0 {
+        t.pts = t.pts + t.nf * 280
+        w = "BACKFLIP"
+        if fd < 0.0 { w = "FRONTFLIP" }
+        if t.nf == 2 { w = "DOUBLE CORK" }
+        if t.nf >= 3 { w = "TREBLE" }
+        t.words = join(t.words, w)
+        t.parts = t.parts + 1
+    }
+    if grab_t > 0.22 {
+        t.pts = t.pts + num.round(90.0 + num.least(grab_t, 1.6) * 90.0)
+        g = grab_name(grab_key)
+        if t.nf >= 1 { t.words = join(t.words, "${g} CORK") } else { t.words = join(t.words, "${g} GRAB") }
+        t.parts = t.parts + 1
+    }
+    air = num.round(num.most(0.0, air_max - 0.35) * 45.0)
+    if air > 0 { t.pts = t.pts + air }
+}
+
+// How far off square the spin lands, in degrees (0 square, 90 backwards).
+spin_off(t: *Trick) -> float {
+    res = modp(t.spin_deg, 180.0)
+    return num.least(res, 180.0 - res)
+}
+
+// How far off a whole flip, in degrees (0 to 180).
+flip_off(t: *Trick) -> float {
+    res = modp(num.abs(t.flip_deg), 360.0)
+    return num.least(res, 360.0 - res)
+}
+
+// The flip's raw remainder, 0 to 360.
+flip_rest(t: *Trick) -> float { return modp(num.abs(t.flip_deg), 360.0) }
+
+// A landing that bails: a spin well off square, a flip well off, or any
+// flip remainder more than 110 degrees off.
+bails(t: *Trick) -> bool {
+    dev = spin_off(t)
+    f_dev = flip_off(t)
+    f_res = flip_rest(t)
+    if t.n >= 1 && dev > 72.0 { return true }
+    if t.nf >= 1 && f_dev > 72.0 { return true }
+    if f_res > 0.0 && f_dev > 110.0 { return true }
+    return false
+}
+
+perfect(t: *Trick) -> bool {
+    return t.n >= 1 && spin_off(t) <= 20.0 && (t.nf == 0 || flip_off(t) <= 22.0)
+}
+
+sketchy(t: *Trick) -> bool {
+    if perfect(t) { return false }
+    return (t.n >= 1 && spin_off(t) > 44.0) || (t.nf >= 1 && flip_off(t) > 40.0)
+}
+
+// The chain's multiplier: one more fifth for each link, to three times.
+chain_mult(combo: int) -> float {
+    return num.least(1.0 + 0.2 * ((combo - 1) as float), 3.0)
+}
+
+// What a landed trick scores before the flow's doubling.
+landing_points(t: *Trick, combo: int, big: bool) -> int {
+    mult = chain_mult(combo)
+    k = 1.0
+    if perfect(t) { k = 1.3 } else if sketchy(t) { k = 0.55 }
+    bonus = 0
+    if big { bonus = big_bonus(t) }
+    return num.round((t.pts as float) * mult * k) + bonus
+}
+
+// A big air landing pays for the hang itself: 300, 220 a half turn, 260 for a cork.
+big_bonus(t: *Trick) -> int {
+    cork = 0
+    if t.nf > 0 { cork = 260 }
+    return 300 + 220 * t.n + cork
+}

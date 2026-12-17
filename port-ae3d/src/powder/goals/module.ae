@@ -1,0 +1,148 @@
+// powder.goals: the three side objectives of a run (the original's bonus
+// pills): NO BAILS always, then two of rings, tricks, a chain, boosts,
+// rails, orbs and the big airs, rails first. Pure.
+
+import kit.num
+import kit.juice
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run)
+
+const RINGS = 0
+const TRICKS = 1
+const CHAIN = 2
+const CLEAN = 3
+const BOOST = 4
+const RAIL = 5
+const ORBS = 6
+const BIG = 7
+
+label(id: int) -> string {
+    if id == RINGS { return "RINGS" }
+    if id == TRICKS { return "TRICKS" }
+    if id == CHAIN { return "CHAIN" }
+    if id == CLEAN { return "NO BAILS" }
+    if id == BOOST { return "BOOSTS" }
+    if id == RAIL { return "RAILS" }
+    if id == ORBS { return "ORBS 80%" }
+    return "BIG AIRS"
+}
+
+points(id: int) -> int {
+    if id == RINGS { return 900 }
+    if id == TRICKS { return 700 }
+    if id == CHAIN { return 600 }
+    if id == CLEAN { return 800 }
+    if id == BOOST { return 500 }
+    if id == RAIL { return 800 }
+    if id == ORBS { return 700 }
+    return 900
+}
+
+// Whether the course has what a goal asks for.
+offered(c: *Course, id: int) -> bool {
+    if id == RINGS { return course.ring_count(c) > 0 }
+    if id == BOOST { return course.boost_count(c) > 0 }
+    if id == RAIL { return course.rail_count(c) > 0 }
+    if id == ORBS { return course.orb_count(c) > 0 }
+    if id == BIG { return course.big_count(c) > 0 }
+    return true
+}
+
+// The three goals of a run on this course.
+choose(r: *Run) {
+    c = run.course_of(r)
+    r.goal[0] = CLEAN
+    n = 1
+    // rails first, then the rest in the original's order
+    if offered(c, RAIL) && n < 3 {
+        r.goal[n] = RAIL
+        n = n + 1
+    }
+    order = [RINGS, TRICKS, CHAIN, BOOST, ORBS, BIG]
+    k = 0
+    while k < 6 && n < 3 {
+        id = order[k]
+        if offered(c, id) {
+            r.goal[n] = id
+            n = n + 1
+        }
+        k = k + 1
+    }
+}
+
+// How far along a goal is: its count and the count it asks for.
+count(r: *Run, id: int) -> int {
+    c = run.course_of(r)
+    if id == RINGS { return r.rings }
+    if id == TRICKS { return num.least_int(r.tricks, 6) }
+    if id == CHAIN { return num.least_int(r.max_combo, 5) }
+    if id == CLEAN { return r.bails }
+    if id == BOOST {
+        n = 0
+        k = 0
+        while k < course.boost_count(c) {
+            if course.boost_at(c, k).done { n = n + 1 }
+            k = k + 1
+        }
+        return n
+    }
+    if id == RAIL {
+        n = 0
+        k = 0
+        while k < course.rail_count(c) {
+            if course.rail_at(c, k).done { n = n + 1 }
+            k = k + 1
+        }
+        return n
+    }
+    if id == ORBS { return r.orbs }
+    return r.bigs
+}
+
+target(r: *Run, id: int) -> int {
+    c = run.course_of(r)
+    if id == RINGS { return course.ring_count(c) }
+    if id == TRICKS { return 6 }
+    if id == CHAIN { return 5 }
+    if id == CLEAN { return 0 }
+    if id == BOOST { return course.boost_count(c) }
+    if id == RAIL { return course.rail_count(c) }
+    if id == ORBS { return num.ceil_int((course.orb_count(c) as float) * 0.8) }
+    return course.big_count(c)
+}
+
+// The words on the pill: "3/6", or CLEAN and BAIL for the end-of-run goal.
+progress(r: *Run, id: int) -> string {
+    if id == CLEAN {
+        if r.bails > 0 { return "BAILED" }
+        return "CLEAN"
+    }
+    return "${count(r, id)}/${target(r, id)}"
+}
+
+met(r: *Run, id: int) -> bool {
+    if id == CLEAN { return false }
+    t = target(r, id)
+    return t > 0 && count(r, id) >= t
+}
+
+// Each goal newly met pays its points (not doubled by flow).
+update(r: *Run) {
+    k = 0
+    while k < 3 {
+        id = r.goal[k]
+        if !r.goal_done[k] && met(r, id) {
+            r.goal_done[k] = true
+            pts = points(id)
+            r.score = r.score + pts
+            juice.popup(run.fx_of(r), "${label(id)} +${pts}", r.x, r.y + 3.4, r.z, juice.GOOD)
+            juice.burst(run.fx_of(r), "spark_green", r.x, r.y + 1.6, r.z, 22.0)
+            juice.burst(run.fx_of(r), "ring_green", r.x, r.y, r.z, 4.5)
+            juice.sound(run.fx_of(r), "bonus", 0.0)
+            run.land_say(r, "BONUS!", run.TONE_GOOD)
+        }
+        k = k + 1
+    }
+}

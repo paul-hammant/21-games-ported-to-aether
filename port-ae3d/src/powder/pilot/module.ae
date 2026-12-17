@@ -1,0 +1,138 @@
+// powder.pilot: a rider that plays the mountain: steers at the next gate,
+// tucks on the straights, ollies logs, crevasses and snowcats, steers off
+// rocks and trees, spins a half turn and grabs off every jump. It feeds the
+// same Controls a keyboard does. For demos and for suites that ride a whole
+// mountain.
+
+import kit.num
+import powder.levels
+import powder.levels (Mountain)
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run, Controls)
+import powder.sim
+
+extern atan2(y: float, x: float) -> float
+
+struct Pilot {
+    spin_want: float     // half turns to spin off a jump (0 none)
+    grab: bool
+    tuck: bool
+    ollie_dist: float    // metres before a hazard to crouch
+    held: float          // seconds the ollie has been crouched
+    skill: float         // 0 sloppy .. 1 exact in steering
+}
+
+pilot() -> *Pilot {
+    p = heap.new(Pilot)
+    p.spin_want = 1.0
+    p.grab = true
+    p.tuck = true
+    p.ollie_dist = 26.0
+    p.skill = 1.0
+    return p
+}
+
+// The distance to the next thing that needs an ollie ahead, or 999.
+hazard_ahead(r: *Run) -> float {
+    c = run.course_of(r)
+    best = 999.0
+    k = 0
+    while k < course.log_count(c) {
+        d = course.log_at(c, k).z - r.z
+        if d > 0.0 && d < best { best = d }
+        k = k + 1
+    }
+    k = 0
+    while k < course.crev_count(c) {
+        v = course.crev_at(c, k)
+        d = v.z - r.z
+        if d > 0.0 && d < best && num.abs(r.x - v.x) < v.w * 0.5 + 1.0 { best = d }
+        k = k + 1
+    }
+    k = 0
+    while k < course.cat_count(c) {
+        ct = course.cat_at(c, k)
+        d = ct.z - r.z
+        if d > 0.0 && d < best && num.abs(r.x - ct.x) < 9.0 { best = d }
+        k = k + 1
+    }
+    return best
+}
+
+// A nudge to steer clear of a tree or rock close ahead on the line.
+dodge(r: *Run) -> float {
+    c = run.course_of(r)
+    push = 0.0
+    k = 0
+    while k < course.obstacle_count(c) {
+        o = course.obstacle_at(c, k)
+        d = o.z - r.z
+        if d > 0.0 && d < 34.0 && num.abs(o.x - r.x) < o.r + 3.0 {
+            side = 1.0
+            if o.x > r.x { side = 0.0 - 1.0 }
+            push = push + side * (1.0 - d / 34.0) * 2.2
+        }
+        k = k + 1
+    }
+    return push
+}
+
+// This frame's keys for the rider.
+fly(p: *Pilot, r: *Run, k: *Controls, dt: float) {
+    sim.idle(k)
+    if r.mode != run.PLAY { return }
+    c = run.course_of(r)
+    // where to
+    steer = 0.0
+    g = course.next_gate(c)
+    if g != null && g.z - r.z > 2.0 {
+        want = atan2(g.x - r.x, g.z - r.z)
+        steer = num.clamp(num.wrap_angle(want - r.va) * 3.0, 0.0 - 1.0, 1.0)
+    } else {
+        steer = num.clamp(num.wrap_angle(atan2(0.0 - r.x, 40.0) - r.va) * 3.0, 0.0 - 1.0, 1.0)
+    }
+    steer = steer + dodge(r)
+    // a rail ahead on the line: line up on it
+    k2 = 0
+    while k2 < course.rail_count(c) {
+        rl = course.rail_at(c, k2)
+        if !rl.done && rl.z0 - r.z > 0.0 && rl.z0 - r.z < 40.0 && num.abs(rl.x - r.x) < 12.0 {
+            steer = num.clamp(num.wrap_angle(atan2(rl.x - r.x, rl.z0 - r.z) - r.va) * 3.0, 0.0 - 1.0, 1.0)
+        }
+        k2 = k2 + 1
+    }
+    steer = steer * p.skill
+    if r.grounded && r.grind == null {
+        if steer < 0.0 - 0.12 { k.left = true }
+        if steer > 0.12 { k.right = true }
+        if p.tuck && !r.charging && !k.left && !k.right { k.up = true }
+        // the ollie: crouch a way before, let go at the lip
+        hz = hazard_ahead(r)
+        if r.charging {
+            p.held = p.held + dt
+            if hz < 13.0 || p.held > 0.8 {
+                k.release = true
+                p.held = 0.0
+            }
+        } else if hz < p.ollie_dist && hz > 12.0 {
+            k.press = true
+            p.held = 0.0
+        }
+    } else if r.grind != null {
+        // balance: lean against the drift
+        gd = r.grind as *run.Grind
+        if gd.bal > 0.25 { k.left = true }
+        if gd.bal < 0.0 - 0.25 { k.right = true }
+    } else {
+        // in the air: a half turn, a grab, then hold still to settle
+        if num.abs(r.spin) < 3.0 * p.spin_want && p.spin_want > 0.0 && r.air > 0.1 && !r.big_air { k.right = true }
+        if r.big_air {
+            if num.abs(r.spin) < 3.14159265 * 3.0 { k.right = true }
+            if r.air > 0.6 && r.flip < 6.2 && num.abs(r.flip_v) < 10.0 { k.up = true }
+        }
+        if p.grab && r.air > 0.3 { k.grab = true }
+        if r.air > 0.9 && !r.big_air { k.right = false }
+    }
+}

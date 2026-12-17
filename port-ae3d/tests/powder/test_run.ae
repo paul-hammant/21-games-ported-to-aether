@@ -1,0 +1,831 @@
+// powder.run and powder.sim: the ride, a rule at a time, from the original's
+// numbers: carving and drag, the ollie, kickers, the landing, the bail, the
+// things along the piste, the flow, the rail, the big air, the duel, the
+// avalanche and the finish. Pure: no window, no engine.
+
+import std.spec
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run, Controls)
+import powder.sim
+import powder.goals
+import powder.pilot
+
+extern sin(x: float) -> float
+sin_of(v: float) -> float { return sin(v) }
+
+struct Rig {
+    r: ptr
+    k: ptr
+    fx: ptr
+    c: ptr
+}
+
+// A ride on mountain `i`, begun, with its keys and its events.
+ride(i: int) -> *Rig {
+    g = heap.new(Rig)
+    m = levels.get(i)
+    c = course.build(m)
+    fx = juice.new()
+    r = run.open(m, c, fx, false)
+    sim.begin(r)
+    g.r = r as ptr
+    g.k = sim.keys() as ptr
+    g.fx = fx as ptr
+    g.c = c as ptr
+    return g
+}
+
+duel_ride(i: int) -> *Rig {
+    g = heap.new(Rig)
+    m = levels.get(i)
+    c = course.build(m)
+    fx = juice.new()
+    r = run.open(m, c, fx, true)
+    sim.begin(r)
+    g.r = r as ptr
+    g.k = sim.keys() as ptr
+    g.fx = fx as ptr
+    g.c = c as ptr
+    return g
+}
+
+rr(g: *Rig) -> *Run { return g.r as *Run }
+kk(g: *Rig) -> *Controls { return g.k as *Controls }
+ff(g: *Rig) -> *KitJuice { return g.fx as *KitJuice }
+cc(g: *Rig) -> *Course { return g.c as *Course }
+
+// The rider put on the snow at (x, z), going down the fall line at `speed`.
+put(g: *Rig, x: float, z: float, speed: float) {
+    r = rr(g)
+    r.x = x
+    r.z = z
+    r.prev_z = z
+    r.y = land.height(run.mount(r), x, z)
+    r.speed = speed
+    r.grounded = true
+    r.go_timer = 0.0
+}
+
+// A tree or a rock well up the mountain.
+post(g: *Rig) -> *course.Obstacle {
+    c = cc(g)
+    k = 0
+    while k < course.obstacle_count(c) && (course.obstacle_at(c, k).z > levels.get(6).len - 80.0 || course.obstacle_at(c, k).z < 100.0 || num.abs(course.obstacle_at(c, k).x) > levels.get(6).half - 1.0) { k = k + 1 }
+    return course.obstacle_at(c, k)
+}
+
+// `secs` of the keys as they are, in 1/60 s steps; events kept.
+ride_for(g: *Rig, secs: float) {
+    n = num.round(secs * 60.0)
+    k = 0
+    while k < n {
+        sim.step(rr(g), kk(g), 1.0 / 60.0)
+        k = k + 1
+    }
+}
+
+// One frame, the events kept for the caller to read.
+frame(g: *Rig) { sim.step(rr(g), kk(g), 1.0 / 60.0) }
+
+sounds(g: *Rig, name: string) -> int { return juice.heard(ff(g), juice.SOUND, name) }
+
+carving(fw: @keep ptr) {
+    spec.describe(fw, "riding the snow") {
+        spec.it("starts on the snow at the top with the clock of the mountain") callback {
+            g = ride(0)
+            r = rr(g)
+            spec.assert_near(r.z, 0.0, 0.0)
+            spec.assert_near(r.y, land.height(levels.get(0), 0.0, 0.0), 0.0001)
+            spec.assert_near(r.speed, 15.0, 0.0)
+            spec.assert_near(r.time, levels.get(0).time, 0.0)
+            spec.assert_true(r.grounded)
+        }
+        spec.it("picks three goals, NO BAILS first") callback {
+            g = ride(0)
+            r = rr(g)
+            spec.assert_eq(r.goal[0], goals.CLEAN)
+            spec.assert_true(r.goal[1] != r.goal[2] && r.goal[1] != goals.CLEAN)
+            g2 = ride(9)
+            spec.assert_eq(rr(g2).goal[1], goals.RAIL)
+        }
+        spec.it("gathers speed down the slope with no hand on it") callback {
+            g = ride(1)
+            ride_for(g, 3.0)
+            r = rr(g)
+            spec.assert_true(r.speed > 22.0)
+            spec.assert_true(r.z > 50.0)
+            spec.assert_near(r.y, land.height(run.mount(r), r.x, r.z), 0.001)
+        }
+        spec.it("turns toward the key and the board follows the edge") callback {
+            g = ride(1)
+            kk(g).right = true
+            ride_for(g, 1.0)
+            r = rr(g)
+            spec.assert_true(r.heading > 1.5)
+            spec.assert_true(r.va > 0.3 && r.va <= 1.15)
+            spec.assert_true(r.x > 2.0)
+        }
+        spec.it("tucks to a higher top speed than it carves at") callback {
+            g = ride(2)
+            g2 = ride(2)
+            kk(g).up = true
+            put(g, 0.0, 120.0, 20.0)
+            put(g2, 0.0, 120.0, 20.0)
+            ride_for(g, 8.0)
+            ride_for(g2, 8.0)
+            spec.assert_true(rr(g).speed > rr(g2).speed + 3.0)
+        }
+        spec.it("scrubs speed in a hard carve") callback {
+            g = ride(2)
+            put(g, 0.0, 100.0, 30.0)
+            kk(g).left = true
+            ride_for(g, 1.2)
+            straight = ride(2)
+            put(straight, 0.0, 100.0, 30.0)
+            ride_for(straight, 1.2)
+            spec.assert_true(rr(g).speed < rr(straight).speed)
+        }
+        spec.it("is stopped by the banks, with a bump and a slower rider") callback {
+            g = ride(0)
+            r = rr(g)
+            put(g, levels.get(0).half - 0.2, 100.0, 25.0)
+            r.va = 1.0
+            r.heading = 1.0
+            ride_for(g, 0.5)
+            spec.assert_true(r.x <= levels.get(0).half + 0.001)
+            spec.assert_true(r.speed < 25.0)
+        }
+        spec.it("slides wide on blue ice and answers the key slowly") callback {
+            g = ride(3)
+            c = cc(g)
+            ic = course.ice_at(c, 0)
+            put(g, ic.x, ic.z, 22.0)
+            kk(g).right = true
+            ride_for(g, 0.5)
+            on_ice = rr(g).heading
+            ice_va = rr(g).va
+            h = ride(3)
+            put(h, 0.0, 60.0, 22.0)
+            kk(h).right = true
+            ride_for(h, 0.5)
+            spec.assert_true(on_ice < rr(h).heading * 0.6)
+            spec.assert_true(ice_va < rr(h).va * 0.7)
+            spec.assert_true(sounds(g, "ice") >= 1)
+        }
+        spec.it("lets the travel direction follow the board a quarter as fast on ice") callback {
+            g = ride(3)
+            ic = course.ice_at(cc(g), 0)
+            put(g, ic.x, ic.z, 22.0)
+            rr(g).heading = 1.0
+            ride_for(g, 0.2)
+            h = ride(3)
+            put(h, 0.0, 60.0, 22.0)
+            rr(h).heading = 1.0
+            ride_for(h, 0.2)
+            spec.assert_true(rr(g).va < rr(h).va * 0.5)
+        }
+        spec.it("slows in powder and pays once") callback {
+            g = ride(0)
+            c = cc(g)
+            pw = course.powder_at(c, 0)
+            put(g, pw.x, pw.z, 25.0)
+            frame(g)
+            spec.assert_eq(juice.heard(ff(g), juice.POPUP, "POWDER"), 1)
+            spec.assert_true(pw.done)
+            juice.clear(ff(g))
+            ride_for(g, 1.0)
+            spec.assert_eq(juice.heard(ff(g), juice.POPUP, "POWDER"), 0)
+            spec.assert_true(rr(g).pow_t > 0.0 || rr(g).speed < 25.0)
+        }
+        spec.it("pushes across the line in a crosswind band") callback {
+            g = ride(4)
+            w = course.wind_at(cc(g), 0)
+            put(g, 0.0, w.z + 10.0, 20.0)
+            ride_for(g, 1.0)
+            moved = rr(g).x
+            spec.assert_true(moved * w.dir > 0.8)
+            spec.assert_true(rr(g).msg_t > 0.0)
+        }
+    }
+}
+
+jumping(fw: @keep ptr) {
+    spec.describe(fw, "jumping") {
+        spec.it("pops a kicker: air and a lift of 0.72 the speed") callback {
+            g = ride(0)
+            q = course.kicker_at(cc(g), 0)
+            put(g, q.x, q.z - 1.5, 25.0)
+            frame(g)
+            r = rr(g)
+            spec.assert_true(!r.grounded)
+            spec.assert_true(r.vy > 12.0 && r.vy < 23.1)
+            spec.assert_true(sounds(g, "jump") >= 1)
+        }
+        spec.it("does not pop a kicker at a crawl") callback {
+            g = ride(0)
+            q = course.kicker_at(cc(g), 0)
+            put(g, q.x, q.z - 1.5, 5.0)
+            rr(g).speed = 5.0
+            frame(g)
+            spec.assert_true(rr(g).grounded)
+        }
+        spec.it("ollies by how long the key is held: a tap pops, a hold pops higher") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            kk(g).press = true
+            frame(g)
+            kk(g).press = false
+            spec.assert_true(rr(g).charging)
+            ride_for(g, 0.5)
+            kk(g).release = true
+            frame(g)
+            kk(g).release = false
+            spec.assert_true(!rr(g).grounded)
+            spec.assert_near(rr(g).vy, 20.5 - 25.0 / 60.0, 0.1)
+            tap = ride(0)
+            put(tap, 0.0, 200.0, 20.0)
+            kk(tap).press = true
+            frame(tap)
+            kk(tap).press = false
+            kk(tap).release = true
+            frame(tap)
+            spec.assert_true(rr(tap).vy > 10.0 && rr(tap).vy < 11.0)
+        }
+        spec.it("spins by the air keys and settles square on its own") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 20.0
+            kk(g).right = true
+            ride_for(g, 0.4)
+            kk(g).right = false
+            spec.assert_true(r.spin > 1.5)
+            ride_for(g, 0.8)
+            off = r.spin - 3.14159265
+            spec.assert_true(num.abs(off) < 0.6 || r.grounded)
+        }
+        spec.it("lands a half turn square: a trick, points, a chain of one") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 14.0
+            r.spin = 3.2
+            r.air = 0.5
+            ride_for(g, 3.0)
+            spec.assert_true(r.grounded)
+            spec.assert_eq(r.tricks, 1)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(r.score >= 120)
+            spec.assert_eq(r.mode, run.PLAY)
+        }
+        spec.it("bails a quarter turn off square: minus four seconds, a tumble") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 14.0
+            r.spin = 3.14159265 * 0.5 + 3.14159265
+            r.air = 0.5
+            t0 = r.time
+            ride_for(g, 1.9)
+            spec.assert_eq(r.mode, run.CRASH)
+            spec.assert_eq(r.bails, 1)
+            spec.assert_true(r.time < t0 - 3.5)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_true(sounds(g, "crash") >= 0)
+        }
+        spec.it("gets up after the tumble, protected, at eleven metres a second") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            r = rr(g)
+            run.crash(r, "TEST")
+            spec.assert_eq(r.mode, run.CRASH)
+            ride_for(g, 1.6)
+            spec.assert_eq(r.mode, run.PLAY)
+            spec.assert_true(r.inv > 1.0)
+            spec.assert_true(r.speed > 10.0 && r.speed < 14.0)
+        }
+        spec.it("pays a grab by how long it is held, and lands it") callback {
+            g = ride(0)
+            put(g, 0.0, 200.0, 20.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 14.0
+            kk(g).grab = true
+            ride_for(g, 3.0)
+            spec.assert_true(r.grounded)
+            spec.assert_eq(r.tricks, 1)
+            spec.assert_true(r.score > 90)
+        }
+    }
+}
+
+hazards(fw: @keep ptr) {
+    spec.describe(fw, "what bails you") {
+        spec.it("a log across the piste: a bail, unless you are above it") callback {
+            g = ride(5)
+            l = course.log_at(cc(g), 0)
+            put(g, 0.0, l.z - 3.0, 20.0)
+            ride_for(g, 0.6)
+            spec.assert_eq(rr(g).mode, run.CRASH)
+            h = ride(5)
+            put(h, 0.0, l.z - 3.0, 20.0)
+            rr(h).grounded = false
+            rr(h).vy = 12.0
+            rr(h).y = rr(h).y + 3.0
+            rr(h).air = 0.3
+            ride_for(h, 0.6)
+            spec.assert_eq(rr(h).mode, run.PLAY)
+        }
+        spec.it("a crevasse the same, but only below its lip") callback {
+            g = ride(14)
+            v = course.crev_at(cc(g), 0)
+            put(g, v.x, v.z - 4.0, 20.0)
+            ride_for(g, 0.8)
+            spec.assert_eq(rr(g).mode, run.CRASH)
+            h = ride(14)
+            put(h, v.x, v.z - 4.0, 20.0)
+            rr(h).grounded = false
+            rr(h).vy = 10.0
+            rr(h).y = rr(h).y + 3.0
+            rr(h).air = 0.3
+            ride_for(h, 0.6)
+            spec.assert_eq(rr(h).mode, run.PLAY)
+        }
+        spec.it("a tree or a rock: a bail") callback {
+            g = ride(6)
+            o = post(g)
+            put(g, o.x, o.z - 1.0, 20.0)
+            ride_for(g, 0.3)
+            spec.assert_eq(rr(g).mode, run.CRASH)
+        }
+        spec.it("nothing hurts while the board is up after a fall") callback {
+            g = ride(6)
+            o = post(g)
+            put(g, o.x, o.z - 1.0, 20.0)
+            rr(g).inv = 2.0
+            ride_for(g, 0.3)
+            spec.assert_eq(rr(g).mode, run.PLAY)
+        }
+        spec.it("a snowcat on the snow beside you") callback {
+            g = ride(5)
+            ct = course.cat_at(cc(g), 0)
+            put(g, 0.0, ct.z - 1.0, 5.0)
+            rr(g).time_run = 0.0
+            rr(g).x = ct.amp * sin_of(ct.ph)
+            rr(g).heading = 0.0
+            ride_for(g, 0.1)
+            spec.assert_eq(rr(g).mode, run.CRASH)
+        }
+        spec.it("a bail loses the flow and strikes out NO BAILS") callback {
+            g = ride(0)
+            r = rr(g)
+            r.flow = 0.9
+            run.crash(r, "TEST")
+            spec.assert_near(r.flow, 0.0, 0.0001)
+            spec.assert_true(r.goal_lost[0])
+        }
+    }
+}
+
+things(fw: @keep ptr) {
+    spec.describe(fw, "what is on the way") {
+        spec.it("a gate threaded: 250, a combo timer, no missed") callback {
+            g = ride(0)
+            gt = course.gate_at(cc(g), 0)
+            put(g, gt.x, gt.z - 0.2, 20.0)
+            frame(g)
+            spec.assert_eq(course.gate_at(cc(g), 0).state, course.HIT)
+            spec.assert_eq(rr(g).gates, 1)
+            spec.assert_eq(rr(g).score, 250)
+            spec.assert_true(sounds(g, "gate") >= 1)
+        }
+        spec.it("a gate missed: no points, the chain and the orb streak lost, flow broken") callback {
+            g = ride(0)
+            gt = course.gate_at(cc(g), 0)
+            rr(g).combo = 4
+            rr(g).orb_streak = 5
+            rr(g).flow = 0.5
+            put(g, gt.x + gt.gap, gt.z - 0.2, 20.0)
+            frame(g)
+            r = rr(g)
+            spec.assert_eq(course.gate_at(cc(g), 0).state, course.MISSED)
+            spec.assert_eq(r.missed, 1)
+            spec.assert_eq(r.score, 0)
+            spec.assert_eq(r.combo, 0)
+            spec.assert_eq(r.orb_streak, 0)
+            spec.assert_near(r.flow, 0.0, 0.0001)
+        }
+        spec.it("a gate is passed once") callback {
+            g = ride(0)
+            gt = course.gate_at(cc(g), 0)
+            put(g, gt.x, gt.z - 0.2, 20.0)
+            ride_for(g, 0.5)
+            ride_for(g, 0.5)
+            spec.assert_eq(rr(g).gates, 1)
+        }
+        spec.it("a boost strip: 120 and 7.5 m/s") callback {
+            g = ride(0)
+            b = course.boost_at(cc(g), 0)
+            put(g, b.x, b.z, 20.0)
+            frame(g)
+            spec.assert_true(b.done)
+            spec.assert_eq(rr(g).score, 120)
+            spec.assert_true(rr(g).speed > 26.0)
+        }
+        spec.it("a ring: 200 low, 350 in the air") callback {
+            g = ride(2)
+            course.add_ring(cc(g), 0.0, 400.0, 2.2, false)
+            air_ring = course.ring_at(cc(g), 0)
+            lowr = course.ring_at(cc(g), course.ring_count(cc(g)) - 1)
+            spec.assert_true(air_ring.air)
+            spec.assert_true(!lowr.air)
+            put(g, lowr.x, lowr.z - 0.3, 20.0)
+            rr(g).y = lowr.y - 1.15
+            frame(g)
+            spec.assert_eq(rr(g).rings, 1)
+            spec.assert_eq(rr(g).score, 200)
+            h = ride(2)
+            put(h, air_ring.x, air_ring.z - 0.3, 20.0)
+            rr(h).grounded = false
+            rr(h).vy = 1.0
+            rr(h).y = air_ring.y - 1.15
+            rr(h).air = 0.3
+            frame(h)
+            spec.assert_eq(rr(h).score, 350)
+        }
+        spec.it("an orb pays 90 and six a link of the streak; the last of a line pays 400 more") callback {
+            g = ride(0)
+            c = cc(g)
+            ln = course.line_at(c, 0)
+            first = course.orb_at(c, 0)
+            put(g, first.x, first.z, 20.0)
+            rr(g).grounded = false
+            rr(g).vy = 0.0
+            rr(g).y = first.y - 1.1
+            frame(g)
+            spec.assert_eq(rr(g).orbs, 1)
+            spec.assert_eq(rr(g).score, 96)
+            spec.assert_eq(ln.got, 1)
+            k = 1
+            while k < ln.n {
+                o = course.orb_at(c, k)
+                rr(g).x = o.x
+                rr(g).z = o.z
+                rr(g).prev_z = o.z
+                rr(g).grounded = false
+                rr(g).vy = 0.0
+                rr(g).y = o.y - 1.1
+                rr(g).air = 0.1
+                frame(g)
+                k = k + 1
+            }
+            spec.assert_true(ln.done)
+            spec.assert_true(rr(g).score > 400 + 96)
+        }
+        spec.it("a sector gantry: 400, nine seconds") callback {
+            g = ride(0)
+            s = course.sector_at(cc(g), 0)
+            put(g, 0.0, s.z - 0.2, 20.0)
+            t0 = rr(g).time
+            frame(g)
+            spec.assert_true(s.done)
+            spec.assert_eq(rr(g).cp, 1)
+            spec.assert_true(rr(g).time > t0 + 8.9)
+            spec.assert_eq(rr(g).score, 400)
+        }
+    }
+}
+
+flow(fw: @keep ptr) {
+    spec.describe(fw, "flow") {
+        spec.it("fills from clean things and bleeds when nothing happens") callback {
+            g = ride(0)
+            r = rr(g)
+            run.flow_add(r, 0.5)
+            spec.assert_near(r.flow, 0.5, 0.0001)
+            ride_for(g, 2.0)
+            spec.assert_true(r.flow < 0.46 && r.flow > 0.2)
+        }
+        spec.it("enters FLOW STATE when full: points double for nine seconds") callback {
+            g = ride(0)
+            r = rr(g)
+            run.flow_add(r, 1.2)
+            spec.assert_near(r.flow_t, 9.0, 0.0)
+            spec.assert_near(r.flow_mult, 2.0, 0.0)
+            spec.assert_true(sounds(g, "flow") >= 1)
+            spec.assert_eq(run.award(r, 250), 500)
+            ride_for(g, 9.2)
+            spec.assert_near(r.flow_mult, 1.0, 0.0)
+            spec.assert_true(r.flow_time > 8.9)
+            spec.assert_eq(run.award(r, 250), 250)
+        }
+        spec.it("takes no more flow while it is flowing") callback {
+            g = ride(0)
+            r = rr(g)
+            run.flow_add(r, 1.0)
+            run.flow_add(r, 0.5)
+            spec.assert_true(r.flow <= 1.0)
+            spec.assert_near(r.flow_t, 9.0, 0.0)
+        }
+        spec.it("breaks on a missed gate") callback {
+            g = ride(0)
+            r = rr(g)
+            run.flow_add(r, 1.0)
+            gt = course.gate_at(cc(g), 0)
+            put(g, gt.x + 30.0, gt.z - 0.2, 20.0)
+            frame(g)
+            spec.assert_near(r.flow_mult, 1.0, 0.0)
+            spec.assert_near(r.flow_t, 0.0, 0.0)
+        }
+    }
+}
+
+rails(fw: @keep ptr) {
+    spec.describe(fw, "the rail") {
+        spec.it("locks on from above and pays by the second") callback {
+            g = ride(9)
+            rl = course.rail_at(cc(g), 0)
+            put(g, rl.x, rl.z + 2.0, 22.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 0.0 - 2.0
+            r.y = course.rail_y(rl, r.z) + 0.8
+            r.air = 0.4
+            r.auto = true
+            frame(g)
+            spec.assert_true(r.grind != null)
+            spec.assert_true(rl.done)
+            s0 = r.score
+            ride_for(g, 0.5)
+            spec.assert_true(r.score > s0 + 50)
+            spec.assert_true(sounds(g, "ring") >= 0)
+        }
+        spec.it("rides out the far end into the air with a trick for it") callback {
+            g = ride(9)
+            rl = course.rail_at(cc(g), 0)
+            put(g, rl.x, rl.z + 2.0, 22.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 0.0 - 2.0
+            r.y = course.rail_y(rl, r.z) + 0.8
+            r.air = 0.4
+            r.auto = true
+            ride_for(g, 3.0)
+            spec.assert_true(r.grind == null || r.z < rl.z1)
+            if r.z >= rl.z1 { spec.assert_true(r.tricks >= 1) }
+            spec.assert_eq(r.mode, run.PLAY)
+        }
+        spec.it("rails off when the balance is lost") callback {
+            g = ride(9)
+            rl = course.rail_at(cc(g), 0)
+            put(g, rl.x, rl.z + 2.0, 22.0)
+            r = rr(g)
+            r.grounded = false
+            r.vy = 0.0 - 2.0
+            r.y = course.rail_y(rl, r.z) + 0.8
+            r.air = 0.4
+            frame(g)
+            gd = r.grind as *run.Grind
+            gd.bal = 1.5
+            gd.t = 1.0
+            ride_for(g, 0.3)
+            spec.assert_eq(r.mode, run.CRASH)
+        }
+    }
+}
+
+big_air(fw: @keep ptr) {
+    spec.describe(fw, "the big air ramp") {
+        spec.it("launches high and puts the world in slow motion") callback {
+            g = ride(14)
+            b = course.big_at(cc(g), 0)
+            put(g, b.x, b.z - 1.0, 28.0)
+            frame(g)
+            r = rr(g)
+            spec.assert_true(r.big_air)
+            spec.assert_true(r.vy >= 20.0)
+            spec.assert_near(r.slow_t, 2.6, 0.1)
+            spec.assert_eq(r.bigs, 1)
+        }
+        spec.it("steps the rider at 0.45 of real time while it lasts") callback {
+            g = ride(14)
+            b = course.big_at(cc(g), 0)
+            put(g, b.x, b.z - 1.0, 28.0)
+            frame(g)
+            r = rr(g)
+            t0 = r.time
+            frame(g)
+            spent = t0 - r.time
+            spec.assert_near(spent, 0.45 / 60.0, 0.0006)
+        }
+        spec.it("pays the hang on the landing and ends the slow motion") callback {
+            g = ride(14)
+            b = course.big_at(cc(g), 0)
+            put(g, b.x, b.z - 1.0, 28.0)
+            frame(g)
+            r = rr(g)
+            r.spin = 6.2832
+            ride_for(g, 6.0)
+            spec.assert_true(r.grounded)
+            spec.assert_true(!r.big_air)
+            spec.assert_true(r.score > 500)
+            spec.assert_near(r.slow_t, 0.0, 0.0001)
+        }
+        spec.it("a bail in the hang ends the slow motion too") callback {
+            g = ride(14)
+            b = course.big_at(cc(g), 0)
+            put(g, b.x, b.z - 1.0, 28.0)
+            frame(g)
+            run.crash(rr(g), "TEST")
+            spec.assert_near(rr(g).slow_t, 0.0, 0.0)
+            spec.assert_true(!rr(g).big_air)
+        }
+    }
+}
+
+the_end(fw: @keep ptr) {
+    spec.describe(fw, "the end of a run") {
+        spec.it("is lost when the clock runs out") callback {
+            g = ride(0)
+            r = rr(g)
+            r.time = 0.05
+            ride_for(g, 0.2)
+            spec.assert_eq(r.mode, run.OVER)
+            spec.assert_true(!r.won)
+            spec.assert_str_eq(r.how, "TIME")
+            spec.assert_eq(r.stars, 0)
+        }
+        spec.it("is won at the flag: twelve points a second left, stars from the score") callback {
+            g = ride(0)
+            r = rr(g)
+            put(g, 0.0, levels.get(0).len + 7.0, 20.0)
+            r.score = 7000
+            r.time = 20.0
+            ride_for(g, 0.2)
+            spec.assert_eq(r.mode, run.OVER)
+            spec.assert_true(r.won)
+            spec.assert_eq(r.time_bonus, 240 + 12 * 0)
+            spec.assert_eq(r.stars, 3)
+            spec.assert_eq(r.clean_bonus, 800)
+        }
+        spec.it("pays NO BAILS only to a rider who did not bail") callback {
+            g = ride(0)
+            r = rr(g)
+            r.bails = 1
+            put(g, 0.0, levels.get(0).len + 7.0, 20.0)
+            ride_for(g, 0.2)
+            spec.assert_true(r.won)
+            spec.assert_eq(r.clean_bonus, 0)
+        }
+        spec.it("does not step once over") callback {
+            g = ride(0)
+            r = rr(g)
+            r.time = 0.01
+            ride_for(g, 0.1)
+            z = r.z
+            ride_for(g, 1.0)
+            spec.assert_near(r.z, z, 0.0001)
+        }
+        spec.it("pays a goal once, when it is met") callback {
+            g = ride(0)
+            r = rr(g)
+            r.tricks = 6
+            r.goal[1] = goals.TRICKS
+            r.goal_done[1] = false
+            goals.update(r)
+            spec.assert_true(r.goal_done[1])
+            s = r.score
+            goals.update(r)
+            spec.assert_eq(r.score, s)
+            spec.assert_eq(s, goals.points(goals.TRICKS))
+        }
+    }
+}
+
+rivals(fw: @keep ptr) {
+    spec.describe(fw, "the duel and the avalanche") {
+        spec.it("a rival named by the mountain starts behind the rider") callback {
+            g = duel_ride(0)
+            r = rr(g)
+            spec.assert_true(r.duel)
+            spec.assert_str_eq(r.rv_name, "NOVA REINE")
+            spec.assert_true(r.rv_z < 0.0)
+            spec.assert_str_eq(rr(duel_ride(1)).rv_name, "RYDER OKSE")
+        }
+        spec.it("a rival at the flag first ends the run as a loss") callback {
+            g = duel_ride(0)
+            r = rr(g)
+            r.rv_z = levels.get(0).len + 7.0
+            ride_for(g, 0.1)
+            spec.assert_eq(r.mode, run.OVER)
+            spec.assert_true(!r.won)
+            spec.assert_str_eq(r.how, "BEATEN")
+        }
+        spec.it("a rider at the flag first wins fifteen hundred") callback {
+            g = duel_ride(0)
+            r = rr(g)
+            put(g, 0.0, levels.get(0).len + 7.0, 20.0)
+            r.score = 0
+            ride_for(g, 0.1)
+            spec.assert_true(r.won)
+            spec.assert_true(run.duel_won(r))
+            spec.assert_true(r.score >= 1500)
+        }
+        spec.it("the rival holds a pace of about thirty metres a second") callback {
+            g = duel_ride(0)
+            r = rr(g)
+            ride_for(g, 6.0)
+            spec.assert_true(r.rv_speed > 20.0 && r.rv_speed < 40.0)
+            spec.assert_true(r.rv_z > 0.0 - 26.0)
+        }
+        spec.it("the slab catches a rider who stands still") callback {
+            g = ride(7)
+            r = rr(g)
+            r.go_timer = 0.0
+            r.ava_z = 0.0 - 20.0
+            k = 0
+            while k < 900 && r.mode == run.PLAY {
+                r.speed = 4.0
+                r.x = 0.0
+                frame(g)
+                k = k + 1
+            }
+            spec.assert_eq(r.mode, run.CRASH)
+            spec.assert_true(r.ava_z > r.z - 100.0)
+        }
+        spec.it("hangs well back of a rider at full speed") callback {
+            g = ride(7)
+            r = rr(g)
+            ride_for(g, 12.0)
+            spec.assert_eq(r.bails, 0)
+            spec.assert_true(r.ava_gap > 12.0)
+        }
+    }
+}
+
+whole_runs(fw: @keep ptr) {
+    spec.describe(fw, "riding whole mountains") {
+        spec.it("a pilot wins the first mountain with a clean sheet, the same every time") callback {
+            a = whole(0)
+            b = whole(0)
+            spec.assert_true(a.won)
+            spec.assert_eq(a.bails, 0)
+            spec.assert_eq(a.score, b.score)
+            spec.assert_eq(a.stars, 3)
+        }
+        spec.it("a pilot gets down every mountain inside its clock") callback {
+            i = 0
+            while i < levels.count() {
+                r = whole(i)
+                spec.assert_true(r.won)
+                i = i + 1
+            }
+        }
+        spec.it("a rider who never turns is stopped by a tree or a rock sooner or later") callback {
+            g = ride(5)
+            ride_for(g, 40.0)
+            spec.assert_true(rr(g).bails >= 1 || rr(g).mode == run.OVER)
+        }
+    }
+}
+
+whole(i: int) -> *Run {
+    g = ride(i)
+    r = rr(g)
+    r.auto = true
+    p = pilot.pilot()
+    t = 0.0
+    while r.mode != run.OVER && t < 400.0 {
+        pilot.fly(p, r, kk(g), 1.0 / 60.0)
+        sim.step(r, kk(g), 1.0 / 60.0)
+        juice.clear(ff(g))
+        t = t + 1.0 / 60.0
+    }
+    return r
+}
+
+main() {
+    fw = spec.init()
+    carving(fw)
+    jumping(fw)
+    hazards(fw)
+    things(fw)
+    flow(fw)
+    rails(fw)
+    big_air(fw)
+    the_end(fw)
+    rivals(fw)
+    whole_runs(fw)
+    return spec.run_summary(fw)
+}

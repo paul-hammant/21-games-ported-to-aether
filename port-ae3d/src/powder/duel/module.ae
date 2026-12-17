@@ -1,0 +1,95 @@
+// powder.duel: the rival, a named rider at a pace of his own: a rubber band
+// that eases off when you are far ahead and presses when he leads, steering
+// at the next gate, launched by the kickers, falling now and then. Pure.
+
+import kit.num
+import kit.juice
+import powder.levels
+import powder.levels (Mountain)
+import powder.land
+import powder.course
+import powder.course (Course)
+import powder.run
+import powder.run (Run)
+
+extern sin(x: float) -> float
+
+update(r: *Run, dt: float) {
+    if !r.duel || r.mode != run.PLAY { return }
+    m = run.mount(r)
+    c = run.course_of(r)
+    fx = run.fx_of(r)
+    if r.rv_stun > 0.0 {
+        r.rv_stun = r.rv_stun - dt
+        r.rv_speed = num.most(0.0, r.rv_speed - 24.0 * dt)
+    } else {
+        tgt = r.rv_base
+        gap = r.z - r.rv_z
+        if gap > 0.0 {
+            tgt = tgt * num.clamp(1.0 - (gap - 18.0) * 0.0055, 0.86, 1.0)
+        } else {
+            tgt = tgt * num.clamp(1.0 - gap * 0.0055, 1.0, 1.20)
+        }
+        if r.rv_z > m.len * 0.88 { tgt = tgt * 1.08 }
+        r.rv_speed = r.rv_speed + (tgt - r.rv_speed) * num.least(1.0, dt * 1.4)
+    }
+    // steer at the next gate ahead of the rival
+    tx = sin(r.rv_z * 0.031) * m.half * 0.35
+    k = 0
+    found = false
+    while k < course.gate_count(c) && !found {
+        g = course.gate_at(c, k)
+        if g.z > r.rv_z - 2.0 {
+            tx = g.x
+            found = true
+        }
+        k = k + 1
+    }
+    dx = tx - r.rv_x
+    r.rv_t = r.rv_t + dt
+    r.rv_x = r.rv_x + num.clamp(dx, 0.0 - 7.0, 7.0) * dt * 2.2 + sin(r.rv_t * 2.2 + r.rv_z * 0.1) * dt * 1.2
+    r.rv_x = num.clamp(r.rv_x, 0.0 - m.half + 1.5, m.half - 1.5)
+    r.rv_z = r.rv_z + r.rv_speed * dt
+    if r.rv_grounded {
+        k = 0
+        while k < course.kicker_count(c) {
+            q = course.kicker_at(c, k)
+            if num.abs(r.rv_x - q.x) < 5.0 && r.rv_z > q.z - 1.6 && r.rv_z < q.z + 1.2 {
+                r.rv_grounded = false
+                r.rv_vy = num.clamp(r.rv_speed * 0.68, 11.0, 21.0)
+                juice.burst(fx, "spray", r.rv_x, r.rv_y + 0.4, r.rv_z, 22.0)
+            }
+            k = k + 1
+        }
+    }
+    if !r.rv_grounded {
+        r.rv_vy = r.rv_vy - run.G * dt
+        r.rv_y = r.rv_y + r.rv_vy * dt
+        r.rv_air = r.rv_air + dt
+        gy = land.height(m, r.rv_x, r.rv_z)
+        if r.rv_y <= gy {
+            r.rv_y = gy
+            r.rv_grounded = true
+            r.rv_air = 0.0
+            r.rv_vy = 0.0
+            juice.burst(fx, "mist", r.rv_x, r.rv_y + 0.4, r.rv_z, 10.0)
+            if run.rnd(r) < 0.10 && r.rv_z > 260.0 {
+                r.rv_stun = 1.1 + run.rnd(r) * 0.9
+                r.rv_speed = r.rv_speed * 0.35
+                juice.popup(fx, "RIVAL DOWN!", r.rv_x, r.rv_y + 2.4, r.rv_z, juice.GOOD)
+                juice.sound(fx, "land", 0.0)
+            }
+        }
+    } else {
+        r.rv_y = land.height(m, r.rv_x, r.rv_z)
+    }
+    if run.rnd(r) < 0.5 { juice.burst(fx, "spray", r.rv_x, r.rv_y + 0.15, r.rv_z - 0.8, 1.0) }
+    if !r.rv_warned && r.z - r.rv_z < 26.0 && r.z > r.rv_z {
+        r.rv_warned = true
+        run.say(r, "${r.rv_name} IS CLOSING!", 1.2)
+        juice.sound(fx, "duel", 0.0)
+    }
+}
+
+// The gap to the rival in metres, positive when the rider leads.
+gap(r: *Run) -> float { return r.z - r.rv_z }
