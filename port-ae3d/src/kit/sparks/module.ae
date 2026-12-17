@@ -1,0 +1,166 @@
+// kit.sparks: bursts of particles by name (the originals' pooled particles
+// and sprite bursts), on the engine's own emitters (ae3d.particles). A kind
+// is described once; the rules ask for a burst of it through kit.juice.
+//
+//     s = sparks.new()
+//     sparks.kind(s, e, "chaff", 3000) {
+//         colour(0xf7dd8e)        // sRGB hex
+//         size(0.45, 0.15)        // metres, at birth and at death
+//         speed(6.0, 16.0)        // metres a second, least and most
+//         life(0.6, 1.0)          // seconds
+//         fall(22.0)              // gravity, metres a second squared (negative rises)
+//         cone(70.0)              // degrees about straight up
+//         spread(3.5)             // born within this radius of the place
+//         glow(1.5)               // brighter than lit: sparks, gold
+//     }
+//     sparks.hear(s, fx)          // every juice.burst of the frame thrown
+//
+// A burst nobody described is counted (unknown), not thrown.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.particles
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+
+extern pow(x: float, y: float) -> float
+
+struct KitSparkPlan {
+    hex: int
+    size0: float
+    size1: float
+    speed0: float
+    speed1: float
+    life0: float
+    life1: float
+    fall: float
+    cone: float
+    spread: float
+    glow: float
+    drag: float
+}
+
+struct KitSparkKind {
+    name: string
+    emitter: ptr            // *Emitter, null with no engine
+    thrown: int             // particles asked for, for a suite
+    capacity: int
+}
+
+struct KitSparks {
+    kinds: ptr              // list of *KitSparkKind
+    unknown: int
+}
+
+new() -> *KitSparks {
+    s = heap.new(KitSparks)
+    s.kinds = list.new()
+    return s
+}
+
+plan_new() -> ptr {
+    p = heap.new(KitSparkPlan)
+    p.hex = 0xffffff
+    p.size0 = 0.3
+    p.size1 = 0.1
+    p.speed0 = 3.0
+    p.speed1 = 8.0
+    p.life0 = 0.5
+    p.life1 = 1.0
+    p.fall = 20.0
+    p.cone = 60.0
+    return p as ptr
+}
+
+colour(_ctx: ptr, hex: int) { (_ctx as *KitSparkPlan).hex = hex }
+size(_ctx: ptr, born: float, dead: float) {
+    p = _ctx as *KitSparkPlan
+    p.size0 = born
+    p.size1 = dead
+}
+speed(_ctx: ptr, least: float, most: float) {
+    p = _ctx as *KitSparkPlan
+    p.speed0 = least
+    p.speed1 = most
+}
+life(_ctx: ptr, least: float, most: float) {
+    p = _ctx as *KitSparkPlan
+    p.life0 = least
+    p.life1 = most
+}
+fall(_ctx: ptr, gravity: float) { (_ctx as *KitSparkPlan).fall = gravity }
+cone(_ctx: ptr, degrees: float) { (_ctx as *KitSparkPlan).cone = degrees }
+spread(_ctx: ptr, radius: float) { (_ctx as *KitSparkPlan).spread = radius }
+glow(_ctx: ptr, brightness: float) { (_ctx as *KitSparkPlan).glow = brightness }
+drag(_ctx: ptr, per_second: float) { (_ctx as *KitSparkPlan).drag = per_second }
+
+// A kind of burst, described in its block: up to `capacity` alive at once.
+// With no engine (a suite) it is only counted.
+builder kind(s: *KitSparks, e: *Engine, name: string, capacity: int) with plan_new {
+    k = heap.new(KitSparkKind)
+    k.name = name
+    k.capacity = capacity
+    list.add_raw(s.kinds, k as ptr)
+    if _builder == null { return }
+    p = _builder as *KitSparkPlan
+    if e != null {
+        em = particles.emitter(e, capacity)
+        particles.set_rate(em, 0.0)
+        particles.set_direction(em, core.vec3(0.0, 1.0, 0.0), p.cone)
+        particles.set_speed(em, p.speed0, p.speed1)
+        particles.set_lifetime(em, p.life0, p.life1)
+        particles.set_gravity(em, core.vec3(0.0, -p.fall, 0.0))
+        particles.set_size(em, p.size0, p.size1)
+        particles.set_color(em, pow(((p.hex >> 16) & 255) as float / 255.0, 2.2), pow(((p.hex >> 8) & 255) as float / 255.0, 2.2), pow((p.hex & 255) as float / 255.0, 2.2))
+        if p.spread > 0.0 { particles.set_area(em, p.spread) }
+        if p.drag > 0.0 { particles.set_drag(em, p.drag) }
+        if p.glow > 0.0 { particles.set_glow(em, p.glow) }
+        k.emitter = em as ptr
+    }
+    heap.free(p)
+}
+
+find(s: *KitSparks, name: string) -> *KitSparkKind {
+    i = 0
+    while i < list.size(s.kinds) {
+        k = list.get_raw(s.kinds, i) as *KitSparkKind
+        if k.name == name { return k }
+        i = i + 1
+    }
+    return null
+}
+
+// `count` of a kind thrown from a place. False if nobody described it.
+throw(s: *KitSparks, name: string, x: float, y: float, z: float, count: int) -> bool {
+    k = find(s, name)
+    if k == null {
+        s.unknown = s.unknown + 1
+        return false
+    }
+    n = count
+    if n > k.capacity { n = k.capacity }
+    k.thrown = k.thrown + n
+    if k.emitter != null {
+        em = k.emitter as *Emitter
+        particles.set_position(em, core.vec3(x, y, z))
+        particles.burst(em, n)
+    }
+    return true
+}
+
+// Every burst the rules asked for this frame.
+hear(s: *KitSparks, fx: *KitJuice) {
+    i = 0
+    while i < juice.count(fx) {
+        ev = juice.event(fx, i)
+        if ev.kind == juice.BURST { _t = throw(s, ev.text, ev.x, ev.y, ev.z, (ev.amount + 0.5) as int) }
+        i = i + 1
+    }
+}
+
+thrown(s: *KitSparks, name: string) -> int {
+    k = find(s, name)
+    if k == null { return 0 }
+    return k.thrown
+}

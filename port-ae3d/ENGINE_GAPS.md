@@ -24,3 +24,75 @@ parented beside them, the bumpers, turned). The smallest program would be a
 pivot turned 10 degrees about x with an instanced cube and a plain cube both
 parented to it; it has not been written as a standalone file. The port draws a model a shelf instead (a board has 4 to
 about 20 merged shelves), so the count stays small.
+
+## 11. The loader has no cone, torus, tube, lathe, extrusion, rounded box, disc, ring or polyhedron
+
+Every one of the 21 originals uses several (`ConeGeometry`, `TorusGeometry`,
+`RoundedBoxGeometry`, `TubeGeometry`, `LatheGeometry`, `ExtrudeGeometry`,
+`RingGeometry`, `OctahedronGeometry`); `ae3d.loader` has cube, sphere,
+cylinder (lying along x), capsule, plane, quad and grid.
+
+- **Workaround:** `kit.shapes`, built with `core.mesh_push_vertex` /
+  `mesh_push_triangle`, each checked closed and wound outward by its volume.
+- **In ae3d:** the same in the loader (being added in another session), with
+  one convention for the axis (these stand on y).
+
+## 12. A loader quad's picture cannot be repeated
+
+`loader.quad` and `plane` have uvs 0..1 and there is no uv scale on a model
+or a material, so a 1,400 m ground would stretch one picture across itself.
+
+- **Workaround:** `kit.shapes.slab(width, depth, across, along)`, a quad
+  whose uvs run 0..across, 0..along.
+- **In ae3d:** `model_set_uv_scale`, or a tiling argument on the loader's.
+
+## 13. A picture's alpha did not show through a blended, instanced model (not run to ground)
+
+Harvest Day's first shadows under crows and weeds were an instanced quad
+with a picture registered through `picture.register_rgba` (black, alpha 0.75
+at the middle to 0 at the rim), `core.model_set_blend(m, BLEND_ALPHA)`. Both
+renderers drew opaque black squares (shots/harvest/hud-*.png at commit
+b76f439). Additive models with a strong emissive likewise drew as solid
+pale shapes. Not reduced to a small program: one attempt only, so this is a
+report of what was seen, not a diagnosis.
+
+- **Workaround:** round meshes (`kit.shapes.disc`) seen through by the
+  material's own alpha (`model_set_alpha(0.42)` with `BLEND_ALPHA`), which
+  draws as expected; glows with a low emissive strength.
+
+## 14. A hidden run plays sound aloud unless AE3D_AUDIO says not to
+
+`AE3D_HIDDEN=1` keeps the window off the screen but the sound device is
+still opened, so a shot of a game with sound is heard.
+
+- **Workaround:** `shoot.sh` and `coverage.sh` set `AE3D_AUDIO=headless`;
+  `kit.sfx.start` opens no player on a hidden run unless `AE3D_AUDIO` is set.
+- **In ae3d:** hidden could imply headless audio.
+
+## Ghosthunt: an unlit glow ignores its alpha unless the material's own blend is set (a diagnosis for 13)
+
+A model drawn on the lit shader's glow path (`core.model_set_exposure(m, e)`
+with `e > 10`: colour = diffuse x texture x instance colour x e/10, no
+light) takes its alpha from `material.blend`, not from the model's blend:
+`shaders/lit/module.ae` reads `glow_alpha = if (material.blend != 0) {
+texture alpha x material alpha x instance alpha } else { 1.0 }`.
+`core.model_set_blend(m, BLEND_ADD)` sets `m.blend` only, so the quad's
+texture alpha and every `model_set_instance_alpha` are dropped: a soft glow
+texture with white RGB drew as a lit square (the salt circle, the halos).
+
+- **Smallest program:** a `loader.quad` textured with a white disc that has
+  alpha falling to 0, `model_set_exposure(m, 20.0)`, `model_set_blend(m,
+  core.BLEND_ADD)`: a white square on both renderers.
+- **Workaround (src/ghosthunt/figures `glowing`, src/ghosthunt/fx
+  `glow_model`):** also `core.material_set_blend(core.model_material_at(m,
+  0), mode)`; and paint glow textures premultiplied (RGB times alpha).
+- **In ae3d:** the glow path could read the model's blend as the lit path
+  does.
+
+## Ghosthunt: the key light's cascades shadow a closed room
+
+An interior's directional moon (the engine's key light) is shadowed by the
+room's own walls and ceiling, so no moonlight reaches inside. The original's
+moon fill had no shadow. Workaround: the outer walls, ceiling and beams are
+`model_set_casts_shadow(false)` (src/ghosthunt/mansion `shadowless` looks);
+props still cast. Not a defect, a note for every indoor game.

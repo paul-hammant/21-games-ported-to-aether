@@ -11,12 +11,46 @@ farm, supply crates, blitz fields, a storm, wild hogs and an air horn.
 |---|---|---|
 | 1 | Read and list | done: NOTES.md in full, the tables and rules from index.html |
 | 2 | Rules, headless | done: `harvest.levels`, `plot`, `day`, `work`, `pests`, `valley`, `sim` |
-| 3 | The place | |
-| 4 | The player | |
-| 5 | Everything that moves | |
-| 6 | Chrome and campaign | |
-| 7 | Sound | |
-| 8 | Demos, coverage, polish | |
+| 3 | The place | done: `harvest.place` (valley, barn, silo, tower, fence, road, pond, windmill, hills), three skies |
+| 4 | The player | done: `harvest.machine` (the combine, its reel, wheels, pipe, tank), `harvest.view` (chase, survey, orbit, delivery), `harvest.field` (the crop) |
+| 5 | Everything that moves | done: `harvest.actors` (crows, locusts, hogs and the horn's ring, tumbleweeds, the storm, the truck's pad), the rival and the truck in `harvest.machine` |
+| 6 | Chrome and campaign | done: `harvest.panels` (HUD card, contracts, minimap, level select, pause, end panel), `kit.campaign` saves, four paints |
+| 7 | Sound | made, never heard: `harvest.sound`, 17 voices and the engine and rain |
+| 8 | Demos, coverage, polish | 16 demos (`harvest.demos`, `./demo.sh harvest n`), `./coverage.sh harvest`; polish not done |
+
+## What is there, against the original
+
+Every mechanic in NOTES.md runs in the rules and is drawn: the 34 fields
+and ten plot shapes; cutting, the tank, the barn pour and the grain tower's
+heap; the chain to x6; milestones; golden sheaves; boulders, bales, mud; the
+clock, stars, ranks; crows; locust swarms; tumbleweeds; the rival farm;
+supply crates (turbo, magnet, grain); blitz fields; the storm (lodging, wet
+grip, wind, rain, bolts); wild hogs and the air horn; the grain truck and
+road loads; the two contracts a field; four paints unlocked by stars; saved
+bests; the three cameras and the delivery shot; pause; the auto driver.
+
+## What is not there
+
+- **Nobody has played it or listened to it.** Every run was hidden and
+  silent. Balance, feel and every sound are unchecked by a person.
+- **Keys and the menu were never pressed**: the level select's arrows, Tab,
+  Enter, A, pause, restart and the end panel's keys are written and compiled
+  but no run exercised them (coverage: `main.update` 21 lines, `menu_keys`
+  10, `panels.paused` 15 unrun). No mouse on the menu. No gamepad.
+- **Night has no headlights** and no fireflies; the sunset look was set but
+  never shot.
+- **The original's look is not matched side by side.** No windrows behind
+  the cut, no ragged fringe at the plot's edge, no dust from the wheels, no
+  exhaust smoke, no skid dirt, no grain stream from the pipe (a burst at the
+  end of a pour only), no light column over the tower, no medal chips, no
+  off-screen arrow to the barn ("way" guidance), no FPS counter. Popups are
+  placed by projection and clamped, not kept clear of the HUD.
+- **Sounds per event are simpler** than the original's layered tones.
+- The camera does not avoid the barn or silo (the original's `clearCamera`
+  and `clearSight`), except the end orbit, which keeps to the fence's side.
+- Wheel zoom, the T sky toggle and adaptive resolution are not ported.
+- The first and last fields are each played by a demo (3 and 14), but the
+  auto driver does not win the last one.
 
 ## The rules (phase 2)
 
@@ -61,8 +95,21 @@ the picture and the speakers.
 
 ## Tests
 
-`./run_tests.sh harvest`: test_levels (14), test_plot (16), test_work (48),
-test_pests (28), test_valley (31).
+`./run_tests.sh harvest`, six suites, 155 cases: test_levels (14),
+test_plot (16), test_work (48), test_pests (28), test_valley (31),
+test_show (18: sounds, particles, screen, camera, demos, the combine's
+model). 49 mutations were run against them with `mutate.sh` (48 killed after
+three gaps were closed; one survives: a grouped part's own turn is not
+asserted, only seen). `./coverage.sh harvest`: 97.9% of 7,081 lines run by
+the suites or the demos (suites alone 70.9%).
+
+## Shots (both renderers, in `shots/harvest/`)
+
+`menu`, `first`, `crop`, `hud`, `cutting`, `unload`, `truck`, `horn`,
+`storm`, `win`, and `demo1` to `demo16` for those shot: looked at on Vulkan
+or OpenGL as noted in the commits; `first`, `crop` were compared pixel for
+pixel by eye on both. Frame rate on the first field: OpenGL 62 fps
+(AE3D_PERF), Vulkan not read off.
 
 ## Kit wishes
 
