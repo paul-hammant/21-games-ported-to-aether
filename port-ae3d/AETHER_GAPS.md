@@ -88,3 +88,22 @@ function name and a parameter name); the diagnostics say so clearly.
 - `(p as float[])[i]` parses as an expression; a function named like one
   of its own locals elsewhere in the module is refused, so accessor names
   like `sx`, `tx` collide with the locals a builder naturally uses.
+
+## Crypt Cleaver: small things met
+
+- **`float` is 8 bytes, and `calloc(n, 4) as float[]` overflows silently.**
+  Two arrays sized for a 4-byte float (a figure's limb pivots, a pillar's
+  fade) wrote past their ends; the heap was corrupted and the program died
+  later in `malloc` (Vulkan's instance ring) or in an unrelated frame, only
+  on some depths and only with some environments (a debug print hid it).
+  GuardMalloc (`DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib`) on an
+  `ae build --quick` binary named the writer at once. The language could
+  refuse a `ptr` cast to `float[]` whose allocation is visibly sized with 4,
+  or offer a typed `alloc_array(float, n)`.
+- `after`, `spawn` and `hide` are reserved (functions renamed `later`,
+  `spawn_foe`, a local `occluding`); `none` cannot be a local.
+- Two game modules whose last segment matches a kit module (`dungeon.parts`
+  beside `kit.parts`) collide: `parts.model` became undefined in a module
+  importing only `kit.parts`. Renamed `dungeon.props`.
+- A borrowed `ptr` parameter cannot be stored in a field (E0902): copy what
+  it points at (the relic levels, the boon draft).

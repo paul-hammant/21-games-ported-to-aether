@@ -162,3 +162,19 @@ renderers.
   module is `rapids.bits`.
 - **Per-instance alpha** is as in the Lakefish note: foam, rings and flecks are additive pools that
   fade by colour, not by alpha.
+
+## Crypt Cleaver: the HUD font drops thin capitals at small sizes
+
+At 9.5 to 11.5 px (hudvg `text`, the menu's `hud.text`) an `I` and an `l`
+vanish from some words on both renderers: "FINISH" drew as "FIN SH", "CHAIN"
+as "CHA N", "RIME VAULT" as "R.ME VAULT", "Clear" as "C.ear" (shots/dungeon
+p6-hud, p6-demo15 at commit 0f7a5c1). At 12.5 px and up they draw. Not
+reduced to a small program. Workaround: the port's small text is 12.5 px or
+more.
+
+## Crypt Cleaver: kit.sfx.start plays its mixer before the voices are in it
+
+`kit.sfx.start` calls `synth.play` at once, and a game then adds its voices
+to a mixer already playing on the audio thread. Not shown to break anything
+(the crashes first blamed on it were the port's own, AETHER_GAPS), but the
+port makes its mixer itself and plays it last, as Ghosthunt does.
