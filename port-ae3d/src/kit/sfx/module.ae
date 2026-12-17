@@ -1,0 +1,127 @@
+// kit.sfx: a game's sounds, each made as it is heard (ae3d.synth; the
+// originals' Web Audio oscillators and noise bursts), kept by name so the
+// rules can ask for one through kit.juice without knowing how it is made.
+//
+//     s = sfx.start(e)                         // a mixer: buses "world", "ui", "ambience", "music"
+//     sfx.add(s, "chime", 0.05, 1.0, 0.0, synth.voice(sfx.mixer(s), "ui") {
+//         fm(880.0) { op(1.0, 1.0) op(3.5, 1.4) }
+//         adsr(0.002, 0.9, 0.0, 0.6)  gain(0.18)
+//     })
+//     sfx.hear(s, fx)                          // every juice.sound of the frame played
+//     sfx.play(s, "chime", 1.5)                // or one by hand, at a pitch
+//
+// A sound's pitch is `base + step * amount`, the amount being what the
+// rules sent with it (a chain's step, a star's number).
+//
+// A hidden run (AE3D_HIDDEN, as every shot and test is) makes no sound: the
+// voices are made, so the game runs the same, but nothing is opened to play
+// them unless AE3D_AUDIO says so.
+
+import std.list
+import std.os
+import ae3d.core
+import ae3d.engine
+import ae3d.synth
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+
+struct KitSound {
+    name: string
+    voice: ptr              // *SynthVoice
+    hold: float
+    base: float
+    step: float
+    played: int             // times asked for, for a suite
+}
+
+struct KitSfx {
+    mixer: ptr              // *SynthMixer
+    player: ptr             // *SynthPlayer, or null when silent
+    sounds: ptr             // list of *KitSound
+    unknown: int            // sounds asked for that nobody made
+}
+
+// The mixer and its buses; playing through the engine unless the run is hidden.
+start(e: *Engine) -> *KitSfx {
+    s = heap.new(KitSfx)
+    s.sounds = list.new()
+    m = synth.mixer(48000) {
+        bus("ambience") { reverb(0.7, 0.5, 0.2) }
+        bus("world") { compressor(-14.0, 3.0) }
+        bus("ui") { reverb(0.5, 0.4, 0.18) }
+        bus("music") { reverb(0.8, 0.5, 0.3) }
+        master() { limiter(-1.0) }
+    }
+    s.mixer = m as ptr
+    hidden = core.env_int("AE3D_HIDDEN", 0) != 0
+    if e != null && (!hidden || os.getenv("AE3D_AUDIO") != null) { s.player = synth.play(e, m) as ptr }
+    return s
+}
+
+mixer(s: *KitSfx) -> *SynthMixer { return s.mixer as *SynthMixer }
+
+// A voice kept under a name: held `hold` seconds when played, at a pitch of
+// base + step * amount.
+add(s: *KitSfx, name: string, hold: float, base: float, step: float, voice: *SynthVoice) {
+    k = heap.new(KitSound)
+    k.name = name
+    k.voice = voice as ptr
+    k.hold = hold
+    k.base = base
+    k.step = step
+    list.add_raw(s.sounds, k as ptr)
+}
+
+find(s: *KitSfx, name: string) -> *KitSound {
+    i = 0
+    while i < list.size(s.sounds) {
+        k = list.get_raw(s.sounds, i) as *KitSound
+        if k.name == name { return k }
+        i = i + 1
+    }
+    return null
+}
+
+voice_of(s: *KitSfx, name: string) -> *SynthVoice {
+    k = find(s, name)
+    if k == null { return null }
+    return k.voice as *SynthVoice
+}
+
+// The pitch a sound plays at for an amount.
+pitch_for(k: *KitSound, amount: float) -> float {
+    p = k.base + k.step * amount
+    if p < 0.1 { p = 0.1 }
+    return p
+}
+
+// A sound by name, with the amount that sets its pitch. False if nobody
+// made one of that name.
+play(s: *KitSfx, name: string, amount: float) -> bool {
+    k = find(s, name)
+    if k == null {
+        s.unknown = s.unknown + 1
+        return false
+    }
+    k.played = k.played + 1
+    v = k.voice as *SynthVoice
+    synth.set_pitch(v, pitch_for(k, amount))
+    synth.trigger(v, k.hold)
+    return true
+}
+
+// Every sound the rules asked for this frame.
+hear(s: *KitSfx, fx: *KitJuice) {
+    i = 0
+    while i < juice.count(fx) {
+        ev = juice.event(fx, i)
+        if ev.kind == juice.SOUND { _p = play(s, ev.text, ev.amount) }
+        i = i + 1
+    }
+}
+
+played(s: *KitSfx, name: string) -> int {
+    k = find(s, name)
+    if k == null { return 0 }
+    return k.played
+}

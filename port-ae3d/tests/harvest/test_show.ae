@@ -1,0 +1,292 @@
+// The seams between Harvest Day's rules and what shows and sounds them, with
+// no window: every sound the rules ask for has a voice, the screen's state
+// takes up what the rules say, the camera's rigs, the demos' table, and the
+// combine's model.
+
+import std.spec
+import std.list
+import ae3d.core
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.parts
+import kit.parts (KitModel)
+import harvest.levels
+import harvest.day
+import harvest.day (Day, Controls)
+import harvest.sim
+import harvest.sim (AutoDrive)
+import harvest.sound
+import harvest.sound (Sounds)
+import harvest.view
+import harvest.view (View)
+import harvest.demos
+import harvest.demos (DemoPlan)
+import harvest.machine
+import harvest.machine (Combine, Fleet)
+
+const DT = 0.016666667
+
+sounds(fw: @keep ptr) {
+    spec.describe(fw, "sounds") {
+        s = sound.build(null)
+        k = sound.kit_of(s)
+        spec.it("every sound the rules ask for over nine fields' play has a voice") callback {
+            fields = 0
+            while fields < 9 {
+                // a spread of fields: crows, locusts, weeds, rival, crates, blitz, storm, truck, hogs
+                index = 0
+                match fields {
+                    1 -> { index = 4 }
+                    2 -> { index = 14 }
+                    3 -> { index = 16 }
+                    4 -> { index = 17 }
+                    5 -> { index = 21 }
+                    6 -> { index = 22 }
+                    7 -> { index = 26 }
+                    8 -> { index = 33 }
+                    _ -> { index = 0 }
+                }
+                d = sim.field(index, 1)
+                a = sim.auto_new(d)
+                a.on = true
+                sim.begin(d)
+                t = 0.0
+                while t < 100.0 && !d.finished && !d.over {
+                    sim.step(d, sim.auto_drive(a, d, DT), DT)
+                    sound.frame(s, d, false)
+                    juice.clear(day.fx_of(d))
+                    t = t + DT
+                }
+                fields = fields + 1
+            }
+            spec.assert_eq(k.unknown, 0)
+            spec.assert_true(sfx.played(k, "chop") > 100)
+            spec.assert_true(sfx.played(k, "chime") > 3)
+            spec.assert_true(sfx.played(k, "go") == 9)
+        }
+        spec.it("a sound nobody made is counted, not played") callback {
+            before = k.unknown
+            spec.assert_true(!sfx.play(k, "kazoo", 1.0))
+            spec.assert_eq(k.unknown, before + 1)
+        }
+        spec.it("the chain's tick rises a step a chain") callback {
+            tick = sfx.find(k, "tick")
+            spec.assert_true(sfx.pitch_for(tick, 6.0) > sfx.pitch_for(tick, 2.0) + 0.5)
+        }
+        spec.it("the engine works harder at speed and under throttle") callback {
+            d = sim.field(0, 1)
+            spec.assert_near(sound.engine_load(d), 0.0, 0.0)
+            d.speed = 22.0
+            d.thr = 1.0
+            spec.assert_near(sound.engine_load(d), 1.0, 0.0001)
+            d.thr = 0.0
+            spec.assert_near(sound.engine_load(d), 0.7, 0.0001)
+        }
+    }
+}
+
+screen(fw: @keep ptr) {
+    spec.describe(fw, "the screen") {
+        spec.it("a delivery's banner and a sheaf's popup reach it from the rules") callback {
+            d = sim.field(0, 1)
+            sim.begin(d)
+            c = chrome.new()
+            chrome.hear(c, day.fx_of(d))
+            spec.assert_true(chrome.banner_showing(c))
+            spec.assert_str_eq(c.banner, "LEVEL 1  First Furrow")
+            juice.clear(day.fx_of(d))
+            juice.popup(day.fx_of(d), "+8 s   +500", 1.0, 3.4, 2.0, juice.GOOD)
+            chrome.hear(c, day.fx_of(d))
+            spec.assert_eq(chrome.popups_showing(c), 1)
+        }
+    }
+}
+
+camera(fw: @keep ptr) {
+    spec.describe(fw, "the camera") {
+        spec.it("the chase rig settles behind and to one side of the machine, looking past the header") callback {
+            d = sim.field(0, 1)
+            d.started = true
+            v = view.new()
+            view.drop_in(v, d)
+            t = 0.0
+            while t < 4.0 {
+                view.want(v, d, DT)
+                t = t + DT
+            }
+            // the machine faces north (-z): the camera is south of it, 14.6 up
+            spec.assert_true(v.pz > d.z + 10.0, "behind: ${v.pz - d.z}")
+            spec.assert_near(v.py, 14.6, 0.2)
+            spec.assert_near(num.hypot(v.px - d.x, v.pz - d.z), 18.6, 0.5)
+            spec.assert_true(v.lz < d.z - 8.0, "looks ahead: ${v.lz - d.z}")
+            spec.assert_true(num.abs(v.px - d.x) > 8.0, "to one side")
+        }
+        spec.it("it pulls back and up with speed") callback {
+            d = sim.field(0, 1)
+            d.started = true
+            d.speed = 22.0
+            v = view.new()
+            view.drop_in(v, d)
+            t = 0.0
+            while t < 4.0 {
+                view.want(v, d, DT)
+                t = t + DT
+            }
+            spec.assert_near(v.py, 14.6 + 22.0 * 0.075, 0.2)
+            spec.assert_true(v.fov > 62.0)
+        }
+        spec.it("C goes round the rigs: chase, survey from 118 up, orbit") callback {
+            d = sim.field(0, 1)
+            d.started = true
+            v = view.new()
+            view.cycle(v)
+            spec.assert_eq(v.mode, view.OVER)
+            t = 0.0
+            while t < 4.0 {
+                view.want(v, d, DT)
+                t = t + DT
+            }
+            spec.assert_near(v.py, 118.0, 0.5)
+            view.cycle(v)
+            view.cycle(v)
+            spec.assert_eq(v.mode, view.FOLLOW)
+        }
+        spec.it("unloading takes the delivery shot at the barn") callback {
+            d = sim.field(0, 1)
+            d.started = true
+            d.unloading = true
+            v = view.new()
+            view.want(v, d, DT)
+            spec.assert_near(v.wy, 11.5, 0.0)
+            spec.assert_near(v.wz, -63.0, 0.0)
+        }
+        spec.it("it never comes nearer the machine than 13.5 m") callback {
+            d = sim.field(0, 1)
+            d.started = true
+            v = view.new()
+            v.px = d.x + 1.0
+            v.pz = d.z + 1.0
+            v.seeded = true
+            v.az = 0.7
+            view.want(v, d, 0.0001)
+            spec.assert_true(num.hypot(v.px - d.x, v.pz - d.z) >= 13.49)
+        }
+    }
+}
+
+scripted(fw: @keep ptr) {
+    spec.describe(fw, "demos") {
+        spec.it("every demo of the table has its words, its field and its length") callback {
+            n = 1
+            while n <= demos.count() {
+                p = demos.table(n)
+                spec.assert_true(p.words != "", "demo ${n}")
+                spec.assert_contains(p.needs, "HARVEST_LEVEL=")
+                spec.assert_true(p.frames >= 240)
+                n = n + 1
+            }
+            spec.assert_str_eq(demos.table(demos.count() + 1).words, "")
+        }
+        spec.it("no demo asks nothing of the machine") callback {
+            p = demos.table(0)
+            spec.assert_near(demos.throttle(p, 1.0), 0.0, 0.0)
+            spec.assert_true(!demos.unloads(p, 1.0, 0.1) && !demos.holds(p, 1.0) && !demos.honks(p, 1.0, 0.1))
+        }
+        spec.it("a demo holds what it says for as long as it says, and presses once") callback {
+            p = demos.table(2)
+            spec.assert_near(demos.throttle(p, 0.5), 0.0, 0.0)
+            spec.assert_near(demos.throttle(p, 1.0), 1.0, 0.0)
+            spec.assert_near(demos.throttle(p, 2.3), 0.0, 0.0)
+            presses = 0
+            t = 0.0
+            while t < 6.0 {
+                if demos.unloads(p, t, DT) { presses = presses + 1 }
+                t = t + DT
+            }
+            spec.assert_eq(presses, 1)
+            spec.assert_true(demos.holds(demos.table(12), 2.0))
+            spec.assert_true(!demos.holds(demos.table(12), 4.5))
+        }
+        spec.it("demo 2 played through the rules banks the load: 10.4 t") callback {
+            p = demos.table(2)
+            d = sim.field(0, 1)
+            d.x = -8.0
+            d.z = -58.0
+            d.heading = num.PI
+            d.tank = 520.0
+            sim.begin(d)
+            c = heap.new(Controls)
+            t = 0.0
+            while t < 7.0 {
+                c.thr = demos.throttle(p, d.used)
+                c.unload = demos.unloads(p, d.used, DT)
+                sim.step(d, c, DT)
+                juice.clear(day.fx_of(d))
+                t = t + DT
+            }
+            spec.assert_near(d.delivered, 10.4, 0.0001)
+        }
+    }
+}
+
+model(fw: @keep ptr) {
+    spec.describe(fw, "the combine") {
+        c = machine.combine(null, "Test", 0x37ab2c, 0x1f6e1a, 0xffd63c, 0xf24424, 0xa82c17)
+        m = c.model as *KitModel
+        spec.it("has its reel, its pipe, its grain and four wheels as parts that move") callback {
+            spec.assert_true(parts.group_index(m, "reel") >= 0)
+            spec.assert_true(parts.group_index(m, "pipe") >= 0)
+            spec.assert_true(parts.group_index(m, "grain") >= 0)
+            spec.assert_true(parts.group_index(m, "wheel_bl") >= 0 && parts.group_index(m, "wheel_sr") >= 0)
+            spec.assert_true(parts.part_count(m) > 120)
+        }
+        spec.it("posed, it stands where the day says, its header ahead of it") callback {
+            machine.pose(c, 10.0, 20.0, num.PI, 0.0, 0.0, 0.0, false, 0.5, false, 0.0, 0.0, 0.0, 0.0, DT)
+            spec.assert_near(m.at.x, 10.0, 0.0)
+            spec.assert_near(m.at.z, 20.0, 0.0)
+            // facing north, the reel (4.85 ahead) is to the north of it
+            reel = parts.point(m, "reel", 0.0, 0.0, 0.0)
+            spec.assert_near(reel.z, 20.0 - 4.85, 0.01)
+        }
+        spec.it("the pipe swings to the tower when pouring and back along the body after") callback {
+            t = 0.0
+            while t < 3.0 {
+                machine.pose(c, -8.0, -77.0, num.PI, 0.0, 0.0, 0.0, false, 0.5, true, machine.POUR_X, machine.POUR_Y, machine.POUR_Z, t, DT)
+                t = t + DT
+            }
+            tip = machine.pipe_tip(c)
+            body = parts.point(m, "pipe", 0.0, 0.0, 0.0)
+            // its mouth is nearer the tower than its root is, and lifted
+            spec.assert_true(num.hypot(tip.x - machine.POUR_X, tip.z - machine.POUR_Z) < num.hypot(body.x - machine.POUR_X, body.z - machine.POUR_Z) - 3.0)
+            spec.assert_true(tip.y > body.y + 1.0, "lifted ${tip.y - body.y}")
+            while t < 8.0 {
+                machine.pose(c, -8.0, -77.0, num.PI, 0.0, 0.0, 0.0, false, 0.5, false, 0.0, 0.0, 0.0, t, DT)
+                t = t + DT
+            }
+            spec.assert_near(c.pipe_yaw, machine.PIPE_REST, 0.01)
+        }
+        spec.it("the wheels turn with the speed, the small ones faster") callback {
+            before_big = c.wheel_big
+            before_small = c.wheel_small
+            machine.pose(c, 0.0, 0.0, 0.0, 9.0, 0.0, 1.0, false, 0.5, false, 0.0, 0.0, 0.0, 0.0, 0.1)
+            spec.assert_near(c.wheel_big - before_big, 0.5, 0.0001)
+            spec.assert_near(c.wheel_small - before_small, 9.0 / 1.05 * 0.1, 0.0001)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("harvest: sounds, screen, camera, demos, the combine")
+    sounds(fw)
+    screen(fw)
+    camera(fw)
+    scripted(fw)
+    model(fw)
+    return spec.run_summary(fw)
+}
