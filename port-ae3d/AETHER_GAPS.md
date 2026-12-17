@@ -48,3 +48,16 @@ arguments, so the block's setters cannot know the picture's size.
   `viewmodel.viewmodel(e) { lens(...) }`) is refused (E0301), clearly.
 - A string cannot be cast to `ptr` for `list.add_raw`; `list.add` and
   `list.get_string` are the way.
+
+## Golf: a game module named like a kit module hides it too (gap 2, again)
+
+Gap 2 met three times in one port, the kit's side this time: a game
+module `golf.paint` that imports `kit.paint` cannot call `paint.picture`
+(both are `paint`; the call resolves to the game's own module and fails
+as "undefined function"), and `golf.chrome` with `kit.chrome` the same.
+`golf.scene` hid `ae3d.scene` from the importing program. Worked round by
+renaming (`golf.art`, `golf.panels`, `golf.links`). An import alias
+(`import kit.paint as kpaint`) would settle it.
+
+Also met: `after`, `make` and `main` are reserved (as a function name, a
+function name and a parameter name); the diagnostics say so clearly.

@@ -1,0 +1,114 @@
+// The picture's modules over a headless engine (made, never run): a hole's
+// course built in its passes, the moving parts following the sim, the
+// ball's shadow on the turf, and the rig's framing.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.parts
+import kit.parts (KitModel)
+import golf.holes
+import golf.sim
+import golf.sim (Sim, Box, Sphere, Mover)
+import golf.links
+import golf.links (Course)
+import golf.ball
+import golf.ball (BallView)
+import golf.rig
+import golf.rig (Rig)
+
+hole(n: int) -> *Sim { return sim.new_sim(holes.get(holes.all(), n - 1)) }
+
+run(s: *Sim, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        sim.step(s, 1.0 / 60.0)
+        t = t + 1.0 / 60.0
+    }
+}
+
+scene_cases(fw: @keep ptr, e: *Engine) {
+    spec.describe(fw, "a course built") {
+        spec.it("hole 3: solid parts, glowing parts in their colours, the windmill moving") callback {
+            s = hole(3)
+            c = links.build(e, s)
+            solid = links.kit_at(c.stat, links.SOLID)
+            spec.assert_true(parts.part_count(solid) > 40)
+            pink = links.kit_at(c.stat, links.pass_of(holes.PINK) + links.DIM)
+            spec.assert_true(parts.part_count(pink) > 0)
+            mv = links.kit_at(c.mov, links.SOLID)
+            // the windmill's two blades and its hub, two bumpers
+            spec.assert_true(parts.part_count(mv) >= 5)
+            spec.assert_true(list.size(c.sheets) >= 4)
+            links.free_course(c)
+        }
+        spec.it("hole 15: a pod's picture rides where the sim's pod is") callback {
+            s = hole(15)
+            c = links.build(e, s)
+            run(s, 1.3)
+            links.frame(c, s, 1.3)
+            m = links.kit_at(c.mov, links.SOLID)
+            k = 0
+            while sim.mover_at(s, k).kind != holes.DRIFTER { k = k + 1 }
+            mvr = sim.mover_at(s, k)
+            pod = sim.sphere_at(s, mvr.idx)
+            at = parts.point(m, "p${mvr.piece}", 0.0, 0.0, 0.0)
+            spec.assert_near(at.x, pod.cx, 0.001)
+            spec.assert_near(at.z, pod.cz, 0.001)
+            spec.assert_near(at.y, pod.cy, 0.001)
+            links.free_course(c)
+        }
+        spec.it("hole 19: a broken boulder's picture is hidden") callback {
+            s = hole(19)
+            c = links.build(e, s)
+            k = 0
+            while k < sim.size(s.spheres) && !sim.sphere_at(s, k).crack { k = k + 1 }
+            sim.break_cracker(s, k)
+            links.frame(c, s, 0.016)
+            m = links.kit_at(c.mov, links.SOLID)
+            g = parts.group_of(m, "p${sim.sphere_at(s, k).piece}")
+            spec.assert_true(g.hidden)
+            links.free_course(c)
+        }
+    }
+    spec.describe(fw, "the ball and the camera") {
+        spec.it("the shadow lies on the turf under the ball, and on the lower green after the leap") callback {
+            s = hole(1)
+            b = sim.bl(s)
+            spec.assert_near(ball.ground_y(s, b), 0.0, 0.0001)
+            s2 = hole(2)
+            b2 = sim.bl(s2)
+            b2.px = 0.0
+            b2.py = 0.0 - 0.9 + 0.22
+            b2.pz = 6.0
+            spec.assert_near(ball.ground_y(s2, b2), 0.0 - 0.9, 0.0001)
+            // fallen under the tee's green: nothing under it but the void
+            b2.pz = 0.0 - 4.0
+            spec.assert_true(ball.ground_y(s2, b2) < 0.0 - 20.0)
+        }
+        spec.it("the rig looks down the hole's lane and frames ball and flag") callback {
+            s = hole(1)
+            r = rig.new_rig()
+            rig.hole(r, s)
+            t = 0.0
+            while t < 2.0 {
+                rig.step(r, s, rig.PLAY, 1.0 / 60.0)
+                t = t + 1.0 / 60.0
+            }
+            // behind the tee (lower z), above it, at a framing distance
+            spec.assert_true(r.pz < sim.bl(s).pz)
+            spec.assert_true(r.py > 3.0)
+            spec.assert_true(r.dist >= 8.0 && r.dist <= 26.0)
+            spec.assert_near(r.yaw, rig.lane_yaw(0.46, 1.10 + (0.56 - 0.52) * 0.6), 0.01)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("golf scene")
+    e = engine.engine_new()
+    scene_cases(fw, e)
+    return spec.run_summary(fw)
+}
