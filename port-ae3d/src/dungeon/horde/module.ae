@@ -1,0 +1,1002 @@
+// dungeon.horde: how every family fights (the original's updateEnt and
+// onTelDone). Each attack is telegraphed: a wind-up with a ring on the
+// floor and a tint on the body, then the attack itself. R6's ring
+// discipline: melee foes hold a personal circle round the knight and only
+// one to three may close at once; the rest orbit and take turns pressing.
+// Pure: no engine.
+//
+//     horde.count_aggro(f)
+//     horde.step(f, e, dt)              // every foe, every frame
+
+import std.list
+import dungeon.foes
+import dungeon.arena
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+// R6: how many may close on the knight at once (1 to 3, by how many are up).
+count_aggro(f: *Fight) {
+    h = arena.hero_of(f)
+    alive = 0
+    near = 0
+    k = 0
+    while k < arena.foe_count(f) {
+        e = arena.foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 {
+            alive = alive + 1
+            if arena.hypot(e.x - h.x, e.z - h.z) < 3.2 { near = near + 1 }
+        }
+        k = k + 1
+    }
+    f.aggro_max = 1
+    if alive >= 6 { f.aggro_max = f.aggro_max + 1 }
+    if alive >= 11 { f.aggro_max = f.aggro_max + 1 }
+    f.aggro = near
+}
+
+// Crude pillar avoidance: a pillar between the foe and where it goes, and it
+// slides round it. (ux, uz) the way it wants; the way it goes.
+struct Way {
+    x: float
+    z: float
+}
+
+steer(f: *Fight, e: *Foe, ux: float, uz: float) -> Way {
+    k = 0
+    while k < list.size(f.pillars) {
+        p = list.get_raw(f.pillars, k) as *Pillar
+        dx = p.x - e.x
+        dz = p.z - e.z
+        d = arena.hypot(dx, dz)
+        if d <= p.r + e.contact_r + 1.6 {
+            t = dx * ux + dz * uz
+            if t >= 0.0 {
+                cx = e.x + ux * t
+                cz = e.z + uz * t
+                if arena.hypot(cx - p.x, cz - p.z) <= p.r + e.contact_r + 0.5 {
+                    side = -1.0
+                    if dx * uz - dz * ux > 0.0 { side = 1.0 }
+                    bx = ux * 0.35 + (0.0 - uz * side) * 1.1
+                    bz = uz * 0.35 + (ux * side) * 1.1
+                    l = arena.hypot(bx, bz)
+                    if l < 0.0001 { l = 1.0 }
+                    return Way { x: bx / l, z: bz / l }
+                }
+            }
+        }
+        k = k + 1
+    }
+    return Way { x: ux, z: uz }
+}
+
+holds(e: *Foe) -> bool { return (e.fam as *Family).holds }
+
+// A wind-up: `t` seconds, a tint, a ring at (mx, mz) of radius r, and what
+// it ends in.
+tel(e: *Foe, t: float, colour: int, mx: float, mz: float, r: float, ring: int, pending: int) {
+    e.tel = t
+    e.tel_max = t
+    e.tel_colour = colour
+    e.mark_x = mx
+    e.mark_z = mz
+    e.mark_r = r
+    e.mark_colour = ring
+    e.pending = pending
+}
+
+// A blink to a spot `r` behind the knight, if no pillar stands there.
+blink(f: *Fight, e: *Foe, ux: float, uz: float, r: float, kind: string) -> bool {
+    h = arena.hero_of(f)
+    a = atan2(0.0 - ux, 0.0 - uz) + arena.rnd(f, -0.5, 0.5)
+    cx = arena.clampf(h.x + sin(a) * r, 0.0 - f.hx + 1.5, f.hx - 1.5)
+    cz = arena.clampf(h.z + cos(a) * r, 0.0 - f.hz + 1.5, f.hz - 1.5)
+    if arena.near_pillar(f, cx, cz, 1.0) { return false }
+    arena.burst(f, kind, e.x, 1.0, e.z, 14)
+    e.x = cx
+    e.z = cz
+    arena.burst(f, kind, cx, 1.0, cz, 14)
+    return true
+}
+
+// A foe's frame.
+step(f: *Fight, e: *Foe, dt: float) {
+    if e.dead { return }
+    if e.spawn_t > 0.0 {
+        e.spawn_t = e.spawn_t - dt
+        if e.spawn_t <= 0.0 { arena.burst(f, "puff", e.x, 0.4, e.z, 7) }
+        return
+    }
+    h = arena.hero_of(f)
+    r = arena.run_of(f)
+    if e.flash > 0.0 { e.flash = e.flash - dt }
+    if e.stagger > 0.0 { e.stagger = e.stagger - dt }
+    if e.tint_t > 0.0 {
+        e.tint_t = e.tint_t - dt
+        if e.tint_t <= 0.0 { e.tint = -1 }
+    }
+    // statuses: chill slows, burn ticks, an enraged boss is quicker
+    if e.chill > 0.0 { e.chill = e.chill - dt }
+    ck = 1.0
+    if e.chill > 0.0 { ck = 0.55 }
+    pk = 1.0
+    if e.phase2 { pk = 1.28 }
+    e.spd = e.spd0 * ck * r.foe_spd * pk
+    if e.burn > 0.0 {
+        e.burn = e.burn - dt
+        e.burn_acc = e.burn_acc - dt
+        if arena.chance(f, dt * 16.0) { arena.burst(f, "ember", e.x, 0.8, e.z, 1) }
+        if e.burn_acc <= 0.0 {
+            e.burn_acc = 0.75
+            arena.hurt(f, e, 1.0, arena.rnd(f, -0.2, 0.2), arena.rnd(f, -0.2, 0.2))
+            if e.dead { return }
+        }
+    }
+    px = h.x - e.x
+    pz = h.z - e.z
+    pd = arena.hypot(px, pz)
+    if pd < 0.0001 { pd = 1.0 }
+    ux = px / pd
+    uz = pz / pd
+    if e.phase2 {
+        e.atk_cd = e.atk_cd - dt * 1.5
+    } else {
+        e.atk_cd = e.atk_cd - dt
+    }
+    grace_k = 1.0
+    if f.grace > 0.0 { grace_k = 0.3 }
+    calm_k = 1.0
+    if e.calm > 0.0 {
+        e.calm = e.calm - dt
+        calm_k = 0.46
+    }
+    if f.grace > 0.0 { e.atk_cd = arena.maxf(e.atk_cd, 0.6) }
+    t = e.kind
+    mvx = 0.0
+    mvz = 0.0
+    face = atan2(ux, uz)
+    if e.tel > 0.0 {
+        e.tel = e.tel - dt
+        if e.tel <= 0.0 {
+            e.tel = 0.0
+            on_tel_done(f, e)
+            if e.dead { return }
+        }
+    }
+    if e.stagger > 0.0 {
+        mvx = 0.0
+        mvz = 0.0
+    } else if t == foes.SLIME || t == foes.SLIMEKING {
+        e.hop = e.hop + dt * 3.0
+        if e.hop > 6.2831853 { e.hop = e.hop - 6.2831853 }
+        hop = arena.maxf(0.0, sin(e.hop))
+        hk = 0.45
+        if t == foes.SLIMEKING { hk = 0.8 }
+        e.y = hop * 0.5 * hk
+        w = steer(f, e, ux, uz)
+        mvx = w.x * e.spd
+        mvz = w.z * e.spd
+        if t == foes.SLIMEKING && e.atk_cd <= 0.0 && arena.alive_count(f) < 9 && e.tel <= 0.0 {
+            e.atk_cd = 6.5
+            arena.sound(f, "summon", 1.0)
+            tel(e, 0.7, 0x2288ff, e.x, e.z, 4.5, 0x38a8d8, arena.P_SUMMON)
+            arena.hint(f, "THE KING CALLS SLIMES!", 1.2)
+        }
+        e.yaw = face
+    } else if t == foes.BAT {
+        if e.state == arena.ST_DIVE {
+            e.st = e.st - dt
+            e.y = arena.maxf(0.5, e.y - dt * 6.0)
+            mvx = e.dir_x * 11.0
+            mvz = e.dir_z * 11.0
+            if arena.chance(f, 0.5) { arena.burst(f, "violet", e.x, e.y, e.z, 1) }
+            if e.st <= 0.0 {
+                e.state = arena.ST_UP
+                e.st = 1.3
+            }
+        } else if e.state == arena.ST_UP {
+            e.st = e.st - dt
+            e.y = arena.minf(2.6, e.y + dt * 3.0)
+            mvx = ux * 1.5
+            mvz = uz * 1.5
+            if e.st <= 0.0 && pd < 10.0 && e.tel <= 0.0 {
+                e.state = arena.ST_DIVE
+                e.st = 0.7
+                e.dir_x = ux
+                e.dir_z = uz
+                arena.sound(f, "tele", 1.0)
+                tel(e, 0.32, 0x8822ff, e.x + ux * 2.0, e.z + uz * 2.0, 1.7, 0xa050ff, arena.P_DIVE)
+            }
+        } else {
+            wob = sin(e.hop * 3.0) * 2.0
+            mvx = ux * e.spd + (0.0 - uz) * wob
+            mvz = uz * e.spd + ux * wob
+            e.y = 1.6 + sin(e.hop * 4.0) * 0.25
+            if e.atk_cd <= 0.0 && pd < 8.0 {
+                e.state = arena.ST_UP
+                e.st = 0.6
+                e.atk_cd = 3.0
+            }
+        }
+        e.hop = e.hop + dt
+        e.yaw = face
+    } else if t == foes.ARCHER {
+        if pd < 7.0 {
+            w = steer(f, e, 0.0 - ux, 0.0 - uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else if pd > 11.0 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.7
+            mvz = w.z * e.spd * 0.7
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.6
+            mvz = ux * e.spd * 0.6
+        }
+        if e.atk_cd <= 0.0 && pd < 15.0 && e.tel <= 0.0 {
+            e.atk_cd = 2.6
+            arena.sound(f, "tele", 1.0)
+            tel(e, 0.42, 0x66ff88, h.x, h.z, 1.1, 0x70ff90, arena.P_SHOT)
+        }
+        e.yaw = face
+    } else if t == foes.SKELETON {
+        if e.state == arena.ST_WINDUP {
+            mvx = 0.0
+            mvz = 0.0
+        } else if e.state == arena.ST_LUNGE {
+            e.st = e.st - dt
+            mvx = e.dir_x * 11.0
+            mvz = e.dir_z * 11.0
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 1.5
+            }
+        } else {
+            w = steer(f, e, ux, uz)
+            if pd > 1.7 {
+                mvx = w.x * e.spd
+                mvz = w.z * e.spd
+            } else if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                e.state = arena.ST_WINDUP
+                tel(e, 0.5, 0x881111, e.x + ux * 2.2, e.z + uz * 2.2, 1.8, 0xff4030, arena.P_LUNGE)
+            }
+        }
+        if e.state != arena.ST_LUNGE { e.yaw = face }
+    } else if t == foes.KNIGHT {
+        if e.state == arena.ST_CHARGE {
+            e.st = e.st - dt
+            mvx = e.dir_x * 14.0
+            mvz = e.dir_z * 14.0
+            arena.burst(f, "puff", e.x, 0.3, e.z, 1)
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 3.2
+            }
+        } else {
+            if pd > 2.2 {
+                w = steer(f, e, ux, uz)
+                mvx = w.x * e.spd
+                mvz = w.z * e.spd
+            } else if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                e.state = arena.ST_TELE
+                tel(e, 0.65, 0x991111, e.x + ux * 3.5, e.z + uz * 3.5, 2.25, 0xff3020, arena.P_CHARGE)
+            }
+            e.yaw = face
+        }
+    } else if t == foes.WRAITH {
+        e.y = 0.14 + sin(e.hop * 2.6) * 0.12
+        e.hop = e.hop + dt
+        if e.state == arena.ST_VANISH {
+            e.st = e.st - dt
+            e.fade = arena.clampf(e.st / 0.28, 0.0, 1.0)
+            if e.st <= 0.0 {
+                a = atan2(0.0 - ux, 0.0 - uz) + arena.rnd(f, -0.8, 0.8)
+                cx = arena.clampf(h.x + sin(a) * 2.9, 0.0 - f.hx + 1.0, f.hx - 1.0)
+                cz = arena.clampf(h.z + cos(a) * 2.9, 0.0 - f.hz + 1.0, f.hz - 1.0)
+                if !arena.near_pillar(f, cx, cz, 0.9) {
+                    e.x = cx
+                    e.z = cz
+                }
+                arena.burst(f, "frost", e.x, 1.0, e.z, 12)
+                e.state = arena.ST_APPEAR
+                e.st = 0.24
+                e.fade = 0.0
+            }
+        } else if e.state == arena.ST_APPEAR {
+            e.st = e.st - dt
+            e.fade = 1.0 - arena.clampf(e.st / 0.24, 0.0, 1.0)
+            if e.st <= 0.0 {
+                e.fade = 1.0
+                e.state = arena.ST_WIND
+                px2 = h.x - e.x
+                pz2 = h.z - e.z
+                d2 = arena.hypot(px2, pz2)
+                if d2 < 0.0001 { d2 = 1.0 }
+                tel(e, 0.34, 0x5588ff, e.x + px2 / d2 * 1.7, e.z + pz2 / d2 * 1.7, 1.7, 0x7fa8ff, arena.P_CLAW)
+                arena.sound(f, "tele", 1.0)
+            }
+        } else if e.state == arena.ST_CLAW {
+            e.st = e.st - dt
+            mvx = e.dir_x * 13.0
+            mvz = e.dir_z * 13.0
+            arena.burst(f, "frost", e.x, 0.9, e.z, 1)
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = arena.rnd(f, 1.8, 3.0)
+            }
+        } else if e.state != arena.ST_WIND {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.75
+            mvz = w.z * e.spd * 0.75
+            if arena.chance(f, dt * 7.0) { arena.burst(f, "mist", e.x, 0.7, e.z, 1) }
+            if e.atk_cd <= 0.0 && pd < 11.0 && e.tel <= 0.0 {
+                e.state = arena.ST_VANISH
+                e.st = 0.28
+                arena.sound(f, "tele", 1.0)
+            }
+        }
+        if e.state != arena.ST_CLAW { e.yaw = face }
+    } else if t == foes.BOMBER {
+        if e.state == arena.ST_FUSE {
+            k = 1.0 - arena.maxf(0.0, e.tel) / e.tel_max
+            e.pulse = 0.3 * k * arena.absf(sin(e.tel * 30.0))
+            mvx = ux * e.spd * 0.7
+            mvz = uz * e.spd * 0.7
+            if arena.chance(f, dt * 22.0) { arena.burst(f, "ember", e.x, 1.3, e.z, 1) }
+        } else {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+            e.yaw = face
+            e.hop = e.hop + dt
+            // only two bloats lit at once, or the floor becomes unreadable
+            if pd < 3.4 && e.atk_cd <= 0.0 && e.tel <= 0.0 && f.fusing < 2 {
+                f.fusing = f.fusing + 1
+                e.state = arena.ST_FUSE
+                e.atk_cd = 6.0
+                tel(e, 1.05, 0xff5a10, e.x + ux * 1.1, e.z + uz * 1.1, 4.1, 0xff6a20, arena.P_BOOM)
+                arena.sound(f, "tele", 1.0)
+                arena.hint(f, "BLOAT IS FUSING - GET OUT OF THE RING", 0.9)
+            }
+        }
+    } else if t == foes.CULTIST {
+        if pd < 6.5 {
+            w = steer(f, e, 0.0 - ux, 0.0 - uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else if pd > 11.0 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.7
+            mvz = w.z * e.spd * 0.7
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.7
+            mvz = ux * e.spd * 0.7
+        }
+        e.yaw = face
+        e.hop = e.hop + dt
+        if e.tel <= 0.0 && e.atk_cd <= 0.0 && pd < 15.0 && f.hexes < 5 {
+            e.atk_cd = 4.4
+            arena.sound(f, "tele", 1.0)
+            tel(e, 0.48, 0xc060ff, e.x, e.z, 1.5, 0xc060ff, arena.P_HEX)
+        }
+        if pd < 2.6 && e.blink_cd <= 0.0 && e.tel <= 0.0 {
+            e.blink_cd = 4.5
+            if !blink(f, e, ux, uz, 6.5, "violet") { e.blink_cd = 1.0 }
+        }
+        if e.blink_cd > 0.0 { e.blink_cd = e.blink_cd - dt }
+    } else if t == foes.BULWARK {
+        // R8: the iron wall. A bash into a wall leaves it reeling: your window.
+        e.guard = e.state != arena.ST_STUN && e.state != arena.ST_CHARGE && !e.broken
+        if e.state == arena.ST_CHARGE {
+            e.st = e.st - dt
+            mvx = e.dir_x * 12.5
+            mvz = e.dir_z * 12.5
+            if arena.chance(f, dt * 26.0) { arena.burst(f, "puff", e.x, 0.25, e.z, 1) }
+            hit_wall = arena.absf(e.x) > f.hx - 1.2 || arena.absf(e.z) > f.hz - 1.2
+            if e.st <= 0.0 || hit_wall {
+                e.state = arena.ST_STUN
+                e.st = 1.7
+                arena.sound(f, "clang", 1.0)
+                arena.shake(f, 0.4)
+                arena.burst(f, "spark", e.x + e.dir_x * 0.6, 1.0, e.z + e.dir_z * 0.6, 16)
+                arena.burst(f, "puff", e.x + e.dir_x, 0.4, e.z + e.dir_z, 10)
+                arena.hint(f, "THE BULWARK IS REELING - HIT IT", 0.9)
+            }
+        } else if e.state == arena.ST_STUN {
+            e.st = e.st - dt
+            mvx = 0.0
+            mvz = 0.0
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 2.2
+            }
+        } else {
+            if pd > 2.9 {
+                w = steer(f, e, ux, uz)
+                mvx = w.x * e.spd * 0.85
+                mvz = w.z * e.spd * 0.85
+            } else {
+                mvx = ux * e.spd * 0.2
+                mvz = uz * e.spd * 0.2
+                if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                    e.atk_cd = 4.2
+                    tel(e, 0.72, 0xcc4422, e.x + ux * 3.0, e.z + uz * 3.0, 2.1, 0xff5030, arena.P_BASH)
+                    arena.sound(f, "tele", 1.0)
+                    arena.hint(f, "SHIELD BASH - DASH ASIDE", 0.9)
+                }
+            }
+        }
+        if e.state != arena.ST_CHARGE && e.state != arena.ST_STUN { e.yaw = face }
+    } else if t == foes.SPLITTER {
+        e.hop = e.hop + dt * 2.4
+        e.y = arena.maxf(0.0, sin(e.hop)) * 0.30
+        w = steer(f, e, ux, uz)
+        mvx = w.x * e.spd * 0.8
+        mvz = w.z * e.spd * 0.8
+        e.yaw = face
+    } else if t == foes.NECRO {
+        // R8: it keeps range, raises the dead and blinks off. Reach it.
+        e.hop = e.hop + dt
+        if pd < 6.0 {
+            w = steer(f, e, 0.0 - ux, 0.0 - uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else if pd > 10.0 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.6
+            mvz = w.z * e.spd * 0.6
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.55
+            mvz = ux * e.spd * 0.55
+        }
+        e.yaw = face
+        if e.tel <= 0.0 && e.atk_cd <= 0.0 && pd < 16.0 {
+            if arena.alive_count(f) < 13 {
+                e.atk_cd = 5.4
+                arena.sound(f, "summon", 1.0)
+                tel(e, 0.85, 0x50ffb0, e.x, e.z, 3.5, 0x6fffc0, arena.P_RAISE)
+                arena.hint(f, "THE BONEWRIGHT RAISES THE DEAD - KILL IT FIRST", 1.2)
+            } else {
+                e.atk_cd = 1.4
+            }
+        }
+        if pd < 2.8 && e.blink_cd <= 0.0 && e.tel <= 0.0 {
+            e.blink_cd = 5.0
+            if !blink(f, e, ux, uz, 6.0, "teal") { e.blink_cd = 1.0 }
+        }
+        if e.blink_cd > 0.0 { e.blink_cd = e.blink_cd - dt }
+    } else if t == foes.TOTEM {
+        // R18: ROOTED. It cannot chase, cannot flee, cannot be ignored.
+        mvx = 0.0
+        mvz = 0.0
+        e.hop = e.hop + dt
+        if e.tel <= 0.0 && e.atk_cd <= 0.0 {
+            worth = false
+            k = 0
+            while k < arena.foe_count(f) {
+                o = arena.foe_at(f, k)
+                if !o.dead && o != e && o.spawn_t <= 0.0 && arena.hypot(o.x - e.x, o.z - e.z) < 6.2 && o.hp < o.maxhp { worth = true }
+                k = k + 1
+            }
+            if worth {
+                e.atk_cd = 3.4
+                arena.sound(f, "summon", 1.0)
+                tel(e, 0.85, 0x36e08a, e.x, e.z, 3.2, 0x3ecf90, arena.P_MEND)
+                arena.hint(f, "THE TOTEM IS MENDING THE DEAD - BREAK IT", 1.1)
+            } else {
+                e.atk_cd = 0.8
+            }
+        }
+    } else if t == foes.BALLISTA {
+        // R18: SIEGE. It plants, draws a lane down the room, fires through it.
+        e.hop = e.hop + dt
+        if pd < 7.0 {
+            w = steer(f, e, 0.0 - ux, 0.0 - uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else if pd > 12.0 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.7
+            mvz = w.z * e.spd * 0.7
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.5 * e.orbit
+            mvz = ux * e.spd * 0.5 * e.orbit
+        }
+        if e.state == arena.ST_PLANT {
+            mvx = 0.0
+            mvz = 0.0
+            e.yaw = e.yaw + arena.angle_off(e.aim, e.yaw) * arena.minf(1.0, dt * 6.0)
+            if e.rail != null {
+                rl = e.rail as *Rail
+                rl.t = rl.dur
+            }
+        } else {
+            e.yaw = e.yaw + arena.angle_off(face, e.yaw) * arena.minf(1.0, dt * 4.0)
+        }
+        if e.tel <= 0.0 && e.state != arena.ST_PLANT && e.atk_cd <= 0.0 && pd > 3.2 && pd < 17.0 {
+            e.atk_cd = arena.rnd(f, 3.4, 4.8)
+            e.state = arena.ST_PLANT
+            e.aim = face
+            tel(e, 1.05, 0xff5a2a, e.x + ux * 1.4, e.z + uz * 1.4, 1.5, 0xff7a3a, arena.P_RAIL)
+            e.rail = arena.rail(f, e.x, e.z, e.aim, 26.0, 0.62, 0xff5a2a, 99.0) as ptr
+            arena.sound(f, "tele", 1.0)
+            arena.hint(f, "RAIL LINE - STEP OFF IT", 0.9)
+        }
+    } else if t == foes.CHAINMAUL {
+        // R18: the hook drags you into the swing of a maul.
+        e.hop = e.hop + dt * 2.0
+        if pd > 4.2 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.4 * e.orbit
+            mvz = ux * e.spd * 0.4 * e.orbit
+        }
+        e.yaw = e.yaw + arena.angle_off(face, e.yaw) * arena.minf(1.0, dt * 5.0)
+        if e.state == arena.ST_WIND {
+            mvx = 0.0
+            mvz = 0.0
+            if e.tel <= 0.0 {
+                e.state = arena.ST_WALK
+                arena.shockwave(f, e.x + ux * 1.5, e.z + uz * 1.5)
+                arena.burst(f, "puff", e.x + ux * 1.5, 0.25, e.z + uz * 1.5, 16)
+                arena.shake(f, 0.5)
+                arena.sound(f, "hit", 0.0)
+            }
+        }
+        if e.tel <= 0.0 && e.state != arena.ST_WIND && e.atk_cd <= 0.0 && pd > 3.4 && pd < 13.0 {
+            e.atk_cd = arena.rnd(f, 4.4, 6.2)
+            tel(e, 0.62, 0xc0a0ff, e.x, e.z, 0.0, 0xb090ff, arena.P_HOOK)
+            e.aim = face
+            e.rail = arena.rail(f, e.x, e.z, e.aim, arena.minf(14.0, pd + 2.0), 0.4, 0xb090ff, 99.0) as ptr
+            arena.sound(f, "tele", 1.0)
+            arena.hint(f, "CHAINMAUL - THE HOOK PULLS YOU IN", 1.0)
+        }
+    } else if t == foes.SPITTER {
+        // R13: the bile toad never closes: it shells the floor you stand on.
+        e.hop = e.hop + dt * 2.0
+        if pd < 5.5 {
+            w = steer(f, e, 0.0 - ux, 0.0 - uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+        } else if pd > 10.5 {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd * 0.6
+            mvz = w.z * e.spd * 0.6
+        } else {
+            mvx = (0.0 - uz) * e.spd * 0.5
+            mvz = ux * e.spd * 0.5
+        }
+        e.yaw = face
+        if e.tel <= 0.0 && e.atk_cd <= 0.0 && pd < 13.0 && f.globs_n < 4 {
+            e.atk_cd = arena.rnd(f, 3.6, 5.2)
+            arena.sound(f, "tele", 1.0)
+            f.globs_n = f.globs_n + 1
+            lead = 0.9
+            if e.affix == foes.FRENZIED { lead = 1.5 }
+            lx = arena.clampf(h.x + ux * lead, 0.0 - f.hx + 1.0, f.hx - 1.0)
+            lz = arena.clampf(h.z + uz * lead, 0.0 - f.hz + 1.0, f.hz - 1.0)
+            e.ground_x = lx
+            e.ground_z = lz
+            tel(e, 0.72, 0xa8e040, lx, lz, 2.1, 0xa8e040, arena.P_GLOB)
+        }
+    } else if t == foes.MIMIC {
+        // R13: furniture until you are inside its reach
+        if e.disguised {
+            mvx = 0.0
+            mvz = 0.0
+            e.hop = e.hop + dt
+            if pd < 2.6 || e.flash > 0.0 {
+                e.disguised = false
+                e.state = arena.ST_SCREECH
+                e.st = 0.45
+                arena.sound(f, "screech", 1.0)
+                arena.burst(f, "gold", e.x, 0.7, e.z, 18)
+                arena.burst(f, "puff", e.x, 0.5, e.z, 10)
+                arena.words(f, "NOT A CHEST", e.x, 1.7, e.z, 0xffb060, false)
+                arena.shake(f, 0.4)
+                arena.hit_stop(f, 0.05)
+                f.score = f.score + 60
+            }
+        } else if e.state == arena.ST_SCREECH {
+            e.st = e.st - dt
+            e.yaw = face
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 1.0
+            }
+        } else if e.state == arena.ST_LUNGE {
+            e.st = e.st - dt
+            mvx = e.dir_x * 13.0
+            mvz = e.dir_z * 13.0
+            if arena.chance(f, dt * 24.0) { arena.burst(f, "puff", e.x, 0.2, e.z, 1) }
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 1.8
+            }
+        } else {
+            w = steer(f, e, ux, uz)
+            if pd > 1.9 {
+                mvx = w.x * e.spd
+                mvz = w.z * e.spd
+            } else if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                e.state = arena.ST_WIND
+                tel(e, 0.4, 0xff4a30, e.x + ux * 1.9, e.z + uz * 1.9, 1.7, 0xff5030, arena.P_LUNGE)
+            }
+            e.yaw = face
+        }
+    } else if t == foes.BURROWER {
+        // R13: it dives, runs under the stone, and erupts beneath you
+        if e.state == arena.ST_BURIED {
+            e.bury_t = e.bury_t - dt
+            sp = e.spd * 1.9
+            e.x = e.x + ux * sp * dt
+            e.z = e.z + uz * sp * dt
+            e.yaw = face
+            e.y = -0.66
+            if arena.chance(f, dt * 44.0) { arena.burst(f, "dust", e.x + arena.rnd(f, -0.4, 0.4), 0.1, e.z + arena.rnd(f, -0.4, 0.4), 1) }
+            if pd < 1.5 || e.bury_t <= 0.0 {
+                e.state = arena.ST_ERUPT
+                e.st = 0.3
+                arena.sound(f, "hit", 0.0)
+                arena.shake(f, 0.5)
+                e.y = 0.0
+                arena.burst(f, "dust", e.x, 0.2, e.z, 20)
+                arena.burst(f, "spark", e.x, 0.3, e.z, 20)
+                arena.shockwave(f, e.x, e.z)
+                arena.splat(f, e.x, e.z, 2.2, 0x6b5236)
+                if arena.hypot(h.x - e.x, h.z - e.z) < 3.0 { arena.damage_hero(f, e.x, e.z) }
+            }
+            // buried: no contact, no separation, no wind-down
+            return
+        }
+        if e.state == arena.ST_ERUPT {
+            e.st = e.st - dt
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.dig_cd = arena.rnd(f, 3.4, 5.8)
+            }
+        } else {
+            w = steer(f, e, ux, uz)
+            mvx = w.x * e.spd
+            mvz = w.z * e.spd
+            e.yaw = face
+            e.hop = e.hop + dt
+            e.dig_cd = e.dig_cd - dt
+            if e.dig_cd <= 0.0 && pd < 11.0 && e.tel <= 0.0 {
+                tel(e, 0.55, 0xc08a30, e.x, e.z, 1.4, 0xc08a30, arena.P_BURROW)
+                arena.hint(f, "IT IS GOING UNDER - DO NOT STAND STILL", 1.2)
+            }
+        }
+    } else if t == foes.COLOSSUS {
+        // three attacks in turn: bone nova, raise the dead, a sweeping charge
+        if e.state == arena.ST_SWEEP {
+            e.st = e.st - dt
+            mvx = e.dir_x * 10.0
+            mvz = e.dir_z * 10.0
+            if arena.chance(f, dt * 30.0) { arena.burst(f, "dust", e.x, 0.3, e.z, 1) }
+            if e.st <= 0.0 {
+                e.state = arena.ST_WALK
+                e.atk_cd = 2.2
+            }
+        } else if e.state == arena.ST_RAISE {
+            mvx = 0.0
+            mvz = 0.0
+            e.hop = e.hop + dt
+            e.y = sin(e.hop * 6.0) * 0.1
+        } else {
+            if pd > 3.0 {
+                w = steer(f, e, ux, uz)
+                mvx = w.x * e.spd
+                mvz = w.z * e.spd
+            } else if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                pick = arena.rnd(f, 0.0, 1.0)
+                if pick < 0.4 {
+                    e.state = arena.ST_RAISE
+                    tel(e, 0.9, 0xffa030, e.x, e.z, 5.0, 0xffb040, arena.P_RAISE)
+                    arena.hint(f, "THE COLOSSUS RAISES THE DEAD", 1.1)
+                } else if pick < 0.75 {
+                    tel(e, 0.85, 0xff6020, e.x, e.z, 6.5, 0xff7a2a, arena.P_NOVA)
+                    arena.hint(f, "BONE NOVA - DASH OUT", 0.9)
+                } else {
+                    tel(e, 0.6, 0xcc2211, e.x + ux * 4.0, e.z + uz * 4.0, 3.0, 0xff3020, arena.P_SWEEP)
+                }
+            }
+        }
+        if e.state != arena.ST_SWEEP { e.yaw = face }
+    } else if t == foes.GOLEM {
+        if e.state == arena.ST_SLAM {
+            mvx = 0.0
+            mvz = 0.0
+            e.st = e.st - dt
+            e.y = arena.maxf(0.0, sin((0.9 - e.st) * 3.0)) * 0.35
+        } else {
+            if pd > 2.4 {
+                w = steer(f, e, ux, uz)
+                mvx = w.x * e.spd
+                mvz = w.z * e.spd
+            } else if e.atk_cd <= 0.0 && e.tel <= 0.0 {
+                e.state = arena.ST_SLAM
+                e.st = 0.9
+                tel(e, 0.9, 0xaa2200, e.x, e.z, 5.5, 0xff6020, arena.P_SLAM)
+                arena.hint(f, "GOLEM WINDS UP A SLAM - DASH OUT", 1.0)
+            }
+        }
+        e.yaw = face
+    }
+    // a foe mid wind-up plants its feet: readable, and dashable
+    if e.tel > 0.0 && e.pending != arena.P_NONE && e.pending != arena.P_SHOT {
+        mvx = 0.0
+        mvz = 0.0
+    }
+    // R6: ring discipline
+    if holds(e) && !arena.is_boss(e) && e.state == arena.ST_WALK && e.tel <= 0.0 && e.pressing <= 0.0 {
+        rate = 1.0
+        if f.aggro < f.aggro_max { rate = 2.5 }
+        e.press_t = e.press_t - dt * rate
+        if e.press_t <= 0.0 {
+            e.pressing = arena.rnd(f, 1.2, 2.0)
+            e.press_t = arena.rnd(f, 2.6, 5.2)
+        }
+        if f.aggro >= f.aggro_max && pd > 1.1 {
+            radial = arena.clampf((pd - e.hold_r) * 0.9, -1.4, 1.2)
+            dx = ux * radial - uz * e.orbit
+            dz = uz * radial + ux * e.orbit
+            l = arena.hypot(dx, dz)
+            if l < 0.0001 { l = 1.0 }
+            sp = e.spd * 0.8
+            mvx = dx / l * sp
+            mvz = dz / l * sp
+            if arena.chance(f, dt * 0.15) { e.orbit = 0.0 - e.orbit }
+        }
+    } else if e.pressing > 0.0 {
+        e.pressing = e.pressing - dt
+    }
+    mvx = mvx * grace_k * calm_k
+    mvz = mvz * grace_k * calm_k
+    // R16: a calm foe will not close inside its ring
+    if e.calm > 0.0 && pd < e.hold_r {
+        e.x = e.x - ux * 2.6 * dt
+        e.z = e.z - uz * 2.6 * dt
+    }
+    // hoppers keep off the knight's head
+    if (t == foes.SLIME || t == foes.SLIMEKING) && pd < e.contact_r + 1.3 {
+        e.x = e.x - ux * 3.2 * dt
+        e.z = e.z - uz * 3.2 * dt
+    }
+    // R6: nothing parks itself inside the knight
+    lunging = e.state == arena.ST_CHARGE || e.state == arena.ST_LUNGE || e.state == arena.ST_DIVE || e.state == arena.ST_CLAW || e.state == arena.ST_SWEEP || e.state == arena.ST_FUSE
+    if pd < e.contact_r + 0.6 && !lunging && e.stagger <= 0.0 {
+        e.x = e.x - ux * 6.5 * dt
+        e.z = e.z - uz * 6.5 * dt
+    }
+    // knockback and the move
+    kd = arena.maxf(0.0, 1.0 - dt * 8.0)
+    e.kbx = e.kbx * kd
+    e.kbz = e.kbz * kd
+    e.x = e.x + (mvx + e.kbx) * dt
+    e.z = e.z + (mvz + e.kbz) * dt
+    if t != foes.BAT {
+        p = arena.collide(f, e.x, e.z, e.contact_r)
+        e.x = p.x
+        e.z = p.z
+    } else {
+        e.x = arena.clampf(e.x, 0.0 - f.hx + 0.5, f.hx - 0.5)
+        e.z = arena.clampf(e.z, 0.0 - f.hz + 0.5, f.hz - 0.5)
+    }
+    if t != foes.BAT && t != foes.SLIME && t != foes.SLIMEKING && t != foes.GOLEM && t != foes.WRAITH && t != foes.SPLITTER && t != foes.COLOSSUS { e.y = arena.maxf(e.y, 0.0) }
+    // contact: a cooldown each, so a clump cannot chunk you
+    if e.hit_cd > 0.0 { e.hit_cd = e.hit_cd - dt }
+    if e.hit_cd <= 0.0 && pd < e.contact_r + 0.5 && !(e.fam as *Family).ranged && e.stagger <= 0.0 && !e.disguised && t != foes.TOTEM {
+        arena.damage_hero(f, e.x, e.z)
+        e.hit_cd = 1.2
+        e.kbx = e.kbx - ux * 7.0
+        e.kbz = e.kbz - uz * 7.0
+    }
+}
+
+// A wind-up done: the attack.
+on_tel_done(f: *Fight, e: *Foe) {
+    p = e.pending
+    e.pending = arena.P_NONE
+    h = arena.hero_of(f)
+    dx = h.x - e.x
+    dz = h.z - e.z
+    d = arena.hypot(dx, dz)
+    if d < 0.0001 { d = 1.0 }
+    ux = dx / d
+    uz = dz / d
+    fx = sin(e.yaw)
+    fz = cos(e.yaw)
+    match p {
+        arena.P_SUMMON -> {
+            k = 0
+            while k < 2 {
+                a = arena.rnd(f, 0.0, 6.28)
+                sx = arena.clampf(e.x + cos(a) * 2.2, 0.0 - f.hx + 1.0, f.hx - 1.0)
+                sz = arena.clampf(e.z + sin(a) * 2.2, 0.0 - f.hz + 1.0, f.hz - 1.0)
+                _s = arena.spawn_foe(f, foes.SLIME, sx, sz, f.hp_mul, f.spd_mul, 0.35, foes.NO_AFFIX)
+                f.total = f.total + 1
+                k = k + 1
+            }
+            arena.burst(f, "frost", e.x, 1.0, e.z, 14)
+        }
+        arena.P_SHOT -> { arena.bolt(f, e.x + ux * 0.5, e.z + uz * 0.5, h.x, h.z, 10.5, false, false) }
+        arena.P_HEX -> {
+            // a three-hex spread: dodge sideways, not backwards
+            base = atan2(dx, dz)
+            f.hexes = f.hexes + 3
+            k = -1
+            while k <= 1 {
+                a = base + (k as float) * 0.36
+                arena.bolt(f, e.x, e.z, e.x + sin(a) * 10.0, e.z + cos(a) * 10.0, 8.6, true, false)
+                k = k + 1
+            }
+            arena.burst(f, "violet", e.x, 1.2, e.z, 12)
+        }
+        arena.P_GLOB -> {
+            arena.glob(f, e.x + ux * 0.4, e.z + uz * 0.4, e.ground_x, e.ground_z)
+            arena.sound(f, "spit", 1.0)
+            arena.burst(f, "acid", e.x + ux * 0.5, 0.9, e.z + uz * 0.5, 8)
+            if e.affix == foes.FRENZIED {
+                gx = arena.clampf(e.ground_x + arena.rnd(f, -3.0, 3.0), 0.0 - f.hx + 1.0, f.hx - 1.0)
+                gz = arena.clampf(e.ground_z + arena.rnd(f, -3.0, 3.0), 0.0 - f.hz + 1.0, f.hz - 1.0)
+                arena.later(f, 0.45, arena.T_GLOB2, e, gx, gz, "")
+            }
+        }
+        arena.P_BURROW -> {
+            e.state = arena.ST_BURIED
+            e.bury_t = 2.4
+            arena.sound(f, "dig", 1.0)
+            arena.burst(f, "dust", e.x, 0.15, e.z, 16)
+        }
+        arena.P_CLAW -> {
+            e.state = arena.ST_CLAW
+            e.st = 0.26
+            e.dir_x = fx
+            e.dir_z = fz
+            arena.sound(f, "tele", 1.0)
+        }
+        arena.P_BOOM -> {
+            f.fusing = arena.max_int(0, f.fusing - 1)
+            arena.bomb_blast(f, e)
+            if !e.dead {
+                e.hp = 0.0
+                arena.kill(f, e)
+            }
+        }
+        arena.P_RAISE -> {
+            k = 0
+            while k < 3 {
+                a = arena.rnd(f, 0.0, 6.28)
+                sx = arena.clampf(e.x + cos(a) * 2.6, 0.0 - f.hx + 1.5, f.hx - 1.5)
+                sz = arena.clampf(e.z + sin(a) * 2.6, 0.0 - f.hz + 1.5, f.hz - 1.5)
+                _s = arena.spawn_foe(f, foes.SKELETON, sx, sz, f.hp_mul, f.spd_mul, 0.4, foes.NO_AFFIX)
+                f.total = f.total + 1
+                k = k + 1
+            }
+            arena.burst(f, "bone", e.x, 1.6, e.z, 24)
+            arena.shake(f, 0.4)
+            if e.kind == foes.COLOSSUS {
+                e.state = arena.ST_WALK
+                e.atk_cd = 2.6
+                e.y = 0.0
+            }
+        }
+        arena.P_NOVA -> {
+            arena.shockwave(f, e.x, e.z)
+            arena.later(f, 0.34, arena.T_NOVA2, e, 0.0, 0.0, "")
+            arena.burst(f, "dust", e.x, 0.3, e.z, 22)
+            arena.burst(f, "spark", e.x, 0.6, e.z, 26)
+            arena.shake(f, 0.7)
+            arena.sound(f, "hit", 0.0)
+            e.atk_cd = 2.6
+            e.state = arena.ST_WALK
+            e.y = 0.0
+        }
+        arena.P_SWEEP -> {
+            e.state = arena.ST_SWEEP
+            e.st = 0.6
+            e.dir_x = fx
+            e.dir_z = fz
+            arena.sound(f, "tele", 1.0)
+        }
+        arena.P_LUNGE -> {
+            e.state = arena.ST_LUNGE
+            e.st = 0.28
+            e.dir_x = fx
+            e.dir_z = fz
+        }
+        arena.P_BASH -> {
+            e.state = arena.ST_CHARGE
+            e.st = 0.62
+            e.dir_x = fx
+            e.dir_z = fz
+            arena.sound(f, "tele", 1.0)
+            arena.burst(f, "puff", e.x, 0.3, e.z, 6)
+        }
+        arena.P_CHARGE -> {
+            e.state = arena.ST_CHARGE
+            e.st = 0.55
+            e.dir_x = fx
+            e.dir_z = fz
+            arena.sound(f, "tele", 1.0)
+        }
+        arena.P_MEND -> {
+            // R18/R20: a local pulse: every hurt foe in the ring knits back
+            n = 0
+            k = 0
+            while k < arena.foe_count(f) {
+                o = arena.foe_at(f, k)
+                if !o.dead && o != e && o.spawn_t <= 0.0 && !arena.is_boss(o) && arena.hypot(o.x - e.x, o.z - e.z) <= 6.2 && o.hp < o.maxhp {
+                    o.hp = arena.minf(o.maxhp, o.hp + 2.0)
+                    n = n + 1
+                    o.tint = 0x4fe8a4
+                    o.tint_t = 0.35
+                    arena.burst(f, "teal", o.x, 0.9, o.z, 10)
+                    arena.words(f, "+2", o.x, 1.7, o.z, 0x7bffc0, false)
+                }
+                k = k + 1
+            }
+            if n > 0 {
+                s = ""
+                if n > 1 { s = "S" }
+                arena.hint(f, "THE TOTEM MENDED ${n} FOE${s}", 1.2)
+                arena.sound(f, "chain", 4.0)
+            }
+            arena.flash(f, e.x, e.z, 2.2, 0x2fbf82, 0.20)
+            arena.burst(f, "teal", e.x, 1.2, e.z, 10)
+            e.atk_cd = 1.2
+        }
+        arena.P_RAIL -> {
+            e.state = arena.ST_WALK
+            e.atk_cd = arena.rnd(f, 3.2, 4.4)
+            a = e.aim
+            mx = e.x + sin(a) * 1.1
+            mz = e.z + cos(a) * 1.1
+            arena.bolt(f, mx, mz, e.x + sin(a) * 26.0, e.z + cos(a) * 26.0, 19.0, false, true)
+            if e.rail != null { (e.rail as *Rail).t = 0.16 }
+            e.rail = null
+            arena.burst(f, "ember", mx, 1.15, mz, 14)
+            arena.flash(f, mx, mz, 2.6, 0xffb060, 0.22)
+            arena.shake(f, 0.3)
+            arena.sound(f, "spike", 1.0)
+        }
+        arena.P_HOOK -> {
+            a = e.aim
+            lx = sin(a)
+            lz = cos(a)
+            rx = h.x - e.x
+            rz = h.z - e.z
+            along = rx * lx + rz * lz
+            lat = arena.absf(rx * (0.0 - lz) + rz * lx)
+            if along > 0.0 && lat < 1.25 && h.inv <= 0.0 && h.dash_t <= 0.0 {
+                arena.hook(f, e)
+                e.state = arena.ST_WIND
+                e.tel = 0.72
+                e.tel_max = 0.72
+                e.tel_colour = 0xffa040
+                e.mark_r = 0.0
+            } else {
+                arena.words(f, "MISS", e.x, 2.0, e.z, 0xc8b8ff, false)
+            }
+            if e.rail != null { (e.rail as *Rail).t = 0.2 }
+            e.rail = null
+            arena.sound(f, "hit", 0.0)
+        }
+        arena.P_SLAM -> {
+            e.state = arena.ST_WALK
+            e.atk_cd = 3.6
+            e.st = 0.0
+            e.y = 0.0
+            arena.sound(f, "hit", 0.0)
+            arena.shake(f, 0.6)
+            arena.shockwave(f, e.x, e.z)
+            arena.burst(f, "dust", e.x, 0.3, e.z, 16)
+        }
+        _ -> { }
+    }
+}

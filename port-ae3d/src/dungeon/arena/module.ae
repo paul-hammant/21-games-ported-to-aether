@@ -1,0 +1,1576 @@
+// dungeon.arena: one depth of the crypt as numbers. The knight, the foes,
+// the room's walls and pillars, the projectiles, the hazards, the pickups,
+// the timers, and the verbs every other part of the rules shares: spawn a
+// foe, hurt it, kill it, hurt the knight. What happens goes out through
+// kit.juice (sounds, bursts, banners, hints, floating numbers, shake and
+// hit-stop) and into the arena's own short lists of floor light (spawn
+// tells, flashes, splats, slash wakes) for dungeon.fx to draw.
+//
+// No engine: the suites play it by hand.
+//
+//     f = arena.fight(idx, run, relics, oath, seed)    // depth idx, built
+//     ...dungeon.fight.step(f, dt, intent)...          // a frame
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.overlap
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const PI = 3.14159265
+const DASH_CD = 0.8
+const DASH_T = 0.21
+const FURY_T = 7.0
+const HERO_R = 0.5
+const REACH = 2.75          // the slash's reach, before relics and boons
+const HALF_ARC = 1.15       // the slash's half angle, radians (132 degrees whole)
+
+// What a foe is doing.
+const ST_WALK = 0
+const ST_DIVE = 1
+const ST_UP = 2
+const ST_WINDUP = 3
+const ST_LUNGE = 4
+const ST_CHARGE = 5
+const ST_TELE = 6
+const ST_VANISH = 7
+const ST_APPEAR = 8
+const ST_WIND = 9
+const ST_CLAW = 10
+const ST_FUSE = 11
+const ST_STUN = 12
+const ST_PLANT = 13
+const ST_HIDE = 14
+const ST_SCREECH = 15
+const ST_BURIED = 16
+const ST_ERUPT = 17
+const ST_SWEEP = 18
+const ST_RAISE = 19
+const ST_SLAM = 20
+
+// The attack a wind-up ends in.
+const P_NONE = 0
+const P_SUMMON = 1
+const P_DIVE = 2
+const P_SHOT = 3
+const P_HEX = 4
+const P_GLOB = 5
+const P_BURROW = 6
+const P_CLAW = 7
+const P_BOOM = 8
+const P_RAISE = 9
+const P_NOVA = 10
+const P_SWEEP = 11
+const P_LUNGE = 12
+const P_BASH = 13
+const P_CHARGE = 14
+const P_MEND = 15
+const P_RAIL = 16
+const P_HOOK = 17
+const P_SLAM = 18
+
+// Timers: what happens a moment later.
+const T_BOMB = 1            // a killed bloat goes off
+const T_WAVE = 2            // the next company climbs out
+const T_CRUMBLE = 3         // a risen skeleton falls with its bonewright
+const T_GLOB2 = 4           // a frenzied toad's second glob
+const T_NOVA2 = 5           // the colossus's second ring
+const T_QUAKE = 6           // the gravequake at the end of a dash
+const T_ELITE = 7           // "AN ELITE WALKS"
+const T_HINT = 8            // a line of teaching on the way in
+
+// Hazards.
+const H_SPIKE = 1
+const H_LAVA = 2
+const H_ROLLER = 3
+const H_SPEAR = 4
+const HS_IDLE = 0
+const HS_WARN = 1
+const HS_UP = 2
+const HS_DOWN = 3
+
+struct Pillar {
+    x: float
+    z: float
+    r: float
+}
+
+struct Foe {
+    kind: int
+    fam: ptr                // *Family
+    x: float
+    z: float
+    y: float                // lifted (a hop, a bat's flight, a burrow's depth)
+    yaw: float              // facing: (sin yaw, cos yaw)
+    kbx: float
+    kbz: float
+    affix: int
+    hp: float
+    maxhp: float
+    spd0: float
+    spd: float
+    burn: float
+    chill: float
+    burn_acc: float
+    lava_t: float
+    guard: bool
+    broken: bool
+    guard_hp: int
+    state: int
+    st: float
+    flash: float
+    hop: float
+    atk_cd: float
+    spawn_t: float
+    spawn_max: float
+    contact_r: float
+    dead: bool
+    dir_x: float
+    dir_z: float
+    hit_cd: float
+    stagger: float
+    tel: float
+    tel_max: float
+    tel_colour: int
+    pending: int
+    mark_x: float           // the wind-up's ring on the floor
+    mark_z: float
+    mark_r: float
+    mark_colour: int
+    hold_r: float
+    orbit: float
+    press_t: float
+    pressing: float
+    calm: float
+    phase2: bool
+    disguised: bool
+    dig_cd: float
+    bury_t: float
+    blink_cd: float
+    aim: float
+    rail: ptr               // *Rail it is drawing, or null
+    ground_x: float
+    ground_z: float
+    boomed: bool
+    fade: float             // 1 seen, 0 gone (the wraith's blink)
+    scale: float            // the body's size (a split slime is smaller)
+    tint: int               // a mend's green for a moment (-1 none)
+    tint_t: float
+    pulse: float            // the bloat's swell
+}
+
+struct Hero {
+    x: float
+    z: float
+    vx: float
+    vz: float
+    yaw: float
+    hp: int
+    inv: float
+    dash_t: float
+    dash_cd: float
+    dash_yaw: float
+    swing: float            // 0 .. 1 through a slash
+    swing_dir: float
+    atk_cd: float
+    run_t: float
+    fury: float
+    pull_t: float           // the chainmaul's hook
+    pull_x: float
+    pull_z: float
+    moving: bool
+    dash_ready: bool
+}
+
+struct Hazard {
+    kind: int
+    x: float
+    z: float
+    ang: float
+    len: float
+    r: float
+    state: int
+    t: float
+    hit_p: bool
+    hit_t: float
+    struck: ptr             // list of *Foe already cut this eruption
+    phase: float
+    vx: float
+    vz: float
+    spin: float
+    wind: float
+    spd0: float
+    rise: float             // the spikes' height share, 0.3 .. 1.9
+    glow: float             // the tell's light, 0 .. 1
+    groove_x: float         // a mill's lane
+    groove_z: float
+    groove_ang: float
+}
+
+struct Bolt {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    life: float
+    hex: bool
+    big: bool
+}
+
+struct Glob {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    life: float
+    t: float
+}
+
+struct Acid {
+    x: float
+    z: float
+    t: float
+    r: float
+    tick: float
+}
+
+struct Rail {
+    x: float
+    z: float
+    ang: float
+    len: float
+    w: float
+    colour: int
+    t: float
+    dur: float
+}
+
+struct Shock {
+    x: float
+    z: float
+    r: float
+    t: float
+    hit: bool
+}
+
+struct Pickup {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    life: float
+    val: int
+    heart: bool
+    spin: float
+}
+
+struct Timer {
+    t: float
+    kind: int
+    foe: ptr
+    x: float
+    z: float
+    words: string
+}
+
+// A light on the floor for dungeon.fx: a spawn tell (MARK), an expanding
+// flash (FLASH), a stain (SPLAT).
+const L_MARK = 1
+const L_FLASH = 2
+const L_SPLAT = 3
+
+struct Floorlight {
+    kind: int
+    x: float
+    z: float
+    r: float
+    colour: int
+    t: float
+    dur: float
+}
+
+struct Trail {
+    x: float
+    z: float
+    yaw: float
+    dir: float
+    t: float
+}
+
+struct BountyState {
+    id: string
+    label: string
+    gold: int
+    score: int
+    done: bool
+    lost: bool
+}
+
+struct Fight {
+    idx: int
+    depth: ptr              // *Depth
+    biome: ptr              // *Biome
+    hx: float
+    hz: float
+    boss_room: bool
+    dark: bool
+    pillars: ptr            // list of *Pillar
+    foes: ptr               // list of *Foe
+    hazards: ptr
+    bolts: ptr
+    globs: ptr
+    acids: ptr
+    rails: ptr
+    shocks: ptr
+    pickups: ptr
+    timers: ptr
+    lights: ptr             // list of *Floorlight
+    trails: ptr             // list of *Trail
+    bounties: ptr           // list of *BountyState
+    hero: ptr               // *Hero
+    run: ptr                // *Run
+    relics: ptr             // int[] relic levels
+    oath: int
+    mods: Mods
+    fx: ptr                 // *KitJuice
+    rng: ptr                // *KitRng
+    waves: ptr              // *Waves
+    // the depth's tally (LV)
+    gold: int
+    hits: int
+    time: float
+    total: int
+    cleared: bool
+    hp_mul: float
+    spd_mul: float
+    combo: int
+    combo_t: float
+    best: int
+    grace: float
+    wave: int
+    wave_max: int
+    score: int
+    foes_all: int
+    wave_gold: int
+    kills: int
+    kills_elite: int
+    elite_chance: float
+    elite_announced: bool
+    surge: bool
+    wave_pend: bool
+    reap: int
+    dead: bool
+    death_t: float
+    death_fall: float
+    fusing: int
+    hexes: int
+    globs_n: int
+    boss: ptr               // *Foe, the boss alive, or null
+    portal_x: float
+    portal_z: float
+    aggro: int
+    aggro_max: int
+    won: bool
+    lost: bool
+    fov_kick: float
+    time_bonus: int
+    stars: int
+    swings: int
+    slash_hits: int
+}
+
+// ── Small numbers ──────────────────────────────────────────────────────
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+clampf(v: float, a: float, b: float) -> float {
+    if v < a { return a }
+    if v > b { return b }
+    return v
+}
+hypot(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+// The smaller angle between two headings.
+angle_off(a: float, b: float) -> float {
+    d = a - b
+    while d > PI { d = d - PI * 2.0 }
+    while d < 0.0 - PI { d = d + PI * 2.0 }
+    return d
+}
+
+ceil_int(v: float) -> int {
+    i = v as int
+    if (i as float) < v { i = i + 1 }
+    return i
+}
+
+round_int(v: float) -> int {
+    if v < 0.0 { return 0 - ((0.5 - v) as int) }
+    return (v + 0.5) as int
+}
+
+hero_of(f: *Fight) -> *Hero { return f.hero as *Hero }
+fx_of(f: *Fight) -> *KitJuice { return f.fx as *KitJuice }
+rng_of(f: *Fight) -> *KitRng { return f.rng as *KitRng }
+run_of(f: *Fight) -> *Run { return f.run as *Run }
+depth_of(f: *Fight) -> *Depth { return f.depth as *Depth }
+rnd(f: *Fight, a: float, b: float) -> float { return rng.between(rng_of(f), a, b) }
+chance(f: *Fight, p: float) -> bool { return rng.chance(rng_of(f), p) }
+
+// ── What happened, said ────────────────────────────────────────────────
+
+sound(f: *Fight, name: string, amount: float) { juice.sound(fx_of(f), name, amount) }
+burst(f: *Fight, kind: string, x: float, y: float, z: float, n: int) { juice.burst(fx_of(f), kind, x, y, z, n as float) }
+shake(f: *Fight, amount: float) { juice.shake(fx_of(f), amount) }
+hit_stop(f: *Fight, seconds: float) { juice.hit_stop(fx_of(f), seconds) }
+banner(f: *Fight, text: string, sub: string) { juice.banner(fx_of(f), text, sub) }
+hint(f: *Fight, text: string, seconds: float) { juice.toast(fx_of(f), text, seconds) }
+
+// A floating word or number at a place, in a colour (the colour rides in
+// the event's amount); `big` for a crit, a chain, a FURY.
+words(f: *Fight, text: string, x: float, y: float, z: float, colour: int, big: bool) {
+    tone = juice.PLAIN
+    if big { tone = juice.GOOD }
+    juice.say(fx_of(f), juice.POPUP, text, "", x, y, z, tone, colour as float)
+}
+
+floorlight(f: *Fight, kind: int, x: float, z: float, r: float, colour: int, dur: float) {
+    l = heap.new(Floorlight)
+    l.kind = kind
+    l.x = x
+    l.z = z
+    l.r = r
+    l.colour = colour
+    l.t = dur
+    l.dur = dur
+    if list.size(f.lights) > 90 {
+        heap.free(list.get_raw(f.lights, 0) as *Floorlight)
+        list.remove(f.lights, 0)
+    }
+    list.add_raw(f.lights, l as ptr)
+}
+
+mark(f: *Fight, x: float, z: float, r: float, colour: int, dur: float) { floorlight(f, L_MARK, x, z, r, colour, dur) }
+flash(f: *Fight, x: float, z: float, r: float, colour: int, dur: float) { floorlight(f, L_FLASH, x, z, r, colour, dur) }
+splat(f: *Fight, x: float, z: float, r: float, colour: int) { floorlight(f, L_SPLAT, x, z, r, colour, 6.0) }
+
+later(f: *Fight, t: float, kind: int, foe: *Foe, x: float, z: float, text: string) {
+    tm = heap.new(Timer)
+    tm.t = t
+    tm.kind = kind
+    tm.foe = foe as ptr
+    tm.x = x
+    tm.z = z
+    tm.words = text
+    list.add_raw(f.timers, tm as ptr)
+}
+
+// ── The room ───────────────────────────────────────────────────────────
+
+// A circle pushed back inside the walls and out of the pillars.
+collide(f: *Fight, x: float, z: float, r: float) -> Vec3 {
+    px = clampf(x, 0.0 - f.hx + r, f.hx - r)
+    pz = clampf(z, 0.0 - f.hz + r, f.hz - r)
+    k = 0
+    while k < list.size(f.pillars) {
+        pl = list.get_raw(f.pillars, k) as *Pillar
+        dx = px - pl.x
+        dz = pz - pl.z
+        d = hypot(dx, dz)
+        m = pl.r + r
+        if d < m && d > 0.001 {
+            px = pl.x + dx / d * m
+            pz = pl.z + dz / d * m
+        }
+        k = k + 1
+    }
+    return core.vec3(px, 0.0, pz)
+}
+
+near_pillar(f: *Fight, x: float, z: float, pad: float) -> bool {
+    k = 0
+    while k < list.size(f.pillars) {
+        pl = list.get_raw(f.pillars, k) as *Pillar
+        if hypot(x - pl.x, z - pl.z) < pl.r + pad { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// The pillars (R11: hugging the side walls; the near half, the spawn and
+// the portal kept clear), from the depth's own generator as the original's
+// LCG drew them.
+lay_pillars(f: *Fight, seed: int, menu: bool) {
+    s = seed * 48271 + 11
+    np = 2 + min_int(3, seed / 3)
+    placed = 0
+    guard = 0
+    while placed < np && guard < 60 && !menu {
+        guard = guard + 1
+        s = (s * 16807) % 2147483647
+        a = (s as float) / 2147483647.0
+        s = (s * 16807) % 2147483647
+        b = (s as float) / 2147483647.0
+        s = (s * 16807) % 2147483647
+        c = (s as float) / 2147483647.0
+        side = 1.0
+        if a < 0.5 { side = -1.0 }
+        px = side * (f.hx - 2.6 - b * 1.2)
+        pz = (c * 2.0 - 1.0) * (f.hz - 3.6)
+        ok = true
+        if pz > f.hz * 0.15 { ok = false }
+        if hypot(px, 0.0 - (f.hz - 2.5)) < 4.0 { ok = false }
+        if hypot(px, 0.0 - (0.0 - f.hz + 2.4)) < 3.6 { ok = false }
+        if ok && near_pillar(f, px, pz, 6.0 - 0.85) { ok = false }
+        if ok {
+            pl = heap.new(Pillar)
+            pl.x = px
+            pl.z = pz
+            pl.r = 0.85
+            list.add_raw(f.pillars, pl as ptr)
+            placed = placed + 1
+        }
+    }
+}
+
+min_int(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+// ── A depth ────────────────────────────────────────────────────────────
+
+hero_new() -> *Hero {
+    h = heap.new(Hero)
+    h.yaw = PI
+    h.swing = 1.0
+    h.swing_dir = 1.0
+    h.dash_yaw = PI
+    h.dash_ready = true
+    return h
+}
+
+empty_fight() -> *Fight {
+    f = heap.new(Fight)
+    f.pillars = list.new()
+    f.foes = list.new()
+    f.hazards = list.new()
+    f.bolts = list.new()
+    f.globs = list.new()
+    f.acids = list.new()
+    f.rails = list.new()
+    f.shocks = list.new()
+    f.pickups = list.new()
+    f.timers = list.new()
+    f.lights = list.new()
+    f.trails = list.new()
+    f.bounties = list.new()
+    f.hero = hero_new() as ptr
+    f.fx = juice.new() as ptr
+    return f
+}
+
+// Depth idx, its room laid and its first company climbing out: `run` the
+// boons carried, `relics` the levels owned (int[]), `oath` NORMAL or
+// NIGHTMARE, `seed` the generator's.
+fight(idx: int, run: *Run, relics: ptr, oath_i: int, seed: int) -> *Fight {
+    f = empty_fight()
+    f.idx = idx
+    d = depths.at(idx)
+    f.depth = d as ptr
+    f.biome = depths.biome_for(idx) as ptr
+    f.run = run as ptr
+    run.wind_used = false
+    f.relics = calloc(16, 4)
+    k0 = 0
+    while k0 < 16 {
+        (f.relics as int[])[k0] = (relics as int[])[k0]
+        k0 = k0 + 1
+    }
+    f.oath = oath_i
+    f.mods = boons.mods(run, relics, oath_i)
+    f.rng = rng.seeded(seed) as ptr
+    o = boons.oath(oath_i)
+    k = d.endless
+    // R9/R14: health and pace climb with the depth
+    f.hp_mul = (1.0 + (idx as float) * 0.048) * (1.0 + (k as float) * 0.085) * o.hp
+    f.spd_mul = (1.0 + minf(0.34, (idx as float) * 0.021)) * (1.0 + (k as float) * 0.03) * o.spd
+    // R13/R19: elites from depth 7 (3 on nightmare)
+    if idx < o.elite_at {
+        f.elite_chance = 0.0
+    } else {
+        f.elite_chance = minf(0.42, 0.10 + ((idx - o.elite_at) as float) * 0.026 + (k as float) * 0.05)
+    }
+    f.boss_room = d.boss
+    f.dark = d.dark
+    f.hx = 11.0
+    f.hz = 8.0
+    if d.boss {
+        f.hx = 13.0
+        f.hz = 9.5
+    }
+    f.grace = 2.2
+    lay_pillars(f, idx + 1, false)
+    picks = depths.pick(idx)
+    j = 0
+    while j < list.size(picks) {
+        b = list.get_raw(picks, j) as *Bounty
+        bs = heap.new(BountyState)
+        bs.id = b.id
+        bs.label = depths.label(b.id, idx)
+        bs.gold = b.gold
+        bs.score = b.score
+        list.add_raw(f.bounties, bs as ptr)
+        j = j + 1
+    }
+    list.free(picks)
+    h = hero_of(f)
+    h.x = 0.0
+    h.z = f.hz - 2.5
+    h.hp = f.mods.max_hp
+    h.inv = 2.4
+    f.portal_x = 0.0
+    f.portal_z = 0.0 - f.hz + 3.4
+    w = depths.waves(d, idx, rng_of(f))
+    f.waves = w as ptr
+    f.surge = w.surge
+    f.wave = 0
+    f.wave_max = w.count
+    f.foes_all = depths.total(w)
+    f.total = spawn_company(f, 0, true)
+    f.fov_kick = 1.0
+    o2 = boons.oath(oath_i)
+    banner(f, "DEPTH ${idx + 1} - ${upper(d.name)}", depths.biome_for(idx).name)
+    if oath_i > 0 { hint(f, "OATH OF ${o2.name} - x2 SCORE", 2.6) }
+    if d.boss {
+        hint(f, "BOSS DEPTH - red circles mean it is winding up", 2.6)
+    } else {
+        hint(f, "Cleave every foe to open the portal", 2.6)
+    }
+    teach = ""
+    if d.dark {
+        teach = "THE LAMPS ARE OUT - YOUR LANTERN IS ALL YOU HAVE"
+    } else if depths.has(d, foes.NECRO) {
+        teach = "THE BONEWRIGHT NEVER CLOSES - RUN IT DOWN"
+    } else if depths.has(d, foes.BULWARK) {
+        teach = "SHIELDS FRONTALLY BLOCK - CIRCLE OR WAIT FOR THE RECOIL"
+    } else if depths.has(d, foes.SPLITTER) {
+        teach = "THE OOZE DIVIDES WHEN IT DIES - KEEP SWINGING"
+    } else if depths.has(d, foes.SPITTER) {
+        teach = "THE TOAD SHELLS THE FLOOR - GREEN RINGS MEAN ACID"
+    } else if depths.has(d, foes.MIMIC) {
+        teach = "NOT EVERY CHEST IS A CHEST - GO AROUND THEM, OR BAIT THEM"
+    } else if depths.has(d, foes.BURROWER) {
+        teach = "THE CRAWLER DIVES UNDER THE STONE - WAIT IT OUT, THEN HIT IT"
+    }
+    if teach != "" { later(f, 2.9, T_HINT, null, 0.0, 0.0, teach) }
+    if d.roll > 0 { later(f, 5.4, T_HINT, null, 0.0, 0.0, "BONE MILLS ROLL THE FLOOR - THEY CUT FOES TOO") }
+    return f
+}
+
+upper(s: string) -> string { return string.to_upper(s) }
+
+alive_count(f: *Fight) -> int {
+    n = 0
+    k = 0
+    while k < list.size(f.foes) {
+        if !(list.get_raw(f.foes, k) as *Foe).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+foe_at(f: *Fight, k: int) -> *Foe { return list.get_raw(f.foes, k) as *Foe }
+foe_count(f: *Fight) -> int { return list.size(f.foes) }
+
+// ── Foes ───────────────────────────────────────────────────────────────
+
+// A foe of `kind` climbing out at (x, z) after `delay` seconds; `affix` an
+// elite's (NO_AFFIX for none).
+spawn_foe(f: *Fight, kind: int, x: float, z: float, hp_mul: float, spd_mul: float, delay: float, affix: int) -> *Foe {
+    fam = foes.at(kind)
+    e = heap.new(Foe)
+    e.kind = kind
+    e.fam = fam as ptr
+    e.x = x
+    e.z = z
+    e.affix = affix
+    hpk = 1.0
+    if affix != foes.NO_AFFIX { hpk = 2.3 }
+    e.maxhp = ceil_int((fam.hp as float) * hp_mul * hpk) as float
+    e.hp = e.maxhp
+    sk = 1.0
+    if affix == foes.FRENZIED { sk = 1.55 }
+    e.spd0 = fam.spd * spd_mul * sk
+    e.spd = e.spd0
+    e.state = ST_WALK
+    e.st = rnd(f, 0.1, 0.5)
+    e.hop = rnd(f, 0.0, 6.28)
+    e.atk_cd = rnd(f, 1.4, 2.8)
+    e.spawn_t = 0.9 + delay
+    e.spawn_max = e.spawn_t
+    e.contact_r = fam.r
+    e.dir_z = -1.0
+    e.tel_max = 1.0
+    e.hold_r = 0.0
+    if !fam.boss { e.hold_r = rnd(f, 4.0, 5.6) }
+    e.orbit = 1.0
+    if chance(f, 0.5) { e.orbit = -1.0 }
+    e.press_t = rnd(f, 0.4, 1.6)
+    e.fade = 1.0
+    e.scale = 1.0
+    if affix != foes.NO_AFFIX { e.scale = 1.18 }
+    e.tint = -1
+    e.yaw = atan2(hero_of(f).x - x, hero_of(f).z - z)
+    if kind == foes.MIMIC {
+        e.disguised = true
+        e.state = ST_HIDE
+    }
+    if kind == foes.BURROWER { e.dig_cd = rnd(f, 3.2, 5.5) }
+    list.add_raw(f.foes, e as ptr)
+    md = 0.9
+    if delay > 0.0 { md = minf(2.0, delay + 0.3) }
+    mark(f, x, z, fam.r * 3.0, 0xff6a3c, md)
+    if fam.boss { f.boss = e as ptr }
+    return e
+}
+
+// The next company, round the knight: the opening one in a front arc (R16:
+// wider, slower, holding a readable ring); the later ones in an arc round
+// him (R13: the last pincers from two bearings).
+spawn_company(f: *Fight, k: int, opening: bool) -> int {
+    w = f.waves as *Waves
+    if k >= w.count { return 0 }
+    h = hero_of(f)
+    size = depths.wave_size(w, k)
+    face = h.yaw
+    n = 0
+    while n < size {
+        kind = depths.wave_kind(w, k, n)
+        x = 0.0
+        z = 0.0
+        if opening {
+            spread = minf(1.15, 0.30 + (n as float) * 0.30)
+            a = face + rnd(f, 0.0 - spread, spread)
+            r = rnd(f, 7.4, 10.2)
+            x = clampf(h.x + sin(a) * r, 0.0 - f.hx + 2.0, f.hx - 2.0)
+            z = clampf(h.z + cos(a) * r, 0.0 - f.hz + 2.0, f.hz - 2.0)
+            tries = 1
+            while tries < 40 && near_pillar(f, x, z, 1.3) {
+                tries = tries + 1
+                b = a + rnd(f, -0.5, 0.5)
+                x = clampf(h.x + sin(b) * r, 0.0 - f.hx + 2.0, f.hx - 2.0)
+                z = clampf(h.z + cos(b) * r, 0.0 - f.hz + 2.0, f.hz - 2.0)
+            }
+        } else {
+            sides = 1
+            if f.wave >= 2 { sides = 2 }
+            base = rnd(f, 0.0, 6.28)
+            a = base + ((n % sides) as float) * PI
+            if sides > 1 { a = a + rnd(f, -0.3, 0.3) }
+            r = rnd(f, 6.4, 9.2)
+            x = clampf(h.x + sin(a) * r, 0.0 - f.hx + 1.6, f.hx - 1.6)
+            z = clampf(h.z + cos(a) * r, 0.0 - f.hz + 1.6, f.hz - 1.6)
+            tries = 1
+            while tries < 60 && (hypot(x - h.x, z - h.z) < 5.2 || near_pillar(f, x, z, 1.4)) {
+                tries = tries + 1
+                b = a + rnd(f, -0.7, 0.7)
+                r2 = rnd(f, 6.0, 9.6)
+                x = clampf(h.x + sin(b) * r2, 0.0 - f.hx + 1.6, f.hx - 1.6)
+                z = clampf(h.z + cos(b) * r2, 0.0 - f.hz + 1.6, f.hz - 1.6)
+            }
+        }
+        mr = 2.2
+        md = 0.8
+        if opening {
+            mr = 2.6
+            md = 1.15
+        }
+        mark(f, x, z, mr * 0.5, 0xff7a34, md)
+        burst(f, "puff", x, 0.25, z, 7)
+        if opening { burst(f, "ember", x, 0.1, z, 4) }
+        wv = 0.0
+        if opening {
+            if n >= 2 { wv = rnd(f, 0.35, 0.75) }
+        } else if n >= (size + 1) / 2 {
+            wv = rnd(f, 0.3, 0.9)
+        }
+        affix = foes.NO_AFFIX
+        if !opening && f.elite_chance > 0.0 && !f.elite_announced && chance(f, f.elite_chance) {
+            affix = 1 + rng.below(rng_of(f), foes.AFFIXES)
+            f.elite_announced = true
+            later(f, 0.5, T_ELITE, null, 0.0, 0.0, "")
+        }
+        add = 0.45
+        if opening { add = 0.55 }
+        e = spawn_foe(f, kind, x, z, f.hp_mul, f.spd_mul, wv + add, affix)
+        if opening {
+            e.calm = 2.2
+            e.hold_r = maxf(e.hold_r, 6.4)
+        }
+        n = n + 1
+    }
+    return n
+}
+
+// ── Hurting a foe ──────────────────────────────────────────────────────
+
+is_boss(e: *Foe) -> bool { return (e.fam as *Family).boss }
+
+// `dmg` dealt to a foe from the direction (nx, nz) (the blow's travel).
+hurt(f: *Fight, e: *Foe, dmg_in: float, nx: float, nz: float) {
+    if e.dead { return }
+    dmg = dmg_in
+    // R13: a buried crawler is under the stone: the blade finds dirt
+    if e.state == ST_BURIED {
+        burst(f, "dust", e.x, 0.1, e.z, 5)
+        if chance(f, 0.4) { words(f, "UNDER", e.x, 1.1, e.z, 0xc0a070, false) }
+        sound(f, "clack", 1.0)
+        return
+    }
+    h = hero_of(f)
+    // R13: the WARDEN's rune shield blunts a frontal blow until it reels
+    if e.affix == foes.WARDEN && !is_boss(e) && e.stagger <= 0.0 && e.state != ST_ERUPT {
+        fx = sin(e.yaw)
+        fz = cos(e.yaw)
+        if fx * nx + fz * nz < -0.25 {
+            dmg = dmg * 0.34
+            sx = e.x - nx * 0.6
+            sz = e.z - nz * 0.6
+            burst(f, "frost", sx, 1.05, sz, 10)
+            flash(f, sx, sz, 1.6, 0x88ccff, 0.2)
+            sound(f, "clang", 1.0)
+            words(f, "WARDED", sx, 1.7, sz, 0x9fd8ff, false)
+            e.kbx = e.kbx + nx * 2.0
+            e.kbz = e.kbz + nz * 2.0
+            h.vx = h.vx - nx * 5.0
+            h.vz = h.vz - nz * 5.0
+        }
+    }
+    e.hp = e.hp - dmg
+    e.flash = 0.1
+    e.stagger = 0.22
+    kb = 7.0
+    if is_boss(e) {
+        e.stagger = 0.06
+        kb = 1.5
+    }
+    e.kbx = e.kbx + nx * kb
+    e.kbz = e.kbz + nz * kb
+    // R21: every blow stamps its number on what it hit
+    shown = round_int(dmg)
+    if shown < 1 { shown = 1 }
+    lift = 1.55
+    if is_boss(e) { lift = 2.6 }
+    if dmg >= 3.0 {
+        words(f, "*${shown}", e.x + rnd(f, -0.25, 0.25), lift + rnd(f, 0.0, 0.25), e.z, 0xffd166, true)
+    } else {
+        words(f, "${shown}", e.x + rnd(f, -0.25, 0.25), lift + rnd(f, 0.0, 0.25), e.z, 0xfff0d2, false)
+    }
+    burst(f, "spark", e.x, 0.9, e.z, 11)
+    burst(f, "puff", e.x, 0.9, e.z, 3)
+    flash(f, e.x, e.z, 1.7, 0xffe6b4, 0.16)
+    r = run_of(f)
+    if r.burn {
+        e.burn = 3.0
+        burst(f, "ember", e.x, 0.8, e.z, 5)
+    }
+    if r.chill && !is_boss(e) {
+        e.chill = 2.5
+        burst(f, "frost", e.x, 0.9, e.z, 4)
+    }
+    if e.hp <= 0.0 {
+        kill(f, e)
+    } else if is_boss(e) && !e.phase2 && e.hp <= e.maxhp * 0.5 {
+        e.phase2 = true
+        phase_two(f, e)
+    } else if r.clap > 0 {
+        r.clap = r.clap + 1
+        if r.clap >= 5 {
+            r.clap = 1
+            clap(f, e.x, e.z)
+        }
+    }
+}
+
+// THUNDER CLAP: a shockwave that shoves the pack.
+clap(f: *Fight, x: float, z: float) {
+    shockwave(f, x, z)
+    sound(f, "clang", 1.0)
+    shake(f, 0.4)
+    hit_stop(f, 0.04)
+    mark(f, x, z, 4.5, 0xffe08a, 0.4)
+    burst(f, "gold", x, 0.8, z, 18)
+    ring_hurt(f, x, z, 4.6, 1.0, null)
+}
+
+// GRAVEQUAKE: the dash ends in a shockwave that cuts for 1.
+quake(f: *Fight, x: float, z: float) {
+    shockwave(f, x, z)
+    sound(f, "clang", 1.0)
+    shake(f, 0.35)
+    burst(f, "puff", x, 0.25, z, 12)
+    mark(f, x, z, 3.5, 0xffd070, 0.35)
+    ring_hurt(f, x, z, 3.6, 1.0, null)
+}
+
+// Every foe (not a boss, not still climbing out) within r of (x, z) cut for dmg.
+ring_hurt(f: *Fight, x: float, z: float, r: float, dmg: float, skip: *Foe) {
+    k = 0
+    n = list.size(f.foes)
+    while k < n {
+        e = foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 && !is_boss(e) && e != skip {
+            dx = e.x - x
+            dz = e.z - z
+            d = hypot(dx, dz)
+            if d < 0.0001 { d = 1.0 }
+            if d < r { hurt(f, e, dmg, dx / d, dz / d) }
+        }
+        k = k + 1
+    }
+}
+
+// A bloat goes off: a real blast radius, and it hurts the pack too.
+bomb_blast(f: *Fight, e: *Foe) {
+    if e.boomed { return }
+    e.boomed = true
+    r = 3.7
+    x = e.x
+    z = e.z
+    burst(f, "ember", x, 0.7, z, 34)
+    burst(f, "puff", x, 0.5, z, 16)
+    shockwave(f, x, z)
+    splat(f, x, z, 2.4, 0xff7a1e)
+    flash(f, x, z, 4.6, 0xff7a2a, 0.4)
+    shake(f, 0.75)
+    hit_stop(f, 0.06)
+    sound(f, "boom", 1.0)
+    h = hero_of(f)
+    if hypot(h.x - x, h.z - z) < r { damage_hero(f, x, z) }
+    k = 0
+    while k < list.size(f.foes) {
+        o = foe_at(f, k)
+        if o != e && !o.dead && o.spawn_t <= 0.0 && hypot(o.x - x, o.z - z) < r {
+            hurt(f, o, 2.0, (o.x - x) / r, (o.z - z) / r)
+        }
+        k = k + 1
+    }
+}
+
+// R9: every 8 links (5 with the eternal chain) the crypt pays: a heart if
+// hurt, plunder if not.
+chain_reward(f: *Fight) {
+    n = f.combo
+    h = hero_of(f)
+    f.score = f.score + 120 + n * 8
+    sound(f, "chain", n as float)
+    if h.hp < f.mods.max_hp {
+        h.hp = h.hp + 1
+        words(f, "CHAIN ${n}  +HEART", h.x, 2.3, h.z, 0xff8090, true)
+        burst(f, "blood", h.x, 1.2, h.z, 18)
+    } else {
+        g = round_int((40.0 + (n as float) * 4.0) * f.mods.gold)
+        f.gold = f.gold + g
+        words(f, "CHAIN ${n}  +${g}", h.x, 2.3, h.z, 0xffd86a, true)
+        coins = min_int(5, 1 + n / 8)
+        k = 0
+        while k < coins {
+            drop(f, h.x, h.z, round_int((g as float) / (coins as float)), false, true)
+            k = k + 1
+        }
+    }
+    flash(f, h.x, h.z, 4.5, 0xffd070, 0.4)
+    shake(f, 0.3)
+}
+
+// R19: a 12-chain sets the knight alight.
+fury_start(f: *Fight) {
+    h = hero_of(f)
+    h.fury = FURY_T
+    sound(f, "fury", 1.0)
+    shake(f, 0.55)
+    f.fov_kick = maxf(f.fov_kick, 0.8)
+    words(f, "FURY!", h.x, 2.5, h.z, 0xffb040, true)
+    burst(f, "fury", h.x, 1.0, h.z, 34)
+    burst(f, "puff", h.x, 0.4, h.z, 10)
+    flash(f, h.x, h.z, 4.2, 0xffa030, 0.45)
+    hint(f, "FURY - SWING TWICE AS FAST FOR 7s", 1.8)
+}
+
+fury_stop(f: *Fight) {
+    h = hero_of(f)
+    if h.fury <= 0.0 { return }
+    h.fury = 0.0
+    sound(f, "fury_end", 1.0)
+}
+
+// A foe killed: the chain, the score, the coins, its death, and the wave.
+kill(f: *Fight, e: *Foe) {
+    if e.dead { return }
+    f.kills = f.kills + 1
+    if e.kind == foes.BOMBER && e.state == ST_FUSE { f.fusing = max_int(0, f.fusing - 1) }
+    e.dead = true
+    e.tel = 0.0
+    if e.rail != null {
+        (e.rail as *Rail).t = 0.0
+        e.rail = null
+    }
+    h = hero_of(f)
+    h.pull_t = 0.0
+    fam = e.fam as *Family
+    if e.kind == foes.TOTEM {
+        burst(f, "teal", e.x, 1.4, e.z, 34)
+        burst(f, "puff", e.x, 0.4, e.z, 18)
+        flash(f, e.x, e.z, 4.5, 0x6fffc0, 0.35)
+        shake(f, 0.45)
+        words(f, "TOTEM BROKEN", e.x, 2.4, e.z, 0x7bffc0, true)
+    }
+    // R13: the VOLATILE elite goes off when it dies
+    if e.affix == foes.VOLATILE {
+        x = e.x
+        z = e.z
+        burst(f, "ember", x, 0.7, z, 38)
+        burst(f, "puff", x, 0.5, z, 18)
+        shockwave(f, x, z)
+        flash(f, x, z, 5.4, 0xffa020, 0.5)
+        splat(f, x, z, 3.0, 0xffa020)
+        shake(f, 0.8)
+        hit_stop(f, 0.07)
+        sound(f, "boom", 1.0)
+        if hypot(h.x - x, h.z - z) < 4.2 { damage_hero(f, x, z) }
+        k = 0
+        while k < list.size(f.foes) {
+            o = foe_at(f, k)
+            if o != e && !o.dead && o.spawn_t <= 0.0 && o.state != ST_BURIED {
+                d = hypot(o.x - x, o.z - z)
+                if d < 4.2 {
+                    dd = d
+                    if dd < 0.0001 { dd = 1.0 }
+                    hurt(f, o, 2.0, (o.x - x) / dd, (o.z - z) / dd)
+                }
+            }
+            k = k + 1
+        }
+    }
+    if e.disguised {
+        k = 0
+        while k < 5 {
+            drop(f, e.x, e.z, max_int(2, round_int((fam.gold as float) / 5.0)), false, true)
+            k = k + 1
+        }
+        words(f, "CHEST CRACKED", e.x, 1.8, e.z, 0xffd86a, false)
+        f.score = f.score + 120
+    }
+    // a bloat you kill still goes off
+    if e.kind == foes.BOMBER && !e.boomed { later(f, 0.22, T_BOMB, e, e.x, e.z, "") }
+    f.combo = f.combo + 1
+    f.combo_t = 2.6
+    if f.combo > f.best { f.best = f.combo }
+    cmul = 1.0 + minf(4.0, ((f.combo - 1) as float) * 0.13)
+    ek = 1.0
+    if e.affix != foes.NO_AFFIX { ek = 3.0 }
+    f.score = f.score + round_int((fam.gold as float) * cmul * 2.0 * ek)
+    if e.affix != foes.NO_AFFIX {
+        a = foes.affix_at(e.affix)
+        words(f, "${a.name} SLAIN", e.x, 2.2, e.z, a.clr, true)
+        burst(f, "gold", e.x, 1.1, e.z, 26)
+        f.kills_elite = f.kills_elite + 1
+        f.score = f.score + 150
+    }
+    if f.combo % f.mods.chain_every == 0 { chain_reward(f) }
+    if f.combo % 12 == 0 {
+        fury_start(f)
+    } else if h.fury > 0.0 {
+        h.fury = minf(FURY_T, h.fury + 0.5)
+    }
+    mult = 1.0 + minf(1.0, ((f.combo - 1) as float) * 0.12)
+    val = round_int((fam.gold as float) * mult * f.mods.gold * ek)
+    coins = 1
+    if fam.boss { coins = 8 } else if val >= 12 { coins = 3 } else if val >= 6 { coins = 2 }
+    k = 0
+    while k < coins {
+        drop(f, e.x, e.z, max_int(1, round_int((val as float) / (coins as float))), false, true)
+        k = k + 1
+    }
+    r = run_of(f)
+    if r.harvest {
+        f.reap = f.reap + 1
+        if f.reap % 4 == 0 && h.hp < f.mods.max_hp { drop(f, e.x, e.z, 1, true, true) }
+    } else if (fam.boss || chance(f, 0.09 + f.mods.leech + r.blood)) && h.hp < f.mods.max_hp {
+        drop(f, e.x, e.z, 1, true, true)
+    }
+    sound(f, "kill", f.combo as float)
+    nb = 14
+    if fam.boss { nb = 46 }
+    burst(f, "puff", e.x, 0.6, e.z, 8)
+    burst(f, fam.burst, e.x, 0.7, e.z, nb)
+    death_of(f, e)
+    flash(f, e.x, e.z, e.contact_r * 1.5, 0xffc060, 0.26)
+    splat(f, e.x, e.z, e.contact_r * 1.6, fam.clr)
+    if fam.boss {
+        shake(f, 0.8)
+        hit_stop(f, 0.14)
+    } else {
+        shake(f, 0.32)
+        hit_stop(f, 0.055)
+    }
+    if f.combo >= 3 { words(f, "${f.combo}x", e.x, 1.9, e.z, 0xffd86a, true) }
+    if f.boss == (e as ptr) {
+        f.boss = null
+        banner(f, "${fam.boss_name} FALLS", "")
+        sound(f, "win", 1.0)
+        hint(f, "CHOOSE A BOON WHEN THE DEPTH IS CLEARED", 2.2)
+    }
+    room_check(f)
+}
+
+max_int(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
+
+// Every family dies its own way: you can tell from the smoke what you killed.
+death_of(f: *Fight, e: *Foe) {
+    match e.kind {
+        foes.SLIME -> {
+            burst(f, "acid", e.x, 0.5, e.z, 12)
+            splat(f, e.x, e.z, e.contact_r * 2.4, 0x3fd02a)
+        }
+        foes.SLIMEKING -> {
+            burst(f, "acid", e.x, 0.5, e.z, 12)
+            splat(f, e.x, e.z, e.contact_r * 2.4, 0x3fd02a)
+        }
+        foes.WRAITH -> {
+            burst(f, "mist", e.x, 1.0, e.z, 16)
+            burst(f, "frost", e.x, 1.1, e.z, 16)
+            sound(f, "mist", 1.0)
+        }
+        foes.BOMBER -> {
+            burst(f, "ember", e.x, 0.8, e.z, 22)
+            sound(f, "boom", 1.0)
+        }
+        foes.CULTIST -> {
+            burst(f, "violet", e.x, 1.1, e.z, 20)
+            flash(f, e.x, e.z, 2.6, 0xc060ff, 0.42)
+            sound(f, "runes", 1.0)
+        }
+        foes.SKELETON -> {
+            burst(f, "bone", e.x, 0.7, e.z, 7)
+            splat(f, e.x, e.z, e.contact_r * 1.8, 0xcfc7b2)
+            sound(f, "clack", 1.0)
+        }
+        foes.ARCHER -> {
+            burst(f, "bone", e.x, 0.7, e.z, 7)
+            splat(f, e.x, e.z, e.contact_r * 1.8, 0xcfc7b2)
+            sound(f, "clack", 1.0)
+        }
+        foes.KNIGHT -> {
+            burst(f, "bone", e.x, 0.7, e.z, 7)
+            splat(f, e.x, e.z, e.contact_r * 1.8, 0xcfc7b2)
+        }
+        foes.BAT -> {
+            burst(f, "violet", e.x, 1.2, e.z, 12)
+            sound(f, "clack", 1.0)
+        }
+        foes.SPLITTER -> {
+            // R8: it bursts and divides: two small oozes leap out
+            burst(f, "acid", e.x, 0.6, e.z, 18)
+            splat(f, e.x, e.z, e.contact_r * 2.6, 0x8fe03a)
+            if alive_count(f) < 10 {
+                k = 0
+                while k < 2 {
+                    a = rnd(f, 0.0, 6.28)
+                    sx = clampf(e.x + cos(a) * 1.3, 0.0 - f.hx + 1.0, f.hx - 1.0)
+                    sz = clampf(e.z + sin(a) * 1.3, 0.0 - f.hz + 1.0, f.hz - 1.0)
+                    kid = spawn_foe(f, foes.SLIME, sx, sz, maxf(1.0, f.hp_mul * 0.8), f.spd_mul * 1.1, 0.30, foes.NO_AFFIX)
+                    kid.scale = 0.72
+                    kid.contact_r = kid.contact_r * 0.8
+                    kid.hp = 1.0
+                    kid.maxhp = 1.0
+                    f.total = f.total + 1
+                    k = k + 1
+                }
+            }
+            words(f, "SPLIT!", e.x, 2.0, e.z, 0xb6f06a, false)
+        }
+        foes.NECRO -> {
+            // the rite breaks: the risen crumble where they stand
+            burst(f, "teal", e.x, 1.3, e.z, 34)
+            burst(f, "mist", e.x, 1.1, e.z, 18)
+            flash(f, e.x, e.z, 4.2, 0x6fffc0, 0.6)
+            shake(f, 0.6)
+            banner(f, "THE RITE IS BROKEN", "")
+            k = 0
+            while k < list.size(f.foes) {
+                o = foe_at(f, k)
+                if !o.dead && o.kind == foes.SKELETON && o.spawn_t <= 0.0 { later(f, rnd(f, 0.0, 0.35), T_CRUMBLE, o, 0.0, 0.0, "") }
+                k = k + 1
+            }
+            hit_stop(f, 0.12)
+        }
+        foes.BULWARK -> {
+            burst(f, "spark", e.x, 1.0, e.z, 20)
+            burst(f, "puff", e.x, 0.8, e.z, 12)
+            sound(f, "clang", 1.0)
+        }
+        foes.SPITTER -> {
+            burst(f, "acid", e.x, 0.7, e.z, 20)
+            splat(f, e.x, e.z, e.contact_r * 2.8, 0x9fdc3a)
+            sound(f, "squish", 1.0)
+            acid_pool(f, e.x, e.z, 1.5)
+        }
+        foes.MIMIC -> {
+            burst(f, "gold", e.x, 0.7, e.z, 22)
+            k = 0
+            while k < 4 {
+                drop(f, e.x, e.z, max_int(2, round_int(46.0 / 6.0)), false, true)
+                k = k + 1
+            }
+            splat(f, e.x, e.z, e.contact_r * 2.2, 0x8a5a28)
+            sound(f, "clack", 1.0)
+            words(f, "PLUNDER", e.x, 1.8, e.z, 0xffd86a, false)
+        }
+        foes.BURROWER -> {
+            burst(f, "dust", e.x, 0.5, e.z, 18)
+            splat(f, e.x, e.z, e.contact_r * 2.4, 0x6b5236)
+            sound(f, "clack", 1.0)
+        }
+        foes.COLOSSUS -> {
+            burst(f, "dust", e.x, 1.2, e.z, 26)
+            splat(f, e.x, e.z, 3.4, 0xd8cdb0)
+            shake(f, 1.0)
+        }
+        foes.GOLEM -> {
+            burst(f, "dust", e.x, 1.2, e.z, 26)
+            splat(f, e.x, e.z, 3.4, 0xd8cdb0)
+            shake(f, 1.0)
+        }
+        _ -> { }
+    }
+}
+
+// The room after a kill: the next company, or the portal.
+room_check(f: *Fight) {
+    alive = alive_count(f)
+    h = hero_of(f)
+    if alive == 0 && !f.cleared && !f.wave_pend && f.wave < f.wave_max - 1 {
+        f.wave_pend = true
+        f.wave = f.wave + 1
+        f.grace = 1.1 + (f.wave as float) * 0.35
+        bonus = round_int((25.0 + (f.wave as float) * 15.0) * f.mods.gold)
+        f.gold = f.gold + bonus
+        f.wave_gold = f.wave_gold + bonus
+        sound(f, "wave", 1.0)
+        shake(f, 0.55)
+        surge = f.wave == f.wave_max - 1 && f.surge
+        if surge {
+            banner(f, "THE LAST COMPANY", "IT COMES TWICE")
+            hint(f, "IT COMES TWICE - ${bonus} plunder, AND MORE ARE COMING", 2.2)
+        } else {
+            banner(f, "WAVE ${f.wave + 1} OF ${f.wave_max}", "")
+            hint(f, "+${bonus} plunder for holding the room - MORE ARE COMING", 2.2)
+        }
+        mark(f, h.x, h.z, 1.7, 0xffb040, 0.7)
+        burst(f, "spark", h.x, 0.6, h.z, 26)
+        flash(f, h.x, h.z, 6.0, 0xffb050, 0.55)
+        later(f, 1.5, T_WAVE, null, 0.0, 0.0, "")
+        return
+    }
+    if alive == 0 && !f.cleared && !f.wave_pend {
+        f.cleared = true
+        sound(f, "portal", 1.0)
+        banner(f, "THE PORTAL OPENS", "")
+        hint(f, "Run to the portal - the depth is yours", 2.2)
+        mark(f, f.portal_x, f.portal_z, 3.5, 0x49d8e8, 1.2)
+        burst(f, "teal", f.portal_x, 1.3, f.portal_z, 30)
+    }
+}
+
+// The knight takes a hit from (sx, sz).
+damage_hero(f: *Fight, sx: float, sz: float) {
+    h = hero_of(f)
+    if h.inv > 0.0 || h.dash_t > 0.0 || f.dead || f.won { return }
+    h.hp = h.hp - 1
+    f.hits = f.hits + 1
+    o = boons.oath(f.oath)
+    // R14: a breather of 1.75 s, and thrown off what hit you
+    h.inv = (1.75 + f.mods.ward) * o.mercy
+    f.combo = 0
+    f.combo_t = 0.0
+    h.fury = 0.0
+    if f.mods.thorn {
+        burst(f, "gold", h.x, 0.7, h.z, 20)
+        flash(f, h.x, h.z, 3.6, 0xffe08a, 0.36)
+        ring_hurt(f, h.x, h.z, 4.2, 1.0, null)
+    }
+    sound(f, "hurt", 1.0)
+    shake(f, 0.65)
+    hit_stop(f, 0.09)
+    f.fov_kick = -1.0
+    juice.flash(fx_of(f))
+    dx = h.x - sx
+    dz = h.z - sz
+    d = hypot(dx, dz)
+    if d < 0.0001 { d = 1.0 }
+    h.vx = h.vx + dx / d * 11.0
+    h.vz = h.vz + dz / d * 11.0
+    burst(f, "blood", h.x, 1.0, h.z, 14)
+    flash(f, h.x, h.z, 2.0, 0xff3040, 0.34)
+    if h.hp <= 0 {
+        r = run_of(f)
+        if r.wind && !r.wind_used {
+            // SECOND WIND: one free death a depth
+            r.wind_used = true
+            h.hp = 1
+            h.inv = 2.4
+            banner(f, "SECOND WIND", "")
+            sound(f, "phase", 1.0)
+            shake(f, 0.9)
+            burst(f, "gold", h.x, 1.0, h.z, 34)
+            flash(f, h.x, h.z, 5.0, 0xffe08a, 0.7)
+            ring_hurt(f, h.x, h.z, 5.0, 2.0, null)
+            return
+        }
+        begin_death(f)
+    }
+}
+
+// R11/R15: the death beat runs before the card.
+begin_death(f: *Fight) {
+    if f.dead { return }
+    h = hero_of(f)
+    f.dead = true
+    f.death_t = 1.25
+    f.death_fall = 0.0
+    sound(f, "lose", 1.0)
+    shake(f, 1.05)
+    hit_stop(f, 0.14)
+    f.fov_kick = -1.0
+    banner(f, "YOU FELL", "")
+    burst(f, "blood", h.x, 1.0, h.z, 26)
+    flash(f, h.x, h.z, 4.4, 0xff3040, 0.5)
+    k = 0
+    while k < list.size(f.foes) {
+        foe_at(f, k).tel = 0.0
+        k = k + 1
+    }
+}
+
+// Half health: the boss's second phase.
+phase_two(f: *Fight, e: *Foe) {
+    add = foes.SKELETON
+    if e.kind == foes.SLIMEKING { add = foes.SLIME }
+    if e.kind == foes.GOLEM { add = foes.BAT }
+    n = 2
+    if e.kind == foes.COLOSSUS { n = 3 }
+    banner(f, "PHASE TWO", "")
+    if e.kind == foes.COLOSSUS {
+        hint(f, "THE COLOSSUS CALLS THE DEAD - IT IS FASTER NOW", 2.4)
+    } else if e.kind == foes.GOLEM {
+        hint(f, "THE GOLEM SHATTERS - SHARDS FLY", 2.4)
+    } else {
+        hint(f, "THE KING BOILS OVER - MORE SLIMES", 2.4)
+    }
+    sound(f, "phase", 1.0)
+    shake(f, 0.9)
+    hit_stop(f, 0.1)
+    burst(f, "blood", e.x, 1.4, e.z, 44)
+    burst(f, "puff", e.x, 1.0, e.z, 20)
+    mark(f, e.x, e.z, 8.0, 0xff3a20, 0.9)
+    splat(f, e.x, e.z, 4.5, 0xff4020)
+    e.atk_cd = minf(e.atk_cd, 0.5)
+    k = 0
+    while k < n {
+        a = rnd(f, 0.0, 6.28)
+        sx = clampf(e.x + cos(a) * 3.4, 0.0 - f.hx + 1.5, f.hx - 1.5)
+        sz = clampf(e.z + sin(a) * 3.4, 0.0 - f.hz + 1.5, f.hz - 1.5)
+        _s = spawn_foe(f, add, sx, sz, f.hp_mul, f.spd_mul, 0.5, foes.NO_AFFIX)
+        f.total = f.total + 1
+        k = k + 1
+    }
+}
+
+// ── Things thrown and things on the floor ──────────────────────────────
+
+// A coin (or a heart) thrown up from (x, z).
+drop(f: *Fight, x: float, z: float, val: int, heart: bool, toss: bool) {
+    p = heap.new(Pickup)
+    p.x = x
+    p.y = 0.9
+    p.z = z
+    p.val = val
+    p.heart = heart
+    p.life = 26.0
+    p.spin = rnd(f, 0.0, 6.0)
+    if toss {
+        a = rnd(f, 0.0, 6.28)
+        s = rnd(f, 1.0, 3.0)
+        p.vx = cos(a) * s
+        p.vy = rnd(f, 3.0, 5.0)
+        p.vz = sin(a) * s
+    }
+    if list.size(f.pickups) >= 40 {
+        // never lose gold the knight earned: fold the oldest in
+        old = list.get_raw(f.pickups, 0) as *Pickup
+        if !old.heart { f.gold = f.gold + old.val }
+        heap.free(old)
+        list.remove(f.pickups, 0)
+    }
+    list.add_raw(f.pickups, p as ptr)
+}
+
+// An archer's arrow, a hexer's orb (hex) or a ballista's rail bolt (big),
+// from (x, z) toward (tx, tz).
+bolt(f: *Fight, x: float, z: float, tx: float, tz: float, spd: float, hex: bool, big: bool) {
+    if list.size(f.bolts) >= 24 { return }
+    dx = tx - x
+    dz = tz - z
+    d = hypot(dx, dz)
+    if d < 0.0001 { d = 1.0 }
+    b = heap.new(Bolt)
+    b.x = x
+    b.y = 1.1
+    b.z = z
+    b.vx = dx / d * spd
+    b.vz = dz / d * spd
+    b.life = 3.0
+    b.hex = hex
+    b.big = big
+    if big {
+        b.life = 4.0
+        b.y = 1.15
+    }
+    if hex { burst(f, "violet", x, 1.1, z, 6) }
+    list.add_raw(f.bolts, b as ptr)
+}
+
+// A toad's lobbed glob, arcing to land on (tx, tz).
+glob(f: *Fight, x: float, z: float, tx: float, tz: float) {
+    if list.size(f.globs) >= 10 { return }
+    dx = tx - x
+    dz = tz - z
+    t = clampf(hypot(dx, dz) / 9.0, 0.45, 1.1)
+    g = heap.new(Glob)
+    g.x = x
+    g.y = 1.0
+    g.z = z
+    g.vx = dx / t
+    g.vy = (0.0 - t * 0.5 * 16.0) / t + 1.0
+    g.vz = dz / t
+    g.life = t
+    // ballistic: arrives at the ring (y = 1 + vy t - 8 t^2 = 0 at t)
+    g.vy = (8.0 * t * t - 1.0) / t
+    list.add_raw(f.globs, g as ptr)
+    sound(f, "tele", 1.0)
+}
+
+// A pool of acid: it burns the standing knight and every foe in it.
+acid_pool(f: *Fight, x: float, z: float, r: float) {
+    if list.size(f.acids) >= 10 {
+        heap.free(list.get_raw(f.acids, 0) as *Acid)
+        list.remove(f.acids, 0)
+    }
+    a = heap.new(Acid)
+    a.x = x
+    a.z = z
+    a.t = 3.4
+    a.r = r
+    a.tick = 0.6
+    list.add_raw(f.acids, a as ptr)
+    burst(f, "acid", x, 0.2, z, 14)
+    sound(f, "mist", 1.0)
+}
+
+// A lane drawn on the floor (a ballista's rail, a chainmaul's hook).
+rail(f: *Fight, x: float, z: float, ang: float, len: float, w: float, colour: int, dur: float) -> *Rail {
+    if list.size(f.rails) >= 8 { return null }
+    r = heap.new(Rail)
+    r.x = x
+    r.z = z
+    r.ang = ang
+    r.len = len
+    r.w = w
+    r.colour = colour
+    r.t = dur
+    r.dur = dur
+    list.add_raw(f.rails, r as ptr)
+    return r
+}
+
+// A ring of force across the floor: it hurts the knight once as it passes.
+shockwave(f: *Fight, x: float, z: float) {
+    if list.size(f.shocks) >= 6 { return }
+    s = heap.new(Shock)
+    s.x = x
+    s.z = z
+    s.r = 0.4
+    s.t = 0.5
+    list.add_raw(f.shocks, s as ptr)
+}
+
+// The chainmaul's hook takes hold.
+hook(f: *Fight, e: *Foe) {
+    h = hero_of(f)
+    h.pull_t = 0.42
+    h.pull_x = e.x
+    h.pull_z = e.z
+    shake(f, 0.34)
+    words(f, "HOOKED", h.x, 2.0, h.z, 0xc8a8ff, false)
+    sound(f, "tele", 1.0)
+}
+
+// ── The slash's reach (R14-R16) ────────────────────────────────────────
+
+// The slash as a volume: a sector of the reach, round the knight's facing
+// (ae3d.overlap's cone, flat on the floor).
+slash_volume(f: *Fight, yaw: float) -> Volume {
+    h = hero_of(f)
+    half = minf(PI, HALF_ARC * f.mods.arc)
+    return overlap.cone(core.vec3(h.x, 0.0, h.z), core.vec3(sin(yaw), 0.0, cos(yaw)), half, REACH * f.mods.reach)
+}
+
+// Whether a foe stands where a slash facing `yaw` would cut it.
+in_slash(f: *Fight, e: *Foe, yaw: float) -> bool {
+    return overlap.touches_sphere(slash_volume(f, yaw), core.vec3(e.x, 0.0, e.z), e.contact_r)
+}
+
+// Whether any foe stands in the slash now (the reticle's "swing now").
+anyone_in_reach(f: *Fight) -> bool {
+    h = hero_of(f)
+    k = 0
+    while k < list.size(f.foes) {
+        e = foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 && in_slash(f, e, h.yaw) { return true }
+        k = k + 1
+    }
+    return false
+}
+

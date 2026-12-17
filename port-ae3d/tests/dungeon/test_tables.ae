@@ -1,0 +1,193 @@
+// The crypt's tables: the twenty families, the twenty-four depths and the
+// endless ones, the six biomes, waves, threat, bounties, boons, relics and
+// the oath. Pure: no engine.
+
+import std.spec
+import std.list
+import kit.rng
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "foes") {
+        spec.it("twenty families") callback { spec.assert_eq(foes.count(), 20) }
+        spec.it("a knight takes nine and pays 25") callback {
+            f = foes.at(foes.KNIGHT)
+            spec.assert_true(f.hp == 9 && f.gold == 25 && !f.boss)
+        }
+        spec.it("three bosses") callback {
+            n = 0
+            k = 0
+            while k < foes.KINDS {
+                if foes.at(k).boss { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(n, 3)
+        }
+        spec.it("names read back") callback { spec.assert_eq(foes.kind_of("chainmaul"), foes.CHAINMAUL) }
+        spec.it("the totem is rooted") callback { spec.assert_near(foes.at(foes.TOTEM).spd, 0.0, 0.0001) }
+        spec.it("the archer never hurts by touch") callback { spec.assert_true(foes.at(foes.ARCHER).ranged) }
+        spec.it("the warden's crown is blue") callback { spec.assert_eq(foes.affix_at(foes.WARDEN).clr, 0x66b8ff) }
+    }
+    spec.describe(fw, "depths") {
+        spec.it("twenty-four hand-built") callback { spec.assert_eq(depths.count(), 24) }
+        spec.it("five, twelve and twenty are bosses") callback {
+            spec.assert_true(depths.at(4).boss && depths.at(11).boss && depths.at(19).boss && !depths.at(5).boss)
+        }
+        spec.it("the grinding dark is unlit with two mills") callback {
+            d = depths.at(15)
+            spec.assert_true(d.dark && d.roll == 2)
+        }
+        spec.it("the siege yard has three spear lanes") callback { spec.assert_eq(depths.at(21).sp, 3) }
+        spec.it("the roster keeps its order") callback {
+            d = depths.at(3)
+            spec.assert_true(depths.kind_at(d, 0) == foes.SLIME && depths.kind_at(d, 2) == foes.ARCHER)
+        }
+        spec.it("endless 1 is the second mix") callback {
+            d = depths.at(24)
+            spec.assert_true(d.endless == 1 && depths.count_of(d, foes.SKELETON) == 5 && depths.count_of(d, foes.ARCHER) == 2)
+        }
+        spec.it("endless 3 brings a golem and is a boss depth") callback {
+            d = depths.at(26)
+            spec.assert_true(depths.has(d, foes.GOLEM) && d.boss)
+        }
+        spec.it("threat climbs from 2 to 5 (depth 1: 3.4 / 2.6)") callback {
+            spec.assert_eq(depths.threat(0), 2)
+            spec.assert_eq(depths.threat(23), 5)
+        }
+        spec.it("biomes go round") callback {
+            spec.assert_true(depths.biome_for(0).id == "crypt" && depths.biome_for(3).id == "ember" && depths.biome_for(6).id == "crypt")
+        }
+    }
+    spec.describe(fw, "waves") {
+        r = rng.seeded(5)
+        w1 = depths.waves(depths.at(0), 0, r)
+        spec.it("depth 1: four slimes x4.2 = 17 in three companies") callback {
+            spec.assert_eq(w1.count, 3)
+            spec.assert_eq(depths.total(w1), 17)
+            spec.assert_true(!w1.surge)
+        }
+        spec.it("each company heavier than the last") callback {
+            spec.assert_true(depths.wave_size(w1, 0) <= depths.wave_size(w1, 1) && depths.wave_size(w1, 1) <= depths.wave_size(w1, 2))
+        }
+        w5 = depths.waves(depths.at(4), 4, r)
+        spec.it("the slime king is one king") callback {
+            kings = 0
+            k = 0
+            while k < w5.count {
+                j = 0
+                while j < depths.wave_size(w5, k) {
+                    if depths.wave_kind(w5, k, j) == foes.SLIMEKING { kings = kings + 1 }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_eq(kings, 1)
+        }
+        w10 = depths.waves(depths.at(9), 9, r)
+        spec.it("depth 10: four companies and the last comes twice (+4)") callback {
+            spec.assert_eq(w10.count, 4)
+            spec.assert_true(w10.surge)
+        }
+        spec.it("the first company is mixed") callback {
+            spec.assert_true(depths.wave_kind(w10, 0, 0) != depths.wave_kind(w10, 0, 1))
+        }
+    }
+    spec.describe(fw, "bounties") {
+        spec.it("two a depth, never butcher with slayer") callback {
+            k = 0
+            ok = true
+            while k < 30 {
+                p = depths.pick(k)
+                if list.size(p) != 2 { ok = false }
+                a = list.get_raw(p, 0) as *Bounty
+                b = list.get_raw(p, 1) as *Bounty
+                if a.id == b.id { ok = false }
+                if a.id == "butcher" && b.id == "slayer" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the same depth draws the same two") callback {
+            a = list.get_raw(depths.pick(7), 0) as *Bounty
+            b = list.get_raw(depths.pick(7), 0) as *Bounty
+            spec.assert_true(a.id == b.id)
+        }
+        spec.it("no crowned-foe bounty before depth 6") callback {
+            k = 0
+            seen = false
+            while k < 5 {
+                p = depths.pick(k)
+                j = 0
+                while j < list.size(p) {
+                    if (list.get_raw(p, j) as *Bounty).id == "elite" { seen = true }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+            spec.assert_true(!seen)
+        }
+        spec.it("a chain on depth 4 wants 12") callback { spec.assert_true(depths.label("chain", 3) == "CHAIN 12 IN ONE BREATH") }
+    }
+    spec.describe(fw, "boons") {
+        spec.it("fourteen boons, thirteen relics") callback {
+            spec.assert_eq(boons.boon_count(), 14)
+            spec.assert_eq(boons.relic_count(), 13)
+        }
+        spec.it("glass fury: +60% damage, one heart less") callback {
+            r = boons.run_new()
+            _t = boons.take(r, "glass")
+            lv = calloc(16, 4)
+            m = boons.mods(r, lv, 0)
+            spec.assert_true(r.dmg > 1.59 && m.max_hp == 4)
+        }
+        spec.it("a boon is taken once") callback {
+            r = boons.run_new()
+            a = boons.take(r, "whirl")
+            b = boons.take(r, "whirl")
+            spec.assert_true(a && !b)
+        }
+        spec.it("whirlwind widens the arc to 2.4") callback {
+            r = boons.run_new()
+            _t = boons.take(r, "whirl")
+            m = boons.mods(r, calloc(16, 4), 0)
+            spec.assert_near(m.arc, 2.4, 0.0001)
+        }
+        spec.it("relics and the nightmare oath pay gold together") callback {
+            r = boons.run_new()
+            lv = calloc(16, 4) as int[]
+            lv[boons.relic_index("gold")] = 2
+            m = boons.mods(r, lv as ptr, boons.OATH_NIGHTMARE)
+            spec.assert_near(m.gold, 1.5 * 1.8, 0.0001)
+        }
+        spec.it("the eternal chain pays every fifth") callback {
+            lv = calloc(16, 4) as int[]
+            lv[boons.relic_index("chain")] = 1
+            spec.assert_eq(boons.mods(boons.run_new(), lv as ptr, 0).chain_every, 5)
+        }
+        spec.it("a heart's price climbs 70 a level") callback {
+            spec.assert_eq(boons.price(boons.relic_at(0), 2), 210)
+        }
+        spec.it("the draft offers three unowned") callback {
+            r = boons.run_new()
+            _t = boons.take(r, "cinder")
+            d = boons.draft(r, rng.seeded(3))
+            ok = list.size(d) == 3
+            k = 0
+            while k < list.size(d) {
+                if (list.get_raw(d, k) as *Boon).id == "cinder" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("nightmare: x2 score, crowned from 3") callback {
+            o = boons.oath(boons.OATH_NIGHTMARE)
+            spec.assert_true(o.elite_at == 3 && o.score > 1.99)
+        }
+    }
+    return spec.run_summary(fw)
+}
+
+extern calloc(count: int, size: int) -> ptr

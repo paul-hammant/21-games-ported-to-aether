@@ -1,0 +1,394 @@
+// A depth as numbers: the slash's cone (ae3d.overlap), the bulwark's guard,
+// the warden, kills and the chain, fury, the knight's hurts, second wind,
+// waves, the portal, the win's tally, the bounties. Pure: no engine.
+
+import std.spec
+import std.list
+import kit.juice
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+import dungeon.fight
+
+extern calloc(count: int, size: int) -> ptr
+extern atan2(y: float, x: float) -> float
+
+relics() -> ptr { return calloc(16, 4) }
+
+// Depth idx with nobody in it yet (the first company taken away).
+empty(idx: int) -> *Fight {
+    f = arena.fight(idx, boons.run_new(), relics(), 0, 11)
+    list.clear(f.foes)
+    f.grace = 0.0
+    return f
+}
+
+// A foe standing at (x, z), awake.
+standing(f: *Fight, kind: int, x: float, z: float) -> *Foe {
+    e = arena.spawn_foe(f, kind, x, z, 1.0, 1.0, 0.0, foes.NO_AFFIX)
+    e.spawn_t = 0.0
+    e.atk_cd = 99.0
+    return e
+}
+
+aim_at(x: float, z: float) -> Intent {
+    it = fight.intent_none()
+    it.ax = x
+    it.az = z
+    it.attack = true
+    return it
+}
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "a depth") {
+        f = arena.fight(0, boons.run_new(), relics(), 0, 11)
+        spec.it("depth 1 holds 17 foes in three companies, the first climbing out") callback {
+            spec.assert_eq(f.foes_all, 17)
+            spec.assert_eq(f.wave_max, 3)
+            spec.assert_eq(arena.foe_count(f), depths.wave_size(f.waves as *Waves, 0))
+        }
+        spec.it("the knight starts at the near wall with five hearts and mercy") callback {
+            h = arena.hero_of(f)
+            spec.assert_true(h.hp == 5 && h.inv > 2.0 && h.z > 5.0)
+        }
+        spec.it("two bounties pinned") callback { spec.assert_eq(list.size(f.bounties), 2) }
+        spec.it("a boss depth is a bigger room") callback {
+            g = arena.fight(4, boons.run_new(), relics(), 0, 3)
+            spec.assert_true(g.hx > 12.0 && g.boss_room && g.boss != null)
+        }
+        spec.it("the opening company holds back (calm)") callback {
+            e = arena.foe_at(f, 0)
+            spec.assert_true(e.calm > 2.0 && e.hold_r >= 6.4)
+        }
+    }
+    spec.describe(fw, "the slash") {
+        spec.it("cuts a slime in front for one") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            e = standing(f, foes.SLIME, h.x, h.z - 2.0)
+            hp0 = e.hp
+            s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(s.swung && s.hit == 1 && e.hp == hp0 - 1.0)
+        }
+        spec.it("misses one behind the knight") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            e = standing(f, foes.SLIME, h.x, h.z + 1.6)
+            s = fight.slash(f, aim_at(h.x - 0.01, h.z - 5.0))
+            spec.assert_true(s.swung && s.hit == 0)
+        }
+        spec.it("misses one out of reach") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            _e = standing(f, foes.SLIME, h.x, h.z - 4.0)
+            spec.assert_eq(fight.slash(f, aim_at(h.x, h.z - 5.0)).hit, 0)
+        }
+        spec.it("a slime square to the side is past the arc") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            _e = standing(f, foes.SLIME, h.x + 1.6, h.z)
+            spec.assert_eq(fight.slash(f, aim_at(h.x, h.z - 5.0)).hit, 0)
+        }
+        spec.it("whirlwind (2.4x the arc) cuts it") callback {
+            r = boons.run_new()
+            _t = boons.take(r, "whirl")
+            f = arena.fight(0, r, relics(), 0, 11)
+            list.clear(f.foes)
+            h = arena.hero_of(f)
+            _e = standing(f, foes.SLIME, h.x + 1.6, h.z)
+            spec.assert_eq(fight.slash(f, aim_at(h.x, h.z - 5.0)).hit, 1)
+        }
+        spec.it("aim assist turns the blade onto a foe 25 degrees off") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            e = standing(f, foes.SKELETON, h.x - 1.2, h.z - 2.3)
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(arena.absf(arena.angle_off(h.yaw, atan2(-1.2, -2.3))) < 0.1)
+            spec.assert_true(e.hp < e.maxhp)
+        }
+        spec.it("cannot swing again for a quarter second") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            _a = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            b = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(!b.swung && h.atk_cd > 0.2)
+        }
+        spec.it("a bulwark's shield blocks from the front") callback {
+            f = empty(13)
+            h = arena.hero_of(f)
+            e = standing(f, foes.BULWARK, h.x, h.z - 2.0)
+            e.guard = true
+            e.yaw = 0.0
+            s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(s.blocked == 1 && e.hp == e.maxhp)
+        }
+        spec.it("and not from behind") callback {
+            f = empty(13)
+            h = arena.hero_of(f)
+            e = standing(f, foes.BULWARK, h.x, h.z - 2.0)
+            e.guard = true
+            e.yaw = 3.14159
+            s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(s.blocked == 0 && e.hp < e.maxhp)
+        }
+        spec.it("a reeling bulwark takes 2.5x") callback {
+            f = empty(13)
+            h = arena.hero_of(f)
+            e = standing(f, foes.BULWARK, h.x, h.z - 2.0)
+            e.state = arena.ST_STUN
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_near(e.maxhp - e.hp, 2.5, 0.001)
+        }
+        spec.it("the sundering maul shreds the guard in three") callback {
+            lv = calloc(16, 4) as int[]
+            lv[boons.relic_index("sunder")] = 1
+            f = arena.fight(13, boons.run_new(), lv as ptr, 0, 11)
+            list.clear(f.foes)
+            h = arena.hero_of(f)
+            e = standing(f, foes.BULWARK, h.x, h.z - 2.0)
+            e.guard = true
+            e.yaw = 0.0
+            k = 0
+            while k < 3 {
+                h.atk_cd = 0.0
+                h.x = 0.0
+                h.z = f.hz - 2.5
+                e.x = 0.0
+                e.z = h.z - 2.0
+                _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+                k = k + 1
+            }
+            spec.assert_true(e.broken && e.state == arena.ST_STUN)
+        }
+        spec.it("a warden's ward blunts a frontal blow to a third") callback {
+            f = empty(9)
+            h = arena.hero_of(f)
+            e = arena.spawn_foe(f, foes.SKELETON, h.x, h.z - 2.0, 1.0, 1.0, 0.0, foes.WARDEN)
+            e.spawn_t = 0.0
+            e.yaw = 0.0
+            hp0 = e.hp
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_near(hp0 - e.hp, 0.34, 0.001)
+        }
+        spec.it("a buried crawler cannot be cut") callback {
+            f = empty(18)
+            h = arena.hero_of(f)
+            e = standing(f, foes.BURROWER, h.x, h.z - 2.0)
+            e.state = arena.ST_BURIED
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(e.hp == e.maxhp)
+        }
+    }
+    spec.describe(fw, "kills") {
+        spec.it("a kill chains, scores and drops plunder") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            e = standing(f, foes.SLIME, h.x, h.z - 2.0)
+            e.hp = 1.0
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_true(e.dead && f.combo == 1 && f.kills == 1 && f.score > 0 && list.size(f.pickups) >= 1)
+        }
+        spec.it("eight in a breath pay a chain reward") callback {
+            f = empty(0)
+            f.combo = 7
+            g0 = f.gold
+            e = standing(f, foes.SLIME, 0.0, 0.0)
+            arena.kill(f, e)
+            spec.assert_true(f.combo == 8 && f.gold > g0)
+        }
+        spec.it("twelve set the knight alight") callback {
+            f = empty(0)
+            f.combo = 11
+            arena.kill(f, standing(f, foes.SLIME, 0.0, 0.0))
+            spec.assert_near(arena.hero_of(f).fury, arena.FURY_T, 0.001)
+        }
+        spec.it("fury swings at 0.135") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            h.fury = 3.0
+            _s = fight.slash(f, aim_at(h.x, h.z - 5.0))
+            spec.assert_near(h.atk_cd, 0.135, 0.0001)
+        }
+        spec.it("a splitter divides into two oozes") callback {
+            f = empty(12)
+            e = standing(f, foes.SPLITTER, 0.0, 0.0)
+            arena.kill(f, e)
+            n = 0
+            k = 0
+            while k < arena.foe_count(f) {
+                if arena.foe_at(f, k).kind == foes.SLIME { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(n, 2)
+        }
+        spec.it("a killed bloat still goes off a moment later") callback {
+            f = empty(7)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            e = standing(f, foes.BOMBER, h.x + 1.0, h.z)
+            arena.kill(f, e)
+            hp0 = h.hp
+            k = 0
+            while k < 30 {
+                _d = fight.step(f, 0.016, fight.intent_none())
+                k = k + 1
+            }
+            spec.assert_true(e.boomed && h.hp == hp0 - 1)
+        }
+        spec.it("the bonewright's death crumbles the risen") callback {
+            f = empty(14)
+            n = standing(f, foes.NECRO, 0.0, -4.0)
+            s = standing(f, foes.SKELETON, 3.0, -4.0)
+            arena.kill(f, n)
+            k = 0
+            while k < 40 {
+                _d = fight.step(f, 0.016, fight.intent_none())
+                k = k + 1
+            }
+            spec.assert_true(s.dead)
+        }
+    }
+    spec.describe(fw, "the knight's hurts") {
+        spec.it("a hit costs a heart, the chain and fury, and gives mercy") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            f.combo = 5
+            h.fury = 3.0
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_true(h.hp == 4 && f.combo == 0 && h.fury == 0.0 && h.inv > 1.7 && f.hits == 1)
+        }
+        spec.it("mercy turns the next one away") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_eq(h.hp, 4)
+        }
+        spec.it("the nightmare's mercy is 38% shorter") callback {
+            f = arena.fight(0, boons.run_new(), relics(), 1, 11)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_near(h.inv, 1.75 * 0.62, 0.001)
+        }
+        spec.it("a dash is i-frames") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            it = fight.intent_none()
+            it.dash = true
+            it.mx = 1.0
+            _d = fight.step(f, 0.016, it)
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_eq(h.hp, 5)
+        }
+        spec.it("the last heart is the death beat, then the loss") callback {
+            f = empty(0)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            h.hp = 1
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_true(f.dead && !f.lost)
+            k = 0
+            while k < 100 {
+                _d = fight.step(f, 0.016, fight.intent_none())
+                k = k + 1
+            }
+            spec.assert_true(f.lost)
+        }
+        spec.it("second wind cheats it once") callback {
+            r = boons.run_new()
+            _t = boons.take(r, "wind")
+            f = arena.fight(0, r, relics(), 0, 11)
+            h = arena.hero_of(f)
+            h.inv = 0.0
+            h.hp = 1
+            arena.damage_hero(f, h.x + 1.0, h.z)
+            spec.assert_true(!f.dead && h.hp == 1 && r.wind_used)
+        }
+    }
+    spec.describe(fw, "a depth won") {
+        spec.it("the last foe of a company calls the next") callback {
+            f = arena.fight(0, boons.run_new(), relics(), 0, 11)
+            k = 0
+            while k < arena.foe_count(f) {
+                arena.kill(f, arena.foe_at(f, k))
+                k = k + 1
+            }
+            spec.assert_true(f.wave == 1 && f.wave_pend && f.wave_gold > 0)
+            k = 0
+            while k < 120 {
+                _d = fight.step(f, 0.016, fight.intent_none())
+                k = k + 1
+            }
+            spec.assert_true(!f.wave_pend && arena.alive_count(f) > 0)
+        }
+        spec.it("the last company opens the portal, and walking in wins with three stars") callback {
+            f = arena.fight(0, boons.run_new(), relics(), 0, 11)
+            w = 0
+            while w < 3 {
+                k = 0
+                while k < arena.foe_count(f) {
+                    arena.kill(f, arena.foe_at(f, k))
+                    k = k + 1
+                }
+                j = 0
+                while j < 120 {
+                    _d = fight.step(f, 0.016, fight.intent_none())
+                    j = j + 1
+                }
+                w = w + 1
+            }
+            spec.assert_true(f.cleared)
+            h = arena.hero_of(f)
+            h.x = f.portal_x
+            h.z = f.portal_z
+            _d = fight.step(f, 0.016, fight.intent_none())
+            spec.assert_true(f.won && f.stars == 3 && f.time_bonus > 0)
+        }
+        spec.it("two hits make two stars, three make one") callback {
+            f = empty(0)
+            f.cleared = true
+            f.hits = 2
+            fight.win(f)
+            g = empty(0)
+            g.hits = 3
+            fight.win(g)
+            spec.assert_true(f.stars == 2 && g.stars == 1)
+        }
+        spec.it("a flawless clear multiplies the score by 1.55") callback {
+            f = empty(0)
+            f.score = 1000
+            f.time = 999.0
+            fight.win(f)
+            spec.assert_eq(f.score, 1550)
+        }
+        spec.it("a loss carries half the plunder home") callback {
+            f = empty(0)
+            f.gold = 77
+            spec.assert_eq(fight.kept_on_loss(f), 38)
+        }
+        spec.it("a met bounty pays at once") callback {
+            f = empty(3)
+            b = list.get_raw(f.bounties, 0) as *BountyState
+            b.id = "butcher"
+            f.kills = 99
+            g0 = f.gold
+            fight.bounty_tick(f)
+            spec.assert_true(b.done && f.gold == g0 + b.gold)
+        }
+        spec.it("a hit loses NOT ONE SCRATCH") callback {
+            f = empty(3)
+            b = list.get_raw(f.bounties, 0) as *BountyState
+            b.id = "flawless"
+            f.hits = 1
+            fight.bounty_tick(f)
+            spec.assert_true(b.lost)
+        }
+    }
+    return spec.run_summary(fw)
+}

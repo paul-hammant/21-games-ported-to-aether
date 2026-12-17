@@ -1,0 +1,305 @@
+// dungeon.boons: what makes a run a run. The fourteen boons (one drafted
+// after every depth, R4/R9), the thirteen relics the plunder buys at the
+// altar (permanent, R9), the two oaths (R19: NORMAL and NIGHTMARE), and the
+// knight's numbers they add up to (the original's RUN, RELICS, DIFFS and
+// MOD). Pure: no engine.
+//
+//     run = boons.run_new()
+//     boons.take(run, "cinder")                      // drafted
+//     m = boons.mods(run, relic_levels, oath)        // what the knight is now
+
+import std.list
+import kit.rng
+import kit.rng (KitRng)
+
+const HEARTS = 5
+const OATH_NORMAL = 0
+const OATH_NIGHTMARE = 1
+
+struct Boon {
+    id: string
+    glyph: string
+    name: string
+    words: string
+}
+
+struct Relic {
+    id: string
+    glyph: string
+    name: string
+    words: string
+    most: int
+    base: int               // the price of the first level
+    step: int               // added for each level owned
+}
+
+struct Oath {
+    name: string
+    words: string
+    hp: float
+    spd: float
+    elite_at: int
+    mercy: float
+    score: float
+    gold: float
+}
+
+// A run's boons (RUN): a new descent starts clean, a depth won keeps them.
+struct Run {
+    dmg: float
+    arc: float
+    reach: float
+    gold: float
+    spd: float
+    dash_cd: float
+    hp: int
+    burn: bool
+    chill: bool
+    clap: int               // 0 off; 1..5 the count to the next clap
+    whirl: bool
+    blood: float
+    wind: bool
+    wind_used: bool
+    foe_spd: float
+    ward: float
+    quake: bool
+    exec: bool
+    harvest: bool
+    owned: ptr              // list of boon ids
+}
+
+// What the knight is, all told (MOD).
+struct Mods {
+    max_hp: int
+    spd: float
+    dash_cd: float
+    arc: float
+    reach: float
+    mag: float
+    ward: float
+    thorn: bool
+    gold: float
+    leech: float
+    sunder: bool
+    millwright: bool
+    chain_every: int
+}
+
+var g_boons: ptr = null
+var g_relics: ptr = null
+
+boon(_ctx: ptr, id: string, glyph: string, name: string, words: string) {
+    b = heap.new(Boon)
+    b.id = id
+    b.glyph = glyph
+    b.name = name
+    b.words = words
+    list.add_raw(_ctx, b as ptr)
+}
+
+relic(_ctx: ptr, id: string, glyph: string, name: string, words: string, most: int, base: int, step: int) {
+    r = heap.new(Relic)
+    r.id = id
+    r.glyph = glyph
+    r.name = name
+    r.words = words
+    r.most = most
+    r.base = base
+    r.step = step
+    list.add_raw(_ctx, r as ptr)
+}
+
+shelf() -> ptr { return list.new() }
+
+all_boons() -> ptr {
+    if g_boons == null {
+        g_boons = shelf() {
+            boon("cinder", "*", "CINDER BLADE", "Your hits set foes alight - they burn for 3s")
+            boon("frost", "#", "GRAVEFROST EDGE", "Hits chill foes: they move 45% slower for 2.5s")
+            boon("clap", "!", "THUNDER CLAP", "Every 5th hit bursts a shockwave that shoves the pack")
+            boon("glass", "+", "GLASS FURY", "+60% slash damage, but you lose one heart")
+            boon("whirl", "@", "WHIRLWIND", "Your slash becomes a full circle")
+            boon("blood", "&", "BLOODTHIRST", "30% of kills cough up a heart")
+            boon("midas", "$", "MIDAS FURY", "+60% gold, but foes move 12% faster")
+            boon("wind", "~", "SECOND WIND", "Cheat death once per depth")
+            boon("haste", ">", "UNREAL HASTE", "+22% speed and 40% shorter dash cooldown")
+            boon("reach", "|", "OATHBLADE", "+35% reach on every slash")
+            boon("ward", "=", "MERCY OF STONE", "+0.8s of invulnerability after every hit")
+            boon("quake", "o", "GRAVEQUAKE", "Dashing ends in a shockwave that cuts for 1")
+            boon("exec", "x", "EXECUTIONER", "+3 damage to any foe below 25% health")
+            boon("harvest", "%", "REAPERS TAKE", "Every 4th kill drops a heart, whatever the odds")
+        }
+    }
+    return g_boons
+}
+
+all_relics() -> ptr {
+    if g_relics == null {
+        g_relics = shelf() {
+            relic("heart", "+", "CRIMSON PHYLACTERY", "+1 maximum heart", 3, 70, 70)
+            relic("swift", ">", "QUICKSILVER GREAVES", "+10% movement speed", 3, 80, 60)
+            relic("dash", "!", "SHADOWSTEP CHARM", "-20% dash cooldown", 2, 100, 80)
+            relic("arc", "(", "WIDEBLADE", "+30% slash arc", 2, 90, 70)
+            relic("reach", "|", "LONGSWORD OF THE WATCH", "+18% slash reach", 2, 90, 70)
+            relic("leech", "&", "BLOODPACT", "foes drop hearts 22% of the time", 1, 140, 0)
+            relic("magnet", "o", "COINSONG", "coin magnet range +80%", 1, 60, 0)
+            relic("ward", "=", "IRON WARD", "+0.4s mercy after every hit", 2, 110, 80)
+            relic("thorn", "*", "SAINT'S BONE", "being hit bursts a shockwave", 1, 170, 0)
+            relic("gold", "$", "MIDAS POUCH", "+25% gold from every foe", 2, 120, 90)
+            relic("sunder", "T", "SUNDERING MAUL", "slashes shred a bulwark guard (stuns it for 1s)", 1, 180, 0)
+            relic("millwright", "%", "MILLWRIGHT CHARM", "bone mills ignore you and slow to a crawl", 1, 150, 0)
+            relic("chain", "8", "ETERNAL CHAIN", "chain rewards pay out every 5 kills instead of 8", 1, 200, 0)
+        }
+    }
+    return g_relics
+}
+
+boon_count() -> int { return list.size(all_boons()) }
+boon_at(k: int) -> *Boon { return list.get_raw(all_boons(), k) as *Boon }
+relic_count() -> int { return list.size(all_relics()) }
+relic_at(k: int) -> *Relic { return list.get_raw(all_relics(), k) as *Relic }
+
+find_boon(id: string) -> *Boon {
+    k = 0
+    while k < boon_count() {
+        b = boon_at(k)
+        if b.id == id { return b }
+        k = k + 1
+    }
+    return null
+}
+
+relic_index(id: string) -> int {
+    k = 0
+    while k < relic_count() {
+        if relic_at(k).id == id { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+// The price of a relic's next level, owning `level` of it.
+price(r: *Relic, level: int) -> int { return r.base + level * r.step }
+
+oath(i: int) -> Oath {
+    if i == OATH_NIGHTMARE {
+        return Oath { name: "NIGHTMARE", words: "+45% hp - crowned from 3 - x2 score", hp: 1.45, spd: 1.12, elite_at: 3, mercy: 0.62, score: 2.0, gold: 1.8 }
+    }
+    return Oath { name: "NORMAL", words: "as the crypt was left", hp: 1.0, spd: 1.0, elite_at: 6, mercy: 1.0, score: 1.0, gold: 1.0 }
+}
+
+run_new() -> *Run {
+    r = heap.new(Run)
+    r.dmg = 1.0
+    r.arc = 1.0
+    r.reach = 1.0
+    r.gold = 1.0
+    r.spd = 1.0
+    r.dash_cd = 1.0
+    r.foe_spd = 1.0
+    r.owned = list.new()
+    return r
+}
+
+owns(r: *Run, id: string) -> bool {
+    k = 0
+    while k < list.size(r.owned) {
+        got, _e = list.get_string(r.owned, k)
+        if got == id { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// A boon drafted; false if it was owned already or is no boon.
+take(r: *Run, id: string) -> bool {
+    if owns(r, id) || find_boon(id) == null { return false }
+    _a = list.add(r.owned, id)
+    match id {
+        "cinder" -> { r.burn = true }
+        "frost" -> { r.chill = true }
+        "clap" -> { r.clap = 1 }
+        "glass" -> {
+            r.dmg = 1.6
+            r.hp = -1
+        }
+        "whirl" -> { r.whirl = true }
+        "blood" -> { r.blood = 0.30 }
+        "midas" -> {
+            r.gold = 1.6
+            r.foe_spd = 1.12
+        }
+        "wind" -> { r.wind = true }
+        "haste" -> {
+            r.spd = 1.22
+            r.dash_cd = 0.6
+        }
+        "reach" -> { r.reach = 1.35 }
+        "ward" -> { r.ward = 0.8 }
+        "quake" -> { r.quake = true }
+        "exec" -> { r.exec = true }
+        _ -> { r.harvest = true }
+    }
+    return true
+}
+
+// The owned boons' glyphs, for the HUD.
+glyphs(r: *Run) -> string {
+    s = ""
+    k = 0
+    while k < list.size(r.owned) {
+        id, _e = list.get_string(r.owned, k)
+        b = find_boon(id)
+        if b != null {
+            if s != "" { s = "${s} " }
+            s = "${s}${b.glyph}"
+        }
+        k = k + 1
+    }
+    return s
+}
+
+// Three boons not yet owned, drawn from the generator (fewer when the
+// shelf runs out): the draft after a win.
+draft(r: *Run, g: *KitRng) -> ptr {
+    left = list.new()
+    k = 0
+    while k < boon_count() {
+        b = boon_at(k)
+        if !owns(r, b.id) { list.add_raw(left, b as ptr) }
+        k = k + 1
+    }
+    out = list.new()
+    while list.size(out) < 3 && list.size(left) > 0 {
+        j = rng.below(g, list.size(left))
+        list.add_raw(out, list.get_raw(left, j))
+        list.remove(left, j)
+    }
+    list.free(left)
+    return out
+}
+
+// The knight's numbers: relic levels (an int[] by relic, from the save),
+// the run's boons and the oath.
+mods(r: *Run, levels: ptr, oath_i: int) -> Mods {
+    lv = levels as int[]
+    o = oath(oath_i)
+    m = Mods { max_hp: HEARTS, spd: 1.0, dash_cd: 1.0, arc: 1.0, reach: 1.0, mag: 1.0, ward: 0.0, thorn: false, gold: 1.0, leech: 0.0,
+               sunder: false, millwright: false, chain_every: 8 }
+    m.max_hp = HEARTS + lv[relic_index("heart")] + r.hp
+    if m.max_hp < 2 { m.max_hp = 2 }
+    m.spd = (1.0 + 0.10 * (lv[relic_index("swift")] as float)) * r.spd
+    m.dash_cd = (1.0 - 0.20 * (lv[relic_index("dash")] as float)) * r.dash_cd
+    m.arc = 1.0 + 0.30 * (lv[relic_index("arc")] as float)
+    if r.whirl { m.arc = 2.40 }
+    m.reach = (1.0 + 0.18 * (lv[relic_index("reach")] as float)) * r.reach
+    m.mag = 1.0 + 0.80 * (lv[relic_index("magnet")] as float)
+    m.ward = 0.4 * (lv[relic_index("ward")] as float) + r.ward
+    m.thorn = lv[relic_index("thorn")] > 0
+    m.gold = (1.0 + 0.25 * (lv[relic_index("gold")] as float)) * r.gold * o.gold
+    m.leech = 0.22 * (lv[relic_index("leech")] as float)
+    m.sunder = lv[relic_index("sunder")] > 0
+    m.millwright = lv[relic_index("millwright")] > 0
+    if lv[relic_index("chain")] > 0 { m.chain_every = 5 }
+    return m
+}

@@ -1,0 +1,625 @@
+// dungeon.depths: the twenty-four hand-built depths, the endless depths
+// past them, the six biomes, the waves a depth's roster is cut into, the
+// threat rating on the select screen and the bounty pool. The numbers are
+// the original's levelDef, BIOMES, buildWaves (R9-R19) and BOUNTY_POOL. The
+// depths are a builder, so the book reads as the crypt it is:
+//
+//     depth("The Grinding Dark", "Bone mills roll the floor. Dodge and bait.") {
+//         foe(foes.BULWARK, 2)  foe(foes.SPLITTER, 3)  foe(foes.BAT, 4)
+//         mills(2)  unlit()
+//     }
+//
+// Indices are 0-based (depth 1 is index 0); index 24 and up are the
+// endless depths.
+
+import std.list
+import kit.rng
+import kit.rng (KitRng)
+import dungeon.foes
+
+const NDEPTH = 24
+
+// Biome props: the set dressing that makes a depth a place.
+const PROPS_RUBBLE = 0
+const PROPS_ICE = 1
+const PROPS_BONE = 2
+const PROPS_LAVA = 3
+const PROPS_MOSS = 4
+const PROPS_VOID = 5
+
+struct Depth {
+    index: int
+    name: string
+    desc: string
+    kinds: ptr              // int[KINDS]: the order the roster was written in
+    counts: ptr             // int[KINDS]: how many of each, by kind
+    n_kinds: int
+    boss: bool
+    dark: bool              // R8: the unlit depths
+    roll: int               // R8: bone mills
+    sp: int                 // R18: grave-spear lanes
+    endless: int            // 0, or the endless depth's number (1 ..)
+}
+
+struct Biome {
+    id: string
+    name: string
+    floor: int              // the slabs' colour
+    wall: int
+    stone: int
+    dark: int
+    tint: int
+    hemi_sky: int
+    hemi_ground: int
+    fog: int
+    bg: int
+    fire: int
+    gem: int
+    gem_glow: int
+    gem_pool: int
+    banner: int
+    sky: int
+    props: int
+    dust: int
+}
+
+// A depth's foes cut into companies.
+struct Waves {
+    waves: ptr              // list of int[] (each a company, kinds in order)
+    sizes: ptr              // int[]: each company's size
+    count: int
+    surge: bool             // R19: the last company comes twice
+}
+
+struct Bounty {
+    id: string
+    min: int                // the first depth (index) it can be drawn at
+    gold: int
+    score: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+var g_book: ptr = null
+var g_biomes: ptr = null
+var g_bounties: ptr = null
+
+// ── The book's builder ─────────────────────────────────────────────────
+
+book_new() -> ptr { return list.new() }
+
+new_depth(index: int, name: string, desc: string) -> *Depth {
+    d = heap.new(Depth)
+    d.index = index
+    d.name = name
+    d.desc = desc
+    d.kinds = calloc(foes.KINDS, 4)
+    d.counts = calloc(foes.KINDS, 4)
+    return d
+}
+
+depth(_ctx: @into ptr, name: string, desc: string) -> ptr {
+    d = new_depth(list.size(_ctx), name, desc)
+    list.add_raw(_ctx, d as ptr)
+    return d as ptr
+}
+
+// `n` of a family in the depth's roster (the roster keeps the order written).
+foe(_ctx: ptr, kind: int, n: int) {
+    d = _ctx as *Depth
+    if n <= 0 { return }
+    counts = d.counts as int[]
+    if counts[kind] == 0 {
+        (d.kinds as int[])[d.n_kinds] = kind
+        d.n_kinds = d.n_kinds + 1
+    }
+    counts[kind] = counts[kind] + n
+}
+
+boss_depth(_ctx: ptr) { (_ctx as *Depth).boss = true }
+unlit(_ctx: ptr) { (_ctx as *Depth).dark = true }
+mills(_ctx: ptr, n: int) { (_ctx as *Depth).roll = n }
+spears(_ctx: ptr, n: int) { (_ctx as *Depth).sp = n }
+
+crypt() -> ptr { return book_new() }
+
+build_book() -> ptr {
+    b = crypt() {
+        depth("Oozing Cell", "Hopping oozes. Learn the arc.") { foe(foes.SLIME, 4) }
+        depth("Flitter Nest", "Bats dive from above - watch the purple flash.") { foe(foes.SLIME, 4) foe(foes.BAT, 4) }
+        depth("Bone Gallery", "Skeletons wind up, then lunge.") { foe(foes.SLIME, 4) foe(foes.SKELETON, 4) }
+        depth("Hall of Bows", "Archers kite and shoot. Close the gap.") { foe(foes.SLIME, 3) foe(foes.SKELETON, 3) foe(foes.ARCHER, 3) }
+        depth("The Slime King", "A crowned king and his brood.") { foe(foes.SLIMEKING, 1) foe(foes.SLIME, 3) boss_depth() }
+        depth("Iron Watch", "Armoured knights telegraph a charge.") { foe(foes.KNIGHT, 2) foe(foes.SKELETON, 4) }
+        depth("The Hex Circle", "Hexers fan out purple bolts. Move sideways.") { foe(foes.CULTIST, 3) foe(foes.BAT, 4) foe(foes.SLIME, 3) }
+        depth("Grave Bloats", "Bloats detonate. Killing one still sets it off.") { foe(foes.BOMBER, 5) foe(foes.SKELETON, 4) foe(foes.ARCHER, 2) }
+        depth("Wraith Gate", "Wraiths blink behind you. Keep moving.") { foe(foes.WRAITH, 3) foe(foes.KNIGHT, 2) foe(foes.BAT, 4) }
+        depth("The Swarm", "Everything at once. Chain kills.") { foe(foes.BAT, 6) foe(foes.ARCHER, 3) foe(foes.SKELETON, 3) }
+        depth("Ash Legion", "Knights, bloats and hexers together.") { foe(foes.KNIGHT, 3) foe(foes.BOMBER, 3) foe(foes.CULTIST, 3) foe(foes.SKELETON, 4) }
+        depth("The Bone Colossus", "The final master of the crypt.") { foe(foes.COLOSSUS, 1) foe(foes.WRAITH, 2) foe(foes.BOMBER, 2) boss_depth() }
+        // R8: four depths, each built round one new idea
+        depth("The Ooze Well", "Oozes divide when killed. Two come out of every one.") { foe(foes.SPLITTER, 5) foe(foes.SLIME, 4) }
+        depth("The Iron Vigil", "Shield wall. Slash the flank or the recoil.") { foe(foes.BULWARK, 3) foe(foes.ARCHER, 3) foe(foes.KNIGHT, 2) }
+        depth("Chapel of the Bonewright", "A bone-wright raises the dead. Kill it first.") { foe(foes.NECRO, 1) foe(foes.SKELETON, 5) foe(foes.ARCHER, 2) }
+        depth("The Grinding Dark", "Bone mills roll the floor. Dodge and bait.") { foe(foes.BULWARK, 2) foe(foes.SPLITTER, 3) foe(foes.BAT, 4) mills(2) unlit() }
+        // R13: four more, each round a new family
+        depth("The Charnel Pit", "Chests that bite. Bait them, or walk around them.") { foe(foes.MIMIC, 3) foe(foes.SKELETON, 4) }
+        depth("The Acid Warren", "Toads shell the floor with acid. Keep moving.") { foe(foes.SPITTER, 3) foe(foes.SLIME, 4) foe(foes.ARCHER, 2) }
+        depth("The Underthing", "Crawlers dive under the stone and erupt. Do not stand still.") { foe(foes.BURROWER, 3) foe(foes.BAT, 4) foe(foes.WRAITH, 2) }
+        depth("The Vault of Kings", "A stone golem, and a vault full of traps.") { foe(foes.GOLEM, 1) foe(foes.MIMIC, 2) foe(foes.SPITTER, 2) foe(foes.BOMBER, 2) boss_depth() }
+        // R18: four more, a new family and a new rule each
+        depth("The Chained Choir", "Something hooks you and drags you into the maul. Dash breaks the chain.") { foe(foes.CHAINMAUL, 2) foe(foes.SKELETON, 4) foe(foes.BAT, 3) }
+        depth("The Siege Yard", "Ballistas draw a lane and fire through it. Grave spears split the yard.") { foe(foes.BALLISTA, 3) foe(foes.KNIGHT, 2) foe(foes.BULWARK, 2) spears(3) }
+        depth("The Mending Vault", "A totem mends everything near it. Break the totems or nothing stays dead.") { foe(foes.TOTEM, 2) foe(foes.KNIGHT, 3) foe(foes.ARCHER, 2) }
+        depth("The Iron Choir", "Hooks, rail lanes, mending totems and bombs - the crypt at its worst.") { foe(foes.CHAINMAUL, 2) foe(foes.BALLISTA, 2) foe(foes.TOTEM, 1) foe(foes.BOMBER, 2) spears(2) }
+    }
+    return b
+}
+
+book() -> ptr {
+    if g_book == null { g_book = build_book() }
+    return g_book
+}
+
+// The endless depth k (1 ..): a mix from the rotation, scaled by k.
+endless(index: int) -> *Depth {
+    k = index - NDEPTH + 1
+    d = new_depth(index, "Endless Depths ${k}", "Scaling hordes. How deep can you go?")
+    d.endless = k
+    h = k >> 1
+    q = k >> 2
+    match k % 14 {
+        0 -> {
+            foe(d, foes.BAT, 4 + k)
+            foe(d, foes.KNIGHT, 1 + h)
+        }
+        1 -> {
+            foe(d, foes.SKELETON, 4 + k)
+            foe(d, foes.ARCHER, 2 + h)
+            foe(d, foes.CULTIST, h)
+        }
+        2 -> {
+            foe(d, foes.WRAITH, 3 + h)
+            foe(d, foes.BOMBER, 2 + h)
+            foe(d, foes.SLIME, 4 + k)
+        }
+        3 -> {
+            foe(d, foes.SLIME, 6 + k)
+            foe(d, foes.BAT, 3 + k)
+            if k % 3 == 0 { foe(d, foes.GOLEM, 1) }
+            foe(d, foes.KNIGHT, k % 2)
+        }
+        4 -> {
+            if k % 4 == 0 { foe(d, foes.COLOSSUS, 1) }
+            foe(d, foes.WRAITH, 3 + k)
+            foe(d, foes.CULTIST, 2 + h)
+            foe(d, foes.BOMBER, k % 2)
+        }
+        5 -> {
+            foe(d, foes.BULWARK, 2 + h)
+            foe(d, foes.SPLITTER, 3 + k)
+            foe(d, foes.ARCHER, 2 + h)
+        }
+        6 -> {
+            foe(d, foes.SPLITTER, 4 + k)
+            if k % 2 == 1 { foe(d, foes.NECRO, 1) }
+            foe(d, foes.SKELETON, 4 + k)
+            foe(d, foes.BAT, 3 + h)
+        }
+        7 -> {
+            foe(d, foes.BULWARK, 2 + h)
+            if k % 3 == 0 { foe(d, foes.NECRO, 1) }
+            foe(d, foes.WRAITH, 3 + h)
+            foe(d, foes.BOMBER, 2 + h)
+            d.roll = k % 2
+        }
+        8 -> {
+            foe(d, foes.MIMIC, 2 + q)
+            foe(d, foes.SKELETON, 3 + k)
+            foe(d, foes.BOMBER, k % 2)
+            foe(d, foes.SPITTER, 1 + h)
+        }
+        9 -> {
+            foe(d, foes.SPITTER, 2 + h)
+            foe(d, foes.SLIME, 4 + k)
+            foe(d, foes.ARCHER, 2 + h)
+            foe(d, foes.BURROWER, k % 2)
+        }
+        10 -> {
+            foe(d, foes.BURROWER, 2 + h)
+            foe(d, foes.BAT, 3 + k)
+            foe(d, foes.WRAITH, 2 + h)
+            foe(d, foes.MIMIC, k % 2)
+        }
+        11 -> {
+            foe(d, foes.CHAINMAUL, 1 + q)
+            foe(d, foes.TOTEM, k % 2)
+            foe(d, foes.SKELETON, 4 + k)
+            foe(d, foes.BAT, 2 + h)
+            d.sp = k % 2
+        }
+        12 -> {
+            foe(d, foes.BALLISTA, 2 + h)
+            foe(d, foes.BULWARK, 2 + h)
+            foe(d, foes.KNIGHT, h)
+            d.sp = k % 2
+        }
+        _ -> {
+            foe(d, foes.TOTEM, 1 + q)
+            foe(d, foes.BALLISTA, k % 2)
+            foe(d, foes.CHAINMAUL, k % 2)
+            if k % 3 == 0 { foe(d, foes.NECRO, 1) }
+            foe(d, foes.ARCHER, 2 + h)
+            if k % 3 == 0 { d.sp = 1 }
+        }
+    }
+    counts = d.counts as int[]
+    d.boss = counts[foes.GOLEM] > 0 || counts[foes.COLOSSUS] > 0
+    return d
+}
+
+// Depth i (0-based): one of the book's, or an endless one past them.
+at(i: int) -> *Depth {
+    b = book()
+    if i < 0 { return list.get_raw(b, 0) as *Depth }
+    if i < list.size(b) { return list.get_raw(b, i) as *Depth }
+    return endless(i)
+}
+
+count() -> int { return list.size(book()) }
+
+kind_at(d: *Depth, k: int) -> int { return (d.kinds as int[])[k] }
+count_of(d: *Depth, kind: int) -> int { return (d.counts as int[])[kind] }
+has(d: *Depth, kind: int) -> bool { return count_of(d, kind) > 0 }
+
+// The roster's foes and their plunder, as the select screen's card says them.
+roster_size(d: *Depth) -> int {
+    n = 0
+    k = 0
+    while k < d.n_kinds {
+        n = n + count_of(d, kind_at(d, k))
+        k = k + 1
+    }
+    return n
+}
+
+roster_gold(d: *Depth) -> int {
+    n = 0
+    k = 0
+    while k < d.n_kinds {
+        kind = kind_at(d, k)
+        n = n + count_of(d, kind) * foes.at(kind).gold
+        k = k + 1
+    }
+    return n
+}
+
+// R9: the threat rating, 1 to 5 diamonds.
+threat(i: int) -> int {
+    d = at(i)
+    n = 0
+    hp = 0
+    k = 0
+    while k < d.n_kinds {
+        kind = kind_at(d, k)
+        c = count_of(d, kind)
+        n = n + c
+        hp = hp + foes.at(kind).hp * c
+        k = k + 1
+    }
+    v = 1.0 + (i as float) * 0.55 + (n as float) * 0.30 + (hp as float) * 0.10
+    if d.boss { v = v + 3.0 }
+    if d.roll > 0 { v = v + 2.0 }
+    if d.dark { v = v + 1.5 }
+    p = 1 + ((v / 2.6) as int)
+    if p < 1 { p = 1 }
+    if p > 5 { p = 5 }
+    return p
+}
+
+// ── Waves (R9, R14, R19) ───────────────────────────────────────────────
+
+round_half(v: float) -> int {
+    if v < 0.0 { return 0 - (((0.0 - v) + 0.5) as int) }
+    return (v + 0.5) as int
+}
+
+// A depth's roster scaled to the depth, interleaved so no company is all one
+// family, cut into three companies (four from depth 10 when no boss), each
+// heavier than the last; from depth 4 the last company comes twice.
+waves(d: *Depth, idx: int, r: *KitRng) -> *Waves {
+    boss_mod = 1.0
+    if d.boss { boss_mod = 0.55 }
+    scale = 2.0 + minf(1.2, (idx as float) * 0.04)
+    if idx < 1 { scale = 4.2 } else if idx < 3 { scale = 3.2 }
+    left = calloc(foes.KINDS, 4) as int[]
+    k = 0
+    while k < d.n_kinds {
+        kind = kind_at(d, k)
+        if foes.at(kind).boss {
+            left[kind] = 1
+        } else {
+            c = round_half((count_of(d, kind) as float) * scale * boss_mod)
+            if c < 1 { c = 1 }
+            left[kind] = c
+        }
+        k = k + 1
+    }
+    cap = 34
+    if idx < 6 { cap = 26 }
+    mixed = calloc(cap + 40, 4) as int[]
+    n = 0
+    guard = 0
+    going = true
+    while going && guard < 200 {
+        guard = guard + 1
+        any = false
+        k = 0
+        while k < d.n_kinds {
+            kind = kind_at(d, k)
+            if left[kind] > 0 {
+                left[kind] = left[kind] - 1
+                mixed[n] = kind
+                n = n + 1
+                any = true
+            }
+            k = k + 1
+        }
+        if !any || n >= cap { going = false }
+    }
+    nw = 3
+    if idx >= 9 && !d.boss { nw = 4 }
+    tw = 0.0
+    k = 0
+    while k < nw {
+        tw = tw + 1.0 + (k as float) * 0.34
+        k = k + 1
+    }
+    w = heap.new(Waves)
+    w.waves = list.new()
+    w.sizes = calloc(nw + 1, 4)
+    acc = 0
+    k = 0
+    while k < nw {
+        take = n - acc
+        if k < nw - 1 {
+            take = round_half((n as float) * (1.0 + (k as float) * 0.34) / tw)
+            if take < 1 { take = 1 }
+        }
+        if acc + take > n { take = n - acc }
+        if take > 0 {
+            company = calloc(take + 8, 4) as int[]
+            j = 0
+            while j < take {
+                company[j] = mixed[acc + j]
+                j = j + 1
+            }
+            list.add_raw(w.waves, company as ptr)
+            (w.sizes as int[])[w.count] = take
+            w.count = w.count + 1
+        }
+        acc = acc + take
+        k = k + 1
+    }
+    // R19: THE LAST COMPANY, with duplicates bolted on
+    if idx >= 3 && w.count > 1 {
+        w.surge = true
+        ex = 2
+        if idx >= 9 { ex = 4 } else if idx >= 6 { ex = 3 }
+        last = list.get_raw(w.waves, w.count - 1) as int[]
+        size = (w.sizes as int[])[w.count - 1]
+        j = 0
+        while j < ex && size > 0 {
+            last[size] = last[rng.below(r, size)]
+            size = size + 1
+            j = j + 1
+        }
+        (w.sizes as int[])[w.count - 1] = size
+    }
+    return w
+}
+
+wave_size(w: *Waves, k: int) -> int { return (w.sizes as int[])[k] }
+wave_kind(w: *Waves, k: int, j: int) -> int { return (list.get_raw(w.waves, k) as int[])[j] }
+
+total(w: *Waves) -> int {
+    n = 0
+    k = 0
+    while k < w.count {
+        n = n + wave_size(w, k)
+        k = k + 1
+    }
+    return n
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// ── Biomes ─────────────────────────────────────────────────────────────
+
+biome(_ctx: ptr, id: string, name: string, floor: int, wall: int, stone: int, dark: int, tint: int, props: int) -> ptr {
+    b = heap.new(Biome)
+    b.id = id
+    b.name = name
+    b.floor = floor
+    b.wall = wall
+    b.stone = stone
+    b.dark = dark
+    b.tint = tint
+    b.props = props
+    list.add_raw(_ctx, b as ptr)
+    return b as ptr
+}
+
+// The world takes the biome's colours: hemisphere, fog and background.
+air(_ctx: ptr, hemi_sky: int, hemi_ground: int, fog: int, bg: int, sky: int) {
+    b = _ctx as *Biome
+    b.hemi_sky = hemi_sky
+    b.hemi_ground = hemi_ground
+    b.fog = fog
+    b.bg = bg
+    b.sky = sky
+}
+
+// The colour lives in the fire, the crystals and the banners (R12).
+lights(_ctx: ptr, fire: int, gem: int, gem_glow: int, gem_pool: int, banner: int, dust: int) {
+    b = _ctx as *Biome
+    b.fire = fire
+    b.gem = gem
+    b.gem_glow = gem_glow
+    b.gem_pool = gem_pool
+    b.banner = banner
+    b.dust = dust
+}
+
+places() -> ptr { return list.new() }
+
+build_biomes() -> ptr {
+    bs = places() {
+        biome("crypt", "Torch Crypt", 0x685f53, 0x504840, 0x8d8272, 0x4c443b, 0xffe8cc, PROPS_RUBBLE) {
+            air(0x6a7cc0, 0x2a2130, 0x0a0913, 0x08070e, 0xb9c8ff)
+            lights(0xff8f34, 0x1f8ea6, 0x0e5f74, 0x2fd0e8, 0x8e1f2c, 0x423d38)
+        }
+        biome("frost", "Rime Vault", 0x4e5866, 0x323c4c, 0x8496b0, 0x323d4e, 0xcfe0f5, PROPS_ICE) {
+            air(0x5f80b8, 0x121a26, 0x0a1420, 0x060a12, 0xcfe4ff)
+            lights(0xffa254, 0x59d8ff, 0x1a6a8e, 0x9fe8ff, 0x2a5f9e, 0x8cb8db)
+        }
+        biome("bone", "Bone Reliquary", 0x766c5a, 0x5c5244, 0xcfc2a2, 0x5a4f40, 0xfff0d0, PROPS_BONE) {
+            air(0xc0a274, 0x2a2216, 0x14100a, 0x0a0805, 0xffe0b0)
+            lights(0xffb347, 0xd8c07a, 0x6a5420, 0xffd89a, 0x7a5a1e, 0x9e8f70)
+        }
+        biome("ember", "Ember Foundry", 0x543c34, 0x382824, 0x74564c, 0x3a2822, 0xffd0b8, PROPS_LAVA) {
+            air(0xff9a5a, 0x2a1410, 0x180a07, 0x0b0504, 0xffb08a)
+            lights(0xff5a1e, 0xff8a2a, 0x8e3a08, 0xff7a2a, 0x5a1410, 0x6b4233)
+        }
+        biome("moss", "Mossgrave", 0x485242, 0x303a2e, 0x6c7a5e, 0x2c3626, 0xe8eed4, PROPS_MOSS) {
+            air(0x5f9a68, 0x141c12, 0x0a140a, 0x050b05, 0xc8ffc0)
+            lights(0xffb050, 0x6ae08a, 0x1f6a3a, 0x7aff9a, 0x2f6a3a, 0x4c6b3d)
+        }
+        biome("void", "Void Sanctum", 0x423a50, 0x2e283e, 0x7a6e96, 0x2e2742, 0xd0c4f0, PROPS_VOID) {
+            air(0x7a63c8, 0x181026, 0x100a1c, 0x07050e, 0xd8c0ff)
+            lights(0xffa060, 0xc08aff, 0x5a2a8e, 0xd8a0ff, 0x5a2a8a, 0x705799)
+        }
+    }
+    return bs
+}
+
+// The biome of depth i: the six in turn.
+biome_for(i: int) -> *Biome {
+    if g_biomes == null { g_biomes = build_biomes() }
+    k = i % 6
+    if k < 0 { k = 0 }
+    return list.get_raw(g_biomes, k) as *Biome
+}
+
+// ── Bounties (R14) ─────────────────────────────────────────────────────
+
+bounty(_ctx: ptr, id: string, min: int, gold: int, score: int) {
+    b = heap.new(Bounty)
+    b.id = id
+    b.min = min
+    b.gold = gold
+    b.score = score
+    list.add_raw(_ctx, b as ptr)
+}
+
+pool() -> ptr { return list.new() }
+
+bounties() -> ptr {
+    if g_bounties == null {
+        g_bounties = pool() {
+            bounty("chain", 0, 80, 250)
+            bounty("bank", 0, 0, 240)
+            bounty("swift", 0, 70, 320)
+            bounty("butcher", 0, 70, 260)
+            bounty("elite", 5, 130, 340)
+            bounty("flawless", 0, 110, 420)
+            bounty("slayer", 2, 90, 280)
+        }
+    }
+    return g_bounties
+}
+
+// The goal number a bounty sets at depth idx (0 for the yes/no ones).
+goal(id: string, idx: int) -> int {
+    match id {
+        "chain" -> { return 9 + min_int(9, idx) }
+        "bank" -> { return 170 + idx * 24 }
+        "swift" -> { return 58 + idx * 3 }
+        "butcher" -> { return 12 + idx }
+        "slayer" -> { return 20 + idx * 2 }
+        _ -> { return 0 }
+    }
+}
+
+label(id: string, idx: int) -> string {
+    n = goal(id, idx)
+    match id {
+        "chain" -> { return "CHAIN ${n} IN ONE BREATH" }
+        "bank" -> { return "BANK ${n} BEFORE THE PORTAL" }
+        "swift" -> { return "FINISH IT UNDER ${n}s" }
+        "butcher" -> { return "CLEAVE ${n} FOES" }
+        "slayer" -> { return "CLEAVE ${n} FOES" }
+        "elite" -> { return "SLAY A CROWNED FOE" }
+        _ -> { return "NOT ONE SCRATCH" }
+    }
+}
+
+min_int(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+// The two bounties of depth idx, the same each time (the original's LCG):
+// never butcher and slayer together.
+pick(idx: int) -> ptr {
+    all = bounties()
+    ok = list.new()
+    k = 0
+    while k < list.size(all) {
+        b = list.get_raw(all, k) as *Bounty
+        if idx >= b.min { list.add_raw(ok, b as ptr) }
+        k = k + 1
+    }
+    out = list.new()
+    seed = idx * 7 + 3
+    i = 0
+    while i < 2 && list.size(ok) > 0 {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff
+        cand = list.new()
+        k = 0
+        while k < list.size(ok) {
+            b = list.get_raw(ok, k) as *Bounty
+            taken = false
+            butcher = false
+            q = 0
+            while q < list.size(out) {
+                o = list.get_raw(out, q) as *Bounty
+                if o.id == b.id { taken = true }
+                if o.id == "butcher" { butcher = true }
+                q = q + 1
+            }
+            if !taken && !(butcher && b.id == "slayer") { list.add_raw(cand, b as ptr) }
+            k = k + 1
+        }
+        from = cand
+        if list.size(cand) == 0 { from = ok }
+        j = seed % list.size(from)
+        chosen = list.get_raw(from, j) as *Bounty
+        list.add_raw(out, chosen as ptr)
+        q = 0
+        while q < list.size(ok) {
+            if list.get_raw(ok, q) == (chosen as ptr) {
+                list.remove(ok, q)
+                q = list.size(ok)
+            }
+            q = q + 1
+        }
+        list.free(cand)
+        i = i + 1
+    }
+    list.free(ok)
+    return out
+}

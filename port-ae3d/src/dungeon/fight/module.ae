@@ -1,0 +1,522 @@
+// dungeon.fight: a frame of a depth. The knight's walk, dash-roll (i-frames,
+// R21: he dives along it) and slash (R16: aim assist onto the nearest foe
+// within 34 degrees of the cursor; the forward lunge; a hit-marker or a
+// whiff), the chain timer, fury burning down, the chainmaul's reel, every
+// foe (dungeon.horde), every hazard and projectile (dungeon.traps), the
+// timers, the bounties, the portal, and the death beat; then the win's
+// tally (R9/R10: par from the depth fought, the no-hit multiplier, stars
+// by hits). Pure: no engine.
+//
+//     it = fight.intent_none()
+//     it.mx = 1.0  it.ax = 3.0  it.az = -2.0  it.attack = true
+//     fight.step(f, dt, it)
+
+import std.list
+import kit.juice
+import kit.juice (KitJuice)
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+import dungeon.horde
+import dungeon.traps
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+struct Intent {
+    mx: float               // the walk: x and z in the room, each -1 .. 1
+    mz: float
+    ax: float               // where the cursor meets the floor
+    az: float
+    attack: bool            // a slash asked for this frame
+    held: bool              // the button held (a slash as soon as it can)
+    dash: bool
+}
+
+intent_none() -> Intent { return Intent { mx: 0.0, mz: 0.0, ax: 0.0, az: -1.0, attack: false, held: false, dash: false } }
+
+// What a swing did, for a suite and the reticle.
+struct Swing {
+    swung: bool
+    hit: int
+    blocked: int
+}
+
+// ── The knight's verbs ─────────────────────────────────────────────────
+
+// A dash-roll: i-frames, toward the walk (or the facing), breaks a hook.
+dash(f: *Fight, it: Intent) -> bool {
+    h = arena.hero_of(f)
+    if h.dash_cd > 0.0 || h.dash_t > 0.0 || f.dead || f.won { return false }
+    if it.mx != 0.0 || it.mz != 0.0 {
+        h.dash_yaw = atan2(it.mx, it.mz)
+    } else {
+        h.dash_yaw = h.yaw
+    }
+    h.dash_t = arena.DASH_T
+    h.dash_cd = arena.DASH_CD * f.mods.dash_cd
+    h.inv = arena.maxf(h.inv, 0.3)
+    h.atk_cd = arena.minf(h.atk_cd, 0.06)
+    if h.pull_t > 0.0 {
+        h.pull_t = 0.0
+        arena.words(f, "BROKE FREE", h.x, 2.1, h.z, 0x9fe8ff, false)
+    }
+    f.fov_kick = 1.0
+    arena.sound(f, "dash", 1.0)
+    arena.shake(f, 0.12)
+    arena.burst(f, "puff", h.x, 0.3, h.z, 14)
+    arena.burst(f, "puff", h.x - sin(h.dash_yaw) * 0.9, 0.25, h.z - cos(h.dash_yaw) * 0.9, 8)
+    if arena.run_of(f).quake { arena.later(f, arena.DASH_T * 0.9, arena.T_QUAKE, null, 0.0, 0.0, "") }
+    return true
+}
+
+// A slash toward the aim point.
+slash(f: *Fight, it: Intent) -> Swing {
+    out = Swing { swung: false, hit: 0, blocked: 0 }
+    h = arena.hero_of(f)
+    if h.atk_cd > 0.0 || h.dash_t > 0.0 || f.dead || f.won { return out }
+    out.swung = true
+    f.swings = f.swings + 1
+    h.atk_cd = 0.25
+    if h.fury > 0.0 { h.atk_cd = 0.135 }
+    h.swing = 0.0
+    h.swing_dir = 0.0 - h.swing_dir
+    arena.sound(f, "swing", 1.0)
+    yaw = atan2(it.ax - h.x, it.az - h.z)
+    // R16: aim assist: the nearest foe within 34 degrees of the cursor and
+    // inside reach takes the swing
+    best = 0.0
+    bs = 1000000000.0
+    found = false
+    k = 0
+    while k < arena.foe_count(f) {
+        e = arena.foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 && e.state != arena.ST_BURIED && !e.disguised {
+            dx = e.x - h.x
+            dz = e.z - h.z
+            d = arena.hypot(dx, dz)
+            if d <= 2.9 * f.mods.reach + e.contact_r {
+                off = arena.angle_off(atan2(dx, dz), yaw)
+                ao = arena.absf(off)
+                if ao <= 0.60 {
+                    sc = ao + d * 0.06
+                    if sc < bs {
+                        bs = sc
+                        best = off
+                        found = true
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    if found { yaw = yaw + best * 0.85 }
+    h.yaw = yaw
+    t = heap.new(Trail)
+    t.x = h.x
+    t.z = h.z
+    t.yaw = yaw
+    t.dir = h.swing_dir
+    t.t = 0.26
+    list.add_raw(f.trails, t as ptr)
+    if list.size(f.trails) > 8 {
+        heap.free(list.get_raw(f.trails, 0) as *Trail)
+        list.remove(f.trails, 0)
+    }
+    arena.burst(f, "spark", h.x + sin(yaw) * 1.9, 0.85, h.z + cos(yaw) * 1.9, 3)
+    // the step-in: slashes close gaps (R6)
+    h.vx = h.vx + sin(yaw) * 7.0
+    h.vz = h.vz + cos(yaw) * 7.0
+    hit_boss = false
+    r = arena.run_of(f)
+    n = arena.foe_count(f)
+    k = 0
+    while k < n {
+        e = arena.foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 && arena.in_slash(f, e, yaw) {
+            dx = e.x - h.x
+            dz = e.z - h.z
+            d = arena.hypot(dx, dz)
+            if d < 0.0001 { d = 1.0 }
+            blocked = false
+            // R8: the bulwark's slab eats a frontal slash: flank it, or wait
+            // for the recoil after a bash into a wall
+            if e.kind == foes.BULWARK && e.guard {
+                fx = sin(e.yaw)
+                fz = cos(e.yaw)
+                if fx * (0.0 - dx / d) + fz * (0.0 - dz / d) > 0.30 {
+                    blocked = true
+                    sx = e.x - dx / d * 0.6
+                    sz = e.z - dz / d * 0.6
+                    arena.burst(f, "spark", sx, 1.05, sz, 10)
+                    arena.flash(f, sx, sz, 1.5, 0xffd8a0, 0.18)
+                    arena.shake(f, 0.16)
+                    arena.hit_stop(f, 0.05)
+                    e.kbx = e.kbx + dx / d * 2.2
+                    e.kbz = e.kbz + dz / d * 2.2
+                    arena.sound(f, "clang", 1.0)
+                    if f.mods.sunder {
+                        // R9: SUNDERING MAUL: three frontal hits and the slab comes off
+                        if e.guard_hp == 0 { e.guard_hp = 3 }
+                        e.guard_hp = e.guard_hp - 1
+                        if e.guard_hp <= 0 {
+                            e.broken = true
+                            e.guard = false
+                            e.state = arena.ST_STUN
+                            e.st = 1.2
+                            arena.words(f, "GUARD BROKEN", e.x, 2.1, e.z, 0xffd88a, true)
+                            arena.sound(f, "shield", 1.0)
+                            arena.burst(f, "spark", sx, 1.1, sz, 20)
+                            h.vx = h.vx - dx / d * 2.0
+                            h.vz = h.vz - dz / d * 2.0
+                        } else {
+                            arena.words(f, "SHREDDED ${3 - e.guard_hp}/3", e.x, 2.1, e.z, 0xffd88a, false)
+                            h.vx = h.vx - dx / d * 7.0
+                            h.vz = h.vz - dz / d * 7.0
+                        }
+                        out.hit = out.hit + 1
+                    } else {
+                        arena.words(f, "BLOCKED", e.x, 2.0, e.z, 0xcfd8e6, false)
+                        h.vx = h.vx - dx / d * 7.0
+                        h.vz = h.vz - dz / d * 7.0
+                    }
+                    out.blocked = out.blocked + 1
+                }
+            }
+            if !blocked {
+                dmg = r.dmg
+                if h.fury > 0.0 { dmg = dmg + 1.0 }
+                if r.exec && !arena.is_boss(e) && e.hp <= e.maxhp * 0.25 { dmg = dmg + 3.0 }
+                // R8: flank a reeling bulwark for 2.5x
+                if e.kind == foes.BULWARK && e.state == arena.ST_STUN { dmg = dmg * 2.5 }
+                if arena.is_boss(e) { hit_boss = true }
+                arena.hurt(f, e, dmg, dx / d, dz / d)
+                out.hit = out.hit + 1
+            }
+        }
+        k = k + 1
+    }
+    if out.hit > 0 {
+        f.slash_hits = f.slash_hits + 1
+        if hit_boss {
+            arena.hit_stop(f, 0.06)
+        } else {
+            arena.hit_stop(f, 0.095)
+        }
+        arena.shake(f, 0.34)
+        arena.sound(f, "hit", f.combo as float)
+        f.fov_kick = arena.maxf(f.fov_kick, 0.4)
+    } else if out.blocked == 0 {
+        arena.burst(f, "puff", h.x + sin(yaw) * 2.2, 0.5, h.z + cos(yaw) * 2.2, 4)
+        arena.sound(f, "whiff", 1.0)
+    }
+    return out
+}
+
+// ── Timers and bounties ────────────────────────────────────────────────
+
+step_timers(f: *Fight, dt: float) {
+    k = list.size(f.timers) - 1
+    while k >= 0 {
+        tm = list.get_raw(f.timers, k) as *Timer
+        tm.t = tm.t - dt
+        if tm.t <= 0.0 {
+            list.remove(f.timers, k)
+            fire(f, tm)
+            heap.free(tm)
+        }
+        k = arena.min_int(k - 1, list.size(f.timers) - 1)
+    }
+}
+
+fire(f: *Fight, tm: *Timer) {
+    e = tm.foe as *Foe
+    match tm.kind {
+        arena.T_BOMB -> {
+            e.x = tm.x
+            e.z = tm.z
+            arena.bomb_blast(f, e)
+        }
+        arena.T_WAVE -> {
+            f.total = arena.spawn_company(f, f.wave, false)
+            f.wave_pend = false
+        }
+        arena.T_CRUMBLE -> { if !e.dead { arena.kill(f, e) } }
+        arena.T_GLOB2 -> { if !e.dead { arena.glob(f, e.x, e.z, tm.x, tm.z) } }
+        arena.T_NOVA2 -> { if !e.dead { arena.shockwave(f, e.x, e.z) } }
+        arena.T_QUAKE -> {
+            h = arena.hero_of(f)
+            arena.quake(f, h.x, h.z)
+        }
+        arena.T_ELITE -> {
+            arena.banner(f, "AN ELITE WALKS", "")
+            arena.sound(f, "elite", 1.0)
+            arena.hint(f, "ELITES PAY TRIPLE - READ THE CROWN: rage / ward / boom", 2.8)
+        }
+        _ -> { arena.hint(f, tm.words, 2.8) }
+    }
+}
+
+// R14: the two side goals, paid the instant they are met.
+bounty_met(f: *Fight, b: *BountyState) -> bool {
+    n = depths.goal(b.id, f.idx)
+    match b.id {
+        "chain" -> { return f.best >= n }
+        "bank" -> { return f.gold >= n }
+        "swift" -> { return f.cleared && f.time <= (n as float) }
+        "butcher" -> { return f.kills >= n }
+        "slayer" -> { return f.kills >= n }
+        "elite" -> { return f.kills_elite > 0 }
+        _ -> { return f.hits == 0 && f.cleared }
+    }
+}
+
+bounty_tick(f: *Fight) {
+    h = arena.hero_of(f)
+    k = 0
+    while k < list.size(f.bounties) {
+        b = list.get_raw(f.bounties, k) as *BountyState
+        if !b.done && !b.lost {
+            if b.id == "flawless" && f.hits > 0 {
+                b.lost = true
+            } else if bounty_met(f, b) {
+                b.done = true
+                f.gold = f.gold + b.gold
+                f.score = f.score + b.score
+                arena.banner(f, "BOUNTY CLAIMED", b.label)
+                if b.gold > 0 { arena.words(f, "${b.gold} BOUNTY", h.x, 2.4, h.z, 0xffd86a, true) }
+                arena.sound(f, "chain", 6.0)
+                arena.shake(f, 0.22)
+                arena.burst(f, "gold", h.x, 1.3, h.z, 22)
+                arena.flash(f, h.x, h.z, 2.4, 0xffd070, 0.3)
+            }
+        }
+        k = k + 1
+    }
+}
+
+bounties_done(f: *Fight) -> int {
+    n = 0
+    k = 0
+    while k < list.size(f.bounties) {
+        if (list.get_raw(f.bounties, k) as *BountyState).done { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// The floor lights and the slash wakes fade.
+step_lights(f: *Fight, dt: float) {
+    k = list.size(f.lights) - 1
+    while k >= 0 {
+        l = list.get_raw(f.lights, k) as *Floorlight
+        l.t = l.t - dt
+        if l.t <= 0.0 {
+            heap.free(l)
+            list.remove(f.lights, k)
+        }
+        k = k - 1
+    }
+    k = list.size(f.trails) - 1
+    while k >= 0 {
+        t = list.get_raw(f.trails, k) as *Trail
+        t.t = t.t - dt
+        if t.t <= 0.0 {
+            heap.free(t)
+            list.remove(f.trails, k)
+        }
+        k = k - 1
+    }
+}
+
+// Every foe pushed off every other.
+separate(f: *Fight) {
+    n = arena.foe_count(f)
+    i = 0
+    while i < n {
+        a = arena.foe_at(f, i)
+        if !a.dead && a.spawn_t <= 0.0 && a.state != arena.ST_BURIED {
+            j = i + 1
+            while j < n {
+                b = arena.foe_at(f, j)
+                if !b.dead && b.spawn_t <= 0.0 && b.state != arena.ST_BURIED {
+                    dx = b.x - a.x
+                    dz = b.z - a.z
+                    rr = a.contact_r + b.contact_r
+                    d2 = dx * dx + dz * dz
+                    if d2 < rr * rr && d2 > 0.0001 {
+                        d = arena.hypot(dx, dz)
+                        push = (rr - d) * 0.5 / d
+                        a.x = a.x - dx * push
+                        a.z = a.z - dz * push
+                        b.x = b.x + dx * push
+                        b.z = b.z + dz * push
+                    }
+                    j = j + 1
+                } else {
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+// A frame of `dt` real seconds. Returns the game's own step (slowed by a
+// hit-stop and the death beat) for the views to use.
+step(f: *Fight, dt_in: float, it: Intent) -> float {
+    dt = dt_in
+    if dt > 0.033 { dt = 0.033 }
+    fx = arena.fx_of(f)
+    dt = juice.scaled(fx, dt)
+    h = arena.hero_of(f)
+    if f.dead {
+        dt = dt * 0.30
+        f.death_t = f.death_t - dt_in
+        f.death_fall = arena.minf(1.0, f.death_fall + dt * 2.4 / 0.3)
+        if f.death_t <= 0.0 && !f.lost {
+            f.lost = true
+            f.score = f.score
+        }
+    }
+    if f.won || f.lost { return dt }
+    f.time = f.time + dt
+    if f.grace > 0.0 { f.grace = f.grace - dt }
+    if f.combo_t > 0.0 {
+        f.combo_t = f.combo_t - dt
+        if f.combo_t <= 0.0 { f.combo = 0 }
+    }
+    mx = it.mx
+    mz = it.mz
+    if f.dead {
+        mx = 0.0
+        mz = 0.0
+    }
+    ml = arena.hypot(mx, mz)
+    if ml > 1.0 {
+        mx = mx / ml
+        mz = mz / ml
+    }
+    if !f.dead {
+        if it.dash { _d = dash(f, it) }
+    }
+    spd = 7.9 * f.mods.spd
+    if h.fury > 0.0 { spd = spd * 1.12 }
+    aim_yaw = atan2(it.ax - h.x, it.az - h.z)
+    h.moving = mx != 0.0 || mz != 0.0
+    if h.dash_t > 0.0 {
+        h.dash_t = h.dash_t - dt
+        h.x = h.x + sin(h.dash_yaw) * 21.5 * dt
+        h.z = h.z + cos(h.dash_yaw) * 21.5 * dt
+        if arena.chance(f, 0.7) { arena.burst(f, "puff", h.x, 0.22, h.z, 1) }
+    } else {
+        if h.moving {
+            h.run_t = h.run_t + dt * 11.0
+        } else {
+            h.run_t = h.run_t + dt * 4.0
+        }
+        vk = arena.maxf(0.0, 1.0 - dt * 8.0)
+        h.vx = h.vx * vk
+        h.vz = h.vz * vk
+        h.x = h.x + (mx * spd + h.vx) * dt
+        h.z = h.z + (mz * spd + h.vz) * dt
+        // R18: the hook reels the knight in (a dash breaks it)
+        if h.pull_t > 0.0 {
+            h.pull_t = h.pull_t - dt
+            k = arena.minf(1.0, dt * 7.5)
+            h.x = h.x + (h.pull_x - h.x) * k
+            h.z = h.z + (h.pull_z - h.z) * k
+            if arena.chance(f, 0.7) { arena.burst(f, "ember", h.x, 0.5, h.z, 1) }
+        }
+        if h.moving && arena.chance(f, dt * 9.0) { arena.burst(f, "puff", h.x, 0.12, h.z, 1) }
+    }
+    // R21: in a roll he faces where he goes
+    want = aim_yaw
+    rate = 22.0
+    if h.dash_t > 0.0 {
+        want = h.dash_yaw
+        rate = 40.0
+    }
+    if !f.dead { h.yaw = h.yaw + arena.angle_off(want, h.yaw) * arena.minf(1.0, dt * rate) }
+    if h.atk_cd > 0.0 { h.atk_cd = h.atk_cd - dt }
+    if !f.dead && (it.attack || (it.held && h.atk_cd <= 0.0)) { _s = slash(f, it) }
+    if h.dash_cd > 0.0 {
+        h.dash_cd = h.dash_cd - dt
+        h.dash_ready = false
+    } else if !h.dash_ready {
+        // R11: the knight's ring lights the instant the roll is back
+        h.dash_ready = true
+        arena.flash(f, h.x, h.z, 2.1, 0x9fe8ff, 0.20)
+    }
+    if h.inv > 0.0 { h.inv = h.inv - dt }
+    if h.fury > 0.0 {
+        h.fury = h.fury - dt
+        if arena.chance(f, dt * 26.0) { arena.burst(f, "fury", h.x + arena.rnd(f, -0.5, 0.5), arena.rnd(f, 0.2, 1.7), h.z + arena.rnd(f, -0.5, 0.5), 1) }
+        if h.fury <= 0.0 {
+            h.fury = 0.01
+            arena.fury_stop(f)
+        }
+    }
+    p = arena.collide(f, h.x, h.z, arena.HERO_R)
+    h.x = p.x
+    h.z = p.z
+    if h.swing < 1.0 { h.swing = arena.minf(1.0, h.swing + dt * 6.5) }
+    step_timers(f, dt)
+    traps.step(f, dt)
+    horde.count_aggro(f)
+    k = 0
+    while k < arena.foe_count(f) {
+        horde.step(f, arena.foe_at(f, k), dt)
+        k = k + 1
+    }
+    separate(f)
+    step_lights(f, dt)
+    // the portal: run into it
+    if f.cleared && !f.dead && arena.hypot(h.x - f.portal_x, h.z - f.portal_z) < 1.25 { win(f) }
+    bounty_tick(f)
+    if f.fov_kick != 0.0 {
+        f.fov_kick = f.fov_kick * arena.maxf(0.0, 1.0 - dt * 7.0)
+        if arena.absf(f.fov_kick) < 0.01 { f.fov_kick = 0.0 }
+    }
+    return dt
+}
+
+// R9/R10: the depth's par, the time bonus, the stars and the score.
+par(f: *Fight) -> float {
+    p = 16.0 + (f.foes_all as float) * 3.4 + ((f.wave_max - 1) as float) * 9.0
+    if f.boss_room { p = p + 14.0 }
+    return p
+}
+
+win(f: *Fight) {
+    if f.won { return }
+    f.won = true
+    pr = par(f)
+    tb = 0
+    if f.time < pr { tb = arena.round_int((pr - f.time) * 3.0) }
+    cap = arena.round_int((f.foes_all as float) * 3.5) + 12
+    if tb > cap { tb = cap }
+    f.time_bonus = tb
+    f.gold = f.gold + tb
+    f.stars = 1
+    if f.hits == 0 { f.stars = 3 } else if f.hits <= 2 { f.stars = 2 }
+    flawless = 0.0
+    if f.hits == 0 { flawless = 1.0 }
+    o = boons.oath(f.oath)
+    base = f.score as float
+    f.score = arena.round_int((base * (1.0 + 0.55 * flawless) + ((tb * 2) as float) + ((f.wave_gold * 3) as float) + ((f.best * 12) as float)) * o.score)
+    arena.sound(f, "win", 1.0)
+    if f.hits == 0 { arena.sound(f, "star", 1.0) }
+    arena.burst(f, "teal", f.portal_x, 1.5, f.portal_z, 40)
+    arena.burst(f, "gold", f.portal_x, 1.2, f.portal_z, 44)
+    arena.flash(f, f.portal_x, f.portal_z, 1.7, 0xffc86a, 0.5)
+    arena.shake(f, 0.75)
+    f.fov_kick = -1.0
+}
+
+// A loss: half the plunder is carried home.
+kept_on_loss(f: *Fight) -> int { return f.gold / 2 }
