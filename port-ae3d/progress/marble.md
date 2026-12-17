@@ -59,6 +59,7 @@ drop), a clean streak.
 | `marble.things` | every part, the cup and the marbles drawn from the sim each frame (a look a kind, as a props block) |
 | `marble.look` | the lamps (key, rim, fill, bounce, the lantern on dark boards, the cup's light), the palette by board, the camera (0.87 rad down, 24 degrees, sliding against the tilt), the shake |
 | `marble.chrome` | the HUD, the level select with each board's thumbnail drawn from its own table, the result panel, the pause panel; toasts and numbers floating off the plate |
+| `marble.sparks` | ae3d.particles bursts: plate dust, brass sparks, gem glitter, pin light, the cup's confetti |
 | `marble.sound` | ae3d.synth voices: the roll, a shelf's click, bumper, gem chime up the chain, skim, drop, cup, win chord, clank, growl, twang, crack, thud, whoosh, warp, the last-ten-seconds alarm, the machinery's drone |
 
 ## Phases
@@ -75,11 +76,15 @@ drop), a clean streak.
 6. Chrome and campaign: done. `p6-play`, `p6-menu`, `p6-done-demo1`.
 7. Sound: voices written and wired to the events; never heard here (every
    run is hidden and silent by rule).
-8. Demos, coverage, polish: twelve demos; the sweep.
+8. Demos, coverage, polish: twelve demos; the sweep; sparks and confetti
+   (`p8-cup`); mouse-drag tilt. Frame rate (1280x720, pilot playing):
+   Vulkan 118-120 on boards 1, 32, 63, 85, 94; OpenGL 82-95 after the holes
+   were merged into three models a board (the press board was 40 before).
+   No `coverage.sh` in the scaffold yet, so coverage is not measured.
 
 ## Tests
 
-`./run_tests.sh marble`: 6 suites.
+`./run_tests.sh marble`: 7 suites, 69 cases, all passing.
 
 - `test_boards` (7): the table: 94 boards in order, board 1's parts, every
   board whole, starts for the multi-marble boards, a warden's path, board 94.
@@ -95,9 +100,22 @@ drop), a clean streak.
   (every gem, over the pulse floors), 9 (two marbles) and 15 (through a
   warp); all 94 boards run 20 s under it with no marble off the plate.
 
+- `test_parts` (20): each part on a board that uses it: bumper, boost,
+  warp, ice, mud, current, belts both ways, chasm and bridge, crumbling
+  slab, one-way gate both ways, key and shutter, rings in order, crusher
+  against the rail, domino toppled into a bridge (and a soft bump that only
+  wobbles it), mortar, warden, hound (hunts, held by its leash), flippers,
+  a time limit running out.
+- `test_scene` (8, headless engine): plate vertex counts for holes and
+  chasms, the chasm walls, shelves and merged hole models built, a taken
+  gem hidden and a rolling marble turning, the HUD's toasts and objective.
+
 Each suite was broken on purpose and seen to fail (the pace factor, the
 clean bonus, the brake, the pin's respawn, the skim count, flawless-once,
-the warp step in the pilot's plan).
+the warp step in the pilot's plan, the gate, the domino threshold, the
+slab's crumble, the hound's leash, the hole segments and chasm walls, the
+gem's hiding, the toast replacement). Not shown to fail: the pilot's wait
+for a pulse tile (board 94 is won without it too).
 
 The full sweep (`build/tests/marble/sweep`, not a suite: 94 boards, 240 s
 each, 3 s of CPU): the pilot wins 61 of 94. It loses where it does not
@@ -117,8 +135,13 @@ ramps it does not aim for.
 - No touch, no mouse-drag tilt (keyboard only), no environment reflections
   on the chrome (no image files: the marble is a bright steel, not a mirror).
 - The room's props (the brass rule, the pencil, the lamp's shaft of air
-  with dust), the confetti, the motion smear and the dust skirts are not
-  drawn yet.
+  with dust), the motion smear, floating dust skirts behind a fast marble,
+  slow-motion zoom on the win, hit-stop shown as freeze (the sim does slow
+  time), the per-board hover magnifier, the mute/streak tags and the
+  original's audio smear are not done.
+- `kit.parts` is instanced, and an instanced model does not follow a tilting
+  parent (ENGINE_GAPS.md, marble section), so the plate's things use
+  `marble.props` (a model a shape) instead.
 
 ## Kit wishes
 
