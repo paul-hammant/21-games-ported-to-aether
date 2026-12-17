@@ -1,12 +1,401 @@
+// hayrun.sim and hayrun.sidejobs: a run from the countdown to the card:
+// the launch, the clock, the clean-driving combo, the barn, the stars and
+// the ranks, the side jobs, and the autopilot driving whole contracts
+// through the real rules. Pure.
+
 import std.spec
+import std.list
 import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
 import hayrun.run
-import hayrun.run (Run, Controls)
+import hayrun.run (Run, Controls, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.gates
+import hayrun.gates (Gate)
+import hayrun.sidejobs
+import hayrun.sidejobs (Job)
 import hayrun.sim
+import hayrun.sim (AutoDrive)
+
+const DT = 0.016666667
+
+keys(thr: float) -> *Controls {
+    c = heap.new(Controls)
+    c.thr = thr
+    return c
+}
+
+// A run stepped `seconds` with the keys held; the frame's words kept.
+play(r: *Run, c: *Controls, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        sim.step(r, c, DT)
+        t = t + DT
+    }
+}
+
+// A run past its countdown, at rest.
+going(index: int) -> *Run {
+    r = sim.open(index, 1)
+    sim.begin(r)
+    r.cd = 0.0
+    r.launched = true
+    juice.clear(run.fx_of(r))
+    return r
+}
+
+// The rig set on the lane at sample i at speed v.
+put(r: *Run, i: int, v: float) {
+    road = run.road_of(r)
+    r.x = route.x_at(road, i)
+    r.z = route.z_at(road, i)
+    r.a = route.heading(road, i)
+    r.theta = r.a
+    r.prev_theta = r.a
+    r.road_i = i
+    r.v = v
+}
+
+// A contract driven by the autopilot to its card.
+driven(index: int) -> *Run {
+    r = sim.open(index, 1)
+    a = sim.auto_new()
+    a.on = true
+    sim.begin(r)
+    t = 0.0
+    while r.state != run.OVER && t < 300.0 {
+        sim.step(r, sim.auto_drive(a, r, DT), DT)
+        juice.settle(run.fx_of(r), DT)
+        juice.clear(run.fx_of(r))
+        t = t + DT
+    }
+    return r
+}
+
+starting(fw: @keep ptr) {
+    spec.describe(fw, "the start") {
+        spec.it("waits in the menu until it is begun") callback {
+            r = sim.open(0, 1)
+            c = keys(1.0)
+            play(r, c, 1.0)
+            spec.assert_eq(r.state, run.MENU)
+            spec.assert_near(r.v, 0.0, 0.0)
+            spec.assert_near(r.time_left, 124.0, 0.0)
+        }
+        spec.it("counts 3, 2, 1 over 1.8 s with the clock held, then GO") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            c = keys(0.0)
+            play(r, c, 1.7)
+            fx = run.fx_of(r)
+            spec.assert_eq(juice.heard(fx, juice.BANNER, "3"), 1)
+            spec.assert_eq(juice.heard(fx, juice.BANNER, "2"), 1)
+            spec.assert_eq(juice.heard(fx, juice.BANNER, "1"), 1)
+            spec.assert_eq(juice.heard(fx, juice.BANNER, "GO!"), 0)
+            spec.assert_near(r.time_left, 124.0, 0.0)
+            spec.assert_near(r.v, 0.0, 0.0)
+            play(r, c, 0.2)
+            spec.assert_eq(juice.heard(fx, juice.BANNER, "GO!"), 1)
+            spec.assert_true(r.time_left < 124.0)
+            spec.assert_true(r.v > 1.0)
+        }
+        spec.it("launches harder with the throttle held through the countdown") callback {
+            idle = sim.open(0, 1)
+            sim.begin(idle)
+            play(idle, keys(0.0), 1.8)
+            held = sim.open(0, 1)
+            sim.begin(held)
+            play(held, keys(1.0), 1.8)
+            spec.assert_true(held.v > idle.v + 4.0)
+            spec.assert_eq(juice.heard(run.fx_of(held), juice.POPUP, "PERFECT LAUNCH"), 1)
+            spec.assert_eq(juice.heard(run.fx_of(idle), juice.POPUP, "PERFECT LAUNCH"), 0)
+        }
+        spec.it("says what the contract wants") callback {
+            r = sim.open(3, 1)
+            sim.begin(r)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "CONTRACT 4: deliver 7 bales in 114s"), 1)
+        }
+    }
+}
+
+the_clock(fw: @keep ptr) {
+    spec.describe(fw, "the clock and the combo") {
+        spec.it("runs down, ticks through the last ten seconds, and fails the run at nought") callback {
+            r = going(0)
+            r.time_left = 3.0
+            c = keys(0.0)
+            play(r, c, 2.5)
+            spec.assert_eq(r.state, run.PLAY)
+            spec.assert_true(juice.heard(run.fx_of(r), juice.SOUND, "tick") >= 2)
+            play(r, c, 1.0)
+            spec.assert_eq(r.state, run.OVER)
+            spec.assert_true(!r.won)
+            spec.assert_eq(r.fail, run.FAIL_TIME)
+            spec.assert_eq(r.stars, 0)
+            spec.assert_str_eq(sim.title(r), "Out of time!")
+        }
+        spec.it("pays 5 points every 20 m") callback {
+            r = going(0)
+            r.v = 10.0
+            c = keys(0.6)
+            play(r, c, 3.0)
+            spec.assert_eq(r.score, 5)
+        }
+        spec.it("builds the combo with every six clean seconds, to four at most") callback {
+            r = going(0)
+            r.v = 8.0
+            r.smooth_t = 5.95
+            c = keys(0.5)
+            play(r, c, 0.2)
+            spec.assert_eq(r.combo, 2)
+            spec.assert_eq(r.clean_bonus, 200)
+            r.combo = 4
+            r.smooth_t = 5.95
+            play(r, c, 0.2)
+            spec.assert_eq(r.combo, 4)
+            spec.assert_eq(r.clean_bonus, 600)
+            spec.assert_eq(r.max_combo, 4)
+        }
+        spec.it("does not build it standing still or off the lane") callback {
+            r = going(0)
+            r.smooth_t = 3.0
+            play(r, keys(0.0), 0.5)
+            spec.assert_true(r.smooth_t < 3.0)
+        }
+        spec.it("holds the world nearly still through a hit-stop") callback {
+            r = going(0)
+            r.v = 10.0
+            run.hit_stop(r, 0.5)
+            z = r.z
+            play(r, keys(0.0), 0.2)
+            spec.assert_true(num.abs(r.z - z) < 0.5)
+        }
+    }
+}
+
+the_barn(fw: @keep ptr) {
+    spec.describe(fw, "the barn") {
+        spec.it("takes the load on the pad, paid by the combo, and wins the contract") callback {
+            r = going(0)
+            put(r, 893, 6.0)
+            r.combo = 2
+            r.time_left = 60.0
+            c = keys(0.0)
+            play(r, c, 1.5)
+            spec.assert_eq(r.state, run.DELIVER)
+            spec.assert_eq(r.delivered, 6)
+            spec.assert_true(r.score >= 1800)
+            play(r, c, 4.0)
+            spec.assert_eq(r.state, run.OVER)
+            spec.assert_true(r.won)
+            spec.assert_true(r.perfect)
+            spec.assert_true(r.time_bonus > 550 && r.time_bonus <= 650)
+            spec.assert_true(num.abs(r.v) < 0.5)
+        }
+        spec.it("fails a rig that brings too few") callback {
+            r = going(3)
+            put(r, 893, 6.0)
+            k = 3
+            while k < run.SLOTS {
+                run.bale_at(r, k).st = run.B_NONE
+                k = k + 1
+            }
+            play(r, keys(0.0), 6.0)
+            spec.assert_eq(r.state, run.OVER)
+            spec.assert_true(!r.won)
+            spec.assert_eq(r.fail, run.FAIL_BALES)
+            spec.assert_str_eq(sim.title(r), "Only 3 of 7 bales delivered")
+            spec.assert_eq(r.time_bonus, 0)
+        }
+        spec.it("gives one star for the quota, two with time or a bale to spare, three for the lot") callback {
+            r = going(3)
+            l = run.level_of(r)
+            r.delivered = 7
+            r.lost = 1
+            r.time_left = 10.0
+            spec.assert_eq(sim.stars_for(r), 1)
+            r.time_left = l.time * 0.3
+            spec.assert_eq(sim.stars_for(r), 2)
+            r.time_left = 10.0
+            r.delivered = 8
+            spec.assert_eq(sim.stars_for(r), 2)
+            r.lost = 0
+            r.time_left = l.time * 0.2
+            r.gates_hit = 5
+            spec.assert_eq(sim.stars_for(r), 2)
+            r.gates_hit = 6
+            spec.assert_eq(sim.stars_for(r), 3)
+            r.gates_hit = 4
+            r.time_left = l.time * 0.31
+            spec.assert_eq(sim.stars_for(r), 3)
+        }
+        spec.it("stars the rush by the seconds left") callback {
+            r = going(22)
+            r.delivered = 8
+            r.time_left = 9.0
+            spec.assert_eq(sim.stars_for(r), 1)
+            r.time_left = 12.0
+            spec.assert_eq(sim.stars_for(r), 2)
+            r.time_left = 18.0
+            spec.assert_eq(sim.stars_for(r), 3)
+            r.delivered = 7
+            spec.assert_eq(sim.stars_for(r), 2)
+        }
+        spec.it("ranks S only a perfect load on the gates' lines") callback {
+            r = going(3)
+            r.perfect = true
+            r.gates_perfect = 5
+            spec.assert_str_eq(sim.rank_for(r, 3), "S")
+            r.gates_perfect = 4
+            spec.assert_str_eq(sim.rank_for(r, 3), "A")
+            spec.assert_str_eq(sim.rank_for(r, 2), "B")
+            spec.assert_str_eq(sim.rank_for(r, 1), "C")
+        }
+        spec.it("tells a win what its next star wants") callback {
+            r = going(3)
+            r.won = true
+            r.stars = 1
+            r.delivered = 7
+            r.lost = 1
+            r.gates_hit = 2
+            r.time_left = 5.0
+            spec.assert_str_eq(sim.next_star(r), "bring the full load (8) + lose no bales")
+            r.delivered = 8
+            r.lost = 0
+            spec.assert_str_eq(sim.next_star(r), "take 6 of the 8 gates + arrive with time to spare")
+            r.stars = 3
+            spec.assert_str_eq(sim.next_star(r), "")
+        }
+        spec.it("sums the card once") callback {
+            r = going(0)
+            r.delivered = 6
+            r.time_left = 20.0
+            r.score = 1000
+            sim.finish(r, true, run.FAIL_NONE)
+            first = r.score
+            sim.finish(r, true, run.FAIL_NONE)
+            spec.assert_eq(r.score, first)
+            spec.assert_eq(first, 1000 + 200 + 600 + r.keep_pay)
+        }
+    }
+}
+
+side_jobs(fw: @keep ptr) {
+    spec.describe(fw, "side jobs") {
+        spec.it("are one to keep and one to get, the same every time for a contract") callback {
+            a = sim.open(9, 1)
+            b = sim.open(9, 77)
+            spec.assert_eq(sidejobs.count(a), 2)
+            spec.assert_true(sidejobs.job_at(a, 0).keep)
+            spec.assert_true(!sidejobs.job_at(a, 1).keep || sidejobs.job_at(a, 1).id == sidejobs.CLEAN)
+            spec.assert_eq(sidejobs.job_at(a, 0).id, sidejobs.job_at(b, 0).id)
+            spec.assert_eq(sidejobs.job_at(a, 1).id, sidejobs.job_at(b, 1).id)
+        }
+        spec.it("offer only what a contract has") callback {
+            first = levels.get(0)
+            spec.assert_true(!sidejobs.offered(sidejobs.GOLD, first))
+            spec.assert_true(!sidejobs.offered(sidejobs.AIR, first))
+            spec.assert_true(!sidejobs.offered(sidejobs.NEAR, first))
+            spec.assert_true(sidejobs.offered(sidejobs.GATES, first))
+            spec.assert_true(sidejobs.offered(sidejobs.AIR, levels.get(9)))
+            spec.assert_eq(sidejobs.goal_of(sidejobs.GATES, first), 6)
+            spec.assert_eq(sidejobs.goal_of(sidejobs.PERF, first), 3)
+            spec.assert_eq(sidejobs.goal_of(sidejobs.STRAY, levels.get(12)), 4)
+        }
+        spec.it("pay 400 the moment a job is got, once") callback {
+            r = going(0)
+            list.clear(r.jobs)
+            j = sidejobs.job_new(sidejobs.FAST, run.level_of(r))
+            list.add_raw(r.jobs, j as ptr)
+            r.top_speed = 49.0
+            sidejobs.update(r)
+            spec.assert_eq(r.score, 0)
+            spec.assert_str_eq(sidejobs.value(r, j), "49 km/h")
+            r.top_speed = 51.0
+            sidejobs.update(r)
+            sidejobs.update(r)
+            spec.assert_eq(r.score, 400)
+            spec.assert_eq(r.job_pay, 400)
+            spec.assert_eq(sidejobs.done(r), 1)
+        }
+        spec.it("hold a kept job five seconds before it reads OK, and break it for good") callback {
+            r = going(0)
+            list.clear(r.jobs)
+            j = sidejobs.job_new(sidejobs.KEEP, run.level_of(r))
+            list.add_raw(r.jobs, j as ptr)
+            r.used = 2.0
+            sidejobs.update(r)
+            spec.assert_str_eq(sidejobs.value(r, j), "HOLD")
+            r.used = 6.0
+            sidejobs.update(r)
+            spec.assert_str_eq(sidejobs.value(r, j), "OK")
+            spec.assert_eq(sidejobs.kept_pay(r), 400)
+            r.lost = 1
+            sidejobs.update(r)
+            spec.assert_str_eq(sidejobs.value(r, j), "BROKEN")
+            spec.assert_eq(sidejobs.kept_pay(r), 0)
+            r.lost = 0
+            sidejobs.update(r)
+            spec.assert_true(j.broke)
+            spec.assert_eq(sidejobs.done(r), 0)
+        }
+    }
+}
+
+autopilot(fw: @keep ptr) {
+    spec.describe(fw, "the autopilot, through the real rules") {
+        spec.it("does nothing when it is off") callback {
+            r = going(0)
+            a = sim.auto_new()
+            c = sim.auto_drive(a, r, DT)
+            spec.assert_near(c.thr, 0.0, 0.0)
+            spec.assert_near(c.steer, 0.0, 0.0)
+        }
+        spec.it("slows for the bends ahead") callback {
+            r = going(0)
+            first = sim.bend_ahead(r)
+            spec.assert_true(first > 0.15)
+            put(r, 890, 5.0)
+            spec.assert_true(sim.bend_ahead(r) < first * 0.5)
+        }
+        spec.it("delivers the first contract with every bale, through every gate, for three stars") callback {
+            r = driven(0)
+            spec.assert_true(r.won)
+            spec.assert_eq(r.delivered, 6)
+            spec.assert_eq(r.lost, 0)
+            spec.assert_eq(r.gates_hit, 8)
+            spec.assert_eq(r.stars, 3)
+            spec.assert_true(r.used > 60.0 && r.used < 124.0)
+            spec.assert_true(r.prog > 0.98)
+        }
+        spec.it("reaches the barn on the last contract, past ice, trains, bulls and barriers") callback {
+            r = driven(21)
+            spec.assert_true(r.fail != run.FAIL_TIME)
+            spec.assert_true(r.prog > 0.98)
+            spec.assert_true(r.delivered >= 4)
+            spec.assert_true(r.gates_hit >= 6)
+        }
+        spec.it("reaches the barn in the Hay Rush on what the gates add to 62 seconds") callback {
+            r = driven(22)
+            spec.assert_true(r.prog > 0.98)
+            spec.assert_true(r.used > 62.0)
+        }
+    }
+}
 
 main() {
     fw = spec.init()
-    r = sim.open(0, 1)
-    println("opened ${r.loaded}")
+    println("hayrun.sim, hayrun.sidejobs")
+    starting(fw)
+    the_clock(fw)
+    the_barn(fw)
+    side_jobs(fw)
+    autopilot(fw)
     return spec.run_summary(fw)
 }

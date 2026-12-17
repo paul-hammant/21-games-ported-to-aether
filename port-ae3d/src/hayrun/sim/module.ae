@@ -28,6 +28,7 @@ import hayrun.drive
 import hayrun.sidejobs
 
 extern atan2(y: float, x: float) -> float
+extern fmod(x: float, y: float) -> float
 
 // A contract's run, its lane laid from its seed. `seed` is for what is
 // random while driving.
@@ -349,18 +350,6 @@ auto_drive(a: *AutoDrive, r: *Run, dt: float) -> *Controls {
         h = things.thing_at(r, k)
         gap = h.i - r.road_i
         if h.on {
-            if h.solid && h.kind != things.BARRIER && h.kind != things.BULL && gap > -4 && gap < 34 {
-                side = route.lateral(road, h.i, h.x, h.z)
-                if side > want - 5.0 && side < want + 5.0 {
-                    if side > 0.0 { want = side - 5.2 } else { want = side + 5.2 }
-                }
-                if h.kind == things.COW || h.kind == things.SHEEP { out.horn = true }
-            }
-            if h.kind == things.SHEEP && !h.fled && gap > 0 && gap < 24 { out.horn = true }
-            if h.kind == things.BULL && (h.state == things.ALERT || h.state == things.CHARGE) { out.horn = true }
-            if h.kind == things.BARRIER && gap > 2 && gap < 26 && h.ang < 0.8 && h.flung <= 0.0 { wait = true }
-            if h.kind == things.CROSS && gap > 3 && gap < 30 && h.state != things.IDLE { wait = true }
-            if h.kind == things.CROSS && gap > 3 && gap < 30 && h.state == things.IDLE && h.ph < 1.2 { wait = true }
             if (h.kind == things.PRIZE || h.kind == things.STRAY) && gap > 0 && gap < 40 {
                 side2 = route.lateral(road, h.i, h.x, h.z)
                 if num.abs(side2) < 6.0 && run.free_slot(r) >= 0 {
@@ -368,18 +357,53 @@ auto_drive(a: *AutoDrive, r: *Run, dt: float) -> *Controls {
                     vmax = num.least(vmax, 10.0)
                 }
             }
-            if h.kind == things.FROST && gap > -8 && gap < 14 { vmax = num.least(vmax, 9.0) }
-            if h.kind == things.RAMP && gap > 0 && gap < 30 {
+            if h.kind == things.RAMP && gap > 0 && gap < 36 {
                 side3 = route.lateral(road, h.i, h.x, h.z)
-                if num.abs(side3 - want) < 4.0 {
-                    if side3 > 0.0 { want = side3 - 4.6 } else { want = side3 + 4.6 }
+                if num.abs(side3 - want) < 4.2 {
+                    if side3 > 0.0 { want = side3 - 4.4 } else { want = side3 + 4.4 }
                 }
             }
+            if h.solid && h.kind != things.BARRIER && h.kind != things.BULL && h.kind != things.TRUCK && gap > -8 && gap < 46 {
+                side = route.lateral(road, h.i, h.x, h.z)
+                reach = h.cr + 2.6
+                if side > want - reach && side < want + reach {
+                    if side > 0.0 { want = side - reach } else { want = side + reach }
+                    vmax = num.least(vmax, 9.0)
+                }
+                if h.kind == things.COW || h.kind == things.SHEEP { out.horn = true }
+            }
+            if h.kind == things.TRUCK && gap > -4 && gap < 70 {
+                want = -3.8
+                vmax = num.least(vmax, 10.0)
+            }
+            if h.kind == things.SHEEP && !h.fled && gap > 0 && gap < 30 { out.horn = true }
+            if h.kind == things.BULL && (h.state == things.ALERT || h.state == things.CHARGE) { out.horn = true }
+            if h.kind == things.BARRIER && gap > 0 && gap < 40 && h.flung <= 0.0 {
+                // through if the arm will be up when the rig gets there
+                eta = ((gap as float) * road.seg) / num.most(run.speed(r), 4.0)
+                cyc = fmod(h.t + eta, things.BARRIER_CYCLE)
+                open = cyc > 5.9 || cyc < 0.9
+                if !open {
+                    vmax = num.least(vmax, 5.0)
+                    if gap < 9 { wait = true }
+                }
+            }
+            if h.kind == things.CROSS && gap > 0 && gap < 34 {
+                busy = h.state != things.IDLE || h.ph < 2.2
+                if busy {
+                    vmax = num.least(vmax, 6.0)
+                    if gap < 12 { wait = true }
+                }
+            }
+            if h.kind == things.FROST && gap > -8 && gap < 16 { vmax = num.least(vmax, 9.0) }
+            if h.kind == things.FORD && gap > -8 && gap < 12 { vmax = num.least(vmax, 11.0) }
         }
         k = k + 1
     }
-    a.aim = num.damp(a.aim, num.clamp(want, -5.0, 5.0), 3.0, dt)
-    look = num.least_int(route.N, r.road_i + 15)
+    want = num.clamp(want, -5.2, 5.2)
+    a.aim = num.damp(a.aim, want, 2.4, dt)
+    if num.abs(want - r.lat) > 2.5 { vmax = num.least(vmax, 9.5) }
+    look = num.least_int(route.N, r.road_i + 10 + ((run.speed(r) * 0.7) as int))
     tx = route.side_x(road, look, a.aim)
     tz = route.side_z(road, look, a.aim)
     if r.prog > 0.975 {
@@ -387,10 +411,11 @@ auto_drive(a: *AutoDrive, r: *Run, dt: float) -> *Controls {
         tz = route.YARD_Z
     }
     da = num.wrap_angle(atan2(tx - r.x, tz - r.z) - r.a)
-    out.steer = num.clamp(da * 2.5, -1.0, 1.0)
-    if r.load_warn > 0.5 { vmax = num.least(vmax, run.speed(r) - 0.5) }
+    out.steer = num.clamp(da * 2.2, -1.0, 1.0)
+    if r.load_warn > 0.45 { vmax = num.least(vmax, run.speed(r) - 0.5) }
+    if r.off_road { vmax = num.least(vmax, 7.0) }
     if wait { vmax = 0.0 }
     if r.v < vmax { out.thr = 1.0 }
-    if r.v > vmax + 2.5 || (wait && r.v > 0.3) { out.thr = -1.0 }
+    if r.v > vmax + 2.0 || (wait && r.v > 0.3) { out.thr = -1.0 }
     return out
 }

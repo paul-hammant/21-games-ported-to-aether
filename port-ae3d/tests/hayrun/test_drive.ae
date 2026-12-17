@@ -1,0 +1,533 @@
+// hayrun.drive and hayrun.load: the rig's motion and the bales' as numbers
+// from the original. Pure: a run stepped by hand.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import hayrun.levels
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Controls, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+import hayrun.drive
+import hayrun.sim
+
+const DT = 0.016666667
+
+// A run under way, its countdown over, nothing on the lane.
+going(index: int) -> *Run {
+    r = run.fresh(index, 1)
+    r.state = run.PLAY
+    return r
+}
+
+keys(thr: float, steer: float) -> *Controls {
+    c = heap.new(Controls)
+    c.thr = thr
+    c.steer = steer
+    return c
+}
+
+// The tractor driven for `seconds`.
+motor(r: *Run, c: *Controls, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        drive.motion(r, c, true, DT)
+        drive.lane(r, DT)
+        drive.trailer(r, DT)
+        t = t + DT
+    }
+}
+
+// The rig set on the lane at sample i, `side` metres right, at speed v.
+put(r: *Run, i: int, side: float, v: float) {
+    road = run.road_of(r)
+    r.x = route.side_x(road, i, side)
+    r.z = route.side_z(road, i, side)
+    r.a = route.heading(road, i)
+    r.theta = r.a
+    r.prev_theta = r.a
+    r.road_i = i
+    r.v = v
+}
+
+// The whole frame's load step, `seconds` long, with the rig's own motion.
+ride(r: *Run, c: *Controls, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        drive.motion(r, c, true, DT)
+        drive.lane(r, DT)
+        drive.trailer(r, DT)
+        load.update(r, DT)
+        juice.clear(run.fx_of(r))
+        t = t + DT
+    }
+}
+
+driving(fw: @keep ptr) {
+    spec.describe(fw, "driving") {
+        spec.it("starts at the lane's head facing north with the trailer behind") callback {
+            r = run.fresh(0, 1)
+            spec.assert_near(r.x, 0.0, 0.0)
+            spec.assert_near(r.z, 6.0, 0.0)
+            spec.assert_near(r.a, num.PI, 0.0)
+            spec.assert_near(run.hitch_z(r), 8.6, 0.0001)
+            spec.assert_near(run.deck_z(r, 0.0, -4.8), 13.4, 0.0001)
+        }
+        spec.it("does not drive when it cannot") callback {
+            r = going(0)
+            c = keys(1.0, 0.0)
+            drive.motion(r, c, false, DT)
+            spec.assert_near(r.v, 0.0, 0.0)
+        }
+        spec.it("pulls away at 8 m/s2 and tops out under 16.5") callback {
+            r = going(0)
+            c = keys(1.0, 0.0)
+            drive.motion(r, c, true, 0.01)
+            spec.assert_near(r.v, 0.08, 0.002)
+            motor(r, c, 3.0)
+            spec.assert_true(r.v > 12.5)
+            spec.assert_true(r.v <= 16.5)
+        }
+        spec.it("brakes at 11.5 m/s2 and then backs up, to 7 at most") callback {
+            r = going(0)
+            r.v = 10.0
+            c = keys(-1.0, 0.0)
+            drive.motion(r, c, true, 0.1)
+            spec.assert_near(r.v, 8.78, 0.05)
+            motor(r, c, 6.0)
+            spec.assert_true(r.v < -3.0)
+            spec.assert_true(r.v >= -7.0)
+        }
+        spec.it("coasts down with no pedal") callback {
+            r = going(0)
+            r.v = 10.0
+            c = keys(0.0, 0.0)
+            motor(r, c, 1.0)
+            spec.assert_true(r.v < 8.0 && r.v > 6.5)
+        }
+        spec.it("has less engine off the lane, in a ford and on ice") callback {
+            r = going(0)
+            spec.assert_near(drive.grip(r), 1.0, 0.0)
+            r.off_road = true
+            spec.assert_near(drive.grip(r), 0.74, 0.0001)
+            r.in_ford = true
+            r.on_ice = true
+            spec.assert_near(drive.grip(r), 0.74 * 0.72 * 0.4, 0.0001)
+        }
+        spec.it("turns the wheel less the faster it goes, more in a handbrake slide") callback {
+            spec.assert_near(drive.steer_most(0.0, false), 0.44, 0.0001)
+            spec.assert_near(drive.steer_most(16.5, false), 0.205, 0.0001)
+            spec.assert_near(drive.steer_most(16.5, true), 0.205 * 1.18, 0.0001)
+        }
+        spec.it("turns left with the wheel wound left (its heading grows)") callback {
+            r = going(0)
+            r.v = 8.0
+            c = keys(0.3, 1.0)
+            a0 = r.a
+            motor(r, c, 1.0)
+            spec.assert_true(r.a > a0 + 0.5)
+            spec.assert_true(r.steer > 0.2)
+            spec.assert_true(r.x < -1.0)
+        }
+        spec.it("holds its speed in a handbrake slide and stops hard without one") callback {
+            r = going(0)
+            r.v = 12.0
+            c = keys(0.0, 0.0)
+            c.hand = true
+            drive.motion(r, c, true, 0.1)
+            spec.assert_near(r.v, 12.0 - 0.19 - 12.0 * 0.026 - 0.1, 0.1)
+            slow = going(0)
+            slow.v = 3.0
+            drive.motion(slow, c, true, 0.1)
+            spec.assert_true(slow.v < 2.35)
+        }
+    }
+}
+
+the_lane(fw: @keep ptr) {
+    spec.describe(fw, "the lane under the rig") {
+        spec.it("knows where the rig is along and across it") callback {
+            r = going(0)
+            put(r, 400, 3.0, 0.0)
+            drive.lane(r, DT)
+            spec.assert_eq(r.road_i, 400)
+            spec.assert_near(r.lat, 3.0, 0.05)
+            spec.assert_true(!r.off_road)
+            spec.assert_near(r.prog, 400.0 / 900.0, 0.002)
+        }
+        spec.it("is off the lane past 8.5 m, but never at the two yards") callback {
+            r = going(0)
+            put(r, 400, 9.5, 0.0)
+            drive.lane(r, DT)
+            spec.assert_true(r.off_road)
+            put(r, 890, 12.0, 0.0)
+            drive.lane(r, DT)
+            spec.assert_true(!r.off_road)
+        }
+        spec.it("takes a second off the clock for each second off the lane, after 1.6") callback {
+            r = going(0)
+            put(r, 400, 20.0, 0.0)
+            r.combo = 3
+            t0 = r.time_left
+            k = 0
+            while k < 90 {
+                drive.lane(r, DT)
+                k = k + 1
+            }
+            spec.assert_near(r.time_left, t0, 0.0)
+            while k < 170 {
+                drive.lane(r, DT)
+                k = k + 1
+            }
+            spec.assert_near(r.time_left, t0 - 1.0, 0.0)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.POPUP, "-1s"), 1)
+        }
+        spec.it("pulls the rig back from the verge") callback {
+            r = going(0)
+            put(r, 400, 11.0, 0.0)
+            drive.lane(r, DT)
+            lat0 = r.lat
+            drive.lane(r, DT)
+            spec.assert_true(r.lat < lat0)
+        }
+        spec.it("winches a rig stuck deep in a field back to the middle, for 4 s") callback {
+            r = going(0)
+            put(r, 400, 22.0, 0.0)
+            t0 = r.time_left
+            k = 0
+            while k < 240 {
+                drive.lane(r, DT)
+                k = k + 1
+            }
+            spec.assert_near(r.lat, 0.0, 0.2)
+            spec.assert_true(r.time_left < t0 - 4.0)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.SOUND, "winch"), 1)
+        }
+        spec.it("notices the wrong way") callback {
+            r = going(0)
+            put(r, 400, 0.0, 6.0)
+            r.a = r.a + num.PI
+            k = 0
+            while k < 60 {
+                drive.lane(r, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.wrong_way > 0.8)
+        }
+    }
+}
+
+hops(fw: @keep ptr) {
+    spec.describe(fw, "humps and flight") {
+        spec.it("kicks the rig up over a hump and knocks the load") callback {
+            r = going(0)
+            road = run.road_of(r)
+            r.x = route.bump_x(road, 0)
+            r.z = route.bump_z(road, 0)
+            r.v = 14.0
+            drive.bumps(r, DT)
+            spec.assert_true(r.hop_v > 4.0)
+            spec.assert_true(r.v < 14.0 && r.v > 12.0)
+            spec.assert_true(num.abs(run.bale_at(r, 0).lvx) > 0.5)
+            drive.bumps(r, DT)
+            spec.assert_true(r.v > 12.0)
+        }
+        spec.it("springs back down, never above 0.9 m") callback {
+            r = going(0)
+            r.hop_v = 30.0
+            top = 0.0
+            k = 0
+            while k < 240 {
+                drive.hop(r, DT)
+                top = num.most(top, r.hop)
+                k = k + 1
+            }
+            spec.assert_near(top, 0.9, 0.0001)
+            spec.assert_near(r.hop, 0.0, 0.01)
+        }
+        spec.it("flies off a kicker and pays for big air on landing") callback {
+            r = going(0)
+            r.air_t = 1.0
+            r.air_v = 10.0
+            r.hop = 0.1
+            k = 0
+            while r.air_t > 0.0 && k < 600 {
+                drive.hop(r, DT)
+                k = k + 1
+            }
+            spec.assert_true(r.best_air > 1.2 && r.best_air < 1.5)
+            spec.assert_true(r.score >= 150)
+            spec.assert_near(r.hop, 0.0, 0.0)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.SOUND, "land"), 1)
+        }
+    }
+}
+
+crashes(fw: @keep ptr) {
+    spec.describe(fw, "what the rig hits") {
+        spec.it("stops nearly dead head-on into a tree, knocks the load and loses the combo") callback {
+            r = going(0)
+            put(r, 400, 0.0, 12.0)
+            _w = things.wall(r, things.TREE, r.x + sin_of(r.a) * 2.0, r.z + cos_of(r.a) * 2.0, 1.0)
+            r.combo = 3
+            drive.collide(r)
+            spec.assert_true(r.v < 12.0 * 0.25)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(r.hit_cool > 0.0)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "CRASH!"), 1)
+            spec.assert_true(num.hypot(r.x - things.wall_at(r, 0).x, r.z - things.wall_at(r, 0).z) >= 2.849)
+        }
+        spec.it("barely slows through a fence post") callback {
+            r = going(0)
+            put(r, 400, 0.0, 12.0)
+            _w = things.wall(r, things.FENCE, r.x + sin_of(r.a) * 1.5, r.z + cos_of(r.a) * 1.5, 0.6)
+            r.combo = 3
+            drive.collide(r)
+            spec.assert_true(r.v > 12.0 * 0.79)
+            spec.assert_eq(r.combo, 3)
+        }
+        spec.it("does not hit what is not solid") callback {
+            r = going(0)
+            put(r, 400, 0.0, 12.0)
+            w = things.wall(r, things.TREE, r.x, r.z + 0.5, 1.0)
+            w.solid = false
+            drive.collide(r)
+            spec.assert_near(r.v, 12.0, 0.0)
+        }
+        spec.it("knows a sheep it runs down") callback {
+            r = going(8)
+            put(r, 400, 0.0, 8.0)
+            h = things.add(r, things.SHEEP, r.x + sin_of(r.a) * 1.5, r.z + cos_of(r.a) * 1.5)
+            h.solid = true
+            h.cr = 1.05
+            r.score = 1000
+            drive.collide(r)
+            spec.assert_true(h.down)
+            spec.assert_eq(r.score, 750)
+        }
+        spec.it("clips the trailer on a tree it swings into") callback {
+            r = going(0)
+            put(r, 400, 0.0, 9.0)
+            r.combo = 2
+            _w = things.wall(r, things.TREE, run.hitch_x(r) - sin_of(r.theta) * 6.4 + 1.5, run.hitch_z(r) - cos_of(r.theta) * 6.4, 1.0)
+            drive.trailer_collide(r)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.POPUP, "TRAILER CLIPPED"), 1)
+            spec.assert_true(r.v < 9.0)
+        }
+    }
+}
+
+the_trailer(fw: @keep ptr) {
+    spec.describe(fw, "the trailer") {
+        spec.it("follows the tractor round a bend and straightens after it") callback {
+            r = going(0)
+            r.v = 6.0
+            c = keys(0.4, 1.0)
+            motor(r, c, 1.5)
+            swing = num.wrap_angle(r.theta - r.a)
+            spec.assert_true(swing < -0.15)
+            c.steer = 0.0
+            motor(r, c, 6.0)
+            spec.assert_near(num.wrap_angle(r.theta - r.a), 0.0, 0.05)
+        }
+        spec.it("never swings past 0.9 rad") callback {
+            r = going(0)
+            r.v = 5.0
+            c = keys(0.5, 1.0)
+            worst = 0.0
+            t = 0.0
+            while t < 12.0 {
+                motor(r, c, DT)
+                worst = num.most(worst, num.abs(num.wrap_angle(r.theta - r.a)))
+                t = t + DT
+            }
+            spec.assert_true(worst <= 0.9001)
+        }
+    }
+}
+
+the_load(fw: @keep ptr) {
+    spec.describe(fw, "the load") {
+        spec.it("stacks a contract's bales three across, the seventh and eighth on top") callback {
+            r = run.fresh(3, 1)
+            spec.assert_eq(run.count_loaded(r), 8)
+            spec.assert_near(run.slot_x(0), -1.42, 0.0)
+            spec.assert_near(run.slot_x(5), 1.42, 0.0)
+            spec.assert_true(run.slot_top(6) && run.slot_top(7) && !run.slot_top(8))
+            spec.assert_near(run.slot_y(6), 2.95, 0.0001)
+            spec.assert_eq(run.count_loaded(run.fresh(0, 1)), 6)
+        }
+        spec.it("stays put on a straight at a steady speed") callback {
+            r = going(3)
+            r.v = 12.0
+            c = keys(0.55, 0.0)
+            ride(r, c, 4.0)
+            spec.assert_eq(r.lost, 0)
+            spec.assert_near(run.bale_at(r, 0).lx, -1.42, 0.02)
+            spec.assert_eq(r.slide_count, 0)
+        }
+        spec.it("stays aboard through a full-lock corner at a careful speed") callback {
+            r = going(3)
+            r.v = 7.0
+            c = keys(0.3, 1.0)
+            ride(r, c, 3.0)
+            spec.assert_eq(r.lost, 0)
+        }
+        spec.it("goes over the rail when jolted past the spill speed") callback {
+            r = going(3)
+            load.jolt(r, 4.5, 0.0)
+            c = keys(0.0, 0.0)
+            ride(r, c, 1.0)
+            spec.assert_true(r.lost >= 1)
+            spec.assert_eq(r.loaded, 8 - r.lost)
+        }
+        spec.it("bounces off the rail below the spill speed") callback {
+            r = going(0)
+            b = run.bale_at(r, 2)
+            b.lvx = 1.8
+            c = keys(0.0, 0.0)
+            ride(r, c, 1.0)
+            spec.assert_eq(r.lost, 0)
+            spec.assert_true(b.lx <= run.HX + 0.0001)
+        }
+        spec.it("charges 100 a bale, breaks the combo and says so") callback {
+            r = going(3)
+            r.score = 500
+            r.combo = 4
+            load.drop(r, run.bale_at(r, 0), false)
+            spec.assert_eq(r.score, 400)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_eq(r.lost, 1)
+            spec.assert_eq(run.bale_at(r, 0).st, run.B_AIR)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "hay bale lost!"), 1)
+            load.drop(r, run.bale_at(r, 1), true)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "2 bales lost!"), 1)
+        }
+        spec.it("slides more easily in the rain and on ice") callback {
+            dry = going(0)
+            wet = going(4)
+            icy = going(0)
+            icy.on_ice = true
+            load.jolt(dry, 1.5, 0.0)
+            load.jolt(wet, 1.5, 0.0)
+            load.jolt(icy, 1.5, 0.0)
+            k = 0
+            while k < 6 {
+                load.update(dry, DT)
+                load.update(wet, DT)
+                load.update(icy, DT)
+                k = k + 1
+            }
+            spec.assert_true(run.bale_at(wet, 1).lvx > run.bale_at(dry, 1).lvx)
+            spec.assert_true(run.bale_at(icy, 1).lvx > run.bale_at(wet, 1).lvx)
+        }
+        spec.it("warns as a bale nears the rail") callback {
+            r = going(0)
+            b = run.bale_at(r, 2)
+            b.lx = 1.65
+            b.lvx = 0.6
+            load.update(r, DT)
+            spec.assert_true(b.warn > 0.5)
+            spec.assert_eq(r.danger_count, 1)
+            spec.assert_near(r.load_side, 1.0, 0.0)
+        }
+        spec.it("lets a fallen bale drop, bounce and lie") callback {
+            r = going(3)
+            b = run.bale_at(r, 0)
+            load.drop(r, b, false)
+            k = 0
+            while b.st == run.B_AIR && k < 600 {
+                load.update(r, DT)
+                k = k + 1
+            }
+            spec.assert_eq(b.st, run.B_GROUND)
+            spec.assert_near(b.y, route.ground(run.road_of(r), b.x, b.z) + 0.7, 0.001)
+        }
+        spec.it("leaves a held bale to whoever holds it") callback {
+            r = going(3)
+            b = run.bale_at(r, 0)
+            load.drop(r, b, false)
+            b.held = true
+            y = b.y
+            load.update(r, DT)
+            spec.assert_near(b.y, y, 0.0)
+        }
+        spec.it("reloads a bale driven over slowly, but the loss stands") callback {
+            r = going(3)
+            b = run.bale_at(r, 0)
+            load.drop(r, b, false)
+            b.st = run.B_GROUND
+            b.x = r.x + 2.0
+            b.z = r.z
+            r.v = 4.0
+            k = 0
+            while k < 80 {
+                load.update(r, DT)
+                k = k + 1
+            }
+            spec.assert_eq(b.st, run.B_LOAD)
+            spec.assert_eq(r.loaded, 8)
+            spec.assert_eq(r.lost, 1)
+        }
+        spec.it("will not reload at speed") callback {
+            r = going(3)
+            b = run.bale_at(r, 0)
+            load.drop(r, b, false)
+            b.st = run.B_GROUND
+            b.x = r.x + 2.0
+            b.z = r.z
+            r.v = 12.0
+            k = 0
+            while k < 80 {
+                load.update(r, DT)
+                k = k + 1
+            }
+            spec.assert_eq(b.st, run.B_GROUND)
+        }
+        spec.it("takes a bale from the lane into the first free slot") callback {
+            r = going(0)
+            spec.assert_eq(run.free_slot(r), 6)
+            spec.assert_true(load.take_on(r, r.x, r.y, r.z, true))
+            spec.assert_true(run.bale_at(r, 6).prize)
+            k = 0
+            while k < 40 {
+                load.update(r, DT)
+                k = k + 1
+            }
+            spec.assert_eq(r.loaded, 7)
+            full = going(3)
+            j = 8
+            while j < run.SLOTS {
+                run.bale_at(full, j).st = run.B_LOAD
+                j = j + 1
+            }
+            spec.assert_true(!load.take_on(full, 0.0, 0.0, 0.0, false))
+        }
+    }
+}
+
+sin_of(a: float) -> float { return num.hypot(0.0, 1.0) * sin(a) }
+cos_of(a: float) -> float { return cos(a) }
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+main() {
+    fw = spec.init()
+    println("hayrun.drive, hayrun.load")
+    driving(fw)
+    the_lane(fw)
+    hops(fw)
+    crashes(fw)
+    the_trailer(fw)
+    the_load(fw)
+    return spec.run_summary(fw)
+}

@@ -1,0 +1,592 @@
+// hayrun.things and hayrun.gates: a contract's lane laid from its seed,
+// and what each thing on it does to a rig that meets it. Pure.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import hayrun.levels
+import hayrun.levels (Level)
+import hayrun.route
+import hayrun.route (Route)
+import hayrun.run
+import hayrun.run (Run, Controls, Bale)
+import hayrun.load
+import hayrun.things
+import hayrun.things (Thing)
+import hayrun.gates
+import hayrun.gates (Gate)
+import hayrun.sim
+
+const DT = 0.016666667
+
+// A run with its lane laid, under way.
+laid(index: int) -> *Run {
+    r = sim.open(index, 1)
+    r.state = run.PLAY
+    return r
+}
+
+// A bare run under way: nothing on the lane but what a case adds.
+bare(index: int) -> *Run {
+    r = run.fresh(index, 1)
+    r.state = run.PLAY
+    return r
+}
+
+// The rig set on the lane at sample i, `side` metres right, at speed v.
+put(r: *Run, i: int, side: float, v: float) {
+    road = run.road_of(r)
+    r.x = route.side_x(road, i, side)
+    r.z = route.side_z(road, i, side)
+    r.a = route.heading(road, i)
+    r.theta = r.a
+    r.prev_theta = r.a
+    r.road_i = i
+    r.v = v
+    r.y = route.y_at(road, i)
+}
+
+// A thing of a kind stood on the lane's middle at sample i.
+stand(r: *Run, kind: int, i: int) -> *Thing {
+    road = run.road_of(r)
+    h = things.add(r, kind, route.x_at(road, i), route.z_at(road, i))
+    h.i = i
+    h.yaw = route.heading(road, i)
+    return h
+}
+
+tick(r: *Run, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        things.update(r, DT)
+        t = t + DT
+    }
+}
+
+laying(fw: @keep ptr) {
+    spec.describe(fw, "laying a lane") {
+        spec.it("draws the original's numbers from a contract's seed") callback {
+            r = run.fresh(0, 1)
+            r.lcg = 987654321.0
+            a = run.draw(r)
+            // (987654321 * 1103515245 + 12345) & 0x7fffffff, as JavaScript rounds it
+            spec.assert_true(a >= 0.0 && a <= 1.0)
+            spec.assert_near(r.lcg, a * 2147483647.0, 0.5)
+            b = run.draw(r)
+            spec.assert_true(a != b)
+        }
+        spec.it("lays the same lane for the same contract every time") callback {
+            a = sim.open(15, 1)
+            b = sim.open(15, 99)
+            spec.assert_eq(things.count(a), things.count(b))
+            k = 0
+            same = true
+            while k < things.count(a) {
+                if things.thing_at(a, k).i != things.thing_at(b, k).i { same = false }
+                if things.thing_at(a, k).kind != things.thing_at(b, k).kind { same = false }
+                k = k + 1
+            }
+            spec.assert_true(same)
+            spec.assert_near(gates.gate_at(a, 5).off, gates.gate_at(b, 5).off, 0.0)
+        }
+        spec.it("puts on the lane what the contract asks, and nothing on the first") callback {
+            spec.assert_eq(things.count(sim.open(0, 1)), 0)
+            r = sim.open(21, 1)
+            l = run.level_of(r)
+            spec.assert_eq(things.count_of(r, things.MUD), l.mud)
+            spec.assert_eq(things.count_of(r, things.LOG), l.logs)
+            spec.assert_eq(things.count_of(r, things.ROCK), 2)
+            spec.assert_eq(things.count_of(r, things.COW), l.cattle)
+            spec.assert_eq(things.count_of(r, things.PRIZE), l.prize)
+            spec.assert_eq(things.count_of(r, things.SHEEP), l.sheep)
+            spec.assert_eq(things.count_of(r, things.TRUCK), l.traffic)
+            spec.assert_eq(things.count_of(r, things.RAMP), l.ramps)
+            spec.assert_eq(things.count_of(r, things.BULL), l.bulls)
+            spec.assert_eq(things.count_of(r, things.BARRIER), l.barriers)
+            spec.assert_eq(things.count_of(r, things.FORD), l.ford)
+            spec.assert_eq(things.count_of(r, things.FROST), l.frost)
+            spec.assert_eq(things.count_of(r, things.CROSS), l.cross)
+            spec.assert_eq(r.stray_total, things.count_of(r, things.STRAY))
+            spec.assert_true(r.stray_total >= l.stray - 1)
+        }
+        spec.it("keeps everything off the bridge and clear of the start, on every contract") callback {
+            i = 0
+            bad = 0
+            while i < levels.count() {
+                r = sim.open(i, 1)
+                road = run.road_of(r)
+                k = 0
+                while k < things.count(r) {
+                    h = things.thing_at(r, k)
+                    if h.kind != things.TRUCK {
+                        if h.i < 40 || route.on_bridge(road, h.i) { bad = bad + 1 }
+                    }
+                    k = k + 1
+                }
+                i = i + 1
+            }
+            spec.assert_eq(bad, 0)
+        }
+        spec.it("keeps ice and crossings away from the river") callback {
+            r = sim.open(20, 1)
+            road = run.road_of(r)
+            k = 0
+            while k < things.count(r) {
+                h = things.thing_at(r, k)
+                if h.kind == things.FROST || h.kind == things.CROSS {
+                    spec.assert_true(num.abs((h.i - road.cross) as float) >= 46.0)
+                }
+                k = k + 1
+            }
+        }
+        spec.it("stands the barn, the yard and the verges' trees in the land") callback {
+            r = sim.open(0, 1)
+            road = run.road_of(r)
+            spec.assert_true(things.wall_count(r) > 100)
+            spec.assert_eq(things.wall_at(r, 0).kind, things.BARN)
+            k = 0
+            near = 0
+            while k < things.wall_count(r) {
+                w = things.wall_at(r, k)
+                if w.kind == things.TREE {
+                    i = route.nearest_anywhere(road, w.x, w.z)
+                    if num.hypot(w.x - route.x_at(road, i), w.z - route.z_at(road, i)) < 9.5 { near = near + 1 }
+                }
+                k = k + 1
+            }
+            spec.assert_eq(near, 0)
+        }
+    }
+}
+
+the_gates(fw: @keep ptr) {
+    spec.describe(fw, "the gates") {
+        spec.it("stand eight along the lane, their lines wider gate by gate") callback {
+            r = sim.open(0, 1)
+            spec.assert_eq(gates.count(r), 8)
+            spec.assert_eq(gates.gate_at(r, 0).i, 45)
+            spec.assert_eq(gates.gate_at(r, 7).i, 792)
+            spec.assert_near(gates.gate_at(r, 0).off, 0.0, 0.0)
+            spec.assert_near(num.abs(gates.gate_at(r, 1).off), 1.32, 0.0001)
+            spec.assert_near(num.abs(gates.gate_at(r, 7).off), 4.6, 0.0001)
+            spec.assert_eq(gates.count(sim.open(12, 1)), 7)
+        }
+        spec.it("stand clear of every ford") callback {
+            r = sim.open(17, 1)
+            k = 0
+            while k < gates.count(r) {
+                j = 0
+                while j < things.count(r) {
+                    h = things.thing_at(r, j)
+                    if h.kind == things.FORD { spec.assert_true(num.abs((h.i - gates.gate_at(r, k).i) as float) >= 34.0) }
+                    j = j + 1
+                }
+                k = k + 1
+            }
+        }
+        spec.it("pay 320 and five seconds on the line, and build a streak") callback {
+            r = laid(0)
+            g = gates.gate_at(r, 1)
+            r.time_left = 50.0
+            put(r, g.i, g.off, 10.0)
+            gates.gate_at(r, 0).passed = true
+            gates.update(r, DT)
+            spec.assert_true(g.passed && g.perfect)
+            spec.assert_eq(r.score, 320)
+            spec.assert_near(r.time_left, 55.0, 0.0)
+            spec.assert_eq(r.gate_streak, 1)
+            g2 = gates.gate_at(r, 2)
+            put(r, g2.i, g2.off, 10.0)
+            gates.update(r, DT)
+            spec.assert_eq(r.score, 320 + 400)
+            spec.assert_eq(r.gate_best, 2)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "perfect line x2!"), 1)
+        }
+        spec.it("pay 120 and 2.5 s off the line, and end the streak") callback {
+            r = laid(0)
+            g = gates.gate_at(r, 0)
+            r.time_left = 50.0
+            r.gate_streak = 3
+            put(r, g.i, 4.0, 10.0)
+            gates.update(r, DT)
+            spec.assert_true(g.passed && !g.perfect)
+            spec.assert_eq(r.score, 210)
+            spec.assert_near(r.time_left, 52.5, 0.0)
+            spec.assert_eq(r.gate_streak, 0)
+        }
+        spec.it("pay nothing to a rig that goes round") callback {
+            r = laid(0)
+            g = gates.gate_at(r, 0)
+            t0 = r.time_left
+            put(r, g.i, 9.0, 10.0)
+            gates.update(r, DT)
+            spec.assert_true(g.missed && !g.passed)
+            spec.assert_eq(r.score, 0)
+            spec.assert_near(r.time_left, t0, 0.0)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.POPUP, "GATE MISSED"), 1)
+        }
+        spec.it("never put more on the clock than the contract's own") callback {
+            r = laid(0)
+            g = gates.gate_at(r, 0)
+            put(r, g.i, 0.0, 10.0)
+            gates.update(r, DT)
+            spec.assert_near(r.time_left, run.level_of(r).time, 0.0)
+        }
+        spec.it("pay 6 and 11 seconds in the Hay Rush") callback {
+            r = laid(22)
+            g = gates.gate_at(r, 0)
+            r.time_left = 20.0
+            put(r, g.i, 0.0, 10.0)
+            gates.update(r, DT)
+            spec.assert_near(r.time_left, 31.0, 0.0)
+            spec.assert_eq(gates.worth(true, 9), 720)
+            spec.assert_eq(gates.worth(false, 0), 120)
+        }
+    }
+}
+
+animals(fw: @keep ptr) {
+    spec.describe(fw, "cattle, sheep and the bull") {
+        spec.it("moves a cow off the lane at the horn, for 100") callback {
+            r = bare(2)
+            put(r, 300, 0.0, 6.0)
+            h = stand(r, things.COW, 318)
+            h.solid = true
+            things.horn(r)
+            spec.assert_true(h.fled)
+            spec.assert_eq(r.score, 100)
+            tick(r, 3.4)
+            spec.assert_true(!h.on && !h.solid)
+            things.horn(r)
+            spec.assert_eq(r.score, 100)
+        }
+        spec.it("does not hear the horn from too far, or twice in 0.7 s") callback {
+            r = bare(2)
+            put(r, 300, 0.0, 6.0)
+            h = stand(r, things.COW, 340)
+            things.horn(r)
+            spec.assert_true(!h.fled)
+            near = stand(r, things.COW, 310)
+            things.horn(r)
+            spec.assert_true(!near.fled)
+            tick(r, 0.8)
+            things.horn(r)
+            spec.assert_true(near.fled)
+        }
+        spec.it("scatters sheep as the rig comes on, faster the faster it comes") callback {
+            r = bare(8)
+            put(r, 300, 0.0, 0.0)
+            h = stand(r, things.SHEEP, 320)
+            tick(r, 0.1)
+            spec.assert_true(!h.fled)
+            r.v = 14.0
+            tick(r, 0.1)
+            spec.assert_true(h.fled)
+            tick(r, 3.0)
+            spec.assert_true(!h.on)
+        }
+        spec.it("costs 250 and the combo for a sheep run down, once") callback {
+            r = bare(8)
+            r.score = 1000
+            r.combo = 3
+            h = stand(r, things.SHEEP, 320)
+            h.solid = true
+            things.sheep_down(r, h)
+            things.sheep_down(r, h)
+            spec.assert_eq(r.score, 750)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(!h.solid)
+        }
+        spec.it("has the bull rear, then charge where the rig was") callback {
+            r = bare(13)
+            road = run.road_of(r)
+            put(r, 300, 0.0, 0.0)
+            h = things.add(r, things.BULL, route.side_x(road, 310, 14.0), route.side_z(road, 310, 14.0))
+            h.cr = 2.0
+            tick(r, 0.1)
+            spec.assert_eq(h.state, things.ALERT)
+            spec.assert_true(!h.solid)
+            tick(r, 0.9)
+            spec.assert_eq(h.state, things.CHARGE)
+            spec.assert_true(h.solid)
+            d0 = things.dist(h, r)
+            tick(r, 0.5)
+            spec.assert_near(d0 - things.dist(h, r), 13.5 * 0.5, 0.6)
+        }
+        spec.it("turns the bull at the horn, for 150") callback {
+            r = bare(13)
+            road = run.road_of(r)
+            put(r, 300, 0.0, 0.0)
+            h = things.add(r, things.BULL, route.side_x(road, 310, 14.0), route.side_z(road, 310, 14.0))
+            tick(r, 0.2)
+            things.horn(r)
+            spec.assert_eq(h.state, things.GONE)
+            spec.assert_eq(r.score, 150)
+            tick(r, 4.2)
+            spec.assert_true(!h.on)
+        }
+    }
+}
+
+pickups(fw: @keep ptr) {
+    spec.describe(fw, "golden and windfall bales") {
+        spec.it("loads a golden bale for 400 and makes the trailer heavier") callback {
+            r = bare(1)
+            put(r, 300, 0.0, 8.0)
+            h = stand(r, things.PRIZE, 302)
+            tick(r, DT)
+            spec.assert_true(h.got)
+            spec.assert_eq(r.score, 400)
+            spec.assert_eq(r.prize_loaded, 1)
+            spec.assert_near(r.mass, 1.07, 0.0001)
+            spec.assert_eq(run.full_load(r), 8)
+        }
+        spec.it("will not load one at speed") callback {
+            r = bare(1)
+            put(r, 300, 0.0, 12.0)
+            h = stand(r, things.PRIZE, 302)
+            tick(r, 0.1)
+            spec.assert_true(!h.got)
+        }
+        spec.it("pays more for each windfall, and three seconds") callback {
+            r = bare(12)
+            r.time_left = 40.0
+            r.stray_total = 2
+            put(r, 300, 0.0, 8.0)
+            a = stand(r, things.STRAY, 302)
+            tick(r, DT)
+            spec.assert_eq(r.score, 200)
+            spec.assert_near(r.time_left, 43.0, 0.02)
+            b = stand(r, things.STRAY, 303)
+            tick(r, DT)
+            spec.assert_eq(r.score, 450)
+            spec.assert_true(a.got && b.got)
+        }
+        spec.it("leaves a windfall where it is when the trailer is full") callback {
+            r = bare(12)
+            k = 0
+            while k < run.SLOTS {
+                run.bale_at(r, k).st = run.B_LOAD
+                k = k + 1
+            }
+            put(r, 300, 0.0, 8.0)
+            h = stand(r, things.STRAY, 302)
+            tick(r, 0.2)
+            spec.assert_true(!h.got)
+            spec.assert_eq(r.score, 0)
+        }
+    }
+}
+
+ground(fw: @keep ptr) {
+    spec.describe(fw, "mud, fords, ice and kickers") {
+        spec.it("says the rig is in the mud only inside the patch") callback {
+            r = bare(2)
+            h = stand(r, things.MUD, 300)
+            h.r = 4.0
+            put(r, 300, 3.0, 8.0)
+            tick(r, DT)
+            spec.assert_true(r.in_mud)
+            put(r, 300, 5.0, 8.0)
+            tick(r, DT)
+            spec.assert_true(!r.in_mud)
+        }
+        spec.it("says the rig is in a ford across the whole lane, and greets it once") callback {
+            r = bare(16)
+            _h = stand(r, things.FORD, 300)
+            put(r, 300, 7.0, 8.0)
+            tick(r, 0.1)
+            spec.assert_true(r.in_ford)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.POPUP, "FORD!"), 1)
+            put(r, 310, 0.0, 8.0)
+            tick(r, DT)
+            spec.assert_true(!r.in_ford)
+        }
+        spec.it("pays for a line held across the ice, by the combo") callback {
+            r = bare(18)
+            h = stand(r, things.FROST, 300)
+            h.dd = 6.0
+            r.combo = 2
+            put(r, 300, 0.0, 8.0)
+            tick(r, 1.0)
+            spec.assert_true(r.on_ice)
+            put(r, 320, 0.0, 8.0)
+            tick(r, DT)
+            spec.assert_true(!r.on_ice)
+            spec.assert_near(r.score as float, (110.0 + 60.0) * 2.0, 6.0)
+        }
+        spec.it("throws the rig off a kicker going forward fast enough, straight on") callback {
+            r = bare(9)
+            h = stand(r, things.RAMP, 300)
+            put(r, 300, 0.0, 3.0)
+            tick(r, DT)
+            spec.assert_near(r.air_t, 0.0, 0.0)
+            r.v = 12.0
+            tick(r, DT)
+            spec.assert_true(r.air_t > 0.0)
+            spec.assert_near(r.air_v, 12.0 * 0.85, 0.0001)
+            spec.assert_true(r.v < 12.0)
+            spec.assert_true(h.cool > 2.0)
+        }
+        spec.it("misses a kicker passed to one side") callback {
+            r = bare(9)
+            _h = stand(r, things.RAMP, 300)
+            put(r, 300, 3.0, 12.0)
+            tick(r, DT)
+            spec.assert_near(r.air_t, 0.0, 0.0)
+        }
+    }
+}
+
+machines(fw: @keep ptr) {
+    spec.describe(fw, "lorries, barriers and the train") {
+        spec.it("drives a lorry down the lane toward the rig and brings it round again") callback {
+            r = laid(10)
+            h = things.nth(r, things.TRUCK, 0)
+            spec.assert_near(h.fi, 270.0, 0.0)
+            tick(r, 1.0)
+            spec.assert_true(h.fi < 262.0)
+            tick(r, 30.0)
+            spec.assert_true(h.on)
+            spec.assert_true(h.fi > 3.0)
+        }
+        spec.it("pays 200 for a lorry passed close and untouched") callback {
+            r = bare(10)
+            h = stand(r, things.TRUCK, 300)
+            h.fi = 306.0
+            h.spd = 10.0
+            h.lat = 2.2
+            put(r, 300, -3.6, 8.0)
+            tick(r, 0.4)
+            spec.assert_true(h.near)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.TOAST, "ONCOMING TRAFFIC!"), 1)
+            tick(r, 1.5)
+            spec.assert_eq(r.near_misses, 1)
+            spec.assert_eq(r.score, 200)
+        }
+        spec.it("pays nothing for a lorry that was hit") callback {
+            r = bare(10)
+            h = stand(r, things.TRUCK, 300)
+            h.fi = 306.0
+            h.spd = 10.0
+            h.lat = 2.2
+            h.hit = true
+            put(r, 300, -3.6, 8.0)
+            tick(r, 1.6)
+            spec.assert_eq(r.score, 0)
+        }
+        spec.it("swings a lorry away from the rig's side of the lane") callback {
+            r = bare(10)
+            h = stand(r, things.TRUCK, 300)
+            h.fi = 312.0
+            h.spd = 0.1
+            h.lat = 2.0
+            put(r, 300, 3.0, 0.0)
+            tick(r, 1.0)
+            spec.assert_true(h.lat < 0.0)
+        }
+        spec.it("cycles a barrier: up, a lamp, down across the lane, up again") callback {
+            spec.assert_near(things.barrier_want(0.5), 1.0, 0.0)
+            spec.assert_near(things.barrier_want(4.0), 0.06, 0.0)
+            spec.assert_near(things.barrier_want(6.39), 1.0, 0.01)
+            r = bare(14)
+            h = stand(r, things.BARRIER, 300)
+            h.t = 0.5
+            spec.assert_true(things.barrier_lamp(h))
+            h.t = 3.0
+            spec.assert_true(!things.barrier_lamp(h))
+        }
+        spec.it("stops a rig that drives into the lowered arm, and flings it open") callback {
+            r = bare(14)
+            road = run.road_of(r)
+            h = things.add(r, things.BARRIER, route.side_x(road, 300, -7.7), route.side_z(road, 300, -7.7))
+            h.i = 300
+            h.t = 3.0
+            h.ang = 0.06
+            r.combo = 3
+            put(r, 300, 2.0, 10.0)
+            tick(r, DT)
+            spec.assert_near(r.v, 3.5, 0.0001)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(h.flung > 1.5)
+            r.v = 10.0
+            tick(r, DT)
+            spec.assert_near(r.v, 10.0, 0.0)
+        }
+        spec.it("lets a rig under a raised arm") callback {
+            r = bare(14)
+            road = run.road_of(r)
+            h = things.add(r, things.BARRIER, route.side_x(road, 300, -7.7), route.side_z(road, 300, -7.7))
+            h.i = 300
+            h.t = 0.2
+            h.ang = 1.0
+            put(r, 300, 2.0, 10.0)
+            tick(r, DT)
+            spec.assert_near(r.v, 10.0, 0.0)
+        }
+        spec.it("warns of the train, lowers the booms, runs it through, and rests") callback {
+            r = bare(19)
+            h = stand(r, things.CROSS, 300)
+            h.ph = 0.1
+            h.ang = 1.0
+            put(r, 200, 0.0, 0.0)
+            tick(r, 0.2)
+            spec.assert_eq(h.state, things.WARN)
+            spec.assert_eq(juice.heard(run.fx_of(r), juice.SOUND, "train_horn"), 1)
+            tick(r, 3.0)
+            spec.assert_true(h.ang < 0.2)
+            tick(r, 0.7)
+            spec.assert_eq(h.state, things.PASS)
+            a = things.train_at(h)
+            tick(r, 1.0)
+            spec.assert_near(num.abs(things.train_at(h) - a), 27.5, 0.6)
+            tick(r, 5.6)
+            spec.assert_eq(h.state, things.IDLE)
+            spec.assert_true(h.ph >= 5.0)
+        }
+        spec.it("costs a bale, 300 and the rig's speed to be on the line with the train") callback {
+            r = bare(19)
+            h = stand(r, things.CROSS, 300)
+            h.state = things.PASS
+            h.ph = things.TRAIN_PASS * 0.5
+            h.dir = 1.0
+            r.score = 1000
+            put(r, 300, 0.0, 6.0)
+            tick(r, DT)
+            spec.assert_true(h.hit)
+            spec.assert_eq(r.score, 600)
+            spec.assert_eq(r.lost, 1)
+            spec.assert_true(r.v < 0.0)
+            tick(r, DT)
+            spec.assert_eq(r.lost, 1)
+        }
+        spec.it("pays for crossing ahead of the train") callback {
+            r = bare(19)
+            h = stand(r, things.CROSS, 300)
+            h.ph = 30.0
+            r.combo = 2
+            put(r, 298, 0.0, 8.0)
+            tick(r, DT)
+            put(r, 302, 0.0, 8.0)
+            tick(r, DT)
+            spec.assert_eq(r.score, 360)
+            put(r, 298, 0.0, 8.0)
+            tick(r, DT)
+            spec.assert_eq(r.score, 360)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("hayrun.things, hayrun.gates")
+    laying(fw)
+    the_gates(fw)
+    animals(fw)
+    pickups(fw)
+    ground(fw)
+    machines(fw)
+    return spec.run_summary(fw)
+}
