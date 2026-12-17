@@ -1,0 +1,126 @@
+// What a player keeps (dive.save): stars that only go up, bests, the board of
+// three, the suits the stars open; a round trip through the text form. No
+// disk, no window.
+
+import std.spec
+import dive.rules
+import dive.save
+import dive.save (Save)
+
+recording(fw: @keep ptr) {
+    spec.describe(fw, "recording a drop") {
+        s = save.save_new()
+        spec.it("a new player has no stars, and only the first drop open") callback {
+            spec.assert_eq(save.total_stars(s), 0)
+            spec.assert_true(save.unlocked(s, 0, false))
+            spec.assert_true(!save.unlocked(s, 1, false))
+        }
+        was = save.record(s, 0, true, 2, 75, 40000)
+        spec.it("a win keeps its stars, share and score; the first is a best") callback {
+            spec.assert_true(was)
+            spec.assert_eq(save.stars_of(s, 0), 2)
+            spec.assert_eq(save.best_of(s, 0), 75)
+            spec.assert_eq(save.score_of(s, 0), 40000)
+        }
+        spec.it("which opens the next drop") callback { spec.assert_true(save.unlocked(s, 1, false)) }
+        was2 = save.record(s, 0, true, 1, 60, 30000)
+        spec.it("a worse run changes nothing and is not a best") callback {
+            spec.assert_true(!was2)
+            spec.assert_eq(save.stars_of(s, 0), 2)
+            spec.assert_eq(save.best_of(s, 0), 75)
+            spec.assert_eq(save.score_of(s, 0), 40000)
+        }
+        was3 = save.record(s, 0, true, 3, 97, 80000)
+        spec.it("a better one raises all three") callback {
+            spec.assert_true(was3)
+            spec.assert_eq(save.stars_of(s, 0), 3)
+            spec.assert_eq(save.best_of(s, 0), 97)
+            spec.assert_eq(save.score_of(s, 0), 80000)
+        }
+        was4 = save.record(s, 2, false, 0, 10, 100)
+        spec.it("a loss keeps nothing and opens nothing") callback {
+            spec.assert_true(!was4)
+            spec.assert_eq(save.stars_of(s, 2), 0)
+            spec.assert_true(!save.unlocked(s, 3, false))
+        }
+        spec.it("DIVE_ALL opens everything") callback { spec.assert_true(save.unlocked(s, 21, true)) }
+    }
+}
+
+board(fw: @keep ptr) {
+    spec.describe(fw, "the timed modes' board") {
+        s = save.save_new()
+        _a = save.record(s, 20, true, 1, 0, 4000)
+        _b = save.record(s, 20, true, 2, 0, 6000)
+        _c = save.record(s, 21, true, 1, 0, 5000)
+        _d = save.record(s, 20, true, 1, 0, 1000)
+        spec.it("keeps the three highest scores, highest first") callback {
+            spec.assert_eq(save.top_of(s, 0), 6000)
+            spec.assert_eq(save.top_of(s, 1), 5000)
+            spec.assert_eq(save.top_of(s, 2), 4000)
+        }
+        spec.it("a timed mode's best is its score, not a share of gates") callback {
+            spec.assert_eq(save.best_of(s, 20), 6000)
+            spec.assert_eq(save.best_of(s, 21), 5000)
+        }
+    }
+}
+
+suits(fw: @keep ptr) {
+    spec.describe(fw, "the suits the stars open") {
+        s = save.save_new()
+        spec.it("Sunset is open, the others want 6, 14 and 24 stars") callback {
+            spec.assert_true(save.suit_open(s, 0))
+            spec.assert_true(!save.suit_open(s, 1))
+        }
+        k = 0
+        while k < 8 {
+            _r = save.record(s, k, true, 3, 100, 70000)
+            k = k + 1
+        }
+        spec.it("24 stars open them all") callback {
+            spec.assert_eq(save.total_stars(s), 24)
+            spec.assert_true(save.suit_open(s, 1))
+            spec.assert_true(save.suit_open(s, 2))
+            spec.assert_true(save.suit_open(s, 3))
+        }
+    }
+}
+
+text(fw: @keep ptr) {
+    spec.describe(fw, "the text form") {
+        s = save.save_new()
+        _a = save.record(s, 0, true, 3, 96, 77000)
+        _b = save.record(s, 4, true, 2, 80, 55000)
+        _c = save.record(s, 20, true, 2, 0, 5200)
+        s.skin = 2
+        copy = save.decode(save.encode(s))
+        spec.it("round trips: stars, bests, scores, the board, the suit") callback {
+            spec.assert_eq(save.stars_of(copy, 0), 3)
+            spec.assert_eq(save.best_of(copy, 0), 96)
+            spec.assert_eq(save.score_of(copy, 4), 55000)
+            spec.assert_eq(save.best_of(copy, 20), 5200)
+            spec.assert_eq(save.top_of(copy, 0), 5200)
+            spec.assert_eq(copy.skin, 2)
+        }
+        spec.it("a drop never played is not written") callback {
+            spec.assert_true(save.encode(s) != "")
+            spec.assert_eq(save.stars_of(copy, 7), 0)
+        }
+        spec.it("garbage decodes to an empty save, not a crash") callback {
+            g = save.decode("nonsense\ndrop x y\ndrop 99 1 1 1\nskin 12\n")
+            spec.assert_eq(save.total_stars(g), 0)
+            spec.assert_eq(g.skin, 3)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("what a player keeps (dive.save)")
+    recording(fw)
+    board(fw)
+    suits(fw)
+    text(fw)
+    return spec.run_summary(fw)
+}

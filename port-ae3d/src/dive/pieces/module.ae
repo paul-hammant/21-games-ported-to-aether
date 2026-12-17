@@ -14,6 +14,7 @@ import ae3d.core
 import ae3d.engine
 import ae3d.loader
 import ae3d.picture
+import std.string
 import kit.shapes
 
 extern calloc(count: int, size: int) -> ptr
@@ -49,7 +50,8 @@ const ADD_DISC = 21        // flat, soft
 const ADD_SPHERE = 22
 const ADD_CONE = 23
 const CANOPY = 24           // the parachute's dome, painted in gores
-const KINDS = 25
+const DECK = 25             // the landing pad's painted deck, a disc facing up
+const KINDS = 26
 
 struct Pool {
     model: ptr
@@ -92,6 +94,9 @@ capacity(kind: int) -> int {
         20 -> { return 40 }
         21 -> { return 40 }
         22 -> { return 30 }
+        23 -> { return 40 }
+        24 -> { return 2 }
+        25 -> { return 2 }
         _ -> { return 40 }
     }
 }
@@ -146,6 +151,62 @@ quad() -> *Model {
 // The canopy: a flattened dome, its gores painted alternately cream and coral
 // with a seam, brighter at the crown, shaded at the skirt.
 const GORES = "dive://gores"
+const DECKPIC = "dive://deck"
+
+// The pad's deck: coral, cream rings, four chevrons, a gold bullseye.
+paint_deck() {
+    n = 256
+    px = calloc(n * n, 4)
+    out = px as byte[]
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            r = 255.0
+            g = 107.0
+            b = 87.0
+            cream = false
+            if absf(d - 0.875) < 0.035 || absf(d - 0.656) < 0.035 || absf(d - 0.344) < 0.035 { cream = true }
+            // the chevrons: four, in the quadrant axes, between the rings
+            ax = absf(dx)
+            ay = absf(dy)
+            u = ax
+            w = ay
+            if ay > ax {
+                u = ay
+                w = ax
+            }
+            if u > 0.55 && u < 0.75 && w < (0.12 - (u - 0.55) * 0.6) && w > (0.04 - (u - 0.55) * 0.6) { cream = true }
+            if cream {
+                r = 255.0
+                g = 246.0
+                b = 232.0
+            }
+            if d < 0.1875 {
+                r = 255.0
+                g = 209.0
+                b = 102.0
+            }
+            o = (y * n + x) * 4
+            out[o] = (r + 0.5) as int
+            out[o + 1] = (g + 0.5) as int
+            out[o + 2] = (b + 0.5) as int
+            out[o + 3] = 255
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(DECKPIC, px, n, n)
+    free(px)
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
 
 paint_gores() {
     w = 256
@@ -236,6 +297,7 @@ shape_for(kind: int) -> *Model {
         21 -> { return shapes.disc(1.0, 28) }
         22 -> { return loader.sphere(0.5, 14, 10) }
         23 -> { return shapes.cone(0.5, 1.0, 14) }
+        25 -> { return shapes.disc(1.0, 40) }
         _ -> { return dome() }
     }
 }
@@ -247,13 +309,13 @@ make_pool(e: *Engine, kind: int) -> *Pool {
     core.model_set_casts_shadow(m, kind <= 6)
     pool = heap.new(Pool)
     pool.cap = n
-    pool.alpha = kind >= GHOST_DISC && kind != CANOPY
+    pool.alpha = kind >= GHOST_DISC && kind != CANOPY && kind != DECK
     if kind <= BOX + 6 {
         core.model_matte(m, 1.0, 1.0, 1.0)
     } else if kind <= GLOW_DISC {
         core.model_matte(m, 1.0, 1.0, 1.0)
         core.model_set_exposure(m, 11.0)
-    } else if kind == CANOPY {
+    } else if kind == CANOPY || kind == DECK {
         core.model_matte(m, 1.0, 1.0, 1.0)
     } else if kind <= GHOST_TUBE {
         core.model_matte(m, 1.0, 1.0, 1.0)
@@ -274,6 +336,9 @@ make_pool(e: *Engine, kind: int) -> *Pool {
         core.model_set_texture(m, GORES)
         core.model_set_double_sided(m, true)
     }
+    if kind == DECK {
+        core.model_set_texture(m, DECKPIC)
+    }
     _ok = core.model_enable_instancing(m, n)
     _c = core.model_enable_instance_colors(m)
     pool.model = m as ptr
@@ -290,6 +355,7 @@ make_pool(e: *Engine, kind: int) -> *Pool {
 pieces(e: *Engine) -> *Pieces {
     paint_soft()
     paint_gores()
+    paint_deck()
     p = heap.new(Pieces)
     p.e = e as ptr
     p.pools = list.new()

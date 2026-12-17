@@ -1,0 +1,158 @@
+// The camera and the pointer (dive.rig): where the rig sits behind the
+// falling kid, how the chute's pitch is solved to hold the pad, where a
+// pointer points on the plane he aims on, where the world lands on screen.
+// No window.
+
+import std.spec
+import dive.rules
+import dive.sim
+import dive.sim (Run, Steer)
+import dive.rig
+import dive.rig (Rig)
+import dive.column
+
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+
+settled(run: *Run) -> *Rig {
+    rg = rig.rig(run)
+    k = 0
+    while k < 240 {
+        rig.play(rg, run, 0.016666667, 0.0, 0.0, 0.0)
+        k = k + 1
+    }
+    return rg
+}
+
+chase(fw: @keep ptr) {
+    spec.describe(fw, "the chase rig") {
+        run = sim.start(0)
+        run.intro = 0.0
+        rg = settled(run)
+        spec.it("sits about 12.5 m over him and 36 m behind (further as he falls faster)") callback {
+            spec.assert_near(rg.y - run.y, 12.5 + 0.1, 0.8)
+            back = run.z - rg.z
+            spec.assert_true(back > 36.0 && back < 43.0)
+        }
+        spec.it("looks 11 m under him and 14 m ahead") callback {
+            spec.assert_near(rg.ly - run.y, 0.0 - 11.0, 0.01)
+            spec.assert_near(rg.lz - run.z, 14.0, 0.01)
+        }
+        spec.it("the lens opens with the fall: 74 and a little over") callback {
+            spec.assert_true(rg.fov > 74.0 && rg.fov < 90.0)
+        }
+        spec.it("a held jet opens it 8 more") callback {
+            r2 = sim.start(0)
+            r2.intro = 0.0
+            r2.boost = true
+            f0 = settled(r2).fov
+            r2.boost = true
+            spec.assert_true(f0 > rg.fov + 7.0)
+        }
+        spec.it("leans with a sideways drift") callback {
+            r3 = sim.start(0)
+            r3.intro = 0.0
+            r3.vx = 20.0
+            g3 = settled(r3)
+            spec.assert_true(g3.roll < 0.0 - 0.05)
+        }
+        spec.it("the intro starts it high and far back, 22 m up and 24 m back more") callback {
+            r4 = sim.start(0)
+            g4 = rig.rig(r4)
+            rig.play(g4, r4, 0.5, 0.0, 0.0, 0.0)
+            spec.assert_true(g4.y > r4.y + 12.5)
+        }
+    }
+}
+
+canopy(fw: @keep ptr) {
+    spec.describe(fw, "under the canopy") {
+        spec.it("the pitch is solved: the pad sits in the lower part of the frame from any altitude") callback {
+            ok = true
+            alt = 150.0
+            while alt > 10.0 {
+                run = sim.start(0)
+                run.intro = 0.0
+                run.chute = true
+                run.y = alt
+                run.x = run.pad_x + 12.0
+                run.z = run.pad_z - 9.0
+                run.fall = 9.6
+                rg = settled(run)
+                sx, sy, behind = rig.project(rg, run.pad_x, 1.2, run.pad_z)
+                if behind || sy < 0.5 || sy > 0.97 || sx < 0.2 || sx > 0.8 { ok = false }
+                alt = alt - 28.0
+            }
+            spec.assert_true(ok)
+        }
+    }
+}
+
+pointing(fw: @keep ptr) {
+    spec.describe(fw, "the pointer and the screen") {
+        run = sim.start(0)
+        run.intro = 0.0
+        rg = settled(run)
+        spec.it("a world point's place on the screen, pointed at, is that point") callback {
+            gx = run.x + 12.0
+            gz = run.z + 25.0
+            gy = run.y - 30.0
+            sx, sy, behind = rig.project(rg, gx, gy, gz)
+            spec.assert_true(!behind)
+            dx, dz = rig.pointer(rg, sx * 2.0 - 1.0, 1.0 - sy * 2.0, gy, run.x, run.z)
+            spec.assert_near(dx, 12.0, 0.2)
+            spec.assert_near(dz, 25.0, 0.2)
+        }
+        spec.it("the middle of the screen points down and ahead") callback {
+            dx, dz = rig.pointer(rg, 0.0, 0.0, run.y - 30.0, run.x, run.z)
+            spec.assert_true(dz > 0.0)
+            spec.assert_true(fabs(dx) < 3.0)
+        }
+        spec.it("the strip above the horizon has no plane to hit: 60 m along its heading") callback {
+            dx, dz = rig.pointer(rg, 0.0, 0.98, run.y - 30.0, run.x, run.z)
+            spec.assert_near(sqrt(dx * dx + dz * dz), 60.0, 0.5)
+        }
+        spec.it("a point behind the eye is behind") callback {
+            sx, sy, behind = rig.project(rg, run.x, run.y, run.z - 100.0)
+            spec.assert_true(behind)
+        }
+        spec.it("the left of the screen is plus x (he looks down the column toward +z)") callback {
+            dx, dz = rig.pointer(rg, 0.0 - 0.8, 0.0 - 0.2, run.y - 30.0, run.x, run.z)
+            spec.assert_true(dx > 5.0)
+        }
+    }
+}
+
+ending(fw: @keep ptr) {
+    spec.describe(fw, "the shot after the end") {
+        spec.it("settles 27 m from him at eye level plus 10, in front") callback {
+            run = sim.start(0)
+            run.intro = 0.0
+            run.y = 1.8
+            run.ended = true
+            run.won = true
+            rg = rig.rig(run)
+            k = 0
+            while k < 240 {
+                rig.ending(run, rg, 3.0, 0.016666667, run.y)
+                k = k + 1
+            }
+            hx = rg.x - run.x
+            hz = rg.z - run.z
+            spec.assert_near(sqrt(hx * hx + hz * hz), 27.0, 0.6)
+            spec.assert_true(rg.y > 14.0)
+            spec.assert_true(rg.still)
+            spec.assert_near(rg.fov, 56.0, 0.5)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("the camera and the pointer (dive.rig)")
+    chase(fw)
+    canopy(fw)
+    pointing(fw)
+    ending(fw)
+    return spec.run_summary(fw)
+}

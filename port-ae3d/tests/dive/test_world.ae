@@ -1,0 +1,318 @@
+// The modules over the engine, headless (an engine made and never run): the
+// pools of pieces, what each thing in the sky lays into them, the HUD's
+// floats, the screens built, the demo table, the debug starts, the sparks
+// and the rings.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import dive.rules
+import dive.rules (Level)
+import dive.sim
+import dive.sim (Run)
+import dive.column
+import dive.column (Gate, Crow, Storm, Mine)
+import dive.pieces
+import dive.pieces (Pieces)
+import dive.figures
+import dive.cast
+import dive.cast (Hero)
+import dive.chrome
+import dive.chrome (Chrome, Floating)
+import dive.sparks
+import dive.sparks (Sparks)
+import dive.screens
+import dive.screens (Screens)
+import dive.save
+import dive.demos
+import dive.demos (DemoPlan)
+import dive.debug
+import dive.biome
+import dive.biome (Biome)
+
+laid_by(p: *Pieces) -> int { return pieces.laid(p) }
+
+pools(fw: @keep ptr, p: *Pieces) {
+    spec.describe(fw, "the pools of pieces") {
+        spec.it("one model a kind, each instanced to its capacity") callback {
+            ok = true
+            k = 0
+            while k < pieces.KINDS {
+                if pieces.model_of(p, k) == null { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_eq(pieces.KINDS, 26)
+        }
+        spec.it("a piece laid is counted, and a frame starts again from none") callback {
+            pieces.begin(p, figures.upright())
+            pieces.put(p, pieces.BOX, core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 1.0, 1.0), figures.upright(), 1.0, 0.0, 0.0, 1.0)
+            pieces.put(p, pieces.SPHERE, core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 1.0, 1.0), figures.upright(), 1.0, 0.0, 0.0, 1.0)
+            spec.assert_eq(laid_by(p), 2)
+            pieces.end(p)
+            pieces.begin(p, figures.upright())
+            spec.assert_eq(laid_by(p), 0)
+            pieces.end(p)
+        }
+        spec.it("a pool that is full drops the rest, counted") callback {
+            pieces.begin(p, figures.upright())
+            k = 0
+            while k < 50 {
+                pieces.put(p, pieces.CANOPY, core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 1.0, 1.0), figures.upright(), 1.0, 1.0, 1.0, 1.0)
+                k = k + 1
+            }
+            spec.assert_eq(laid_by(p), 2)
+            spec.assert_eq(p.dropped, 48)
+            pieces.end(p)
+        }
+    }
+}
+
+casting(fw: @keep ptr, p: *Pieces) {
+    spec.describe(fw, "what each thing lays") {
+        run = sim.start(2)
+        run.intro = 0.0
+        h = cast.hero(rules.suit(0))
+        c = sim.column_of(run)
+        g = column.gate_at(c, 0)
+        spec.it("the kid is a score of parts, a jet's flame more") callback {
+            pieces.begin(p, figures.upright())
+            cast.draw_hero(p, h, run, 1.0, false)
+            n1 = laid_by(p)
+            pieces.end(p)
+            pieces.begin(p, figures.upright())
+            run.chute = false
+            cast.draw_hero(p, h, run, 1.0, true)
+            n2 = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(n1 >= 20)
+            spec.assert_true(n2 >= n1)
+        }
+        spec.it("a gate three ahead lays something; five ahead, nothing") callback {
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g, 1.0, 3, false, false)
+            near_n = laid_by(p)
+            pieces.end(p)
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g, 1.0, 5, false, false)
+            far_n = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(near_n > 0)
+            spec.assert_eq(far_n, 0)
+        }
+        spec.it("the gate being aimed at has its mark: more than the same gate not aimed at") callback {
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g, 1.0, 0, true, false)
+            aimed = laid_by(p)
+            pieces.end(p)
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g, 1.0, 0, false, false)
+            plain = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(aimed > plain + 4)
+        }
+        spec.it("a gate threaded and gone lays nothing; one bursting does") callback {
+            g2 = column.gate_at(c, 1)
+            g2.got = true
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g2, 1.0, 0, false, false)
+            gone = laid_by(p)
+            pieces.end(p)
+            g2.pop = 0.5
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, g2, 1.0, 0, false, false)
+            popping = laid_by(p)
+            pieces.end(p)
+            spec.assert_eq(gone, 0)
+            spec.assert_true(popping > 0)
+        }
+        spec.it("a crow is a dozen parts, and only its ring close to the lens") callback {
+            o = list.get_raw(c.crows, 0) as *Crow
+            pieces.begin(p, figures.upright())
+            cast.draw_crow(p, o, 1.0, false)
+            full = laid_by(p)
+            pieces.end(p)
+            pieces.begin(p, figures.upright())
+            cast.draw_crow(p, o, 1.0, true)
+            ring = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(full >= 8)
+            spec.assert_eq(ring, 1)
+        }
+        spec.it("a shut shutter lays its lid, an open one does not") callback {
+            r13 = sim.start(13)
+            c13 = sim.column_of(r13)
+            k = 0
+            while k < column.gate_count(c13) && !column.gate_at(c13, k).slam { k = k + 1 }
+            sg = column.gate_at(c13, k)
+            sg.shut = 0.0
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, sg, 1.0, 0, false, false)
+            open_n = laid_by(p)
+            pieces.end(p)
+            sg.shut = 0.62
+            pieces.begin(p, figures.upright())
+            cast.draw_gate(p, sg, 1.0, 0, false, false)
+            shut_n = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(shut_n >= open_n + 4)
+        }
+        spec.it("the pad draws for a drop with a landing and not for a timed mode") callback {
+            pieces.begin(p, figures.upright())
+            cast.draw_pad(p, run, 1.0)
+            with_pad = laid_by(p)
+            pieces.end(p)
+            r20 = sim.start(20)
+            pieces.begin(p, figures.upright())
+            cast.draw_pad(p, r20, 1.0)
+            without = laid_by(p)
+            pieces.end(p)
+            spec.assert_true(with_pad > 10)
+            spec.assert_eq(without, 0)
+        }
+    }
+}
+
+hud_floats(fw: @keep ptr) {
+    spec.describe(fw, "the HUD's floating points") {
+        c = chrome.chrome()
+        spec.it("two at most: the oldest goes when a third comes") callback {
+            chrome.float_text(c, "one", 0.1, 0.2, 1.0, 1.0, 1.0, 20.0)
+            chrome.float_text(c, "two", 0.9, 0.2, 1.0, 1.0, 1.0, 20.0)
+            chrome.float_text(c, "three", 0.1, 0.3, 1.0, 1.0, 1.0, 20.0)
+            spec.assert_eq(list.size(c.floats), 2)
+            first = list.get_raw(c.floats, 0) as *Floating
+            spec.assert_str_eq(first.text, "two")
+        }
+        spec.it("one over the hero in the middle is thrown out to a side") callback {
+            c2 = chrome.chrome()
+            chrome.float_text(c2, "mid", 0.5, 0.5, 1.0, 1.0, 1.0, 20.0)
+            f = list.get_raw(c2.floats, 0) as *Floating
+            spec.assert_true(f.x < 0.22 || f.x > 0.68)
+        }
+        spec.it("two that would overlap are stacked, not printed over each other") callback {
+            c3 = chrome.chrome()
+            chrome.float_text(c3, "a", 0.5, 0.3, 1.0, 1.0, 1.0, 20.0)
+            chrome.float_text(c3, "b", 0.5, 0.3, 1.0, 1.0, 1.0, 20.0)
+            fa = list.get_raw(c3.floats, 0) as *Floating
+            fb = list.get_raw(c3.floats, 1) as *Floating
+            spec.assert_true(fb.y - fa.y > 0.05)
+        }
+        spec.it("a float lives under a second") callback {
+            c4 = chrome.chrome()
+            chrome.float_text(c4, "x", 0.1, 0.2, 1.0, 1.0, 1.0, 20.0)
+            chrome.tick(c4, 1.2)
+            spec.assert_eq(list.size(c4.floats), 0)
+        }
+        spec.it("a banner shows for its time") callback {
+            c5 = chrome.chrome()
+            chrome.banner(c5, "DROP 1", "go", 1.0)
+            chrome.tick(c5, 0.5)
+            spec.assert_true(c5.banner_age < c5.banner_life)
+            chrome.tick(c5, 0.6)
+            spec.assert_true(c5.banner_age >= c5.banner_life)
+        }
+        spec.it("a flash fades out") callback {
+            c6 = chrome.chrome()
+            chrome.flash(c6, 1.0, 0.0, 0.0, 0.4, 0.1)
+            spec.assert_true(c6.flash_a > 0.39)
+            chrome.tick(c6, 0.2)
+            spec.assert_true(c6.flash_a <= 0.0)
+        }
+    }
+}
+
+tables(fw: @keep ptr) {
+    spec.describe(fw, "the demo table and the debug starts") {
+        spec.it("every demo from 1 to 26 has its words") callback {
+            ok = true
+            k = 1
+            while k <= 26 {
+                if demos.plan(k).words == "" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_str_eq(demos.plan(0).words, "")
+        }
+        spec.it("a demo says which drop it opens on") callback {
+            spec.assert_eq(demos.plan(9).drop, 3)
+            spec.assert_str_eq(demos.plan(9).at, "crow")
+            spec.assert_eq(demos.plan(0).drop, 0)
+        }
+        spec.it("the demo's windows: burning 1.5 to 4 s, flaring 4.5 to 6") callback {
+            d = demos.plan(2)
+            spec.assert_true(demos.boosting(d, 2.0, false))
+            spec.assert_true(!demos.boosting(d, 5.0, false))
+            spec.assert_true(demos.boosting(d, 5.0, true))
+            spec.assert_true(demos.flaring(d, 5.0, false))
+            spec.assert_true(!demos.flaring(d, 1.0, false))
+        }
+        spec.it("the pilot flies when the demo says, not otherwise") callback {
+            spec.assert_true(demos.piloting(demos.plan(1), 3.0))
+            spec.assert_true(!demos.piloting(demos.plan(3), 3.0))
+        }
+        spec.it("find: the first crow of Crow Patrol, nothing of a kind the drop lacks") callback {
+            c = column.column(2)
+            ok, x, y, z = debug.find(c, "crow")
+            spec.assert_true(ok)
+            first = list.get_raw(c.crows, 0) as *Crow
+            spec.assert_near(x, first.x, 0.001)
+            ok2, x2, y2, z2 = debug.find(c, "mine")
+            spec.assert_true(!ok2)
+        }
+        spec.it("place puts him 30 m over what it names") callback {
+            r = sim.start(2)
+            debug.place(r, "crow")
+            first = list.get_raw(sim.column_of(r).crows, 0) as *Crow
+            spec.assert_near(r.y - first.y, 30.0, 0.001)
+        }
+        spec.it("lifting him to an altitude puts the gates above behind him") callback {
+            r = sim.start(0)
+            debug.lift_to(r, 300.0)
+            ng = sim.next_gate(r)
+            spec.assert_true(ng != null)
+            spec.assert_true((ng as *Gate).y < 300.0)
+        }
+    }
+}
+
+biomes(fw: @keep ptr) {
+    spec.describe(fw, "the seven places") {
+        spec.it("each biome is itself, and an unknown name is the summer vale") callback {
+            spec.assert_str_eq(biome.of("storm").label, "Storm Front")
+            spec.assert_str_eq(biome.of("ice").label, "Frost Reach")
+            spec.assert_str_eq(biome.of("nonsense").label, "Summer Vale")
+        }
+        spec.it("rain in the storm, snow in the ice, none elsewhere") callback {
+            spec.assert_eq(biome.of("storm").weather, 1)
+            spec.assert_eq(biome.of("ice").weather, 2)
+            spec.assert_eq(biome.of("green").weather, 0)
+        }
+        spec.it("the night is dark, the others not") callback {
+            spec.assert_true(biome.of("night").night)
+            spec.assert_true(!biome.of("dusk").night)
+            spec.assert_true(biome.of("night").hour > 20.0)
+        }
+        spec.it("snow and sand are made by what the ground gives off, not the tint") callback {
+            spec.assert_true(biome.of("ice").glow > 0.5)
+            spec.assert_true(biome.of("dry").glow > 0.4)
+            spec.assert_true(biome.of("green").glow == 0.0)
+        }
+    }
+}
+
+main() {
+    e = engine.engine_new()
+    p = pieces.pieces(e)
+    fw = spec.init()
+    println("the modules over the engine")
+    pools(fw, p)
+    casting(fw, p)
+    hud_floats(fw)
+    tables(fw)
+    biomes(fw)
+    r = spec.run_summary(fw)
+    engine.engine_free(e)
+    return r
+}
