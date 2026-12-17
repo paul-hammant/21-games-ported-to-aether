@@ -1,0 +1,445 @@
+// ironhorse.panels: the HUD over a run (ae3d.hudvg), the original's brass
+// DOM plates: the run's name and its rail with the stage ticks and the three
+// score gates, hearts, loot against the quota, the score, the combo and its
+// named tier, the adrenaline gauge, the dust wall's gauge, the wanted board,
+// the flawless chip, the boons, the stage's modifier, the warm-up, the hint,
+// the banner, the floating pops, the flash, the danger vignette.
+// (Named panels, not hud: ae3d.hud is the engine's.)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import ironhorse.levels
+import ironhorse.levels (Level)
+import ironhorse.run
+import ironhorse.run (State)
+
+extern sin(x: float) -> float
+
+struct Pop {
+    text: string
+    hex: int
+    age: float
+    slot: int
+}
+
+struct Panels {
+    pops: ptr                      // list of *Pop
+    banner_a: string
+    banner_b: string
+    banner_t: float
+    flash: float
+    shown_score: float
+    hint: string
+    hint_t: float
+    clock: float
+    pop_slot: int
+    pop_slot_t: float
+    muted: bool
+    fps: string
+    queue_a: ptr                   // banners waiting (a list of string pairs)
+    queue_t: float
+}
+
+panels_new() -> *Panels {
+    c = heap.new(Panels)
+    c.pops = list.new()
+    c.banner_a = ""
+    c.banner_b = ""
+    c.fps = ""
+    c.hint = ""
+    c.queue_a = list.new()
+    return c
+}
+
+// ── What the run said ──────────────────────────────────────────────────
+
+// A banner: one at a time, the rest wait their turn (the original's queue).
+banner(c: *Panels, a: string, b: string) {
+    if c.banner_t > 0.6 {
+        if list.size(c.queue_a) < 3 {
+            list.add(c.queue_a, string.copy(a))
+            list.add(c.queue_a, string.copy(b))
+        }
+        return
+    }
+    c.banner_a = string.copy(a)
+    c.banner_b = string.copy(b)
+    c.banner_t = 1.25
+}
+
+pop(c: *Panels, text: string, tone: int) {
+    while list.size(c.pops) >= 4 {
+        old = list.get_raw(c.pops, 0) as *Pop
+        list.remove(c.pops, 0)
+        heap.free(old)
+    }
+    p = heap.new(Pop)
+    p.text = string.copy(text)
+    p.hex = 0xffd9a0
+    if tone == 1 { p.hex = 0xffe08a }
+    if tone == 2 { p.hex = 0xff9d7a }
+    p.slot = c.pop_slot % 3
+    c.pop_slot = c.pop_slot + 1
+    c.pop_slot_t = 0.9
+    list.add_raw(c.pops, p as ptr)
+}
+
+flash(c: *Panels, amount: float) {
+    a = amount
+    if a <= 0.0 { a = 0.3 }
+    if a > c.flash { c.flash = a }
+}
+
+hint(c: *Panels, text: string, seconds: float) {
+    c.hint = string.copy(text)
+    c.hint_t = seconds
+}
+
+clear(c: *Panels) {
+    k = 0
+    while k < list.size(c.pops) {
+        heap.free(list.get_raw(c.pops, k) as *Pop)
+        k = k + 1
+    }
+    list.clear(c.pops)
+    list.clear(c.queue_a)
+    c.banner_t = 0.0
+    c.flash = 0.0
+    c.shown_score = 0.0
+}
+
+tick(c: *Panels, dt: float) {
+    c.clock = c.clock + dt
+    if c.banner_t > 0.0 {
+        c.banner_t = c.banner_t - dt
+        if c.banner_t <= 0.0 && list.size(c.queue_a) >= 2 {
+            a, _e = list.get_string(c.queue_a, 0)
+            b, _e2 = list.get_string(c.queue_a, 1)
+            c.banner_a = string.copy(a)
+            c.banner_b = string.copy(b)
+            c.banner_t = 1.25
+            list.remove(c.queue_a, 0)
+            list.remove(c.queue_a, 0)
+        }
+    }
+    if c.hint_t > 0.0 { c.hint_t = c.hint_t - dt }
+    c.flash = run.maxf(0.0, c.flash - dt * 4.0)
+    if c.pop_slot_t > 0.0 {
+        c.pop_slot_t = c.pop_slot_t - dt
+        if c.pop_slot_t <= 0.0 { c.pop_slot = 0 }
+    }
+    k = list.size(c.pops) - 1
+    while k >= 0 {
+        p = list.get_raw(c.pops, k) as *Pop
+        p.age = p.age + dt
+        if p.age > 1.1 {
+            list.remove(c.pops, k)
+            heap.free(p)
+        }
+        k = k - 1
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+hexa(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+plate() -> Vec4 { return hud.rgba(0.075, 0.04, 0.02, 0.8) }
+plate_rim() -> Vec4 { return hud.rgba(0.85, 0.6, 0.25, 0.42) }
+ink() -> Vec4 { return hud.rgba(1.0, 0.95, 0.84, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.82, 0.68, 0.48, 0.9) }
+gold() -> Vec4 { return hexa(0xffd166, 1.0) }
+red() -> Vec4 { return hexa(0xff6a4a, 1.0) }
+sky() -> Vec4 { return hexa(0x8ad8ff, 1.0) }
+green() -> Vec4 { return hexa(0x7ce38b, 1.0) }
+shade() -> Vec4 { return hud.rgba(0.04, 0.02, 0.0, 0.7) }
+
+thousands(n: int) -> string {
+    if n < 1000 { return "${n}" }
+    head = thousands(n / 1000)
+    tail = n % 1000
+    if tail < 10 { return "${head},00${tail}" }
+    if tail < 100 { return "${head},0${tail}" }
+    return "${head},${tail}"
+}
+
+combo_tier(n: int) -> string {
+    t = n / 3
+    if t >= 4 { return "LEGEND" }
+    if t >= 3 { return "IRON NERVE" }
+    if t >= 2 { return "HARD RIDING" }
+    if t >= 1 { return "SWELL" }
+    return ""
+}
+
+// The size of the overlay in points and its scale.
+screen(e: *Engine) -> (float, float, float) {
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    win = engine.engine_window(e)
+    return ((platform.window_fb_width(win) as float) / k, (platform.window_fb_height(win) as float) / k, k)
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+draw(c: *Panels, e: *Engine, s: *State) {
+    sw, sh, k = screen(e)
+    ui = engine.engine_hud(e)
+    L = run.lv(s)
+    sc = s.score
+    gap = (sc as float) - c.shown_score
+    if gap < 0.5 { c.shown_score = sc as float } else { c.shown_score = c.shown_score + gap * 0.3 + 0.5 }
+    if c.shown_score > (sc as float) { c.shown_score = sc as float }
+    live = s.mode == run.PLAY || s.mode == run.PAUSE || s.mode == run.DRAFT
+    prog = 0.0
+    goal_text = "${s.dist as int} m"
+    if !L.endless {
+        prog = run.clampf(s.dist / L.dist, 0.0, 1.0)
+        goal_text = "${s.dist as int} / ${L.dist as int} m"
+    }
+    quota = "${s.loot}"
+    if !L.endless { quota = "${s.loot} / ${L.loot}" }
+    quota_met = !L.endless && s.loot >= L.loot
+    t1 = levels.star_target(L, 0)
+    t2 = levels.star_target(L, 1)
+    t3 = levels.star_target(L, 2)
+    stars = run.star_count(s)
+    adr_ready = s.adr >= 0.4
+    adr_on = s.adr_t > 0.0
+    banner_a = 0.0
+    if c.banner_t > 0.0 { banner_a = run.minf(1.0, run.minf(c.banner_t / 0.25, (1.25 - c.banner_t) / 0.12 + 0.2)) }
+    hint_a = run.clampf(c.hint_t, 0.0, 1.0)
+    fl = c.flash
+    cm = ""
+    if s.combo >= 3 { cm = combo_tier(s.combo) }
+    warm_on = s.warm > 0.0
+    dust = run.clampf(1.0 - (s.rear_gap - 1.5) / 32.5, 0.0, 1.0)
+    boons = run.boons_text(s)
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // the lens's vignette, red at the edges when the dust is on you
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                stroke(110.0, hud.rgba(0.04, 0.02, 0.0, 0.5))
+                feather(240.0)
+            }
+            if s.danger > 0.02 && live {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(90.0, hud.rgba(1.0, 0.25, 0.1, s.danger * 0.8))
+                    feather(150.0)
+                }
+            }
+            if adr_on {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(70.0, hud.rgba(0.35, 0.8, 1.0, 0.3))
+                    feather(180.0)
+                }
+            }
+            if live {
+                // the run and its rail, top left
+                panel(18.0, 16.0, 330.0, 66.0) {
+                    radius(8.0)
+                    fill(plate())
+                    stroke(1.0, plate_rim())
+                    text(14.0, 8.0, 11.0, "RUN ${s.level + 1}  -  ${string.to_upper(L.name)}") { colour(dim()) }
+                    text(14.0, 22.0, 17.0, goal_text) { colour(ink()) }
+                    panel(14.0, 50.0, 302.0, 6.0) {
+                        radius(3.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                    }
+                    panel(14.0, 50.0, 302.0 * prog, 6.0) {
+                        radius(3.0)
+                        gradient(gold(), 0.25)
+                        fill(hexa(0xff8b3d, 1.0))
+                    }
+                    if !L.endless {
+                        si = 0
+                        while si < 4 {
+                            sd = run.stage_distance(s, si)
+                            if sd <= L.dist - 30.0 {
+                                sx = 14.0 + 302.0 * (sd / L.dist)
+                                past = s.dist >= sd
+                                tc = hud.rgba(1.0, 1.0, 1.0, 0.4)
+                                if past { tc = green() }
+                                panel(sx - 1.0, 46.0, 2.0, 14.0) { fill(tc) }
+                            }
+                            si = si + 1
+                        }
+                    }
+                }
+                // the hearts
+                hi = 0
+                while hi < s.max_h {
+                    hc = hud.rgba(1.0, 1.0, 1.0, 0.16)
+                    if hi < s.hearts { hc = hexa(0xff5a6a, 1.0) }
+                    panel(22.0 + (hi as float) * 30.0, 90.0, 24.0, 22.0) {
+                        radius(11.0)
+                        fill(hc)
+                        stroke(1.5, hud.rgba(0.1, 0.02, 0.0, 0.8))
+                    }
+                    hi = hi + 1
+                }
+                if warm_on {
+                    panel(18.0, 120.0, 190.0, 22.0) {
+                        radius(11.0)
+                        fill(plate())
+                        text(12.0, 4.0, 12.0, "WARM-UP  ${s.warm as int} m") { colour(gold()) }
+                    }
+                }
+                // the score, top middle, with its three gates
+                text(sw * 0.5, 20.0, 42.0, thousands(c.shown_score as int)) { centre() colour(ink()) outline(2.0, shade()) }
+                gi = 0
+                while gi < 3 {
+                    gc = hud.rgba(1.0, 1.0, 1.0, 0.18)
+                    if gi < stars { gc = gold() }
+                    panel(sw * 0.5 - 40.0 + (gi as float) * 30.0, 68.0, 20.0, 8.0) {
+                        radius(4.0)
+                        fill(gc)
+                    }
+                    gi = gi + 1
+                }
+                if !L.endless {
+                    nxt = t1
+                    if stars == 1 { nxt = t2 }
+                    if stars == 2 { nxt = t3 }
+                    if stars < 3 { text(sw * 0.5, 80.0, 11.0, "NEXT STAR AT ${thousands(nxt)}") { centre() colour(dim()) } }
+                } else {
+                    text(sw * 0.5, 80.0, 11.0, "THE LONG HAUL  -  ${s.dist as int} m") { centre() colour(dim()) }
+                }
+                // loot and the wanted board, top right
+                panel(sw - 230.0, 16.0, 212.0, 62.0) {
+                    radius(8.0)
+                    fill(plate())
+                    stroke(1.0, plate_rim())
+                    text(14.0, 8.0, 11.0, "LOOT") { colour(dim()) }
+                    lc = ink()
+                    if quota_met { lc = green() }
+                    text(60.0, 4.0, 22.0, quota) { colour(lc) }
+                    text(14.0, 36.0, 11.0, "WANTED") { colour(dim()) }
+                    bi = 0
+                    while bi < s.bounty_n {
+                        bc = hud.rgba(1.0, 1.0, 1.0, 0.16)
+                        if bi < s.bounty { bc = gold() }
+                        panel(80.0 + (bi as float) * 22.0, 38.0, 16.0, 14.0) {
+                            radius(3.0)
+                            fill(bc)
+                        }
+                        bi = bi + 1
+                    }
+                    text(198.0, 36.0, 11.0, "${s.down} DOWN") { right() colour(dim()) }
+                }
+                // the chips under it
+                cy = 86.0
+                if s.clean {
+                    panel(sw - 230.0, cy, 212.0, 22.0) {
+                        radius(11.0)
+                        fill(plate())
+                        text(12.0, 4.0, 11.0, "FLAWLESS  +2500") { colour(green()) }
+                    }
+                    cy = cy + 26.0
+                }
+                if s.wave != "" {
+                    panel(sw - 230.0, cy, 212.0, 22.0) {
+                        radius(11.0)
+                        fill(plate())
+                        text(12.0, 4.0, 11.0, s.wave) { colour(gold()) }
+                    }
+                    cy = cy + 26.0
+                }
+                if s.wind_on > 0.0 {
+                    panel(sw - 230.0, cy, 212.0, 22.0) {
+                        radius(11.0)
+                        fill(plate())
+                        text(12.0, 4.0, 11.0, "GUST  ${s.wind_dir as int}") { colour(sky()) }
+                    }
+                    cy = cy + 26.0
+                }
+                if boons != "" {
+                    panel(sw - 230.0, cy, 212.0, 22.0) {
+                        radius(11.0)
+                        fill(plate())
+                        text(12.0, 4.0, 10.0, boons) { colour(sky()) }
+                    }
+                    cy = cy + 26.0
+                }
+                // the combo
+                if s.combo >= 2 {
+                    cc = gold()
+                    if s.combo >= 9 { cc = hexa(0xff8ad8, 1.0) }
+                    text(sw - 40.0, sh * 0.42, 13.0, "COMBO  x${run.combo_mult(s)}") { right() colour(dim()) }
+                    text(sw - 40.0, sh * 0.42 + 14.0, 44.0, "${s.combo}") { right() colour(cc) outline(2.0, shade()) }
+                    if cm != "" { text(sw - 40.0, sh * 0.42 + 62.0, 13.0, cm) { right() colour(cc) } }
+                    panel(sw - 140.0, sh * 0.42 + 80.0, 100.0 * run.clampf(s.combo_t / 4.2, 0.0, 1.0), 4.0) { fill(cc) }
+                }
+                // the dust wall's gauge, down the left
+                panel(18.0, sh * 0.5 - 70.0, 12.0, 140.0) {
+                    radius(6.0)
+                    fill(plate())
+                    stroke(1.0, plate_rim())
+                }
+                dc = gold()
+                if dust > 0.6 { dc = red() }
+                panel(20.0, sh * 0.5 + 68.0 - 136.0 * dust, 8.0, 136.0 * dust) {
+                    radius(4.0)
+                    fill(dc)
+                }
+                text(36.0, sh * 0.5 - 76.0, 10.0, "DUST") { colour(dim()) }
+                // adrenaline and dynamite, bottom left
+                panel(18.0, sh - 78.0, 260.0, 58.0) {
+                    radius(8.0)
+                    fill(plate())
+                    stroke(1.0, plate_rim())
+                    ac = sky()
+                    word = "ADRENALINE  [C]"
+                    if adr_ready { word = "SPEND IT  [C]" }
+                    if adr_on { word = "BLUR  ${(s.adr_t * 10.0) as int / 10}s" }
+                    text(14.0, 8.0, 11.0, word) { colour(ac) }
+                    panel(14.0, 26.0, 232.0, 9.0) {
+                        radius(4.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                    }
+                    ak = s.adr
+                    if adr_on { ak = run.clampf(s.adr_t / 3.4, 0.0, 1.0) }
+                    panel(14.0, 26.0, 232.0 * ak, 9.0) {
+                        radius(4.0)
+                        fill(ac)
+                    }
+                    text(14.0, 40.0, 11.0, "DYNAMITE [E]  x${s.bombs}") { colour(dim()) }
+                }
+            }
+            // the banner, the pops, the flash
+            if banner_a > 0.0 {
+                text(sw * 0.5, sh * 0.2, 54.0, c.banner_a) { centre() colour(hud.rgba(1.0, 0.86, 0.4, banner_a)) outline(3.0, hud.rgba(0.1, 0.03, 0.0, banner_a * 0.8)) }
+                if c.banner_b != "" { text(sw * 0.5, sh * 0.2 + 60.0, 17.0, c.banner_b) { centre() colour(hud.rgba(1.0, 0.95, 0.84, banner_a)) } }
+            }
+            pi = 0
+            while pi < list.size(c.pops) {
+                p = list.get_raw(c.pops, pi) as *Pop
+                fa = run.clampf(1.0 - (p.age - 0.7) / 0.4, 0.0, 1.0)
+                py = sh * 0.52 - p.age * 46.0 - (p.slot as float) * 26.0
+                text(sw * 0.5 + ((p.slot - 1) as float) * 70.0, py, 18.0, p.text) { centre() colour(hexa(p.hex, fa)) outline(2.0, hud.rgba(0.1, 0.03, 0.0, fa * 0.8)) }
+                pi = pi + 1
+            }
+            if hint_a > 0.0 {
+                panel(sw * 0.5 - 330.0, sh - 56.0, 660.0, 30.0) {
+                    radius(15.0)
+                    fill(hud.rgba(0.075, 0.04, 0.02, 0.7 * hint_a))
+                    text(330.0, 7.0, 14.0, c.hint) { centre() colour(hud.rgba(1.0, 0.95, 0.84, hint_a)) }
+                }
+            }
+            if fl > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(1.0, 0.9, 0.6, fl * 0.35)) }
+            }
+            if c.fps != "" { text(sw - 20.0, sh - 24.0, 12.0, c.fps) { right() colour(dim()) } }
+        }
+    }
+}

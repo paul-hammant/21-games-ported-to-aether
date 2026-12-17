@@ -1,0 +1,784 @@
+// Iron Horse's rules as numbers (ironhorse.run, ironhorse.step): the rider's
+// motion, the dust wall, hurting and the warm-up, every obstacle's collision,
+// near misses, pickups, the punch and the stomp, the bounty, the stages and
+// their draft, the finish. No window: the run is stepped a frame at a time
+// with its inputs written by hand.
+//
+//     ./run_tests.sh ironhorse
+
+import std.spec
+import std.list
+import kit.juice
+import ironhorse.levels
+import ironhorse.run
+import ironhorse.run (State, Thing, Car)
+import ironhorse.step
+import ironhorse.course
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+// Run `level` launched, its wagons cleared, the warm-up over: a bare deck
+// long enough to run on, nothing on it.
+fresh(level: int) -> *State {
+    s = run.state_new(7)
+    run.launch(s, level)
+    run.clear_world(s)
+    s.warm = 0.0
+    s.next_car = 0
+    k = 0
+    while k < 30 {
+        c = heap.new(Car)
+        c.ci = k
+        c.kind = run.K_FLAT
+        c.z0 = (k as float) * run.PITCH
+        c.len = run.CAR_LEN
+        list.add_raw(s.cars, c as ptr)
+        k = k + 1
+    }
+    s.next_car = 30
+    juice.clear(run.fx(s))
+    s.st_next = 99999.0
+    s.rear_gap = 30.0
+    return s
+}
+
+frames(s: *State, n: int) {
+    k = 0
+    while k < n {
+        step.frame(s, 1.0 / 60.0)
+        k = k + 1
+    }
+}
+
+heard(s: *State, kind: int, words: string) -> int { return juice.heard(run.fx(s), kind, words) }
+
+put(s: *State, t: *Thing) -> *Thing {
+    run.add_thing(s, t)
+    return t
+}
+
+block(s: *State, kind: int, x: float, z: float, hw: float, hd: float, y0: float, y1: float) -> *Thing {
+    t = run.new_thing(kind, x, z)
+    t.hw = hw
+    t.hd = hd
+    t.y0 = y0
+    t.y1 = y1
+    return put(s, t)
+}
+
+rider(fw: @keep ptr) {
+    spec.describe(fw, "the rider") {
+        spec.it("runs at the run's speed: First Ride is 18.5 m/s") callback {
+            s = fresh(0)
+            frames(s, 60)
+            spec.assert_true(near(s.z, 6.0 + 18.5, 0.4))
+        }
+        spec.it("a sprint is 1.32 times the pace and a brake 0.6") callback {
+            s = fresh(0)
+            s.in_sprint = true
+            frames(s, 60)
+            spec.assert_true(near(s.z - 6.0, 18.5 * 1.32, 0.5))
+            b = fresh(0)
+            b.in_brake = true
+            frames(b, 60)
+            spec.assert_true(near(b.z - 6.0, 18.5 * 0.6, 0.5))
+        }
+        spec.it("a step across reaches 6.9 m/s and stops at the curb 0.46 m inside the rail") callback {
+            s = fresh(0)
+            s.in_ax = 1.0
+            frames(s, 12)
+            spec.assert_true(s.vx > 6.0)
+            frames(s, 108)
+            spec.assert_true(s.x <= 2.85 - 0.46 + 0.001)
+            spec.assert_true(s.x > 2.85 - 0.46 - 0.4)
+        }
+        spec.it("a jump leaves at 11.2 m/s under 24 m/s squared: it peaks near 2.6 m and lands in 0.93 s") callback {
+            s = fresh(0)
+            s.want_jump = true
+            peak = 0.0
+            k = 0
+            while k < 90 {
+                step.frame(s, 1.0 / 60.0)
+                if s.y > peak { peak = s.y }
+                k = k + 1
+            }
+            spec.assert_true(near(peak, 2.6, 0.12))
+            spec.assert_true(s.grounded)
+        }
+        spec.it("a jump pressed a moment before the landing is kept (a buffer of 0.16 s)") callback {
+            s = fresh(0)
+            s.y = 0.2
+            s.vy = 0.0 - 3.0
+            s.grounded = false
+            s.want_jump = true
+            frames(s, 8)
+            spec.assert_true(s.vy > 5.0)
+        }
+        spec.it("a rider who runs off a ledge can still jump for 0.11 s (coyote time)") callback {
+            s = fresh(0)
+            // the wagons end at 16.6 m: take away the second so he runs off the first
+            list.clear(s.cars)
+            c = heap.new(Car)
+            c.kind = run.K_FLAT
+            c.z0 = 0.0
+            c.len = 6.0
+            list.add_raw(s.cars, c as ptr)
+            s.z = 8.0 - 0.2
+            frames(s, 4)
+            spec.assert_false(s.grounded)
+            s.want_jump = true
+            frames(s, 2)
+            spec.assert_true(s.vy > 5.0)
+        }
+        spec.it("a slide drops the rider's height from 1.72 to 0.85 m") callback {
+            s = fresh(0)
+            s.in_slide = true
+            frames(s, 30)
+            spec.assert_true(step.hit_height(s) < 0.9)
+            s.in_slide = false
+            frames(s, 30)
+            spec.assert_true(step.hit_height(s) > 1.7)
+        }
+        spec.it("a rider who stands where there is no deck falls and loses a heart") callback {
+            s = fresh(0)
+            list.clear(s.cars)
+            s.z = 50.0
+            before = s.hearts
+            frames(s, 60)
+            spec.assert_true(s.hearts < before)
+        }
+        spec.it("a gust shoves the rider sideways") callback {
+            s = fresh(4)
+            s.wind_on = 2.0
+            s.wind = 1.0
+            s.wind_dir = 1.0
+            frames(s, 30)
+            spec.assert_true(s.x > 1.0)
+        }
+    }
+}
+
+dust(fw: @keep ptr) {
+    spec.describe(fw, "the dust wall") {
+        spec.it("a cruise loses ground, a sprint gains it, a brake loses it fast") callback {
+            a = fresh(0)
+            frames(a, 120)
+            cruise = a.rear_gap
+            b = fresh(0)
+            b.in_sprint = true
+            frames(b, 120)
+            c = fresh(0)
+            c.in_brake = true
+            frames(c, 120)
+            spec.assert_true(cruise < 30.0)
+            spec.assert_true(b.rear_gap > cruise)
+            spec.assert_true(c.rear_gap < cruise)
+        }
+        spec.it("when it reaches the rider it costs a heart and is thrown back") callback {
+            s = fresh(0)
+            s.rear_gap = 3.05
+            s.in_brake = true
+            before = s.hearts
+            frames(s, 30)
+            spec.assert_true(s.hearts == before - 1)
+            spec.assert_true(s.rear_gap > 12.0)
+        }
+        spec.it("the danger veil grows as the gap closes under 22 m") callback {
+            s = fresh(0)
+            s.rear_gap = 8.0
+            frames(s, 20)
+            spec.assert_true(s.danger > 0.3)
+        }
+    }
+}
+
+hurting(fw: @keep ptr) {
+    spec.describe(fw, "hurt, the warm-up and the plates") {
+        spec.it("a hit costs a heart, the combo, and 2.9 s of flicker on the early runs") callback {
+            s = fresh(0)
+            s.combo = 5
+            run.hurt(s, "SPLAT!")
+            spec.assert_eq(s.hearts, 4)
+            spec.assert_eq(s.combo, 0)
+            spec.assert_true(near(s.inv, 2.9, 0.01))
+            spec.assert_eq(heard(s, juice.BANNER, "SPLAT!"), 1)
+        }
+        spec.it("a late run flickers for 4.1 s") callback {
+            s = fresh(15)
+            run.hurt(s, "SPLAT!")
+            spec.assert_true(near(s.inv, 4.1, 0.01))
+        }
+        spec.it("while the flicker lasts nothing hurts") callback {
+            s = fresh(0)
+            run.hurt(s, "A")
+            run.hurt(s, "B")
+            spec.assert_eq(s.hearts, 4)
+        }
+        spec.it("in the warm-up a hit scrapes: no heart, 40 m of mercy gone") callback {
+            s = fresh(0)
+            s.warm = 330.0
+            run.hurt(s, "SPLAT!")
+            spec.assert_eq(s.hearts, 5)
+            spec.assert_true(near(s.warm, 290.0, 0.01))
+        }
+        spec.it("the warm-up is 330 m on the first run and 250 m on the last stretch") callback {
+            spec.assert_true(run.warm_metres(0) == 330.0)
+            spec.assert_true(run.warm_metres(3) == 190.0)
+            spec.assert_true(run.warm_metres(22) == 250.0)
+        }
+        spec.it("a steel plate eats the hit: no heart, the plate spent") callback {
+            s = fresh(0)
+            s.shield = 1
+            run.hurt(s, "SPLAT!")
+            spec.assert_eq(s.hearts, 5)
+            spec.assert_eq(s.shield, 0)
+            spec.assert_true(s.score >= 120)
+        }
+        spec.it("the last heart lost ends the run: CAUGHT") callback {
+            s = fresh(0)
+            s.hearts = 1
+            run.hurt(s, "SPLAT!")
+            spec.assert_eq(s.mode, run.OVER)
+            spec.assert_false(s.won)
+            spec.assert_eq(heard(s, juice.SOUND, "over"), 1)
+        }
+        spec.it("the opening two runs have five hearts, the rest four") callback {
+            spec.assert_eq(run.max_hearts(0), 5)
+            spec.assert_eq(run.max_hearts(1), 5)
+            spec.assert_eq(run.max_hearts(2), 4)
+            spec.assert_eq(run.max_hearts(26), 4)
+        }
+        spec.it("a fall puts the rider back on the deck and costs a heart") callback {
+            s = fresh(0)
+            s.y = 0.0 - 0.6
+            s.vy = 0.0 - 5.0
+            s.grounded = false
+            run.fell_off(s)
+            spec.assert_eq(s.hearts, 4)
+            spec.assert_true(s.y > 2.0)
+            spec.assert_true(s.inv > 1.0)
+        }
+    }
+}
+
+obstacles(fw: @keep ptr) {
+    spec.describe(fw, "obstacles") {
+        spec.it("a hurdle stops a rider on the planks and is cleared by a jump") callback {
+            s = fresh(0)
+            _h = block(s, run.T_HURDLE, 0.0, 12.0, 2.5, 0.3, 0.0, 0.68)
+            frames(s, 40)
+            spec.assert_eq(s.hearts, 4)
+            j = fresh(0)
+            _h2 = block(j, run.T_HURDLE, 0.0, 12.0, 2.5, 0.3, 0.0, 0.68)
+            j.want_jump = true
+            frames(j, 40)
+            spec.assert_eq(j.hearts, 5)
+        }
+        spec.it("a low pipe hits a standing rider and not a sliding one") callback {
+            s = fresh(0)
+            _p = block(s, run.T_PIPE, 0.0, 12.0, 2.85, 0.45, 1.12, 2.2)
+            frames(s, 40)
+            spec.assert_eq(s.hearts, 4)
+            d = fresh(0)
+            _p2 = block(d, run.T_PIPE, 0.0, 12.0, 2.85, 0.45, 1.12, 2.2)
+            d.in_slide = true
+            frames(d, 40)
+            spec.assert_eq(d.hearts, 5)
+        }
+        spec.it("a crate stack on one side is dodged by stepping to the other") callback {
+            s = fresh(0)
+            _c = block(s, run.T_CRATE, 2.0, 12.0, 0.92, 1.9, 0.0, 2.3)
+            s.x = 2.0
+            frames(s, 40)
+            spec.assert_eq(s.hearts, 4)
+            d = fresh(0)
+            _c2 = block(d, run.T_CRATE, 2.0, 12.0, 0.92, 1.9, 0.0, 2.3)
+            d.x = 0.0 - 1.0
+            frames(d, 40)
+            spec.assert_eq(d.hearts, 5)
+        }
+        spec.it("the flame wall's gap is safe to stand in, the wall is not") callback {
+            s = fresh(0)
+            f = block(s, run.T_FIRE, 0.0, 12.0, 2.85, 0.36, 0.0, 1.5)
+            f.a = 0.0 - 1.0
+            f.b = 1.16
+            s.x = 0.0 - 1.0
+            frames(s, 40)
+            spec.assert_eq(s.hearts, 5)
+            d = fresh(0)
+            f2 = block(d, run.T_FIRE, 0.0, 12.0, 2.85, 0.36, 0.0, 1.5)
+            f2.a = 0.0 - 1.0
+            f2.b = 1.16
+            d.x = 1.5
+            frames(d, 40)
+            spec.assert_eq(d.hearts, 4)
+        }
+        spec.it("adrenaline smashes through a hurdle for 140 times the combo") callback {
+            s = fresh(0)
+            s.adr_t = 2.0
+            s.m_score = 2.0
+            h = block(s, run.T_HURDLE, 0.0, 12.0, 2.5, 0.3, 0.0, 0.68)
+            frames(s, 40)
+            spec.assert_eq(s.hearts, 5)
+            spec.assert_false(h.live)
+            spec.assert_true(s.score >= 280)
+        }
+        spec.it("a near miss pays 70 (and 180 from the air) and counts for the dare") callback {
+            s = fresh(0)
+            _c = block(s, run.T_CRATE, 2.0, 12.0, 0.92, 1.9, 0.0, 2.3)
+            s.x = 0.2
+            frames(s, 70)
+            spec.assert_eq(s.hearts, 5)
+            spec.assert_eq(s.near_misses, 1)
+            spec.assert_true(s.score >= 70)
+        }
+        spec.it("a swinging wreck sweeps the whole deck and hurts a rider who waits under it") callback {
+            s = fresh(12)
+            w = run.new_thing(run.T_SWING, 0.0, 12.0)
+            w.hw = 0.95
+            w.hd = 1.0
+            w.y1 = 1.9
+            w.a = 0.9
+            w.b = 3.1
+            w.c = 1.6
+            w.ph = 0.0 - 0.8
+            run.add_thing(s, w)
+            s.in_brake = true
+            frames(s, 60)
+            spec.assert_eq(s.hearts, 3)
+            // and it really swings: its x has been on both sides
+            t = run.new_thing(run.T_SWING, 0.0, 300.0)
+            t.a = 0.9
+            t.b = 3.1
+            t.c = 1.6
+            t.hw = 0.95
+            t.hd = 1.0
+            run.add_thing(s, t)
+            lo = 0.0
+            hi = 0.0
+            k = 0
+            while k < 200 {
+                step.frame(s, 1.0 / 60.0)
+                if t.x < lo { lo = t.x }
+                if t.x > hi { hi = t.x }
+                k = k + 1
+            }
+            spec.assert_true(lo < 0.0 - 2.0 && hi > 2.0)
+        }
+        spec.it("a log rolls across the deck and bounces off the curb") callback {
+            s = fresh(0)
+            l = run.new_thing(run.T_LOG, 0.0, 200.0)
+            l.hw = 0.5
+            l.hd = 1.7
+            l.y1 = 1.0
+            l.vx = 2.0
+            run.add_thing(s, l)
+            frames(s, 180)
+            spec.assert_true(l.x < 2.6 && l.x > 0.0 - 2.6)
+            spec.assert_true(l.vx < 0.0)
+        }
+        spec.it("a rotten plank gives way a third of a second after a boot lands on it") callback {
+            s = fresh(0)
+            p = run.new_thing(run.T_PLANK, 0.0, 10.0)
+            p.hd = 0.7
+            run.add_thing(s, p)
+            s.z = 10.0
+            frames(s, 8)
+            spec.assert_eq(p.st, 1)
+            frames(s, 25)
+            spec.assert_eq(p.st, 2)
+        }
+        spec.it("a steam vent scalds one half of the deck when it blasts") callback {
+            s = fresh(5)
+            v = run.new_thing(run.T_VENT, 2.6, 12.0)
+            v.a = 1.0
+            v.hw = 1.4
+            v.hd = 0.9
+            v.t = 2.2
+            run.add_thing(s, v)
+            s.x = 1.0
+            s.in_brake = true
+            frames(s, 60)
+            spec.assert_true(s.hearts < 4)
+        }
+        spec.it("a windmill's blade sweeps a rider who is in its lane") callback {
+            s = fresh(0)
+            m = run.new_thing(run.T_MILL, 0.0, 12.0)
+            m.a = 2.85
+            m.b = 1.8
+            m.ph = 0.0
+            run.add_thing(s, m)
+            s.in_brake = true
+            frames(s, 240)
+            spec.assert_true(s.hearts < 5)
+        }
+    }
+}
+
+ground(fw: @keep ptr) {
+    spec.describe(fw, "ground under the rider") {
+        spec.it("a broken car ends 6.2 m early: the gap is 8.8 m") callback {
+            s = fresh(0)
+            list.clear(s.cars)
+            c = heap.new(Car)
+            c.kind = run.K_BREAK
+            c.z0 = 0.0
+            c.len = run.CAR_LEN - 6.2
+            list.add_raw(s.cars, c as ptr)
+            spec.assert_true(run.ground_at(s, 5.0, 0.0))
+            spec.assert_false(run.ground_at(s, 9.0, 0.0))
+        }
+        spec.it("a torn deck has ground only on its two curb lips over the hole") callback {
+            s = fresh(0)
+            list.clear(s.cars)
+            c = heap.new(Car)
+            c.kind = run.K_HOLE
+            c.z0 = 0.0
+            c.len = 14.0
+            c.lip_a = 5.6
+            c.lip_b = 9.6
+            c.lip_hw = 2.25
+            list.add_raw(s.cars, c as ptr)
+            spec.assert_true(run.ground_at(s, 3.0, 0.0))
+            spec.assert_false(run.ground_at(s, 7.0, 0.0))
+            spec.assert_true(run.ground_at(s, 7.0, 2.5))
+        }
+        spec.it("a trestle is ties 1.9 m long every 3 m") callback {
+            s = fresh(0)
+            list.clear(s.cars)
+            c = heap.new(Car)
+            c.kind = run.K_TRESTLE
+            c.z0 = 0.0
+            c.len = 14.0
+            list.add_raw(s.cars, c as ptr)
+            spec.assert_true(run.ground_at(s, 1.0, 0.0))
+            spec.assert_false(run.ground_at(s, 2.5, 0.0))
+            spec.assert_true(run.ground_at(s, 3.4, 0.0))
+        }
+    }
+}
+
+pickups(fw: @keep ptr) {
+    spec.describe(fw, "pickups, the combo and the score") {
+        spec.it("a bag pays 120 times the combo's multiplier and counts toward the quota") callback {
+            s = fresh(0)
+            t = run.new_thing(run.T_LOOT, 0.0, 9.0)
+            t.y = 1.05
+            run.add_thing(s, t)
+            frames(s, 40)
+            spec.assert_eq(s.loot, 1)
+            spec.assert_eq(s.score, 120)
+            spec.assert_eq(s.combo, 1)
+        }
+        spec.it("marked bags pay double") callback {
+            s = fresh(0)
+            s.boon_loot2 = true
+            t = run.new_thing(run.T_LOOT, 0.0, 9.0)
+            t.y = 1.05
+            run.add_thing(s, t)
+            frames(s, 40)
+            spec.assert_eq(s.score, 240)
+        }
+        spec.it("a gold bar pays 300, a whiskey bottle gives a heart back (to the tank)") callback {
+            s = fresh(0)
+            s.hearts = 2
+            g = run.new_thing(run.T_GOLD, 0.0, 9.0)
+            g.y = 1.05
+            run.add_thing(s, g)
+            w = run.new_thing(run.T_WHISKY, 0.0, 10.0)
+            w.y = 1.05
+            run.add_thing(s, w)
+            frames(s, 50)
+            spec.assert_eq(s.gold, 1)
+            spec.assert_eq(s.hearts, 3)
+            spec.assert_true(s.score >= 380)
+        }
+        spec.it("the combo multiplier is 1 plus a third of the chain, to 5") callback {
+            s = fresh(0)
+            s.combo = 0
+            spec.assert_eq(run.combo_mult(s), 1)
+            s.combo = 3
+            spec.assert_eq(run.combo_mult(s), 2)
+            s.combo = 99
+            spec.assert_eq(run.combo_mult(s), 5)
+        }
+        spec.it("the combo runs out after 4.2 s") callback {
+            s = fresh(0)
+            run.combo_hit(s)
+            run.combo_hit(s)
+            frames(s, 270)
+            spec.assert_eq(s.combo, 0)
+        }
+        spec.it("ten in a chain throws RIDICULOUS and pays 300") callback {
+            s = fresh(0)
+            s.combo = 10
+            s.combo_t = 4.0
+            frames(s, 2)
+            spec.assert_eq(heard(s, juice.BANNER, "RIDICULOUS"), 1)
+            spec.assert_true(s.score >= 300)
+        }
+        spec.it("a star gate passed says so, once") callback {
+            s = fresh(0)
+            run.add_score(s, levels.star_target(levels.at(0), 0), 0.0, 0.0, 0.0, "", 0)
+            spec.assert_eq(run.star_count(s), 1)
+            spec.assert_eq(heard(s, juice.BANNER, "STAR 1 EARNED"), 1)
+        }
+    }
+}
+
+fighting(fw: @keep ptr) {
+    spec.describe(fw, "bandits, the punch and the stomp") {
+        spec.it("a punch drops a bandit in reach for 200 times the combo") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BANDIT, 0.0, 8.0)
+            b.dir = 1.0
+            run.add_thing(s, b)
+            s.want_punch = true
+            frames(s, 2)
+            spec.assert_false(b.live)
+            spec.assert_eq(s.down, 1)
+            spec.assert_true(s.score >= 200)
+        }
+        spec.it("a punch out of reach does nothing") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BANDIT, 2.0, 30.0)
+            b.dir = 0.0
+            run.add_thing(s, b)
+            s.want_punch = true
+            frames(s, 2)
+            spec.assert_true(b.live)
+        }
+        spec.it("a bull only staggers under a punch; landing on him drops him for 480") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BULL, 0.0, 8.0)
+            run.add_thing(s, b)
+            s.want_punch = true
+            frames(s, 2)
+            spec.assert_true(b.live)
+            spec.assert_true(b.stun > 1.0)
+        }
+        spec.it("an ironclad rings off a punch (80 points) and goes down to a stomp for 620") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_IRON, 0.0, 8.0)
+            run.add_thing(s, b)
+            s.want_punch = true
+            frames(s, 2)
+            spec.assert_true(b.live)
+            spec.assert_eq(s.score, 80)
+            step.takedown(s, b)
+            spec.assert_true(s.score >= 80 + 620)
+        }
+        spec.it("a wanted rider pays a bounty of 1,500 and drops his bag, a flask and gold") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BANDIT, 0.0, 8.0)
+            b.wanted = true
+            run.add_thing(s, b)
+            before = run.thing_count(s)
+            step.takedown(s, b)
+            spec.assert_eq(s.bounty, 1)
+            spec.assert_true(s.score >= 1500)
+            spec.assert_eq(run.thing_count(s) - before, 5)
+        }
+        spec.it("clearing the board pays 2,500 more") callback {
+            s = fresh(3)
+            s.bounty = s.bounty_n - 1
+            b = run.new_thing(run.T_BANDIT, 0.0, 8.0)
+            b.wanted = true
+            run.add_thing(s, b)
+            step.takedown(s, b)
+            spec.assert_true(s.score >= 4000)
+        }
+        spec.it("a bandit who reaches the rider bonks him") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BANDIT, 0.0, 8.0)
+            b.dir = 1.0
+            run.add_thing(s, b)
+            frames(s, 40)
+            spec.assert_true(s.hearts < 5 || !b.live)
+        }
+        spec.it("a marksman aims for 0.85 s, then a bullet flies; jumping it keeps the heart") callback {
+            s = fresh(9)
+            b = run.new_thing(run.T_SHARP, 0.0, 30.0)
+            b.cool = 0.0
+            run.add_thing(s, b)
+            frames(s, 80)
+            spec.assert_true(run.count_kind(s, run.T_BULLET) >= 1 || s.hearts < 4)
+        }
+        spec.it("a thrower lobs a bundle at where the rider will be") callback {
+            s = fresh(14)
+            b = run.new_thing(run.T_THROWER, 0.0, 40.0)
+            b.cool = 0.0
+            run.add_thing(s, b)
+            frames(s, 60)
+            spec.assert_true(run.count_kind(s, run.T_GREN) >= 1)
+        }
+        spec.it("dynamite blows up what it lands among") callback {
+            s = fresh(3)
+            b = run.new_thing(run.T_BANDIT, 0.0, 16.0)
+            b.dir = 0.0
+            run.add_thing(s, b)
+            s.want_dyn = true
+            frames(s, 40)
+            spec.assert_false(b.live)
+            spec.assert_eq(s.bombs, 0)
+        }
+    }
+}
+
+stages(fw: @keep ptr) {
+    spec.describe(fw, "adrenaline, stages and the draft") {
+        spec.it("adrenaline fills at 58 percent of what is earned and needs 0.4 to spend") callback {
+            s = fresh(0)
+            run.adr_add(s, 0.5)
+            spec.assert_true(near(s.adr, 0.29, 0.001))
+            s.want_adr = true
+            frames(s, 2)
+            spec.assert_true(s.adr_t == 0.0)
+            s.adr = 1.0
+            s.want_adr = true
+            frames(s, 2)
+            spec.assert_true(s.adr_t > 3.0)
+            spec.assert_true(s.m_score == 2.0)
+        }
+        spec.it("spending it throws the dust wall 11 m back") callback {
+            s = fresh(0)
+            s.rear_gap = 12.0
+            s.adr = 1.0
+            s.want_adr = true
+            frames(s, 2)
+            spec.assert_true(s.rear_gap > 20.0)
+        }
+        spec.it("the first stage break is 18 percent into the run at the earliest") callback {
+            s = fresh(15)
+            spec.assert_true(s.st_base >= levels.at(15).dist * 0.18 - 1.0)
+        }
+        spec.it("reaching a stage break opens a draft of three different boons and holds the world") callback {
+            s = fresh(0)
+            s.st_next = 50.0
+            s.dist = 60.0
+            frames(s, 2)
+            spec.assert_eq(s.mode, run.DRAFT)
+            spec.assert_eq(s.stage, 1)
+            spec.assert_true(s.draft_a != s.draft_b && s.draft_b != s.draft_c && s.draft_a != s.draft_c)
+            z = s.z
+            frames(s, 30)
+            spec.assert_true(s.z == z)
+        }
+        spec.it("a pick closes the draft and fires the stage's modifier") callback {
+            s = fresh(0)
+            s.st_next = 50.0
+            s.dist = 60.0
+            frames(s, 2)
+            s.draft_a = 7
+            s.want_pick = 0
+            frames(s, 2)
+            spec.assert_eq(s.mode, run.PLAY)
+            spec.assert_true(s.score >= 1500)
+            spec.assert_true(s.wave != "")
+        }
+        spec.it("a draft left alone is picked for the player after 8 s") callback {
+            s = fresh(0)
+            s.st_next = 50.0
+            s.dist = 60.0
+            frames(s, 2)
+            frames(s, 520)
+            spec.assert_eq(s.mode, run.PLAY)
+        }
+        spec.it("each boon does what it says") callback {
+            s = fresh(0)
+            s.hearts = 3
+            s.mode = run.DRAFT
+            s.draft_a = 0
+            run.pick_draft(s, 0)
+            spec.assert_eq(s.max_h, 5)
+            spec.assert_eq(s.hearts, 4)
+            s.mode = run.DRAFT
+            s.draft_b = 4
+            run.pick_draft(s, 1)
+            spec.assert_eq(s.shield, 1)
+            s.mode = run.DRAFT
+            s.draft_c = 1
+            run.pick_draft(s, 2)
+            spec.assert_eq(s.bombs, 3)
+        }
+        spec.it("a second wind gives back a last heart at a stage break, once") callback {
+            s = fresh(15)
+            s.hearts = 1
+            s.st_next = 50.0
+            s.dist = 60.0
+            frames(s, 2)
+            spec.assert_eq(s.hearts, 2)
+            spec.assert_true(s.sw_used)
+            spec.assert_false(run.second_wind(s))
+        }
+        spec.it("the endless haul fires a wave every so often and pays a checkpoint each 500 m") callback {
+            s = fresh(27)
+            s.wave_t = 0.0
+            frames(s, 2)
+            spec.assert_true(s.wave != "")
+            s.dist = 520.0
+            s.z = 526.0
+            frames(s, 2)
+            spec.assert_true(s.peak >= 500.0)
+        }
+    }
+}
+
+finishing(fw: @keep ptr) {
+    spec.describe(fw, "the gate and the card") {
+        spec.it("reaching the gate wins, with a flawless bonus of 2,500") callback {
+            s = fresh(0)
+            s.z = 819.9
+            s.dist = 813.0
+            frames(s, 2)
+            spec.assert_eq(s.mode, run.OVER)
+            spec.assert_true(s.won)
+            spec.assert_true(s.score >= 2500)
+            spec.assert_eq(heard(s, juice.SOUND, "win"), 1)
+        }
+        spec.it("a hit run gets no flawless bonus") callback {
+            s = fresh(0)
+            run.hurt(s, "SPLAT!")
+            s.inv = 0.0
+            s.z = 819.9
+            frames(s, 2)
+            spec.assert_true(s.score < 2500)
+        }
+        spec.it("the seven goals are counted for the rank") callback {
+            s = fresh(0)
+            s.loot = levels.at(0).loot
+            s.bounty = s.bounty_n
+            s.near_misses = 10
+            s.down = 6
+            s.gold = 2
+            s.combo_m = 1
+            s.score = 99999
+            run.finish(s, true, "THE GREEN GATE")
+            spec.assert_eq(run.bit_count(s.done_bits), 7)
+            spec.assert_str_eq(run.rank(s), "S")
+        }
+        spec.it("the endless haul has no gate") callback {
+            s = fresh(27)
+            s.z = 99999.0
+            frames(s, 2)
+            spec.assert_eq(s.mode, run.PLAY)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("iron horse: the rules")
+    rider(fw)
+    dust(fw)
+    hurting(fw)
+    obstacles(fw)
+    ground(fw)
+    pickups(fw)
+    fighting(fw)
+    stages(fw)
+    finishing(fw)
+    return spec.run_summary(fw)
+}

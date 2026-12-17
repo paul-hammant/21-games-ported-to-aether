@@ -1,0 +1,298 @@
+// ironhorse.sound: every sound made as it is heard (ae3d.synth), as the
+// original made its own with Web Audio: boots, the jump and landing, the
+// punch, the stomp, the hit, the loot and the gold, the whiskey's chime, the
+// wheel clacks under the whole run, the wind bed, the steam, a gun's burst,
+// a hawk's scream; and the music: a riff and a bass line played one eighth
+// to each clack, lifting a tone with each star gate. Names are what the rules
+// say through kit.juice.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.synth
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.juice
+import kit.juice (KitJuice)
+
+extern pow(x: float, y: float) -> float
+
+struct Sounds {
+    kit: ptr                       // *KitSfx
+    lead: ptr
+    bass: ptr
+    tick: ptr
+    wind: ptr
+    step: int                      // the riff's place
+    level: int                     // star gates passed: a tone higher each
+    on: bool
+    music_on: bool
+    paused: bool
+    played: int
+}
+
+const RIFF_N = 32
+
+// The original's riff (semitones above the root, -1 for a rest) and bass line.
+riff(i: int) -> int {
+    k = i % 32
+    if k == 0 || k == 16 { return 0 }
+    if k == 2 || k == 18 { return 3 }
+    if k == 4 || k == 20 { return 5 }
+    if k == 6 { return 3 }
+    if k == 7 { return 7 }
+    if k == 9 { return 5 }
+    if k == 10 { return 3 }
+    if k == 22 { return 7 }
+    if k == 23 { return 8 }
+    if k == 25 { return 7 }
+    if k == 26 { return 5 }
+    if k == 28 { return 3 }
+    if k == 30 { return 0 }
+    return 0 - 1
+}
+
+bass_line(i: int) -> int {
+    k = i % 8
+    if k == 0 || k == 1 { return 0 }
+    if k == 2 || k == 3 { return 5 }
+    if k == 4 || k == 5 { return 3 }
+    return 7
+}
+
+build(e: *Engine) -> *Sounds {
+    out = heap.new(Sounds)
+    s = sfx.start(e)
+    out.kit = s as ptr
+    out.on = true
+    out.music_on = true
+    m = sfx.mixer(s)
+    // boots on planks, a jump, a landing
+    sfx.add(s, "step", 0.03, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        bandpass(420.0, 1.1)
+        adsr(0.002, 0.07, 0.0, 0.03)
+        gain(0.07)
+    })
+    sfx.add(s, "jump", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        triangle(340.0, 1.0)  sweep(2.2, 0.16)
+        adsr(0.004, 0.18, 0.0, 0.05)
+        gain(0.16)
+    })
+    sfx.add(s, "land", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        sine(150.0)  sweep(0.4, 0.14)
+        adsr(0.003, 0.16, 0.0, 0.05)
+        gain(0.3)
+    })
+    sfx.add(s, "air", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        triangle(660.0, 1.0)  sweep(1.5, 0.22)
+        adsr(0.004, 0.3, 0.0, 0.1)
+        gain(0.13)
+    })
+    sfx.add(s, "punch", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        lowpass(1800.0, 0.9)  sweep(0.3, 0.12)
+        adsr(0.002, 0.12, 0.0, 0.04)
+        gain(0.32)
+    })
+    sfx.add(s, "stomp", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        sine(190.0)  sweep(0.3, 0.18)
+        adsr(0.003, 0.26, 0.0, 0.08)
+        gain(0.5)
+    })
+    sfx.add(s, "hit", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        saw(120.0)  sweep(0.35, 0.3)
+        lowpass(900.0, 1.4)
+        adsr(0.004, 0.34, 0.0, 0.1)
+        gain(0.42)
+    })
+    sfx.add(s, "loot", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        triangle(880.0, 1.0)  sweep(1.5, 0.08)
+        adsr(0.002, 0.2, 0.0, 0.08)
+        gain(0.18)
+    })
+    sfx.add(s, "gold", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        fm(1320.0) { op(1.0, 1.0) op(3.5, 1.2) }
+        adsr(0.002, 0.7, 0.0, 0.4)
+        gain(0.16)
+    })
+    sfx.add(s, "heal", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        sine(520.0)  sweep(1.9, 0.3)
+        adsr(0.01, 0.5, 0.0, 0.2)
+        gain(0.2)
+    })
+    sfx.add(s, "star", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        fm(988.0) { op(1.0, 1.0) op(2.0, 0.8) }
+        adsr(0.004, 0.9, 0.0, 0.5)
+        gain(0.2)
+    })
+    sfx.add(s, "boom", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        lowpass(2400.0, 0.9)  sweep(0.05, 0.8)
+        adsr(0.003, 0.9, 0.0, 0.25)
+        gain(0.5)
+    })
+    sfx.add(s, "near", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        bandpass(1500.0, 0.9)  sweep(2.5, 0.2)
+        adsr(0.02, 0.2, 0.0, 0.05)
+        gain(0.11)
+    })
+    sfx.add(s, "adr", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        saw(180.0)  sweep(4.0, 0.5)
+        lowpass(2400.0, 1.2)
+        adsr(0.02, 0.6, 0.0, 0.2)
+        gain(0.22)
+    })
+    sfx.add(s, "clang", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        fm(520.0) { op(1.0, 1.0) op(3.1, 1.5) }
+        adsr(0.002, 0.5, 0.0, 0.3)
+        gain(0.24)
+    })
+    sfx.add(s, "clack", 0.03, 1.0, 0.0, synth.voice(m, "ambience") {
+        white(1.0)
+        bandpass(900.0, 2.0)
+        adsr(0.001, 0.04, 0.0, 0.02)
+        gain(0.1)
+    })
+    sfx.add(s, "thump", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        sine(78.0)  sweep(0.5, 0.3)
+        adsr(0.004, 0.4, 0.0, 0.1)
+        gain(0.6)
+    })
+    sfx.add(s, "wind", 0.05, 1.0, 0.0, synth.voice(m, "ambience") {
+        white(1.0)
+        bandpass(600.0, 0.8)  sweep(2.4, 1.5)
+        adsr(0.4, 1.8, 0.0, 0.6)
+        gain(0.18)
+    })
+    sfx.add(s, "skid", 0.03, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        highpass(2400.0)
+        adsr(0.002, 0.1, 0.0, 0.04)
+        gain(0.08)
+    })
+    sfx.add(s, "throw", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        bandpass(1200.0, 0.8)  sweep(0.4, 0.25)
+        adsr(0.01, 0.25, 0.0, 0.05)
+        gain(0.15)
+    })
+    sfx.add(s, "shot", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        highpass(900.0)  sweep(0.4, 0.12)
+        adsr(0.001, 0.12, 0.0, 0.04)
+        gain(0.28)
+    })
+    sfx.add(s, "creak", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        saw(95.0)  sweep(0.7, 0.3)
+        lowpass(500.0, 2.0)
+        adsr(0.01, 0.3, 0.0, 0.1)
+        gain(0.16)
+    })
+    sfx.add(s, "screech", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        saw(1400.0)  sweep(0.6, 0.5)
+        bandpass(2000.0, 2.0)
+        adsr(0.01, 0.5, 0.0, 0.15)
+        gain(0.12)
+    })
+    sfx.add(s, "dive", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        saw(900.0)  sweep(0.25, 0.35)
+        adsr(0.005, 0.35, 0.0, 0.1)
+        gain(0.1)
+    })
+    sfx.add(s, "low", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        saw(90.0)  sweep(1.2, 0.5)
+        lowpass(400.0, 1.6)
+        adsr(0.02, 0.5, 0.0, 0.2)
+        gain(0.3)
+    })
+    sfx.add(s, "crack", 0.05, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)
+        bandpass(2600.0, 1.4)
+        adsr(0.001, 0.12, 0.0, 0.05)
+        gain(0.22)
+    })
+    sfx.add(s, "warn", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        square(330.0, 1.0, 0.5)  sweep(0.6, 0.35)
+        lowpass(1800.0)
+        adsr(0.005, 0.4, 0.0, 0.1)
+        gain(0.12)
+    })
+    sfx.add(s, "ui", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        triangle(600.0, 1.0)
+        adsr(0.002, 0.1, 0.0, 0.05)
+        gain(0.14)
+    })
+    sfx.add(s, "win", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        fm(784.0) { op(1.0, 1.0) op(2.0, 0.9) }
+        adsr(0.01, 1.6, 0.0, 0.8)
+        gain(0.24)
+    })
+    sfx.add(s, "over", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        saw(196.0)  sweep(0.5, 1.0)
+        lowpass(900.0, 1.2)
+        adsr(0.01, 1.2, 0.0, 0.5)
+        gain(0.24)
+    })
+    sfx.add(s, "whistle", 0.05, 1.0, 0.0, synth.voice(m, "ui") {
+        sine(1100.0)  sweep(1.1, 0.8)
+        adsr(0.05, 0.9, 0.0, 0.3)
+        gain(0.16)
+    })
+    out.lead = synth.voice(m, "music") {
+        triangle(196.0, 1.0)
+        lowpass(3600.0)
+        adsr(0.012, 0.16, 0.0, 0.04)
+        gain(0.1)
+    } as ptr
+    out.bass = synth.voice(m, "music") {
+        saw(98.0)
+        lowpass(900.0, 1.2)
+        adsr(0.012, 0.28, 0.0, 0.08)
+        gain(0.09)
+    } as ptr
+    out.tick = synth.voice(m, "music") {
+        square(392.0, 1.0, 0.5)
+        lowpass(3000.0)
+        adsr(0.003, 0.06, 0.0, 0.02)
+        gain(0.03)
+    } as ptr
+    return out
+}
+
+kit_of(s: *Sounds) -> *KitSfx { return s.kit as *KitSfx }
+
+// What the rules said this frame, played.
+hear(s: *Sounds, fx: *KitJuice) {
+    if !s.on { return }
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.SOUND {
+            s.played = s.played + 1
+            _p = sfx.play(kit_of(s), ev.text, ev.amount)
+        }
+        k = k + 1
+    }
+}
+
+// One eighth of the groove on a wheel clack.
+music_tick(s: *Sounds) {
+    if !s.on || !s.music_on || s.paused { return }
+    i = s.step
+    s.step = s.step + 1
+    base = 196.0 * pow(2.0, (s.level as float) / 12.0)
+    n = riff(i)
+    if n >= 0 {
+        synth.set_pitch(s.lead as *SynthVoice, base * pow(2.0, (n as float) / 12.0) / 196.0)
+        synth.trigger(s.lead as *SynthVoice, 0.12)
+    }
+    if i % 4 == 0 {
+        b = bass_line(i / 4)
+        synth.set_pitch(s.bass as *SynthVoice, 0.5 * base * pow(2.0, (b as float) / 12.0) / 98.0 * 0.5)
+        synth.trigger(s.bass as *SynthVoice, 0.25)
+    }
+    if i % 8 == 4 { synth.trigger(s.tick as *SynthVoice, 0.05) }
+}
+
+toggle(s: *Sounds) { s.on = !s.on }

@@ -1,0 +1,740 @@
+// ironhorse.cast: the train and everything on it drawn each frame from the
+// run's numbers, as ironhorse.figs figures (a rider, bandits, steers, a hawk,
+// bags and bars, a gun, a drum, the swinging wreck, a windmill's paddle)
+// stamped into pools shared by every figure, and as solids put straight in
+// where a size follows the deck's width (the wagon, a hurdle, a pipe, the flame
+// wall, a boxcar). The cliffs of the canyon are cells of boxes by the
+// roadside. The engine's z runs the other way to the run's: a place (x, y, z)
+// in the run is (x, y, -z) on screen, and a figure is built facing -z.
+
+import std.list
+import ae3d.core
+import ironhorse.levels
+import ironhorse.levels (Level, Pal, Skin)
+import ironhorse.run
+import ironhorse.run (State, Thing, Car)
+import ironhorse.figs
+import ironhorse.figs (Figs, Fig, Pose)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern floor(x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265
+
+const IRON = 0x3a2a26
+const RUST = 0x6e3a24
+const PLANK = 0x7a5636
+const BRASS = 0xd8a24e
+const HAZ = 0xe2b02a
+const CREAM = 0xd8c49a
+const STEEL = 0xb9c2cc
+
+struct Cast {
+    figs: ptr                      // *Figs
+    riders: ptr                    // *Fig[5]: the rider's body in each outfit
+    leg: ptr
+    arm: ptr
+    loot: ptr
+    gold: ptr
+    whisky: ptr
+    dyn: ptr
+    bandit: ptr
+    bull: ptr
+    iron: ptr
+    sharp: ptr
+    thrower: ptr
+    gunner: ptr
+    halo_w: ptr                    // the wanted rider's poster and halo
+    steer: ptr
+    hawk: ptr
+    gun: ptr
+    drum: ptr
+    log: ptr
+    wreck: ptr
+    paddle: ptr
+    bomb: ptr
+    bullet: ptr
+    crates: ptr                    // the 0 and 1 colour
+    t: float
+    pal: ptr                       // *Pal for the cliffs
+    pal_hex: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// ── Putting solids in ──────────────────────────────────────────────────
+
+lit(f: *Figs, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    figs.put(f, shape, figs.LIT, core.vec3(x, y, 0.0 - z), core.vec3(sx, sy, sz), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), figs.lin(hex, 16), figs.lin(hex, 8), figs.lin(hex, 0))
+}
+
+lit_turned(f: *Figs, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, q: Quat) {
+    figs.put(f, shape, figs.LIT, core.vec3(x, y, 0.0 - z), core.vec3(sx, sy, sz), q, figs.lin(hex, 16), figs.lin(hex, 8), figs.lin(hex, 0))
+}
+
+glow_at(f: *Figs, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, k: float) {
+    figs.put(f, shape, figs.GLOW, core.vec3(x, y, 0.0 - z), core.vec3(sx, sy, sz), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), figs.lin(hex, 16) * k, figs.lin(hex, 8) * k, figs.lin(hex, 0) * k)
+}
+
+haze_at(f: *Figs, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int, k: float) {
+    figs.put(f, shape, figs.ADD, core.vec3(x, y, 0.0 - z), core.vec3(sx, sy, sz), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), figs.lin(hex, 16) * k, figs.lin(hex, 8) * k, figs.lin(hex, 0) * k)
+}
+
+halo_at(f: *Figs, x: float, y: float, z: float, r: float, hex: int, k: float) {
+    figs.put(f, figs.HALO, figs.ADD, core.vec3(x, y, 0.0 - z), core.vec3(r * 2.0, r * 2.0, 1.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), figs.lin(hex, 16) * k, figs.lin(hex, 8) * k, figs.lin(hex, 0) * k)
+}
+
+// A cylinder lying along z.
+lying_z(f: *Figs, x: float, y: float, z: float, radius: float, length: float, hex: int) {
+    lit_turned(f, figs.CYL, x, y, z, radius * 2.0, length, radius * 2.0, hex, core.quat_rotate(PI * 0.5, core.vec3(1.0, 0.0, 0.0)))
+}
+
+// A cylinder lying across the deck (along x).
+lying_x(f: *Figs, x: float, y: float, z: float, radius: float, length: float, hex: int) {
+    lit_turned(f, figs.CYL, x, y, z, radius * 2.0, length, radius * 2.0, hex, core.quat_rotate(PI * 0.5, core.vec3(0.0, 0.0, 1.0)))
+}
+
+hash(n: float) -> float {
+    x = sin(n * 127.1 + 311.7) * 43758.5453
+    return x - floor(x)
+}
+
+// ── The figures ────────────────────────────────────────────────────────
+
+cast_new(fs: *Figs) -> *Cast {
+    c = heap.new(Cast)
+    c.figs = fs as ptr
+    rs = calloc(levels.SKIN_COUNT, 8)
+    c.riders = rs
+    arr = rs as ptr[]
+    k = 0
+    while k < levels.SKIN_COUNT {
+        arr[k] = rider_fig(fs, levels.skin(k)) as ptr
+        k = k + 1
+    }
+    c.leg = figs.figure(fs, "leg") {
+        box(0.0, -0.22, 0.0, 0.23, 0.44, 0.27, 0x3d2b22)
+        box(0.0, -0.64, 0.0, 0.20, 0.42, 0.24, 0x3d2b22)
+        box(0.0, -0.9, -0.07, 0.25, 0.16, 0.42, 0x2e2018)
+    } as ptr
+    c.arm = figs.figure(fs, "arm") {
+        box(0.0, -0.26, 0.0, 0.17, 0.5, 0.17, 0x3a2418)
+        solid(figs.BALL, 0.0, -0.58, 0.0, 0.2, 0.2, 0.2, 0xd79a68)
+    } as ptr
+    c.loot = figs.figure(fs, "loot") {
+        solid(figs.BALL, 0.0, 0.0, 0.0, 0.62, 0.56, 0.62, 0x8f6531)
+        box(0.0, 0.34, 0.0, 0.26, 0.12, 0.26, 0x5a3a18)
+        glow(figs.BOX, 0.0, 0.0, -0.31, 0.22, 0.34, 0.03, 0xffd060)
+        halo(0.0, 0.1, 0.0, 1.1, 0x8a6418)
+    } as ptr
+    c.gold = figs.figure(fs, "gold") {
+        glow(figs.BOX, 0.0, 0.0, 0.0, 0.7, 0.24, 0.34, 0xffc23c)
+        halo(0.0, 0.0, 0.0, 1.3, 0x9a7010)
+    } as ptr
+    c.whisky = figs.figure(fs, "whisky") {
+        glow(figs.CYL, 0.0, 0.0, 0.0, 0.42, 0.55, 0.42, 0x7dffc0)
+        halo(0.0, 0.0, 0.0, 1.2, 0x1d8a5a)
+    } as ptr
+    c.dyn = figs.figure(fs, "dynamite") {
+        solid(figs.CYL, 0.0, 0.0, 0.0, 0.3, 0.62, 0.3, 0xc8352a)
+        glow(figs.BALL, 0.0, 0.38, 0.0, 0.14, 0.14, 0.14, 0xff9a2a)
+        halo(0.0, 0.1, 0.0, 0.9, 0x8a3a10)
+    } as ptr
+    c.bandit = bandit_fig(fs, 0x2a2c3e, CREAM, 0x1c1e2c, false, 1.0) as ptr
+    c.bull = bandit_fig(fs, 0x7a2418, 0xb07048, 0x2a1008, false, 1.28) as ptr
+    c.iron = bandit_fig(fs, STEEL, STEEL, 0x8a96a2, false, 1.1) as ptr
+    c.sharp = bandit_fig(fs, 0x3d4430, 0xc8b88a, 0x2a2c1c, true, 1.0) as ptr
+    c.thrower = bandit_fig(fs, 0x4a2020, CREAM, 0x1c1e2c, false, 1.0) as ptr
+    c.gunner = bandit_fig(fs, 0x2e2a2e, 0xc8b88a, 0x3a3a46, true, 1.0) as ptr
+    c.halo_w = figs.figure(fs, "wanted") {
+        halo(0.0, 1.4, 0.0, 1.9, 0xffc23c)
+        glow(figs.BOX, 0.0, 2.65, 0.0, 0.6, 0.46, 0.04, 0xfff0c0)
+        haze(figs.CYL, 0.0, 4.0, 0.0, 0.5, 8.0, 0.5, 0x6a5010)
+    } as ptr
+    c.steer = figs.figure(fs, "steer") {
+        solid(figs.BALL, 0.0, 0.95, 0.0, 0.9, 0.9, 1.9, 0xd2c2a2)
+        solid(figs.BALL, 0.0, 1.08, -0.78, 0.7, 0.62, 0.66, 0xc2b292)
+        box(0.0, 0.96, -1.18, 0.34, 0.3, 0.3, 0xd8a898)
+        solid(figs.TORUS, -0.38, 1.38, -0.92, 0.9, 0.9, 0.9, 0xdccfae)
+        turned(0.0, 0.0, 0.8)
+        solid(figs.TORUS, 0.38, 1.38, -0.92, 0.9, 0.9, 0.9, 0xdccfae)
+        turned(0.0, 0.0, 2.3)
+        box(-0.26, 0.38, -0.55, 0.18, 0.76, 0.18, 0x8a4a2a)
+        box(0.26, 0.38, -0.55, 0.18, 0.76, 0.18, 0x8a4a2a)
+        box(-0.26, 0.38, 0.6, 0.18, 0.76, 0.18, 0x8a4a2a)
+        box(0.26, 0.38, 0.6, 0.18, 0.76, 0.18, 0x8a4a2a)
+        box(0.0, 0.9, 1.05, 0.08, 0.7, 0.08, 0x2a2422)
+    } as ptr
+    c.hawk = figs.figure(fs, "hawk") {
+        solid(figs.CONE, 0.0, 0.0, 0.0, 0.5, 1.0, 0.5, 0x4a2a12)
+        turned(PI * 0.5, 0.0, 0.0)
+        solid(figs.BALL, 0.0, 0.08, -0.5, 0.3, 0.28, 0.3, 0x4a2a12)
+        box(-0.62, 0.05, 0.0, 0.9, 0.06, 0.4, 0x3a2008)
+        box(0.62, 0.05, 0.0, 0.9, 0.06, 0.4, 0x3a2008)
+        glow(figs.BALL, 0.0, 0.1, -0.64, 0.1, 0.1, 0.1, 0xffd23a)
+    } as ptr
+    c.gun = figs.figure(fs, "gun") {
+        box(0.0, 0.47, 0.0, 0.2, 0.95, 0.2, IRON)
+        box(0.0, 1.0, 0.0, 0.44, 0.34, 0.6, 0x2e2a2e)
+        box(0.0, 1.02, -0.95, 0.16, 0.16, 1.5, 0x2e2a2e)
+        box(0.0, 0.62, 0.72, 0.5, 0.85, 0.34, CREAM)
+        solid(figs.BALL, 0.0, 1.2, 0.72, 0.36, 0.36, 0.36, 0xd79a68)
+        glow(figs.BALL, 0.0, 1.02, -1.8, 1.0, 1.0, 1.0, 0xffb04a)
+        tag(figs.T_SHOW)
+    } as ptr
+    c.drum = figs.figure(fs, "drum") {
+        solid(figs.CYL, 0.0, 0.0, 0.0, 1.04, 1.05, 1.04, 0xb0402a)
+        solid(figs.TORUS, 0.0, -0.34, 0.0, 1.06, 1.06, 1.06, IRON)
+        turned(PI * 0.5, 0.0, 0.0)
+        solid(figs.TORUS, 0.0, 0.34, 0.0, 1.06, 1.06, 1.06, IRON)
+        turned(PI * 0.5, 0.0, 0.0)
+        halo(0.0, 0.1, 0.0, 1.0, 0x6a2010)
+    } as ptr
+    c.log = figs.figure(fs, "log") {
+        solid(figs.CYL, 0.0, 0.0, 0.0, 1.0, 3.5, 1.0, 0x8a5a2e)
+        turned(PI * 0.5, 0.0, 0.0)
+        solid(figs.DISC, 0.0, 0.0, 1.76, 1.0, 1.0, 1.0, 0xe8c68a)
+        turned(PI * 0.5, 0.0, 0.0)
+        solid(figs.DISC, 0.0, 0.0, 0 - 1.76, 1.0, 1.0, 1.0, 0xe8c68a)
+        turned(PI * 0.5, 0.0, 0.0)
+    } as ptr
+    c.wreck = figs.figure(fs, "wreck") {
+        box(0.0, 0.0 - 1.3, 0.0, 0.07, 2.6, 0.07, 0x4a4640)
+        solid(figs.ICO, 0.0, 0.0 - 3.05, 0.0, 1.9, 1.9, 1.9, 0x3a3128)
+        solid(figs.CONE, 0.0, 0.0 - 3.05, 0.0 - 0.95, 0.32, 0.5, 0.32, 0x4a4640)
+        turned(0.0 - PI * 0.5, 0.0, 0.0)
+        solid(figs.CONE, 0.0, 0.0 - 3.05, 0.95, 0.32, 0.5, 0.32, 0x4a4640)
+        turned(PI * 0.5, 0.0, 0.0)
+        solid(figs.CONE, 0.95, 0.0 - 3.05, 0.0, 0.32, 0.5, 0.32, 0x4a4640)
+        turned(0.0, 0.0, 0.0 - PI * 0.5)
+        solid(figs.CONE, 0.0 - 0.95, 0.0 - 3.05, 0.0, 0.32, 0.5, 0.32, 0x4a4640)
+        turned(0.0, 0.0, PI * 0.5)
+        halo(0.0, 0.0 - 3.05, 0.0, 1.6, 0x8a3a10)
+    } as ptr
+    c.paddle = figs.figure(fs, "paddle") {
+        box(1.5, 0.0, 0.0, 2.9, 2.1, 0.13, RUST)
+        box(2.8, 0.0, 0.0, 0.46, 2.06, 0.2, HAZ)
+        box(1.4, 1.02, 0.0, 1.8, 0.14, 0.19, 0x9c6330)
+    } as ptr
+    c.bomb = figs.figure(fs, "bomb") {
+        solid(figs.CYL, 0.0, 0.0, 0.0, 0.28, 0.6, 0.28, 0xc8352a)
+        glow(figs.BALL, 0.0, 0.36, 0.0, 0.2, 0.2, 0.2, 0xffd060)
+        halo(0.0, 0.2, 0.0, 0.8, 0xa84a10)
+    } as ptr
+    c.bullet = figs.figure(fs, "bullet") {
+        glow(figs.BALL, 0.0, 0.0, 0.0, 0.3, 0.3, 0.3, 0xffe07a)
+        halo(0.0, 0.0, 0.0, 0.7, 0x8a6a20)
+    } as ptr
+    return c
+}
+
+rider_fig(fs: *Figs, k: Skin) -> *Fig {
+    return figs.figure(fs, "rider ${k.name}") {
+        // the duster, the skirt and tails, the hat: three value bands
+        box(0.0, 1.22, 0.0, 0.56, 0.62, 0.34, k.coat)
+        box(0.0, 0.88, 0.02, 0.62, 0.30, 0.40, k.coat2)
+        box(0.0, 0.94, 0.34, 0.36, 0.6, 0.06, k.coat2)
+        solid(figs.BALL, 0.0, 1.74, 0.0, 0.3, 0.32, 0.3, 0xd79a68)
+        solid(figs.CYL, 0.0, 1.88, 0.0, 0.72, 0.05, 0.72, k.hat)
+        solid(figs.CYL, 0.0, 1.98, 0.0, 0.36, 0.22, 0.36, k.hat)
+        box(0.0, 1.56, 0.0 - 0.14, 0.34, 0.14, 0.08, k.band)
+        box(0.0, 1.38, 0.0 - 0.19, 0.5, 0.16, 0.04, 0x3a2418)
+    }
+}
+
+bandit_fig(fs: *Figs, vest: int, shirt: int, hat: int, rifle: bool, size: float) -> *Fig {
+    return figs.figure(fs, "bandit") {
+        box(0.0, 0.5, 0.0, 0.1, 0.1, 0.1, 0x000000)
+        box(0.0, 1.0, 0.0, 0.62, 0.72, 0.4, shirt)
+        box(0.0, 1.0, 0.0 - 0.21, 0.5, 0.56, 0.06, vest)
+        box(0.0 - 0.17, 0.4, 0.0, 0.22, 0.8, 0.26, 0x2a2430)
+        box(0.17, 0.4, 0.0, 0.22, 0.8, 0.26, 0x2a2430)
+        solid(figs.BALL, 0.0, 1.62, 0.0, 0.34, 0.36, 0.34, 0xd79a68)
+        solid(figs.CYL, 0.0, 1.8, 0.0, 0.78, 0.06, 0.78, hat)
+        solid(figs.CYL, 0.0, 1.9, 0.0, 0.42, 0.2, 0.42, hat)
+        box(0.0 - 0.42, 1.0, 0.0, 0.16, 0.6, 0.16, shirt)
+        box(0.42, 1.0, 0.0, 0.16, 0.6, 0.16, shirt)
+        box(0.0, 1.5, 0.0 - 0.2, 0.34, 0.14, 0.08, 0xd8402a)
+        glow(figs.BOX, 0.0, 1.38, 0.0 - 0.26, 0.3, 0.1, 0.02, 0xff5a3a)
+        tag(figs.T_SHOW)
+        box(0.1, 1.15, 0.0 - 0.7, 0.07, 0.07, 1.0, 0x2a2a2a)
+        tag(figs.T_SHOW)
+    }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+begin(c: *Cast) { figs.begin(c.figs as *Figs) }
+finish(c: *Cast) { figs.finish(c.figs as *Figs) }
+
+fig_of(p: @keep ptr) -> *Fig { return p as *Fig }
+
+stamp(c: *Cast, g: *Fig, x: float, y: float, z: float, yaw: float, scale: float) {
+    ps = figs.pose(x, y, 0.0 - z, yaw)
+    ps.scale = scale
+    figs.stamp(c.figs as *Figs, g, ps)
+}
+
+// The rider, running (a stride by the clock), sliding, punching.
+rider(c: *Cast, s: *State, skin: int, t: float, blink: bool) {
+    if blink { return }
+    f = c.figs as *Figs
+    arr = c.riders as ptr[]
+    stride = sin(t * (9.0 + 6.0 * (s.pace - 0.6))) * 0.9
+    if !s.grounded { stride = 0.5 }
+    sl = s.slide
+    drop = sl * 0.7
+    by = s.y - drop
+    // the body leans back in a slide, forward with a sprint
+    ps = figs.pose(s.x, by, 0.0 - s.z, 0.0 - s.face)
+    ps.pitch = sl * 1.1 * 0.0 - 0.0
+    ps.roll = s.face * 0.3 + s.vx * 0.02
+    ps.scale = 1.0
+    ps.pitch = 0.0 - 0.08 * s.pace + sl * 0.9
+    figs.stamp(f, fig_of(arr[skin]), ps)
+    // the legs
+    lg = figs.pose(s.x - 0.17, by + 0.95, 0.0 - s.z, 0.0 - s.face)
+    lg.pitch = stride
+    if sl > 0.5 { lg.pitch = 0.0 - 1.3 }
+    figs.stamp(f, fig_of(c.leg), lg)
+    lg2 = figs.pose(s.x + 0.17, by + 0.95, 0.0 - s.z, 0.0 - s.face)
+    lg2.pitch = 0.0 - stride
+    if sl > 0.5 { lg2.pitch = 0.0 - 1.1 }
+    figs.stamp(f, fig_of(c.leg), lg2)
+    // the arms: a swing, or a punch forward
+    a1 = figs.pose(s.x - 0.4, by + 1.45, 0.0 - s.z, 0.0 - s.face)
+    a1.pitch = 0.0 - stride * 0.8
+    figs.stamp(f, fig_of(c.arm), a1)
+    a2 = figs.pose(s.x + 0.4, by + 1.45, 0.0 - s.z, 0.0 - s.face)
+    a2.pitch = stride * 0.8
+    if s.punch > 0.0 {
+        a2.pitch = 0.0 - 1.57
+        a2.at = core.vec3(s.x + 0.4, by + 1.35, 0.0 - s.z - 0.1)
+    }
+    figs.stamp(f, fig_of(c.arm), a2)
+    // a ring of heat under him in the dust wall's shadow
+    if s.adr_t > 0.0 {
+        halo_at(f, s.x, by + 1.0, s.z, 1.6, 0x8ad8ff, 0.5)
+    }
+}
+
+// The deck of one wagon and its works.
+wagon(c: *Cast, s: *State, w: *Car, hw: float, pal: Pal) {
+    f = c.figs as *Figs
+    z0 = w.z0
+    len = w.len
+    ci = w.ci
+    deck = 0x8a5a3c
+    if ci % 3 == 1 { deck = 0x6d4229 }
+    if ci % 3 == 2 { deck = 0x9a6a42 }
+    k = w.kind
+    span = len + run.GAP
+    if k == run.K_BREAK { span = len }
+    if k == run.K_TRESTLE {
+        // the ties and nothing between them
+        n = 0
+        while (n as float) * 3.0 < span {
+            lit(f, figs.BOX, 0.0, 0.0 - 0.17, z0 + (n as float) * 3.0 + 0.95, hw * 2.0, 0.34, 1.9, 0x6a4a30)
+            n = n + 1
+        }
+        lit(f, figs.BOX, 0.0 - (hw - 0.1), 0.0 - 0.45, z0 + span * 0.5, 0.2, 0.2, span, IRON)
+        lit(f, figs.BOX, hw - 0.1, 0.0 - 0.45, z0 + span * 0.5, 0.2, 0.2, span, IRON)
+        return
+    }
+    if k == run.K_HOLE {
+        a = w.lip_a
+        b = w.lip_b
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, z0 + a * 0.5 - 0.15, hw * 2.0, 0.3, a + 0.3, deck)
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, (z0 + b + z0 + span) * 0.5, hw * 2.0, 0.3, span - b, deck)
+        lit(f, figs.BOX, 0.0 - (hw - 0.26), 0.0 - 0.07, z0 + (a + b) * 0.5, 0.52, 0.16, b - a + 0.5, PLANK)
+        lit(f, figs.BOX, hw - 0.26, 0.0 - 0.07, z0 + (a + b) * 0.5, 0.52, 0.16, b - a + 0.5, PLANK)
+        lit(f, figs.BOX, 0.0, 0.0 - 3.2, z0 + (a + b) * 0.5, hw * 2.0, 6.0, b - a, 0x0a0705)
+        lit(f, figs.BOX, 0.0, 0.04, z0 + a - 0.5, hw * 1.2, 0.08, 0.44, HAZ)
+        lit(f, figs.BOX, 0.0, 0.04, z0 + b + 0.5, hw * 1.2, 0.08, 0.44, HAZ)
+    } else if k == run.K_ROT {
+        lit(f, figs.BOX, 0.0, 0.0 - 0.35, z0 + span * 0.5, hw * 2.0, 0.2, span, 0x241810)
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, z0 + 1.5, hw * 2.0, 0.3, 3.0, deck)
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, z0 + len - 1.5, hw * 2.0, 0.3, 3.0, deck)
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, z0 + len + 1.1, hw * 2.0, 0.3, 2.2, deck)
+    } else {
+        lit(f, figs.BOX, 0.0, 0.0 - 0.15, z0 + span * 0.5 - 0.15, hw * 2.0, 0.3, span + 0.3, deck)
+        // plank seams
+        n = 1
+        while (n as float) * 1.4 < len {
+            lit(f, figs.BOX, 0.0, 0.01, z0 + (n as float) * 1.4, hw * 2.0, 0.03, 0.05, 0x3a2414)
+            n = n + 1
+        }
+    }
+    // the curbs, the frame and the wheels
+    lit(f, figs.BOX, 0.0 - (hw - 0.1), 0.06, z0 + span * 0.5, 0.22, 0.14, span, 0x9c6330)
+    lit(f, figs.BOX, hw - 0.1, 0.06, z0 + span * 0.5, 0.22, 0.14, span, 0x9c6330)
+    if k != run.K_BREAK {
+        lit(f, figs.BOX, 0.0, 0.0 - 0.6, z0 + len * 0.5, hw * 1.7, 0.5, len * 0.9, 0x2a1c14)
+        lying_x(f, 0.0 - (hw - 0.1), 0.0 - 0.7, z0 + 2.2, 0.55, 0.3, 0x2b2118)
+        lying_x(f, hw - 0.1, 0.0 - 0.7, z0 + 2.2, 0.55, 0.3, 0x2b2118)
+        lying_x(f, 0.0 - (hw - 0.1), 0.0 - 0.7, z0 + len - 2.2, 0.55, 0.3, 0x2b2118)
+        lying_x(f, hw - 0.1, 0.0 - 0.7, z0 + len - 2.2, 0.55, 0.3, 0x2b2118)
+    }
+    if k == run.K_BOX {
+        z0d = 3.0
+        z1d = len - 0.6
+        rl = z1d - z0d
+        mid = z0 + (z0d + z1d) * 0.5
+        lit(f, figs.BOX, 0.0 - (hw - 0.15), 1.3, mid, 0.3, 2.6, rl, 0x5a3a2a)
+        lit(f, figs.BOX, hw - 0.15, 1.3, mid, 0.3, 2.6, rl, 0x5a3a2a)
+        lit(f, figs.BOX, 0.0, 2.62, mid, hw * 2.0, 0.3, rl, 0x5a3a2a)
+        lit(f, figs.BOX, 0.0, 2.82, mid, hw * 2.0 + 0.35, 0.16, rl, IRON)
+        lit(f, figs.BOX, 0.0, 2.35, z0 + z0d, hw * 2.0, 0.55, 0.34, 0x5a3a2a)
+        lit(f, figs.BOX, 0.0, 1.24, z0 + z0d, hw * 2.0 - 0.1, 0.34, 0.3, HAZ)
+        glow_at(f, figs.BOX, 0.0, 2.0, z0 + len * 0.45, 0.3, 0.3, 0.3, 0xffa030, 1.0)
+        halo_at(f, 0.0, 2.0, z0 + len * 0.45, 2.4, 0xff9030, 0.5)
+        glow_at(f, figs.BOX, 0.0, 2.0, z0 + len * 0.78, 0.3, 0.3, 0.3, 0xffa030, 1.0)
+        halo_at(f, 0.0, 2.0, z0 + len * 0.78, 2.4, 0xff9030, 0.5)
+    }
+    if k == run.K_CAT {
+        lit(f, figs.BOX, 0.0 - (hw + 0.1), 0.78, z0 + len * 0.5, 0.13, 1.5, len, 0x6a4630)
+        lit(f, figs.BOX, hw + 0.1, 0.78, z0 + len * 0.5, 0.13, 1.5, len, 0x6a4630)
+    }
+    if k == run.K_FIRE {
+        // the two torn tanker halves leaning on the curbs
+        lying_z(f, 0.0 - (hw + 0.4), 0.8, z0 + len * 0.5, 0.78, len * 0.42, RUST)
+        lying_z(f, hw + 0.4, 0.8, z0 + len * 0.5, 0.78, len * 0.42, RUST)
+        glow_at(f, figs.ICO, 0.0 - (hw - 0.3), 0.9, z0 + len * 0.5, 0.7, 1.3, 0.8, 0xff6a10, 1.0)
+        glow_at(f, figs.ICO, hw - 0.3, 0.9, z0 + len * 0.5, 0.7, 1.3, 0.8, 0xff6a10, 1.0)
+    }
+    if k == run.K_TIMBER {
+        lit(f, figs.BOX, 0.0 - (hw + 0.1), 0.78, z0 + len * 0.5, 0.13, 1.5, len, 0x6a4630)
+        lit(f, figs.BOX, hw + 0.1, 0.78, z0 + len * 0.5, 0.13, 1.5, len, 0x6a4630)
+    }
+    if k == run.K_SWING {
+        zc = z0 + len * 0.5
+        lit(f, figs.BOX, 0.0 - (hw - 0.25), 1.95, zc, 0.24, 3.9, 0.24, RUST)
+        lit(f, figs.BOX, hw - 0.25, 1.95, zc, 0.24, 3.9, 0.24, RUST)
+        lit(f, figs.BOX, 0.0, 3.5, zc, hw * 2.0 - 0.2, 0.24, 0.24, RUST)
+        lit(f, figs.BOX, 0.0, 0.03, zc - 2.6, hw * 2.0 - 0.2, 0.08, 0.4, HAZ)
+        lit(f, figs.BOX, 0.0, 0.03, zc + 2.6, hw * 2.0 - 0.2, 0.08, 0.4, HAZ)
+    }
+    if k == run.K_WIND {
+        zc = z0 + len * 0.5
+        r = fmin(hw * 1.02, 3.05)
+        lit(f, figs.BOX, 0.0, 0.04, zc - r - 2.6, hw * 2.0 - 0.3, 0.08, 0.44, HAZ)
+        lit(f, figs.BOX, 0.0, 0.04, zc + r + 2.2, hw * 2.0 - 0.3, 0.08, 0.44, HAZ)
+        lit(f, figs.BOX, 0.0, 1.15, zc, 0.26, 2.3, 0.26, IRON)
+        lit(f, figs.DISC, 0.0, 0.035, zc, r * 2.0, 1.0, r * 2.0, 0x3a2a1a)
+        lit(f, figs.CYL, 0.0, 2.3, zc, 0.68, 0.2, 0.68, 0x4a4640)
+    }
+    if k == run.K_PIPE {
+        zc = z0 + len * 0.42
+        lying_x(f, 0.0, 1.5, zc, 0.3, hw * 2.0 + 0.6, 0x7d7868)
+        lit(f, figs.BOX, 0.0 - (hw - 0.12), 1.05, zc, 0.26, 2.1, 0.34, HAZ)
+        lit(f, figs.BOX, hw - 0.12, 1.05, zc, 0.26, 2.1, 0.34, HAZ)
+        lit(f, figs.BOX, 0.0, 1.28, zc, hw * 2.0, 0.42, 0.5, HAZ)
+        glow_at(f, figs.BOX, 0.0, 0.5, zc - 2.2, hw * 2.0 - 0.2, 0.1, 0.1, 0x7ce38b, 0.7)
+    }
+    if k == run.K_COAL {
+        zc = z0 + len * 0.5
+        lit(f, figs.ICO, 0.0, 0.2, zc, hw * 2.1, 2.0, 3.8, 0x3a3644)
+        lit(f, figs.ICO, 0.0 - 0.8, 0.6, zc + 0.3, 0.8, 0.7, 0.8, 0x9a94ad)
+    }
+    if k == run.K_TANK {
+        zc = z0 + len * 0.5
+        tl = len * 0.4
+        lying_z(f, 0.0, 0.76, zc, 0.72, tl, 0x2f6d78)
+        lying_x(f, 0.0, 0.76, zc - tl * 0.32, 0.76, 0.2, BRASS)
+        lying_x(f, 0.0, 0.76, zc, 0.76, 0.2, BRASS)
+        lying_x(f, 0.0, 0.76, zc + tl * 0.32, 0.76, 0.2, BRASS)
+        lit(f, figs.BOX, 0.0, 0.28, zc, 1.6, 0.4, tl * 0.9, 0x2a1c14)
+    }
+    if k == run.K_OIL {
+        zc = z0 + len * 0.5
+        lit(f, figs.DISC, 0.0, 0.045, zc, 4.8, 1.0, 7.0, 0x14121a)
+        lit(f, figs.BOX, 0.0 - (hw - 0.1), 0.05, zc, 0.3, 0.12, 3.6, HAZ)
+        lit(f, figs.BOX, hw - 0.1, 0.05, zc, 0.3, 0.12, 3.6, HAZ)
+    }
+}
+
+fmin(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+// A thing standing on a wagon (the hurdles and crates need the deck's width).
+thing(c: *Cast, s: *State, t: *Thing, hw: float, time: float) {
+    f = c.figs as *Figs
+    k = t.kind
+    if k == run.T_HURDLE {
+        lit(f, figs.BOX, 0.0, 0.58, t.z, hw * 1.68, 0.17, 0.24, PLANK)
+        lit(f, figs.BOX, 0.0, 0.69, t.z, hw * 1.68, 0.09, 0.3, HAZ)
+        lit(f, figs.BOX, 0.0 - hw * 0.8, 0.31, t.z, 0.15, 0.64, 0.15, IRON)
+        lit(f, figs.BOX, hw * 0.8, 0.31, t.z, 0.15, 0.64, 0.15, IRON)
+        lit(f, figs.BOX, 0.0, 0.04, t.z - 0.8, hw * 1.5, 0.08, 0.36, HAZ)
+        lit(f, figs.BOX, 0.0, 0.04, t.z + 0.8, hw * 1.5, 0.08, 0.36, HAZ)
+    } else if k == run.T_CRATE {
+        sd = 1.0
+        if t.x < 0.0 { sd = 0.0 - 1.0 }
+        lit(f, figs.BOX, t.x, 0.5, t.z - 0.55, 1.1, 1.0, 1.1, 0x3f6f68)
+        lit(f, figs.BOX, t.x + sd * 0.08, 0.5, t.z + 0.5, 1.0, 1.0, 1.0, 0x27443f)
+        lit(f, figs.BOX, t.x, 1.52, t.z, 1.0, 1.04, 1.0, 0x3f6f68)
+        // the open lane marked on the planks
+        j = 0
+        while j < 3 {
+            lit(f, figs.BOX, 0.0 - sd * hw * (0.34 + (j as float) * 0.22), 0.03, t.z, hw * 0.2, 0.06, 0.3, 0xd6c49a)
+            j = j + 1
+        }
+    } else if k == run.T_FIRE {
+        fire_wall(f, t, hw, time)
+    } else if k == run.T_SWING {
+        ps = figs.pose(0.0, 3.5, 0.0 - t.z, 0.0)
+        a = 0.0
+        if t.b > 0.0 { a = asin_safe(t.x / t.b) }
+        ps.roll = a
+        figs.stamp(f, fig_of(c.wreck), ps)
+    } else if k == run.T_MILL {
+        j = 0
+        while j < 3 {
+            ps = figs.pose(0.0, 1.15, 0.0 - t.z, t.ph + (j as float) * 2.0943951)
+            ps.scale = t.a / 3.0
+            figs.stamp(f, fig_of(c.paddle), ps)
+            j = j + 1
+        }
+        halo_at(f, 0.0, 2.3, t.z, 1.2, 0xffb04a, 0.4)
+    } else if k == run.T_SLICK {
+        // drawn by the wagon
+    } else if k == run.T_VENT {
+        lit(f, figs.BOX, t.x, 0.47, t.z, 0.46, 0.95, 0.46, 0x6d5a48)
+        warn = t.aim > 0.0
+        on = t.st == 1
+        lit(f, figs.BOX, 0.0 - t.a * hw * 0.46, 0.035, t.z, hw * 0.92, 0.07, 0.46, HAZ)
+        if warn { glow_at(f, figs.BALL, t.x - t.a * 0.36, 0.62, t.z, 0.4, 0.4, 0.4, 0xffc26a, 1.5) }
+        if on {
+            haze_at(f, figs.CYL, 0.0 - t.a * hw * 0.8, 0.62, t.z, 0.9, hw * 1.6, 0.9, 0xfff4e2, 0.6)
+            halo_at(f, 0.0 - t.a * hw * 0.5, 0.8, t.z, 1.6, 0xfff4e2, 0.5)
+        }
+    } else if k == run.T_PLANK {
+        if t.st < 2 {
+            jx = 0.0
+            if t.st == 1 { jx = sin(time * 90.0) * 0.04 }
+            lit(f, figs.BOX, jx, 0.02, t.z, hw * 2.0 - 0.1, 0.12, 1.3, 0xa08c6a)
+        }
+    } else if k == run.T_DRUM {
+        stamp(c, fig_of(c.drum), t.x, 0.55, t.z, 0.0, 1.0)
+    } else if k == run.T_LOG {
+        ps = figs.pose(t.x, t.hw, 0.0 - t.z, 0.0)
+        ps.scale = t.hw * 2.0
+        figs.stamp(f, fig_of(c.log), ps)
+    } else if k == run.T_STEER {
+        yaw = PI
+        y = 0.0
+        if t.st == 1 { y = absf(sin(time * 12.0)) * 0.08 }
+        if t.st == 4 { y = t.y }
+        ps = figs.pose(t.x, y, 0.0 - t.z, yaw)
+        ps.scale = 1.2
+        if t.st == 4 { ps.roll = t.t * 3.0 }
+        figs.stamp(f, fig_of(c.steer), ps)
+        if t.st == 1 { glow_at(f, figs.BALL, t.x, 3.0, t.z, 0.4, 0.4, 0.4, 0xff4a2a, 1.2) }
+    } else if k == run.T_GUN {
+        ps = figs.pose(t.x, 0.0, 0.0 - t.z, 0.0)
+        ps.flag = t.aim > 0.0
+        figs.stamp(f, fig_of(c.gun), ps)
+        if t.aim > 0.0 {
+            haze_at(f, figs.BOX, t.x, 1.0, t.z - 9.0, 0.08, 0.08, 16.0, 0xff4a2a, 0.5 + t.aim)
+        }
+    } else if k == run.T_LOOT || k == run.T_GOLD || k == run.T_WHISKY || k == run.T_DYN {
+        g = c.loot as ptr
+        if k == run.T_GOLD { g = c.gold as ptr }
+        if k == run.T_WHISKY { g = c.whisky as ptr }
+        if k == run.T_DYN { g = c.dyn as ptr }
+        ps = figs.pose(t.x, t.y + sin(time * 3.0 + t.x) * 0.08, 0.0 - t.z, time * 1.6)
+        figs.stamp(f, fig_of(g), ps)
+    } else if k >= run.T_BANDIT && k <= run.T_GUNNER {
+        foe(c, s, t, time)
+    } else if k == run.T_HAWK {
+        ps = figs.pose(t.x, t.y, 0.0 - t.z, 0.0)
+        if t.st == 3 { ps.yaw = PI }
+        ps.roll = sin(time * 13.0 + t.ph) * 0.4
+        ps.scale = 1.1
+        figs.stamp(f, fig_of(c.hawk), ps)
+        if t.st == 1 || t.st == 2 {
+            // the ring on the planks where it will land
+            haze_at(f, figs.RING, t.a, 0.07, t.b, 3.0, 1.0, 3.0, 0xff4a2a, 0.8 + sin(time * 26.0) * 0.4)
+        }
+        lit(f, figs.DISC, t.x, 0.05, t.z, 1.4, 1.0, 1.4, 0x140a04)
+    } else if k == run.T_BULLET {
+        ps = figs.pose(t.x, t.y, 0.0 - t.z, 0.0)
+        figs.stamp(f, fig_of(c.bullet), ps)
+    } else if k == run.T_GREN {
+        ps = figs.pose(t.x, t.y, 0.0 - t.z, time * 8.0)
+        figs.stamp(f, fig_of(c.dyn), ps)
+        haze_at(f, figs.RING, t.a, 0.08, t.b, 6.0, 1.0, 6.0, 0xff4a2a, 0.9)
+    } else if k == run.T_BOMB {
+        ps = figs.pose(t.x, t.y, 0.0 - t.z, time * 8.0)
+        figs.stamp(f, fig_of(c.bomb), ps)
+    } else if k == run.T_BOOM {
+        r = t.a * (0.4 + t.t * 2.2)
+        haze_at(f, figs.BALL, t.x, t.y + 0.5, t.z, r * 2.0, r * 1.6, r * 2.0, 0xff7a20, 1.0 - t.t * 1.8)
+        halo_at(f, t.x, t.y + 0.5, t.z, r * 1.6, 0xffd060, 1.0 - t.t * 1.8)
+    }
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+asin_safe(v: float) -> float {
+    // a small-angle arcsine for the pendulum's roll (|v| <= 1)
+    x = v
+    if x > 0.99 { x = 0.99 }
+    if x < 0.0 - 0.99 { x = 0.0 - 0.99 }
+    return x + x * x * x / 6.0 + 3.0 * x * x * x * x * x / 40.0
+}
+
+fire_wall(f: *Figs, t: *Thing, hw: float, time: float) {
+    gx = t.a
+    ghw = t.b - 0.16
+    lit(f, figs.BOX, 0.0, 0.02, t.z, hw * 2.0, 0.04, 0.8, 0x0a0705)
+    n = 9
+    j = 0
+    while j < n {
+        x = 0.0 - hw + (hw * 2.0) * ((j as float) + 0.5) / (n as float)
+        if absf(x - gx) > ghw + 0.1 {
+            h = 1.5 + sin(time * 9.0 + (j as float) * 1.7) * 0.35
+            glow_at(f, figs.CONE, x, h * 0.5, t.z, 1.1, h, 0.9, 0xff6a10, 1.2)
+            glow_at(f, figs.CONE, x, h * 0.32, t.z, 0.6, h * 0.64, 0.5, 0xffd060, 1.4)
+            halo_at(f, x, h * 0.5, t.z, 1.6, 0xff8a30, 0.6)
+        }
+        j = j + 1
+    }
+    // the gap as a lit gate: dark lane, cool edges
+    lit(f, figs.BOX, gx - ghw - 0.06, 1.18, t.z, 0.14, 2.35, 0.14, IRON)
+    lit(f, figs.BOX, gx + ghw + 0.06, 1.18, t.z, 0.14, 2.35, 0.14, IRON)
+    glow_at(f, figs.BOX, gx - ghw - 0.06, 2.4, t.z, 0.2, 0.2, 0.2, 0x6fb4e8, 1.4)
+    glow_at(f, figs.BOX, gx + ghw + 0.06, 2.4, t.z, 0.2, 0.2, 0.2, 0x6fb4e8, 1.4)
+    haze_at(f, figs.QUAD, gx, 1.1, t.z, ghw * 2.0, 2.2, 1.0, 0x2a5a8a, 0.25)
+}
+
+foe(c: *Cast, s: *State, t: *Thing, time: float) {
+    f = c.figs as *Figs
+    g = c.bandit as ptr
+    sc = 1.0
+    if t.kind == run.T_BULL {
+        g = c.bull as ptr
+        sc = 1.1
+    }
+    if t.kind == run.T_IRON { g = c.iron as ptr }
+    if t.kind == run.T_SHARP { g = c.sharp as ptr }
+    if t.kind == run.T_THROWER { g = c.thrower as ptr }
+    if t.kind == run.T_GUNNER { g = c.gunner as ptr }
+    // he faces the rider
+    yaw = PI
+    if s.z < t.z { yaw = 0.0 }
+    ps = figs.pose(t.x, 0.0 + absf(sin(time * 9.0 + t.ph)) * 0.05 * (1.0 + t.lunge), 0.0 - t.z, yaw)
+    ps.scale = sc
+    if t.wind > 0.0 { ps.scale = sc * 1.12 }
+    ps.flag = t.kind == run.T_SHARP || t.kind == run.T_GUNNER
+    if t.stun > 0.0 { ps.roll = 0.3 }
+    figs.stamp(f, fig_of(g), ps)
+    if t.wanted {
+        figs.stamp(f, fig_of(c.halo_w), figs.pose(t.x, 0.0, 0.0 - t.z, 0.0))
+    }
+    if t.aim > 0.0 {
+        // the laser sight along the deck toward the rider
+        dz = s.z - t.z
+        len = fabs(dz)
+        haze_at(f, figs.BOX, (t.x + s.x) * 0.5, 1.3, (t.z + s.z) * 0.5, 0.05, 0.05, len, 0xff4a2a, 0.5 + (0.85 - t.aim))
+    }
+    if t.wind > 0.0 || t.wind2 > 0.0 {
+        halo_at(f, t.x, 2.3, t.z, 0.9, 0xff5a3a, 0.8)
+    }
+    if t.kind == run.T_THROWER && t.wind2 > 0.0 {
+        halo_at(f, t.x, 1.8, t.z, 1.2, 0xff9a2a, 1.0)
+    }
+}
+
+// ── The cliffs and the gorge ───────────────────────────────────────────
+
+canyon(c: *Cast, s: *State, pal: Pal) {
+    f = c.figs as *Figs
+    hw = run.halfw(s)
+    cell = 22.0
+    first = floor((s.z - 40.0) / cell) as int
+    n = 0
+    while n < 20 {
+        ci = first + n
+        z = (ci as float) * cell + cell * 0.5
+        side = 0
+        while side < 2 {
+            sg = 1.0
+            if side == 1 { sg = 0.0 - 1.0 }
+            seed = (ci as float) * 3.0 + (side as float) * 17.0
+            inset = hash(seed) * 5.0
+            x = sg * (hw + 9.0 + inset)
+            ht = 26.0 + hash(seed + 1.0) * 30.0
+            wd = 14.0 + hash(seed + 2.0) * 12.0
+            dp = cell * (0.9 + hash(seed + 3.0) * 0.6)
+            v = 0.78 + hash(seed + 4.0) * 0.4
+            rock = shade(pal.rock, v)
+            if side == 1 { rock = shade(pal.wall, v * 0.62) }
+            lit(f, figs.BOX, x + sg * wd * 0.5, ht * 0.5 - 40.0, z, wd, ht + 40.0, dp, rock)
+            // a ledge and a buttress catch the light
+            lit(f, figs.BOX, x + sg * 3.0, ht * 0.35 - 20.0 + hash(seed + 5.0) * 8.0, z + hash(seed + 6.0) * 6.0, 4.0 + hash(seed + 7.0) * 4.0, 5.0 + hash(seed + 8.0) * 8.0, 6.0 + hash(seed + 9.0) * 8.0, shade(pal.rock, v * 1.12))
+            // far buttes
+            if hash(seed + 11.0) > 0.45 {
+                bx = sg * (hw + 40.0 + hash(seed + 12.0) * 60.0)
+                lit(f, figs.BOX, bx, 25.0, z + 6.0, 16.0 + hash(seed + 13.0) * 14.0, 90.0, 16.0 + hash(seed + 14.0) * 12.0, shade(pal.wall, 0.8 + hash(seed + 15.0) * 0.3))
+            }
+            side = side + 1
+        }
+        n = n + 1
+    }
+    // the river bed far below
+    lit(f, figs.BOX, 0.0, 0.0 - 41.0, s.z + 120.0, 400.0, 2.0, 600.0, shade(pal.rock, 0.5))
+}
+
+shade(hex: int, k: float) -> int {
+    r = (((hex >> 16) & 255) as float * k) as int
+    g = (((hex >> 8) & 255) as float * k) as int
+    b = ((hex & 255) as float * k) as int
+    if r > 255 { r = 255 }
+    if g > 255 { g = 255 }
+    if b > 255 { b = 255 }
+    return (r << 16) | (g << 8) | b
+}
+
+// The goal's green gate.
+gate(c: *Cast, s: *State, hw: float, dist: float, time: float) {
+    f = c.figs as *Figs
+    lit(f, figs.BOX, 0.0 - hw, 3.5, dist, 0.3, 7.0, 0.3, 0x2f8f45)
+    lit(f, figs.BOX, hw, 3.5, dist, 0.3, 7.0, 0.3, 0x2f8f45)
+    glow_at(f, figs.BOX, 0.0, 6.9, dist, hw * 2.0 + 0.6, 0.7, 0.3, 0x7ce38b, 1.2)
+    glow_at(f, figs.BOX, 0.0, 5.7, dist, hw * 1.7, 1.5, 0.16, 0x7ce38b, 0.8)
+    haze_at(f, figs.CYL, 0.0 - hw, 14.0, dist, 0.5, 28.0, 0.5, 0x2f8f45, 0.8)
+    haze_at(f, figs.CYL, hw, 14.0, dist, 0.5, 28.0, 0.5, 0x2f8f45, 0.8)
+}
+
+// Everything: the canyon, the wagons near the rider, what is on them, the rider.
+frame(c: *Cast, s: *State, skin: int, time: float, blink: bool) {
+    pal = levels.palette(levels.pal_of(s.level))
+    hw = run.halfw(s)
+    canyon(c, s, pal)
+    k = 0
+    while k < run.car_count(s) {
+        w = run.car_at(s, k)
+        if w.z0 + 20.0 > s.z - 25.0 && w.z0 < s.z + 215.0 { wagon(c, s, w, hw, pal) }
+        k = k + 1
+    }
+    k = 0
+    while k < run.thing_count(s) {
+        t = run.thing_at(s, k)
+        k = k + 1
+        if !t.live { if t.kind != run.T_PLANK { continue } }
+        if t.z < s.z - 12.0 || t.z > s.z + 215.0 { continue }
+        if t.kind == run.T_STEER && t.st == 4 && t.live == false { continue }
+        thing(c, s, t, hw, time)
+    }
+    L = run.lv(s)
+    if !L.endless { gate(c, s, hw, L.dist, time) }
+    rider(c, s, skin, time, blink)
+}

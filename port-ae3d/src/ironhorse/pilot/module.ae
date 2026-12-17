@@ -1,0 +1,187 @@
+// ironhorse.pilot: a rider that plays: the original's DBG.auto bot. It reads
+// what the rider would read (the hazards ahead, the bags, the bandits, the
+// wanted riders, bullets) and presses the keys a player would: a step to the
+// side, a jump, a slide, a punch, a sprint, a stick of dynamite, adrenaline.
+// It drives the demos and the suites that play whole runs.
+
+import std.list
+import ironhorse.levels
+import ironhorse.run
+import ironhorse.run (State, Thing, Car)
+
+extern fabs(x: float) -> float
+
+struct Pilot {
+    jump_cool: float
+    punch_cool: float
+    want_x: float
+    aim_x: float
+    skill: float                   // 1 plays well; lower misses things
+    held: float
+}
+
+pilot_new() -> *Pilot {
+    p = heap.new(Pilot)
+    p.skill = 1.0
+    return p
+}
+
+near_x(a: float, b: float, w: float) -> bool { return fabs(a - b) < w }
+
+// Where in x is clear of the thing `o` (the way to its open side).
+free_side(s: *State, o: *Thing) -> float {
+    hw = run.halfw(s)
+    if o.kind == run.T_FIRE { return o.a }
+    right = o.x + o.hw + 0.8
+    left = o.x - o.hw - 0.8
+    lim = hw - 0.6
+    if right <= lim && (left < 0.0 - lim || fabs(right - s.x) < fabs(left - s.x)) { return right }
+    if left >= 0.0 - lim { return left }
+    return s.x
+}
+
+// One frame of the bot's presses.
+drive(p: *Pilot, s: *State, dt: float) {
+    if s.mode == run.DRAFT {
+        s.want_pick = 0
+        return
+    }
+    if s.mode != run.PLAY { return }
+    hw = run.halfw(s)
+    sp = s.spd * s.pace
+    p.jump_cool = run.maxf(0.0, p.jump_cool - dt)
+    p.punch_cool = run.maxf(0.0, p.punch_cool - dt)
+    s.in_slide = false
+    s.in_sprint = true
+    s.in_brake = false
+    target = s.x
+    jump = false
+    // the nearest bag within sight, if nothing says otherwise
+    best_d = 22.0
+    bag_x = 99.0
+    k = 0
+    while k < run.thing_count(s) {
+        t = run.thing_at(s, k)
+        k = k + 1
+        if !t.live { continue }
+        dz = t.z - s.z
+        if dz < 0.0 - 1.0 || dz > 60.0 { continue }
+        kind = t.kind
+        if kind == run.T_LOOT || kind == run.T_GOLD || kind == run.T_WHISKY {
+            if dz > 0.0 && dz < best_d && fabs(t.x) < hw - 0.6 {
+                best_d = dz
+                bag_x = t.x
+            }
+        }
+    }
+    if bag_x < 90.0 { target = bag_x }
+    // hazards decide over bags
+    k = 0
+    while k < run.thing_count(s) {
+        t = run.thing_at(s, k)
+        k = k + 1
+        if !t.live { continue }
+        dz = t.z - s.z
+        if dz < 0.0 - 1.5 || dz > 22.0 { continue }
+        kind = t.kind
+        reach = sp * 0.30
+        if kind == run.T_HURDLE || kind == run.T_COAL || kind == run.T_TANK || kind == run.T_LOG || kind == run.T_DRUM || kind == run.T_STEER {
+            lane_hit = fabs(s.x - t.x) < t.hw + 0.7
+            if lane_hit && dz < 14.0 {
+                // go round a tank, a crate, a log when there is room; jump a full-width one
+                full = t.hw >= hw * 0.85
+                if !full && kind != run.T_STEER {
+                    target = free_side(s, t)
+                }
+                if (full || fabs(s.x - target) < 0.3) && dz > 0.0 && dz < reach + t.hd && p.jump_cool <= 0.0 && s.grounded { jump = true }
+            }
+        } else if kind == run.T_CRATE {
+            if fabs(s.x - t.x) < t.hw + 0.9 && dz < 16.0 { target = free_side(s, t) }
+        } else if kind == run.T_PIPE {
+            if dz < sp * 0.5 + 1.2 && dz > 0.0 - 0.6 { s.in_slide = true }
+        } else if kind == run.T_ROOF {
+            // inside a boxcar: stay low
+            if s.z > t.z - t.hd && s.z < t.z + t.hd { s.in_slide = true }
+        } else if kind == run.T_FIRE {
+            if dz < 14.0 && s.adr_t <= 0.0 { target = t.a }
+        } else if kind == run.T_SWING {
+            if dz < 11.0 && dz > 0.0 - 1.0 {
+                // keep to the side the ball is leaving
+                if fabs(t.x - s.x) < 2.0 && dz < 7.0 { s.in_brake = true }
+                s.in_sprint = false
+            }
+        } else if kind == run.T_VENT {
+            if dz < 9.0 && s.x * t.a > 0.0 { target = 0.0 - t.a * hw * 0.5 }
+        } else if kind == run.T_MILL {
+            if dz < 14.0 && dz > 0.0 - 3.0 {
+                s.in_sprint = false
+                // wait for the paddles: slow until none is near the lane
+                if mill_clear(t, s, sp) { s.in_sprint = true } else if dz < 7.0 { s.in_brake = true }
+            }
+        } else if kind == run.T_BULLET {
+            if fabs(t.z - s.z) < 5.0 && fabs(t.x - s.x) < 1.0 && s.grounded && p.jump_cool <= 0.0 && t.vz < 0.0 { jump = true }
+        } else if kind == run.T_GREN {
+            if fabs(t.b - s.z) < 14.0 && fabs(t.a - s.x) < 3.5 { target = free_side(s, t) }
+        } else if kind == run.T_HAWK {
+            if t.st == 1 && fabs(t.a - s.x) < 2.2 { target = t.a + 2.6 }
+            if t.st == 1 && target > hw - 0.5 { target = t.a - 2.6 }
+        } else if kind >= run.T_BANDIT && kind <= run.T_GUNNER {
+            if dz > 0.0 - 1.0 && dz < 6.0 && fabs(t.x - s.x) < 1.4 && p.punch_cool <= 0.0 && t.kind != run.T_IRON {
+                s.want_punch = true
+                p.punch_cool = 0.4
+            }
+            if t.wanted && dz < 14.0 && dz > 2.0 { target = t.x }
+            if t.kind == run.T_IRON && dz < 5.0 && fabs(t.x - s.x) < 1.0 && s.grounded && p.jump_cool <= 0.0 { jump = true }
+            if (t.kind == run.T_THROWER || t.kind == run.T_BULL) && dz > 8.0 && dz < 15.0 && s.bombs > 1 && fabs(t.x - s.x) < 2.0 { s.want_dyn = true }
+        }
+    }
+    // the gap between two wagons, and a torn deck
+    ahead = s.z + sp * 0.34
+    if s.grounded && !run.ground_at(s, ahead, s.x) && run.ground_at(s, s.z, s.x) && p.jump_cool <= 0.0 { jump = true }
+    ahead2 = s.z + sp * 0.25
+    if s.grounded && !run.ground_at(s, ahead2, s.x) && p.jump_cool <= 0.0 { jump = true }
+    // a hole's lip lets a rider through at the curb
+    k = 0
+    while k < run.car_count(s) {
+        c = run.car_at(s, k)
+        k = k + 1
+        if c.kind == run.K_HOLE && c.z0 + c.lip_a - s.z < 12.0 && c.z0 + c.lip_b > s.z {
+            if s.grounded && c.z0 + c.lip_a - s.z < sp * 0.3 && c.z0 + c.lip_a - s.z > 0.0 && p.jump_cool <= 0.0 { jump = true }
+        }
+    }
+    if jump {
+        s.want_jump = true
+        p.jump_cool = 0.45
+    }
+    p.aim_x = target
+    // across
+    dx = target - s.x
+    s.in_ax = run.clampf(dx * 3.0, 0.0 - 1.0, 1.0)
+    if fabs(dx) < 0.12 { s.in_ax = 0.0 }
+    // adrenaline when it is full
+    if s.adr >= 0.85 && s.adr_t <= 0.0 { s.want_adr = true }
+    if s.rear_gap < 9.0 { s.in_sprint = true }
+}
+
+// Is no paddle of the windmill in the rider's lane by the time he reaches it?
+mill_clear(m: *Thing, s: *State, sp: float) -> bool {
+    dz = m.z - s.z
+    eta = dz / sp
+    ph = m.ph + m.b * eta
+    k = 0
+    while k < 3 {
+        a = ph + (k as float) * 2.0943951
+        // a paddle points along (cos a, sin a); the rider stands at x on the z axis through the hub
+        c = cos_(a)
+        sn = sin_(a)
+        // it crosses the x axis through the hub (where the rider arrives) near sin = 0
+        if fabs(sn) < 0.5 && fabs(c * m.a) > 0.2 && fabs(s.x - c * 1.0) < 3.0 { return false }
+        k = k + 1
+    }
+    return true
+}
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+sin_(x: float) -> float { return sin(x) }
+cos_(x: float) -> float { return cos(x) }

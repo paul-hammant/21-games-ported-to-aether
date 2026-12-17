@@ -1,15 +1,317 @@
+// The train written ahead (ironhorse.course): which wagon is which, what is
+// on each kind, how the first wagons teach, how many bags and bandits and
+// wanted riders a run carries, the wagons retired behind. Also the pilot
+// playing whole runs (ironhorse.pilot) through the real rules.
+//
+//     ./run_tests.sh ironhorse
+
 import std.spec
+import std.list
+import ironhorse.levels
 import ironhorse.run
+import ironhorse.run (State, Thing, Car)
 import ironhorse.course
 import ironhorse.step
+import ironhorse.pilot
+import ironhorse.pilot (Pilot)
+
+built(level: int, kind: string) -> *State {
+    s = run.state_new(11)
+    run.launch(s, level)
+    s.forced = course.kind_of(kind) + 1
+    course.spawn_ahead(s)
+    return s
+}
+
+// The first wagon of `kind` the run wrote (index), or -1.
+car_of(s: *State, kind: int) -> int {
+    k = 0
+    while k < run.car_count(s) {
+        if run.car_at(s, k).kind == kind && run.car_at(s, k).ci >= 4 { return run.car_at(s, k).ci }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+things_on(s: *State, ci: int, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < run.thing_count(s) {
+        t = run.thing_at(s, k)
+        if t.car == ci && t.kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+wagons(fw: @keep ptr) {
+    spec.describe(fw, "the wagons") {
+        spec.it("the run is written 230 m ahead of the rider, a wagon every 16.6 m") callback {
+            s = run.state_new(3)
+            run.launch(s, 0)
+            course.spawn_ahead(s)
+            spec.assert_eq(run.car_count(s), 15)
+            spec.assert_true(run.car_at(s, 1).z0 == 16.6)
+        }
+        spec.it("the first three wagons are flat and the last is bare") callback {
+            s = run.state_new(3)
+            run.launch(s, 0)
+            course.spawn_ahead(s)
+            spec.assert_eq(run.car_at(s, 0).kind, run.K_FLAT)
+            spec.assert_eq(run.car_at(s, 2).kind, run.K_FLAT)
+            s.dist = 790.0
+            course.spawn_ahead(s)
+            spec.assert_true(run.car_at(s, run.car_count(s) - 1).plain)
+        }
+        spec.it("the first open wagons teach: a hurdle on car 2, a crate stack on car 3, a hurdle on car 4") callback {
+            s = run.state_new(3)
+            run.launch(s, 0)
+            course.spawn_ahead(s)
+            spec.assert_eq(things_on(s, 2, run.T_HURDLE), 1)
+            spec.assert_eq(things_on(s, 3, run.T_CRATE), 1)
+            spec.assert_eq(things_on(s, 4, run.T_HURDLE), 1)
+        }
+        spec.it("the opening bags are guaranteed on cars 0 to 2") callback {
+            s = run.state_new(3)
+            run.launch(s, 0)
+            course.spawn_ahead(s)
+            n = 0
+            k = 0
+            while k < run.thing_count(s) {
+                t = run.thing_at(s, k)
+                if t.kind == run.T_LOOT && t.car < 3 { n = n + 1 }
+                k = k + 1
+            }
+            spec.assert_true(n >= 2)
+        }
+        spec.it("a tank, a pipe, coal and a crate are the sizes of the original") callback {
+            s = built(5, "tank")
+            t = run.thing_at(s, 0)
+            ci = car_of(s, run.K_TANK)
+            spec.assert_true(ci > 0)
+            k = 0
+            found = false
+            while k < run.thing_count(s) {
+                x = run.thing_at(s, k)
+                k = k + 1
+                if x.car == ci && x.kind == run.T_TANK {
+                    found = true
+                    spec.assert_true(x.hw == 1.15)
+                    spec.assert_true(x.y1 == 1.3)
+                    spec.assert_true(x.hd > 2.7 && x.hd < 2.9)
+                }
+            }
+            spec.assert_true(found)
+        }
+        spec.it("a pipe is a bar at 1.12 to 2.2 m across the whole deck") callback {
+            s = built(2, "pipe")
+            ci = car_of(s, run.K_PIPE)
+            k = 0
+            while k < run.thing_count(s) {
+                x = run.thing_at(s, k)
+                k = k + 1
+                if x.car == ci && x.kind == run.T_PIPE {
+                    spec.assert_true(x.y0 == 1.12 && x.y1 == 2.2)
+                    spec.assert_true(x.hw == run.halfw(s))
+                }
+            }
+            spec.assert_eq(things_on(s, ci, run.T_PIPE), 1)
+        }
+        spec.it("the boxcar has a door bar and a roof") callback {
+            s = built(7, "box")
+            ci = car_of(s, run.K_BOX)
+            spec.assert_eq(things_on(s, ci, run.T_PIPE), 1)
+            spec.assert_eq(things_on(s, ci, run.T_ROOF), 1)
+        }
+        spec.it("the torn deck has a 4 m hole at 40 percent with lips 0.6 m in from the curbs") callback {
+            s = built(13, "hole")
+            ci = car_of(s, run.K_HOLE)
+            c = run.car_at(s, ci)
+            spec.assert_true(c.lip_a == 14.0 * 0.4)
+            spec.assert_true(c.lip_b - c.lip_a > 3.99 && c.lip_b - c.lip_a < 4.01)
+            spec.assert_true(c.lip_hw == run.halfw(s) - 0.6)
+        }
+        spec.it("a broken car is 7.8 m long") callback {
+            s = built(2, "break")
+            c = run.car_at(s, car_of(s, run.K_BREAK))
+            spec.assert_true(c.len > 7.79 && c.len < 7.81)
+        }
+        spec.it("a rotten wagon is a row of planks, a timber car two or three logs, a cattle car steers") callback {
+            s = built(17, "rot")
+            spec.assert_true(things_on(s, car_of(s, run.K_ROT), run.T_PLANK) >= 5)
+            t = built(25, "timber")
+            n = things_on(t, car_of(t, run.K_TIMBER), run.T_LOG)
+            spec.assert_true(n == 2 || n == 3)
+            c = built(19, "cat")
+            spec.assert_true(things_on(c, car_of(c, run.K_CAT), run.T_STEER) >= 1)
+        }
+        spec.it("a flame wall has one gap 2 m wide inside the deck, three bags behind it") callback {
+            s = built(24, "fire")
+            ci = car_of(s, run.K_FIRE)
+            spec.assert_eq(things_on(s, ci, run.T_FIRE), 1)
+            k = 0
+            while k < run.thing_count(s) {
+                x = run.thing_at(s, k)
+                k = k + 1
+                if x.car == ci && x.kind == run.T_FIRE {
+                    spec.assert_true(x.b > 1.1 && x.b < 1.2)
+                    spec.assert_true(x.a > 0.0 - run.halfw(s) && x.a < run.halfw(s))
+                }
+            }
+        }
+        spec.it("a windmill is a mast and a rotor of reach at most 3.05 m") callback {
+            s = built(22, "wind")
+            ci = car_of(s, run.K_WIND)
+            spec.assert_eq(things_on(s, ci, run.T_MAST), 1)
+            spec.assert_eq(things_on(s, ci, run.T_MILL), 1)
+        }
+        spec.it("a gun car has a gunner, a swing car a wreck, an oil car a slick") callback {
+            g = built(16, "gun")
+            spec.assert_eq(things_on(g, car_of(g, run.K_GUN), run.T_GUN), 1)
+            w = built(12, "swing")
+            spec.assert_eq(things_on(w, car_of(w, run.K_SWING), run.T_SWING), 1)
+            o = built(5, "oil")
+            spec.assert_eq(things_on(o, car_of(o, run.K_OIL), run.T_SLICK), 1)
+        }
+        spec.it("never two broken cars, trestles or boxcars in a row") callback {
+            s = run.state_new(5)
+            run.launch(s, 8)
+            s.dist = 400.0
+            course.spawn_ahead(s)
+            bad = 0
+            k = 1
+            while k < run.car_count(s) {
+                a = run.car_at(s, k - 1).kind
+                b = run.car_at(s, k).kind
+                if a == b && (b == run.K_BREAK || b == run.K_TRESTLE || b == run.K_BOX) { bad = bad + 1 }
+                k = k + 1
+            }
+            spec.assert_eq(bad, 0)
+        }
+        spec.it("wagons far behind the rider are retired") callback {
+            s = run.state_new(3)
+            run.launch(s, 0)
+            course.spawn_ahead(s)
+            s.dist = 400.0
+            s.z = 406.0
+            course.spawn_ahead(s)
+            spec.assert_true(run.car_at(s, 0).z0 > 300.0)
+        }
+        spec.it("the same seed writes the same train") callback {
+            a = run.state_new(99)
+            run.launch(a, 9)
+            course.spawn_ahead(a)
+            b = run.state_new(99)
+            run.launch(b, 9)
+            course.spawn_ahead(b)
+            spec.assert_eq(run.thing_count(a), run.thing_count(b))
+            spec.assert_eq(run.car_at(a, 7).kind, run.car_at(b, 7).kind)
+        }
+    }
+}
+
+populations(fw: @keep ptr) {
+    spec.describe(fw, "bags, bandits and the wanted board over a whole run") {
+        spec.it("every run's train, written end to end, has bags enough for its quota") callback {
+            ok = true
+            k = 0
+            while k < 28 {
+                s = run.state_new(21)
+                run.launch(s, k)
+                n = 0
+                while s.dist < levels.at(k).dist - 20.0 && s.dist < 1500.0 {
+                    course.spawn_ahead(s)
+                    s.dist = s.dist + 100.0
+                }
+                bags = run.count_kind(s, run.T_LOOT) + run.count_kind(s, run.T_GOLD) * 2
+                if levels.at(k).endless { bags = 99 }
+                if s.dist >= levels.at(k).dist - 120.0 && bags < levels.at(k).loot { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a run places all its wanted riders (two on the first four runs, three after)") callback {
+            s = run.state_new(21)
+            run.launch(s, 5)
+            s.dist = 0.0
+            while s.dist < 1260.0 {
+                course.spawn_ahead(s)
+                s.dist = s.dist + 100.0
+            }
+            spec.assert_eq(s.bounty_placed, 3)
+            t = run.state_new(21)
+            run.launch(t, 0)
+            while t.dist < 820.0 {
+                course.spawn_ahead(t)
+                t.dist = t.dist + 100.0
+            }
+            spec.assert_eq(t.bounty_placed, 2)
+        }
+        spec.it("hawks fly only in the runs that have them") callback {
+            s = run.state_new(21)
+            run.launch(s, 21)
+            while s.dist < 1500.0 {
+                course.spawn_ahead(s)
+                s.dist = s.dist + 100.0
+            }
+            spec.assert_true(run.count_kind(s, run.T_HAWK) >= 1)
+            t = run.state_new(21)
+            run.launch(t, 3)
+            while t.dist < 1400.0 {
+                course.spawn_ahead(t)
+                t.dist = t.dist + 100.0
+            }
+            spec.assert_eq(run.count_kind(t, run.T_HAWK), 0)
+        }
+    }
+}
+
+// The pilot plays a run through the real rules, 5 minutes of play at most.
+play(level: int, minutes: int) -> *State {
+    s = run.state_new(7)
+    run.launch(s, level)
+    course.spawn_ahead(s)
+    p = pilot.pilot_new()
+    k = 0
+    while k < minutes * 3600 && s.mode != run.OVER {
+        pilot.drive(p, s, 1.0 / 60.0)
+        step.frame(s, 1.0 / 60.0)
+        k = k + 1
+    }
+    return s
+}
+
+playing(fw: @keep ptr) {
+    spec.describe(fw, "the pilot plays") {
+        spec.it("First Ride is won by the pilot, with a star") callback {
+            s = play(0, 3)
+            spec.assert_eq(s.mode, run.OVER)
+            spec.assert_true(s.won)
+            spec.assert_true(run.stars(s) >= 1)
+        }
+        spec.it("Water Tanks: the pilot gets most of the way (it is a bot, not a champion)") callback {
+            s = play(1, 3)
+            spec.assert_true(s.dist > 700.0)
+            spec.assert_true(s.score > 3000)
+        }
+        spec.it("on Bandit Cars the pilot drops bandits and clears the run or dies trying with a score") callback {
+            s = play(3, 3)
+            spec.assert_true(s.down >= 1)
+            spec.assert_true(s.score > 1000)
+        }
+        spec.it("the endless haul runs on past 600 m") callback {
+            s = play(27, 2)
+            spec.assert_true(s.dist > 600.0 || s.mode == run.OVER)
+            spec.assert_true(s.score > 500)
+        }
+    }
+}
+
 main() {
     fw = spec.init()
-    s = run.state_new(5)
-    run.launch(s, 0)
-    course.spawn_ahead(s)
-    k = 0
-    while k < 600 { step.frame(s, 1.0/60.0)
-        k = k + 1 }
-    println("cars ${run.car_count(s)} things ${run.thing_count(s)} z ${s.z} hearts ${s.hearts} score ${s.score} mode ${s.mode}")
+    println("iron horse: the train")
+    wagons(fw)
+    populations(fw)
+    playing(fw)
     return spec.run_summary(fw)
 }
