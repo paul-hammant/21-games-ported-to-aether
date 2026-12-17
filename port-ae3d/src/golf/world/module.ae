@@ -1,0 +1,196 @@
+// golf.world: the Moon the courses float over, and the sky over it. Deep
+// violet space and a dome of stars, the Earth hanging in it (lit from the
+// sun's side), the regolith plain 21 m below the turf, pocked with craters
+// and strewn with boulders, a ridge of hills on the horizon; the sun low
+// and warm from the left, a cool earthshine fill. The look: bloom only on
+// what glows (the original's R29 retune), exposure for a pastel toy under a
+// bright sun, a haze that lies on the plain and leaves the sky clear.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import kit.look
+import kit.rng
+import kit.rng (KitRng)
+import golf.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const MOON_Y = 0.0 - 21.0
+const PI = 3.141592653589793
+
+struct World {
+    e: ptr
+    plain: ptr              // *Model, follows the hole
+    earth: ptr              // *Model
+    stars: ptr              // *KitPool
+    rocks: ptr              // *KitModel: craters and boulders, made per hole
+    key: ptr                // *Light
+    fill: ptr
+    cx: float               // the hole's centre
+    cz: float
+}
+
+var g_world: ptr = null
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+col(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+the() -> *World { return g_world as *World }
+
+// The sky, the light and the look: once.
+new_world(e: *Engine) -> *World {
+    w = heap.new(World)
+    g_world = w as ptr
+    w.e = e as ptr
+    art.all()
+    engine.engine_set_clear_color(e, lin(0x120f2e, 16), lin(0x120f2e, 8), lin(0x120f2e, 0))
+    // the sun, low and warm from the left and behind; a cool fill opposite
+    key = core.light_directional(core.vec3(0.0 - 0.55, 0.62, 0.0 - 0.38), col(0xfff0d8), core.env_float("GOLF_SUN", 3.4))
+    engine.engine_set_light(e, key)
+    w.key = key as ptr
+    fill = core.light_directional(core.vec3(0.6, 0.45, 0.5), col(0xa8b8ff), 0.9)
+    engine.engine_add_light(e, fill)
+    w.fill = fill as ptr
+    under = core.light_directional(core.vec3(0.0, 0.0 - 1.0, 0.2), col(0x9890b8), 0.35)
+    engine.engine_add_light(e, under)
+    engine.engine_set_shadows(e, true)
+    _l = look.set(e) {
+        exposure(core.env_float("GOLF_EXPOSURE", 0.0 - 0.1))
+        bloom(core.env_float("GOLF_BLOOM", 1.25), 0.32)
+        contact(0.5, 0.9)
+        shadows(70.0)
+    }
+    engine.engine_set_fog(e, core.fog_distance(60.0, 300.0, col(0x474672), 1.0))
+    engine.engine_set_fog_height(e, MOON_Y, 0.035, 0.0)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, 54.0)
+    core.camera_set_near(cam, 0.1)
+    core.camera_set_far(cam, 2000.0)
+    // the plain: one wide sheet, its dust repeated every 24 m
+    plain = shapes.slab(900.0, 900.0, 37.5, 37.5)
+    core.model_set_name(plain, "regolith plain")
+    core.model_set_texture(plain, art.REGO)
+    core.model_matte(plain, 0.78, 0.76, 0.86)
+    core.model_set_position(plain, 0.0, MOON_Y, 0.0)
+    engine.engine_add_model(e, plain)
+    w.plain = plain as ptr
+    // the Earth, high over the plain, lit from the sun's side
+    earth = loader.sphere(1.0, 48, 32)
+    core.model_set_name(earth, "earth")
+    core.model_set_texture(earth, art.EARTH)
+    core.model_plastic(earth, 1.0, 1.0, 1.0, 0.6)
+    core.model_set_emissive(earth, 0.05, 0.12, 0.3, 0.6)
+    core.model_set_casts_shadow(earth, false)
+    engine.engine_add_model(e, earth)
+    w.earth = earth as ptr
+    // the stars: a dome of small lights above the horizon
+    star = loader.sphere(1.0, 6, 4)
+    core.model_set_casts_shadow(star, false)
+    pool = parts.pool(e, "stars", star, 700)
+    core.model_set_emissive(parts.pool_mesh(pool), 1.0, 1.0, 1.0, 3.0)
+    r = rng.seeded(20261217)
+    k = 0
+    while k < 700 {
+        a = rng.unit(r) * PI * 2.0
+        el = 0.06 + rng.unit(r) * rng.unit(r) * 1.4
+        d = 1200.0
+        x = cos(a) * cos(el) * d
+        y = sin(el) * d
+        z = sin(a) * cos(el) * d
+        s = 2.4 + rng.unit(r) * 4.6
+        tint = 0xffffff
+        c = rng.unit(r)
+        if c < 0.18 { tint = 0xc9e4ff }
+        else if c < 0.3 { tint = 0xffe6c8 }
+        else if c < 0.38 { tint = 0xffd9ec }
+        parts.put(pool, k, core.vec3(x, y, z), core.vec3(s, s, s), parts.upright(), tint)
+        k = k + 1
+    }
+    w.stars = pool as ptr
+    w.rocks = null
+    return w
+}
+
+// The plain under a hole: craters, boulders and a far ridge laid round its
+// centre (a seeded scatter a hole, so a hole looks the same every time).
+around(w: *World, cx: float, cz: float, size: float, seed: int) {
+    e = w.e as *Engine
+    w.cx = cx
+    w.cz = cz
+    core.model_set_position(w.plain as *Model, cx, MOON_Y, cz)
+    core.model_set_position(w.earth as *Model, cx + 150.0, 150.0, cz + 520.0)
+    core.model_set_scale(w.earth as *Model, 70.0, 70.0, 70.0)
+    core.model_set_rotation(w.earth as *Model, core.quat_rotate(0.6, core.vec3(0.2, 1.0, 0.1)))
+    if w.rocks != null { drop(e, w.rocks as *KitModel) }
+    r = rng.seeded(seed * 7919 + 17)
+    rim = shapes.torus(1.0, 0.16, 28, 8)
+    floor = shapes.disc(0.86, 24)
+    boulder = shapes.icosahedron(1.0)
+    hill = loader.sphere(1.0, 20, 10)
+    m = parts.model(e, "moon rocks") {
+        lay_rocks(r, cx, cz, size, rim, floor, boulder, hill)
+    }
+    w.rocks = m as ptr
+}
+
+lay_rocks(_ctx: ptr, r: *KitRng, cx: float, cz: float, size: float, rim: *Model, floor: *Model, boulder: *Model, hill: *Model) {
+    y = MOON_Y
+    // craters, larger further out, none right under the course
+    k = 0
+    while k < 46 {
+        a = rng.unit(r) * PI * 2.0
+        d = size * 0.6 + 6.0 + rng.unit(r) * 120.0
+        x = cx + cos(a) * d
+        z = cz + sin(a) * d
+        s = 1.0 + rng.unit(r) * 2.6 + d * 0.025
+        parts.shape(_ctx, rim, x, y, z, s, s * 0.28, s, 0x9e9ab5)
+        parts.shape(_ctx, floor, x, y + 0.03, z, s, 1.0, s, 0x86819f)
+        k = k + 1
+    }
+    // boulders, in clumps
+    k = 0
+    while k < 70 {
+        a = rng.unit(r) * PI * 2.0
+        d = size * 0.5 + 4.0 + rng.unit(r) * 90.0
+        x = cx + cos(a) * d
+        z = cz + sin(a) * d
+        s = 0.25 + rng.unit(r) * rng.unit(r) * 2.2
+        tone = 0x6d6889
+        if rng.unit(r) < 0.4 { tone = 0x8b86a8 }
+        parts.shape_turned(_ctx, boulder, x, y + s * 0.35, z, s, s * 0.7, s * 1.1, tone, rng.unit(r), rng.unit(r) * 3.0, rng.unit(r))
+        k = k + 1
+    }
+    // the ridge on the horizon: low hills in a broken ring
+    k = 0
+    while k < 34 {
+        a = (k as float) / 34.0 * PI * 2.0 + rng.unit(r) * 0.12
+        d = 230.0 + rng.unit(r) * 60.0
+        x = cx + cos(a) * d
+        z = cz + sin(a) * d
+        h = 10.0 + rng.unit(r) * 22.0
+        wd = 30.0 + rng.unit(r) * 34.0
+        parts.shape(_ctx, hill, x, y, z, wd, h * 0.7, wd * 0.8, 0x66628a)
+        k = k + 1
+    }
+}
+
+// A kit.parts model taken out of the engine and freed.
+drop(e: *Engine, m: *KitModel) {
+    k = 0
+    while k < 20 {
+        mesh = (m.meshes as ptr[])[k]
+        if mesh != null {
+            engine.engine_remove_model(e, mesh as *Model)
+            core.model_free(mesh as *Model)
+        }
+        k = k + 1
+    }
+}

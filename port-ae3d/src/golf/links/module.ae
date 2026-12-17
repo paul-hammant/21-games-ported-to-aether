@@ -1,0 +1,948 @@
+// golf.links: a hole drawn from its table and kept in step with its sim.
+// Platforms of mown turf in plated hulls with ceramic kerbs and neon trim
+// and anti-grav thrusters under them, low walls with light inlays, glowing
+// bumpers, and every hazard as the original built it from primitives.
+//
+// Every piece is described once (lay) and the description is read in
+// passes: the solid pass keeps the matte parts, each neon pass the parts
+// that glow in its colour, so a hole is a handful of instanced draws on
+// either renderer (kit.parts). What moves (the windmill, sweeper arms,
+// pods, doors, the ferry, crumble tiles, boulders, spin decks, shards)
+// hangs in groups of a second set of models, turned and shifted each frame
+// from the sim. The turf, the sand, the frost and the cup's throat are
+// textured sheets of their own.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import golf.holes
+import golf.holes (Hole, Piece)
+import golf.sim
+import golf.sim (Sim, Box, Sphere, Zone, Crumble, Mover, Shard)
+import golf.art
+import golf.world
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.141592653589793
+const PASSES = 15
+const DIM = 7             // passes 8..14: the same colours, dimmer (trims and inlays)
+const SOLID = 0
+
+// The colours that glow, a pass each after the solid one.
+neon_of(pass0: int) -> int {
+    pass = pass0
+    if pass > DIM { pass = pass - DIM }
+    match pass {
+        1 -> { return holes.CYAN }
+        2 -> { return holes.PINK }
+        3 -> { return holes.GOLD }
+        4 -> { return holes.MINT }
+        5 -> { return holes.LAV }
+        6 -> { return 0xe8fbff }
+        _ -> { return 0xfff2cf }
+    }
+}
+
+pass_of(colour: int) -> int {
+    k = 1
+    while k < PASSES {
+        if neon_of(k) == colour { return k }
+        k = k + 1
+    }
+    return 6
+}
+
+// How brightly each neon pass glows.
+neon_strength(pass: int) -> float {
+    if pass > DIM { return 0.55 }
+    if pass == 6 { return 3.2 }
+    if pass == 7 { return 2.6 }
+    return 2.2
+}
+
+struct Course {
+    e: ptr
+    hole: ptr
+    stat: ptr               // *KitModel[PASSES]
+    mov: ptr                // *KitModel[PASSES]
+    sheets: ptr             // list of *Model: the textured sheets
+    flag: ptr               // *Model: the flag cloth
+    pin: ptr                // *Model: the gem over the pin
+    t: float
+}
+
+struct Meshes {
+    torus: ptr              // a torus of radius 1, tube 0.06
+    thin: ptr               // a torus of radius 1, tube 0.025
+    disc: ptr
+    icosa: ptr
+    rbox: ptr               // a rounded box 1 x 1 x 1
+    bell: ptr               // a thruster's bell
+    gem: ptr                // a shard's cut
+    arc: ptr                // the loop's track, if any
+    rails: ptr              // the loop's two side rails
+    arrow: ptr              // a flat arrowhead
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+meshes(h: *Hole) -> *Meshes {
+    m = heap.new(Meshes)
+    m.torus = shapes.torus(1.0, 0.06, 32, 8) as ptr
+    m.thin = shapes.torus(1.0, 0.025, 32, 6) as ptr
+    m.disc = shapes.disc(1.0, 32) as ptr
+    m.icosa = shapes.icosahedron(1.0) as ptr
+    m.rbox = shapes.rounded_box(1.0, 1.0, 1.0, 0.12, 2) as ptr
+    m.bell = shapes.frustum(0.17, 0.3, 0.3, 14) as ptr
+    m.gem = shapes.lathe(8) {
+        at(0.0, 0.0 - 0.30)
+        at(0.18, 0.0 - 0.15)
+        at(0.40, 0.03)
+        at(0.31, 0.15)
+        at(0.20, 0.22)
+        at(0.0, 0.23)
+    } as ptr
+    m.arrow = arrow_mesh() as ptr
+    m.arc = null
+    m.rails = null
+    i = 0
+    while i < holes.pieces(h) {
+        p = holes.piece_at(h, i)
+        if p.kind == holes.LOOP {
+            m.arc = loop_track(p.a, p.b, 0.13) as ptr
+            m.rails = loop_track(p.a + 0.26, p.b, 0.035) as ptr
+        }
+        i = i + 1
+    }
+    return m
+}
+
+// A chevron lying flat, pointing along +z, 1 long and 1 wide.
+arrow_mesh() -> *Model {
+    m = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    shapes.flat_quad(m.mesh, core.vec3(0.0, 0.0, 0.5), core.vec3(0.5, 0.0, 0.0 - 0.15), core.vec3(0.32, 0.0, 0.0 - 0.32), core.vec3(0.0, 0.0, 0.18))
+    shapes.flat_quad(m.mesh, core.vec3(0.0, 0.0, 0.5), core.vec3(0.0, 0.0, 0.18), core.vec3(0.0 - 0.32, 0.0, 0.0 - 0.32), core.vec3(0.0 - 0.5, 0.0, 0.0 - 0.15))
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The loop's ring with its gap at the bottom: a tube round the circle in
+// the y-z plane, from the gap's one side to the other.
+loop_track(r: float, gap: float, tube: float) -> *Model {
+    return shapes.tube(tube, 10) {
+        k = 0
+        while k <= 48 {
+            th = gap + (PI * 2.0 - gap * 2.0) * ((k as float) / 48.0)
+            at3(0.0, 0.0 - cos(th) * r, sin(th) * r)
+            k = k + 1
+        }
+    }
+}
+
+// ── The words of a description ────────────────────────────────────────
+
+struct Pen {
+    pass: int
+    ms: ptr                 // *Meshes
+}
+
+pen_new() -> ptr { return heap.new(Pen) as ptr }
+
+// A solid box, turned `ry` about up.
+sbox(_ctx: ptr, pass: int, x: float, y: float, z: float, w: float, h: float, d: float, ry: float, hex: int) {
+    if pass != SOLID { return }
+    parts.box_turned(_ctx, x, y, z, w, h, d, hex, 0.0, ry, 0.0)
+}
+nbox(_ctx: ptr, pass: int, colour: int, x: float, y: float, z: float, w: float, h: float, d: float, ry: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.box_turned(_ctx, x, y, z, w, h, d, colour, 0.0, ry, 0.0)
+}
+scyl(_ctx: ptr, pass: int, x: float, y: float, z: float, r: float, h: float, hex: int) {
+    if pass != SOLID { return }
+    parts.cyl(_ctx, x, y, z, r, h, hex)
+}
+// A trim: a box in the dim tier of its colour.
+tbox(_ctx: ptr, pass: int, colour: int, x: float, y: float, z: float, w: float, h: float, d: float, ry: float) {
+    if pass != pass_of(colour) + DIM { return }
+    parts.box_turned(_ctx, x, y, z, w, h, d, colour, 0.0, ry, 0.0)
+}
+tring(_ctx: ptr, pass: int, ms: *Meshes, colour: int, x: float, y: float, z: float, r: float, rx: float, ry: float) {
+    if pass != pass_of(colour) + DIM { return }
+    parts.shape_turned(_ctx, ms.thin as *Model, x, y, z, r, r, r, colour, rx, ry, 0.0)
+}
+// The same, glowing bright.
+nchev(_ctx: ptr, pass: int, ms: *Meshes, colour: int, x: float, y: float, z: float, size: float, yaw: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.shape_turned(_ctx, ms.arrow as *Model, x, y, z, size, size, size, colour, 0.0, yaw, 0.0)
+}
+// A painted arrowhead flat on the turf, pointing along yaw.
+chevron(_ctx: ptr, pass: int, ms: *Meshes, colour: int, x: float, y: float, z: float, size: float, yaw: float) {
+    if pass != pass_of(colour) + DIM { return }
+    parts.shape_turned(_ctx, ms.arrow as *Model, x, y, z, size, size, size, colour, 0.0, yaw, 0.0)
+}
+ncyl(_ctx: ptr, pass: int, colour: int, x: float, y: float, z: float, r: float, h: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.cyl(_ctx, x, y, z, r, h, colour)
+}
+sball(_ctx: ptr, pass: int, x: float, y: float, z: float, r: float, hex: int) {
+    if pass != SOLID { return }
+    parts.ball(_ctx, x, y, z, r, hex)
+}
+nball(_ctx: ptr, pass: int, colour: int, x: float, y: float, z: float, r: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.ball(_ctx, x, y, z, r, colour)
+}
+ncone(_ctx: ptr, pass: int, colour: int, x: float, y: float, z: float, r: float, h: float, rx: float, ry: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.cone_turned(_ctx, x, y, z, r, h, colour, rx, ry, 0.0)
+}
+// A ring lying flat (rx 0) or stood up (rx pi/2, then turned ry).
+sring(_ctx: ptr, pass: int, ms: *Meshes, x: float, y: float, z: float, r: float, thick: float, hex: int, rx: float, ry: float) {
+    if pass != SOLID { return }
+    parts.shape_turned(_ctx, ms.torus as *Model, x, y, z, r, r * thick, r, hex, rx, ry, 0.0)
+}
+nring(_ctx: ptr, pass: int, ms: *Meshes, colour: int, x: float, y: float, z: float, r: float, rx: float, ry: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.shape_turned(_ctx, ms.thin as *Model, x, y, z, r, r, r, colour, rx, ry, 0.0)
+}
+sdisc(_ctx: ptr, pass: int, ms: *Meshes, x: float, y: float, z: float, r: float, hex: int) {
+    if pass != SOLID { return }
+    parts.shape(_ctx, ms.disc as *Model, x, y, z, r, 1.0, r, hex)
+}
+ndisc(_ctx: ptr, pass: int, ms: *Meshes, colour: int, x: float, y: float, z: float, r: float) {
+    if pass != pass_of(colour) || pass == SOLID { return }
+    parts.shape(_ctx, ms.disc as *Model, x, y, z, r, 1.0, r, colour)
+}
+srbox(_ctx: ptr, pass: int, ms: *Meshes, x: float, y: float, z: float, w: float, h: float, d: float, ry: float, hex: int) {
+    if pass != SOLID { return }
+    parts.shape_turned(_ctx, ms.rbox as *Model, x, y, z, w, h, d, hex, 0.0, ry, 0.0)
+}
+
+// ── The static course, a piece at a time ──────────────────────────────
+
+lay_static(_ctx: ptr, h: *Hole, pass: int, ms: *Meshes) {
+    i = 0
+    while i < holes.pieces(h) {
+        lay_piece(_ctx, holes.piece_at(h, i), pass, ms)
+        i = i + 1
+    }
+    // the tee: a pale pad with a glowing rim, under the ball's start
+    sdisc(_ctx, pass, ms, h.tee_x, h.tee_y - 0.215, h.tee_z, 0.46, 0xeae4f6)
+    nring(_ctx, pass, ms, holes.CYAN, h.tee_x, h.tee_y - 0.2, h.tee_z, 0.5, 0.0, 0.0)
+    // the cup: a cream collar, the pin and its gem
+    sring(_ctx, pass, ms, h.cup_x, h.cup_y + 0.01, h.cup_z, 0.325, 0.12, 0xf6ecd2, 0.0, 0.0)
+    ndisc(_ctx, pass, ms, 0xfff2cf, h.cup_x, h.cup_y + 0.012, h.cup_z, 0.0)
+    nring(_ctx, pass, ms, holes.GOLD, h.cup_x, h.cup_y + 0.016, h.cup_z, 0.55, 0.0, 0.0)
+    scyl(_ctx, pass, h.cup_x + 0.02, h.cup_y + 0.75, h.cup_z, 0.022, 1.5, 0xf2eee6)
+    nball(_ctx, pass, 0xfff2cf, h.cup_x + 0.02, h.cup_y + 1.52, h.cup_z, 0.05)
+}
+
+lay_piece(_ctx: ptr, p: *Piece, pass: int, ms: *Meshes) {
+    k = p.kind
+    x = p.x
+    y = p.y
+    z = p.z
+    if k == holes.PLAT {
+        w = p.a
+        d = p.b
+        // the hull under the turf, its kerb of pale ceramic, the trim
+        sbox(_ctx, pass, x, y - 0.16 - 0.31, z, w, 0.62, d, 0.0, 0x5d5989)
+        rim = 0xa9a2cd
+        sbox(_ctx, pass, x, y - 0.02, z + d / 2.0 + 0.06, w + 0.24, 0.2, 0.14, 0.0, rim)
+        sbox(_ctx, pass, x, y - 0.02, z - d / 2.0 - 0.06, w + 0.24, 0.2, 0.14, 0.0, rim)
+        sbox(_ctx, pass, x + w / 2.0 + 0.06, y - 0.02, z, 0.14, 0.2, d + 0.24, 0.0, rim)
+        sbox(_ctx, pass, x - w / 2.0 - 0.06, y - 0.02, z, 0.14, 0.2, d + 0.24, 0.0, rim)
+        sbox(_ctx, pass, x, y - 0.135, z + d / 2.0 + 0.06, w + 0.25, 0.055, 0.15, 0.0, 0x35305a)
+        sbox(_ctx, pass, x, y - 0.135, z - d / 2.0 - 0.06, w + 0.25, 0.055, 0.15, 0.0, 0x35305a)
+        t = p.c1
+        tbox(_ctx, pass, t, x, y + 0.083, z + d / 2.0 + 0.06, (w + 0.24) * 0.98, 0.028, 0.12, 0.0)
+        tbox(_ctx, pass, t, x, y + 0.083, z - d / 2.0 - 0.06, (w + 0.24) * 0.98, 0.028, 0.12, 0.0)
+        tbox(_ctx, pass, t, x + w / 2.0 + 0.06, y + 0.083, z, 0.12, 0.028, (d + 0.24) * 0.98, 0.0)
+        tbox(_ctx, pass, t, x - w / 2.0 - 0.06, y + 0.083, z, 0.12, 0.028, (d + 0.24) * 0.98, 0.0)
+        hy = y - 0.30
+        tbox(_ctx, pass, t, x, hy, z + d / 2.0 + 0.015, w, 0.03, 0.02, 0.0)
+        tbox(_ctx, pass, t, x, hy, z - d / 2.0 - 0.015, w, 0.03, 0.02, 0.0)
+        tbox(_ctx, pass, t, x + w / 2.0 + 0.015, hy, z, 0.02, 0.03, d, 0.0)
+        tbox(_ctx, pass, t, x - w / 2.0 - 0.015, hy, z, 0.02, 0.03, d, 0.0)
+        // anti-grav pods under the hull
+        n = ((d / 3.4) + 0.5) as int
+        if n < 2 { n = 2 }
+        j = 0
+        while j < n {
+            pz = z - d * 0.36 + (d * 0.72) * ((j as float) / ((n - 1) as float))
+            y0 = y - 0.16 - 0.62
+            s = 0 - 1
+            while s <= 1 {
+                px = x + (s as float) * (w / 2.0 - 0.34)
+                if pass == SOLID { parts.shape(_ctx, ms.bell as *Model, px, y0 - 0.14, pz, 1.0, 1.0, 1.0, 0x3b3861) }
+                sring(_ctx, pass, ms, px, y0 - 0.02, pz, 0.2, 0.22, 0x8d89b4, 0.0, 0.0)
+                nball(_ctx, pass, 0xe8fbff, px, y0 - 0.3, pz, 0.11)
+                ncone(_ctx, pass, holes.CYAN, px, y0 - 0.6, pz, 0.12, 0.5, PI, 0.0)
+                s = s + 2
+            }
+            j = j + 1
+        }
+    } else if k == holes.WALL {
+        len = p.a
+        yaw = p.b
+        hh = p.c
+        cy = y + hh / 2.0 - 0.05
+        sbox(_ctx, pass, x, cy, z, 0.28, hh, len, yaw, p.c1)
+        sbox(_ctx, pass, x, cy + hh / 2.0 + 0.02, z, 0.31, 0.1, len * 0.99, yaw, holes.WALL_TOP)
+        tbox(_ctx, pass, p.c2, x, cy + hh / 2.0 + 0.062, z, 0.29, 0.03, len * 0.985, yaw)
+        tbox(_ctx, pass, p.c2, x, cy - hh * 0.12, z, 0.286, 0.022, len * 0.97, yaw)
+    } else if k == holes.BUMPER {
+        // bumpers pulse: they are drawn with the moving parts
+    } else if k == holes.RAMP {
+        w = p.a
+        run = p.b
+        rise = p.c
+        yaw = p.d
+        ang = atan2(rise, run)
+        len = sqrt(run * run + rise * rise) + 0.4
+        mx = x + sin(yaw) * run * 0.5
+        my = y + rise * 0.5
+        mz = z + cos(yaw) * run * 0.5
+        if pass == SOLID {
+            parts.box_turned(_ctx, mx, my - 0.14, mz, w, 0.3, len, holes.HULL_LIT, 0.0 - ang, yaw, 0.0)
+        }
+        // the turf on it and its rails
+        cs = cos(ang)
+        sn = sin(ang)
+        tx = mx
+        ty = my - 0.14 + 0.115 * cs
+        tz = mz - 0.115 * sn
+        if pass == SOLID {
+            parts.box_turned(_ctx, tx, ty, tz, w * 0.98, 0.09, len, 0x7ccfa4, 0.0 - ang, yaw, 0.0)
+        }
+        s = 0 - 1
+        while s <= 1 {
+            ox = (s as float) * (w / 2.0 - 0.02)
+            ry = my - 0.14 + 0.24 * cs
+            rz = mz - 0.24 * sn
+            if pass == SOLID { parts.box_turned(_ctx, mx + ox, ry, rz, 0.09, 0.16, len, holes.WALL_C, 0.0 - ang, yaw, 0.0) }
+            if pass == pass_of(p.c1) { parts.box_turned(_ctx, mx + ox, my - 0.14 + 0.33 * cs, mz - 0.33 * sn, 0.05, 0.03, len * 0.98, p.c1, 0.0 - ang, yaw, 0.0) }
+            s = s + 2
+        }
+    } else if k == holes.SWEEPER {
+        scyl(_ctx, pass, x, y + 0.16, z, 0.26, 0.34, 0x8d89b4)
+        nball(_ctx, pass, holes.GOLD, x, y + 0.36, z, 0.11)
+        nring(_ctx, pass, ms, holes.GOLD, x, y + 0.03, z, p.a * 0.5, 0.0, 0.0)
+    } else if k == holes.DRIFTER {
+        // its rail: two stops either side of its line (the line the pod rides)
+        amp = p.b
+        if p.word == "z" {
+            sbox(_ctx, pass, x, y + 0.04, z, 0.08, 0.04, amp * 2.0 + 1.0, 0.0, 0x6f6b9c)
+        } else {
+            sbox(_ctx, pass, x, y + 0.04, x, amp * 2.0 + 1.0, 0.04, 0.08, 0.0, 0x6f6b9c)
+            nbox(_ctx, pass, holes.PINK, x - amp - 0.5, y + 0.15, x, 0.1, 0.3, 0.1, 0.0)
+            nbox(_ctx, pass, holes.PINK, x + amp + 0.5, y + 0.15, x, 0.1, 0.3, 0.1, 0.0)
+        }
+    } else if k == holes.WELL {
+        // the singularity: a dark core in a cage of glowing rings
+        nball(_ctx, pass, holes.LAV, x, y, z, p.a * 0.62)
+        sring(_ctx, pass, ms, x, y, z, p.a * 1.9, 0.08, 0x4b4870, PI / 2.0, 0.3)
+        nring(_ctx, pass, ms, holes.LAV, x, y, z, p.a * 1.5, PI / 2.0, 0.0)
+        nring(_ctx, pass, ms, holes.PINK, x, y, z, p.a * 2.3, 0.4, 0.0)
+        nring(_ctx, pass, ms, holes.LAV, x, 0.035, z, p.c * 0.5, 0.0, 0.0)
+        scyl(_ctx, pass, x, (y + 0.0) * 0.5, z, 0.06, y, 0x8d89b4)
+    } else if k == holes.DOOR {
+        hw = p.a
+        lift = 0.62
+        dh = 0.56
+        s = 0 - 1
+        while s <= 1 {
+            srbox(_ctx, pass, ms, x + (s as float) * (hw + 0.1), y + (dh + lift + 0.3) / 2.0, z, 0.17, dh + lift + 0.3, 0.34, 0.0, holes.HULL_LIT)
+            nball(_ctx, pass, holes.GOLD, x + (s as float) * (hw + 0.1), y + dh + lift + 0.36, z, 0.07)
+            s = s + 2
+        }
+        sbox(_ctx, pass, x, y + dh + lift + 0.32, z, hw * 2.0 + 0.4, 0.08, 0.3, 0.0, holes.HULL_LIT)
+        nbox(_ctx, pass, holes.GOLD, x, y + 0.028, z, hw * 2.0, 0.01, 0.3, 0.0)
+    } else if k == holes.WINDMILL {
+        hub_y = y
+        // the post and its struts, off to the left of the lane
+        scyl(_ctx, pass, 0.0 - 1.78, (hub_y + 0.34) * 0.5 - 0.03, z - 0.52, 0.14, hub_y + 0.39, 0x9aa6cc)
+        if pass == SOLID {
+            strut(_ctx, 0.0 - 1.78, hub_y + 0.34, z - 0.52, 0.0, hub_y, z - 0.3, 0.085, 0x9aa6cc)
+            strut(_ctx, 0.0 - 1.78, hub_y * 0.45, z - 0.52, 0.0 - 0.5, hub_y * 0.9, z - 0.36, 0.055, 0x9aa6cc)
+        }
+        nball(_ctx, pass, holes.CYAN, 0.0 - 1.78, hub_y + 0.5, z - 0.52, 0.09)
+        nbox(_ctx, pass, holes.PINK, 0.0, y * 0.0 + 0.032, z, 3.6, 0.01, 0.5, 0.0)
+    } else if k == holes.FERRY {
+        // its guideway: two beams and ties under the slab's travel, lamps at the ends
+        span = p.c * 2.0 + p.a + 1.4
+        s = 0 - 1
+        while s <= 1 {
+            sbox(_ctx, pass, x, y - 0.58, z + (s as float) * p.b * 0.36, span, 0.12, 0.16, 0.0, 0x8b86ad)
+            nbox(_ctx, pass, holes.GOLD, x, y - 0.5, z + (s as float) * p.b * 0.36, span, 0.03, 0.05, 0.0)
+            nball(_ctx, pass, holes.PINK, x + (s as float) * (span / 2.0 - 0.15), y - 0.42, z, 0.1)
+            s = s + 2
+        }
+    } else if k == holes.LOOP {
+        if pass == SOLID && ms.arc != null {
+            parts.shape(_ctx, ms.arc as *Model, 0.0, y, z, 1.0, 1.0, 1.0, 0x63b6c8)
+        }
+        if pass == pass_of(holes.PINK) && ms.rails != null {
+            parts.shape(_ctx, ms.rails as *Model, 0.0, y, z, 1.0, 1.0, 1.0, holes.PINK)
+        }
+        s = 0 - 1
+        while s <= 1 {
+            nball(_ctx, pass, holes.CYAN, (s as float) * 0.62, y + 0.12, z, 0.1)
+            scyl(_ctx, pass, (s as float) * 0.62, y * 0.5, z, 0.06, y, 0x8d89b4)
+            s = s + 2
+        }
+        nbox(_ctx, pass, holes.GOLD, 0.0, 0.05, z - 1.05, 1.2, 0.01, 0.2, 0.0)
+    } else if k == holes.BUNKER {
+        r = p.a
+        sring(_ctx, pass, ms, x, y + 0.01, z, r * 1.2, 0.09, 0xd6c7a8, 0.0, 0.0)
+        // the pebbles round its rim
+        j = 0
+        while j < 14 {
+            a = (j as float) * 0.449 + r
+            rr = r * (1.26 + 0.06 * sin((j as float) * 3.1))
+            if pass == SOLID { parts.shape_turned(_ctx, ms.icosa as *Model, x + cos(a) * rr, y + 0.02, z + sin(a) * rr, 0.05, 0.04, 0.06, 0xcfc7b4, (j as float), (j as float) * 2.0, 0.0) }
+            j = j + 1
+        }
+    } else if k == holes.FROST {
+        nring(_ctx, pass, ms, 0xe8fbff, x, y + 0.036, z, p.a * 1.09, 0.0, 0.0)
+    } else if k == holes.PAD {
+        r = p.a
+        scyl(_ctx, pass, x, y + 0.02, z, r * 1.03, 0.12, 0x2e5f6b)
+        ndisc(_ctx, pass, ms, p.c1, x, y + 0.085, z, r * 0.9)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.1, z, r * 0.42, 0.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.115, z, r * 0.68, 0.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.13, z, r * 0.94, 0.0, 0.0)
+    } else if k == holes.PORTAL {
+        r = p.a
+        sdisc(_ctx, pass, ms, x, y + 0.03, z, r, 0x0b0820)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.05, z, r, 0.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.06, z, r * 0.7, 0.0, 0.0)
+        nring(_ctx, pass, ms, 0xe8fbff, x, y + 0.07, z, r * 0.38, 0.0, 0.0)
+        sring(_ctx, pass, ms, x, y + 0.04, z, r * 1.08, 0.2, 0x6f6b9c, 0.0, 0.0)
+    } else if k == holes.VENT {
+        r = p.a
+        scyl(_ctx, pass, x, y + 0.01, z, r * 1.04, 0.14, 0x2b3350)
+        j = 0
+        while j < 6 {
+            sbox(_ctx, pass, x, y + 0.09, z, r * 1.8, 0.03, 0.06, (j as float) / 6.0 * PI, 0x9a95c2)
+            j = j + 1
+        }
+        ndisc(_ctx, pass, ms, p.c1, x, y + 0.08, z, r * 0.8)
+        // the gas column downwind: three arcs on the turf, pointing the way
+        yaw = atan2(p.b, p.c)
+        j = 0
+        while j < 3 {
+            dd = 0.6 + (j as float) * 0.85
+            chevron(_ctx, pass, ms, p.c1, x + p.b * dd, y + 0.04, z + p.c * dd, 0.55, yaw)
+            j = j + 1
+        }
+    } else if k == holes.RAIL {
+        w = p.a
+        d = p.b
+        yaw = atan2(p.c, p.d)
+        sbox(_ctx, pass, x, y + 0.02, z, w + 0.1, 0.05, d, yaw, 0x1f3a40)
+        // the coils along it
+        n = (d / 0.55) as int
+        j = 0
+        while j < n {
+            along = 0.0 - d / 2.0 + ((j as float) + 0.5) / (n as float) * d
+            if pass == pass_of(p.c1) {
+                parts.shape_turned(_ctx, ms.thin as *Model, x + p.c * along, y + 0.075, z + p.d * along, w * 0.5, w * 0.5 * 0.45, w * 0.5, p.c1, PI / 2.0, yaw, 0.0)
+            }
+            j = j + 1
+        }
+        s = 0 - 1
+        while s <= 1 {
+            ax = 0.0 - p.d
+            az = p.c
+            px = x + ax * (s as float) * (w / 2.0 + 0.055) - p.c * (d / 2.0 + 0.12)
+            pz = z + az * (s as float) * (w / 2.0 + 0.055) - p.d * (d / 2.0 + 0.12)
+            scyl(_ctx, pass, px, y + 0.23, pz, 0.1, 0.46, holes.HULL_LIT)
+            nball(_ctx, pass, p.c1, px, y + 0.48, pz, 0.07)
+            s = s + 2
+        }
+    } else if k == holes.SPIN {
+        r = p.a
+        scyl(_ctx, pass, x, y + 0.0, z, r * 1.02, 0.1, 0x3a3660)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.06, z, r, 0.0, 0.0)
+    } else if k == holes.GATE {
+        r = p.b
+        yaw = p.a
+        nring(_ctx, pass, ms, p.c1, x, y, z, r, PI / 2.0, yaw)
+        nring(_ctx, pass, ms, p.c1, x, y, z, r * 0.8, PI / 2.0, yaw)
+        s = 0 - 1
+        while s <= 1 {
+            sbox(_ctx, pass, x, y + (s as float) * (r + 0.16), z, 0.1, 0.34, 0.22, yaw, holes.HULL_LIT)
+            nball(_ctx, pass, p.c1, x, y + (s as float) * (r + 0.34), z, 0.06)
+            s = s + 2
+        }
+        // its corridor on the green: two rails and a chevron through the throat
+        nx = sin(yaw)
+        nz = cos(yaw)
+        gy = 0.035
+        nbox(_ctx, pass, p.c1, x - nz * r, gy, z + nx * r, 0.05, 0.01, 2.6, yaw)
+        nbox(_ctx, pass, p.c1, x + nz * r, gy, z - nx * r, 0.05, 0.01, 2.6, yaw)
+        nchev(_ctx, pass, ms, p.c1, x + nx * 0.9, gy, z + nz * 0.9, 0.7, yaw)
+    } else if k == holes.RIFT {
+        w = p.a
+        d = p.b
+        sbox(_ctx, pass, x, y + 0.04 - 0.3, z, w, 0.62, d, 0.0, 0x05030f)
+        // the broken edges and a hot rim of light
+        j = 0
+        while j < 9 {
+            cxp = x - w / 2.0 + ((j as float) + 0.5) / 9.0 * w
+            rr = 0.1 + ((j % 3) as float) * 0.05
+            if pass == SOLID {
+                parts.shape_turned(_ctx, ms.icosa as *Model, cxp, y + 0.09, z + d / 2.0 + 0.1, rr, rr, rr, 0x8f8ab8, (j as float), (j as float) * 2.1, 0.0)
+                parts.shape_turned(_ctx, ms.icosa as *Model, cxp, y + 0.09, z - d / 2.0 - 0.1, rr, rr, rr, 0x8f8ab8, (j as float) * 1.3, (j as float) * 0.7, 0.0)
+            }
+            j = j + 1
+        }
+        nbox(_ctx, pass, holes.PINK, x, y + 0.05, z + d / 2.0 - 0.02, w, 0.012, 0.04, 0.0)
+        nbox(_ctx, pass, holes.PINK, x, y + 0.05, z - d / 2.0 + 0.02, w, 0.012, 0.04, 0.0)
+    } else if k == holes.LIFT {
+        nring(_ctx, pass, ms, p.c1, x, y, z, p.a, 0.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y, z, p.a, PI / 2.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y, z, p.a, PI / 2.0, PI / 2.0)
+        ndisc(_ctx, pass, ms, p.c1, x, y - p.a * 0.6 + 0.04, z, p.a * 0.5)
+    } else if k == holes.GUST {
+        // streaks across the lane, pointing downwind
+        yaw = atan2(p.c, p.d)
+        j = 0
+        while j < 8 {
+            u = (((j * 37) % 10) as float) / 10.0 - 0.45
+            v = (((j * 53) % 10) as float) / 10.0 - 0.45
+            sx = x + u * p.a * 0.9
+            sz = z + v * p.b * 0.9
+            nbox(_ctx, pass, p.c1, sx, y + 0.03, sz, 0.05, 0.01, 0.9, yaw)
+            chevron(_ctx, pass, ms, p.c1, sx + p.c * 0.5, y + 0.03, sz + p.d * 0.5, 0.3, yaw)
+            j = j + 1
+        }
+    } else if k == holes.START_GATE {
+        hw = p.a
+        s = 0 - 1
+        while s <= 1 {
+            scyl(_ctx, pass, x + (s as float) * hw, y + 0.55, z, 0.07, 1.1, 0xbdb6dc)
+            nball(_ctx, pass, p.c1, x + (s as float) * hw, y + 1.15, z, 0.09)
+            s = s + 2
+        }
+        sbox(_ctx, pass, x, y + 1.08, z, hw * 2.0, 0.08, 0.1, 0.0, 0xbdb6dc)
+        nbox(_ctx, pass, p.c1, x, y + 1.13, z, hw * 2.0 * 0.96, 0.03, 0.04, 0.0)
+        nbox(_ctx, pass, p.c1, x, y + 0.03, z + 0.3, hw * 1.6, 0.01, 0.04, 0.0)
+    } else if k == holes.CHEVRONS {
+        yaw = atan2(p.a - x, p.b - z)
+        j = 1
+        while j <= p.n {
+            t = (j as float) / ((p.n + 1) as float)
+            chevron(_ctx, pass, ms, p.c1, x + (p.a - x) * t, y + 0.035, z + (p.b - z) * t, 0.42, yaw)
+            j = j + 1
+        }
+    } else if k == holes.PYLON {
+        hh = p.a
+        scyl(_ctx, pass, x, y + hh * 0.5 - 0.2, z, 0.09, hh + 0.4, 0x8d89b4)
+        sbox(_ctx, pass, x, y + hh * 0.5 - 0.2, z, 0.04, hh * 0.9, 0.2, 0.0, 0x6f6b9c)
+        nball(_ctx, pass, p.c1, x, y + hh + 0.05, z, 0.13)
+        nring(_ctx, pass, ms, p.c1, x, y + hh - 0.1, z, 0.17, 0.0, 0.0)
+    } else if k == holes.LAUNCH_PAD {
+        nring(_ctx, pass, ms, p.c1, x, y + 0.04, z, p.a * 0.45, 0.0, 0.0)
+        nchev(_ctx, pass, ms, p.c1, x, y + 0.04, z + p.a * 0.15, 0.4, 0.0)
+    } else if k == holes.ARC_BEADS {
+        j = 0
+        while j < p.n {
+            t = ((j as float) + 0.5) / (p.n as float)
+            bx = x + (p.a - x) * t
+            by = y + (p.b - y) * t + p.d * 4.0 * t * (1.0 - t)
+            bz = z + (p.c - z) * t
+            nball(_ctx, pass, p.c1, bx, by, bz, 0.06)
+            j = j + 1
+        }
+    } else if k == holes.LAND_TARGET {
+        nring(_ctx, pass, ms, p.c1, x, y + 0.03, z, p.a, 0.0, 0.0)
+        nring(_ctx, pass, ms, p.c1, x, y + 0.03, z, p.a * 0.55, 0.0, 0.0)
+    } else if k == holes.DRESS {
+        // a tuft of moon flora: three little crystals
+        j = 0
+        while j < 3 {
+            a = (j as float) * 2.1 + x
+            ncone(_ctx, pass, p.c1, x + cos(a) * 0.08, y + 0.07, z + sin(a) * 0.08, 0.035, 0.16, 0.15 * cos(a), a)
+            j = j + 1
+        }
+        sball(_ctx, pass, x, y + 0.02, z, 0.06, 0x6e8f86)
+    } else if k == holes.SCENERY {
+        // the plain's buildings are laid by golf.world's scatter
+    }
+}
+
+// A round strut from one point to another.
+strut(_ctx: ptr, ax: float, ay: float, az: float, bx: float, by: float, bz: float, r: float, hex: int) {
+    dx = bx - ax
+    dy = by - ay
+    dz = bz - az
+    len = sqrt(dx * dx + dy * dy + dz * dz)
+    yaw = atan2(dx, dz)
+    tilt = atan2(sqrt(dx * dx + dz * dz), dy)
+    // a cylinder stands on y: tilt it about x, then turn about y
+    parts.cyl_turned(_ctx, (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5, r, len, hex, tilt, yaw, 0.0)
+}
+
+// ── What moves: a group a piece, about its pivot ──────────────────────
+
+lay_moving(_ctx: ptr, s: *Sim, pass: int, ms: *Meshes) {
+    h = s.hole as *Hole
+    i = 0
+    while i < holes.pieces(h) {
+        p = holes.piece_at(h, i)
+        k = p.kind
+        name = "p${i}"
+        if k == holes.WINDMILL {
+            gs = parts.group(_ctx, name, 0.0, p.y, p.z)
+            bl = 1.2
+            j = 0
+            while j < 2 {
+                a = (j as float) * PI / 2.0
+                if pass == SOLID { parts.box_turned(gs, 0.0, 0.0, 0.0, 0.56, bl * 2.0, 0.14, 0xf3eee2, 0.0, 0.0, a) }
+                if pass == pass_of(holes.PINK) {
+                    parts.box_turned(gs, 0.0, 0.0, 0.08, 0.08, bl * 2.0 - 0.1, 0.02, holes.PINK, 0.0, 0.0, a)
+                    parts.ball(gs, 0.0 - sin(a) * bl, cos(a) * bl, 0.0, 0.09, holes.PINK)
+                    parts.ball(gs, sin(a) * bl, 0.0 - cos(a) * bl, 0.0, 0.09, holes.PINK)
+                }
+                j = j + 1
+            }
+            if pass == SOLID { parts.cyl_turned(gs, 0.0, 0.0, 0.0 - 0.12, 0.16, 0.3, 0x9aa6cc, PI / 2.0, 0.0, 0.0) }
+            if pass == pass_of(holes.CYAN) { parts.ball(gs, 0.0, 0.0, 0.08, 0.09, holes.CYAN) }
+        } else if k == holes.SWEEPER {
+            gs = parts.group(_ctx, name, p.x, p.y + 0.2, p.z)
+            if pass == SOLID { parts.box(gs, 0.0, 0.0, 0.0, p.a, 0.26, 0.2, holes.WALL_C) }
+            if pass == pass_of(holes.GOLD) { parts.box(gs, 0.0, 0.14, 0.0, p.a * 0.96, 0.03, 0.08, holes.GOLD) }
+        } else if k == holes.DRIFTER {
+            r = p.a
+            gs = parts.group(_ctx, name, 0.0, p.y + r + 0.06, 0.0)
+            if pass == SOLID {
+                parts.ball(gs, 0.0, 0.0, 0.0, r * 0.92, 0xe9e5f2)
+                parts.cyl(gs, 0.0, 0.0, 0.0, r * 1.02, r * 0.3, 0x4a4670)
+            }
+            if pass == pass_of(holes.PINK) {
+                parts.shape_turned(gs, ms.thin as *Model, 0.0, 0.0, 0.0, r * 1.05, r * 1.05, r * 1.05, holes.PINK, 0.0, 0.0, 0.0)
+                parts.ball(gs, 0.0, r * 0.15, r * 0.88, r * 0.22, holes.PINK)
+                parts.ball(gs, 0.0, r * 0.15, 0.0 - r * 0.88, r * 0.22, holes.PINK)
+            }
+        } else if k == holes.DOOR {
+            hw = p.a
+            gs = parts.group(_ctx, name, p.x, 0.0, p.z)
+            if pass == SOLID { parts.shape(gs, ms.rbox as *Model, 0.0, 0.0, 0.0, hw * 2.0, 0.56, 0.24, 0xc6c2de) }
+            if pass == pass_of(holes.GOLD) { parts.box(gs, 0.0, 0.0 - 0.25, 0.0, hw * 2.0 * 0.99, 0.05, 0.29, holes.GOLD) }
+            if pass == pass_of(holes.CYAN) {
+                parts.box(gs, hw - 0.04, 0.0, 0.0, 0.06, 0.5, 0.28, holes.CYAN)
+                parts.box(gs, 0.0 - hw + 0.04, 0.0, 0.0, 0.06, 0.5, 0.28, holes.CYAN)
+                parts.box(gs, 0.0, 0.08, 0.0, hw * 1.6, 0.03, 0.27, holes.CYAN)
+            }
+        } else if k == holes.FERRY {
+            gs = parts.group(_ctx, name, 0.0, p.y - 0.22, p.z)
+            if pass == SOLID {
+                parts.box(gs, 0.0, 0.0, 0.0, p.a, 0.44, p.b, holes.HULL_LIT)
+                parts.box(gs, 0.0, 0.2 + 0.03, 0.0, p.a * 0.96, 0.04, p.b * 0.96, 0x7ccfa4)
+            }
+            if pass == pass_of(holes.CYAN) {
+                parts.box(gs, 0.0, 0.32 - 0.05, p.b * 0.48, p.a * 0.98, 0.04, 0.05, holes.CYAN)
+                parts.box(gs, 0.0, 0.32 - 0.05, 0.0 - p.b * 0.48, p.a * 0.98, 0.04, 0.05, holes.CYAN)
+                parts.cone_turned(gs, p.a * 0.3, 0.0 - 0.45, 0.0, 0.15, 0.4, holes.CYAN, PI, 0.0, 0.0)
+                parts.cone_turned(gs, 0.0 - p.a * 0.3, 0.0 - 0.45, 0.0, 0.15, 0.4, holes.CYAN, PI, 0.0, 0.0)
+            }
+        } else if k == holes.CRUMBLE {
+            gs = parts.group(_ctx, name, p.x, p.y - 0.13, p.z)
+            cols = p.n
+            rows = p.m
+            tw = p.a / (cols as float)
+            td = p.b / (rows as float)
+            r = 0
+            while r < rows {
+                c = 0
+                while c < cols {
+                    tx = 0.0 - p.a / 2.0 + tw * ((c as float) + 0.5)
+                    tz = 0.0 - p.b / 2.0 + td * ((r as float) + 0.5)
+                    if pass == SOLID { parts.shape(gs, ms.rbox as *Model, tx, 0.0, tz, tw - 0.06, 0.26, td - 0.06, 0x6d6796) }
+                    if pass == pass_of(p.c2) { parts.box(gs, tx, 0.135, tz, tw - 0.3, 0.008, td - 0.3, p.c2) }
+                    c = c + 1
+                }
+                r = r + 1
+            }
+        } else if k == holes.CRACKER {
+            r = p.a
+            gs = parts.group(_ctx, name, p.x, p.y + r * 0.9, p.z)
+            if pass == SOLID {
+                parts.shape_turned(gs, ms.icosa as *Model, 0.0, 0.0, 0.0, r * 0.95, r * 0.86, r, 0x6d6889, 0.3, 0.7, 0.2)
+                parts.shape_turned(gs, ms.icosa as *Model, r * 0.3, r * 0.35, 0.0 - r * 0.2, r * 0.45, r * 0.4, r * 0.5, 0x7d78a0, 1.1, 0.2, 0.5)
+            }
+            if pass == pass_of(p.c1) {
+                parts.shape_turned(gs, ms.thin as *Model, 0.0, 0.0 - r * 0.55, 0.0, r * 1.05, r * 1.05, r * 1.05, p.c1, 0.0, 0.0, 0.0)
+                parts.ball(gs, 0.0, r * 0.1, r * 0.82, r * 0.16, p.c1)
+                parts.ball(gs, r * 0.7, 0.0 - r * 0.1, 0.0 - r * 0.4, r * 0.12, p.c1)
+            }
+        } else if k == holes.SPIN {
+            r = p.a
+            gs = parts.group(_ctx, name, p.x, p.y + 0.07, p.z)
+            j = 0
+            while j < 4 {
+                a = (j as float) * PI / 4.0
+                if pass == SOLID { parts.box_turned(gs, 0.0, 0.0, 0.0, r * 1.9, 0.03, 0.12, 0x8d89b4, 0.0, a, 0.0) }
+                j = j + 1
+            }
+            if pass == pass_of(p.c1) {
+                parts.shape(gs, ms.thin as *Model, 0.0, 0.01, 0.0, r * 0.55, r * 0.55, r * 0.55, p.c1)
+                parts.cyl(gs, 0.0, 0.02, 0.0, 0.16, 0.06, p.c1)
+                j = 0
+                while j < 3 {
+                    a = (j as float) * PI * 2.0 / 3.0
+                    parts.cone_turned(gs, cos(a) * r * 0.78, 0.02, sin(a) * r * 0.78, 0.12, 0.28, p.c1, PI / 2.0, 0.0 - a + sign(p.b) * PI / 2.0 * 0.0 + PI, 0.0)
+                    j = j + 1
+                }
+            }
+        } else if k == holes.BUMPER {
+            r = p.a
+            gs = parts.group(_ctx, name, p.x, p.y, p.z)
+            if pass == SOLID { parts.ball(gs, 0.0, 0.0, 0.0, r, p.c1) }
+            if pass == pass_of(p.c1) { parts.shape(gs, ms.thin as *Model, 0.0, 0.0, 0.0, r * 1.25, r * 1.25, r * 1.25, p.c1) }
+        } else if k == holes.PAD {
+            // nothing moves on a pad; its glow is in the static pass
+        }
+        i = i + 1
+    }
+    // the moon shards: a gem over each, and its sigil on the turf
+    j = 0
+    while j < sim.size(s.shards) {
+        sh = sim.shard_at(s, j)
+        gs = parts.group(_ctx, "s${j}", sh.x, sh.y + 1.05, sh.z)
+        if pass == pass_of(0xfff2cf) {
+            parts.shape(gs, ms.gem as *Model, 0.0, 0.0, 0.0, 0.74, 0.74, 0.74, 0xfff2cf)
+        }
+        if pass == pass_of(holes.GOLD) {
+            parts.shape_turned(gs, ms.thin as *Model, 0.0, 0.0 - 1.02, 0.0, 0.42, 0.42, 0.42, holes.GOLD, 0.0, 0.0, 0.0)
+            parts.cyl(gs, 0.0, 0.0 - 0.55, 0.0, 0.012, 0.9, holes.GOLD)
+        }
+        j = j + 1
+    }
+}
+
+sign(v: float) -> float {
+    if v < 0.0 { return 0.0 - 1.0 }
+    return 1.0
+}
+
+// ── Building and keeping up ───────────────────────────────────────────
+
+kit_at(arr: ptr, i: int) -> *KitModel { return (arr as ptr[])[i] as *KitModel }
+
+// The course for a sim's hole, built into the engine.
+build(e: *Engine, s: *Sim) -> *Course {
+    c = heap.new(Course)
+    c.e = e as ptr
+    c.hole = s.hole
+    c.stat = calloc(PASSES, 8)
+    c.mov = calloc(PASSES, 8)
+    c.sheets = list.new()
+    h = s.hole as *Hole
+    pass = 0
+    while pass < PASSES {
+        ms = meshes(h)
+        st = parts.model(e, "golf course ${pass}") {
+            lay_static(h, pass, ms)
+        }
+        (c.stat as ptr[])[pass] = st as ptr
+        ms2 = meshes(h)
+        mv = parts.model(e, "golf moving ${pass}") {
+            lay_moving(s, pass, ms2)
+        }
+        (c.mov as ptr[])[pass] = mv as ptr
+        if pass != SOLID {
+            hex = neon_of(pass)
+            k = 0
+            while k < 20 {
+                parts.glow(st, k, hex, neon_strength(pass))
+                parts.glow(mv, k, hex, neon_strength(pass))
+                k = k + 1
+            }
+            no_shadows(st)
+            no_shadows(mv)
+        }
+        pass = pass + 1
+    }
+    sheets(c, s)
+    frame(c, s, 0.0)
+    return c
+}
+
+no_shadows(m: *KitModel) {
+    k = 0
+    while k < 20 {
+        mesh = (m.meshes as ptr[])[k]
+        if mesh != null { core.model_set_casts_shadow(mesh as *Model, false) }
+        k = k + 1
+    }
+}
+
+sheet(c: *Course, m: *Model, name: string, tex: string, tint: int, rough: float) -> *Model {
+    core.model_set_name(m, name)
+    if tex != "" { core.model_set_texture(m, tex) }
+    core.model_plastic(m, lin(tint, 16), lin(tint, 8), lin(tint, 0), rough)
+    core.model_set_casts_shadow(m, false)
+    engine.engine_add_model(c.e as *Engine, m)
+    list.add_raw(c.sheets, m as ptr)
+    return m
+}
+
+// The textured sheets: turf on each platform and ramp, sand, frost, the
+// cup's throat, the flag.
+sheets(c: *Course, s: *Sim) {
+    h = s.hole as *Hole
+    i = 0
+    while i < holes.pieces(h) {
+        p = holes.piece_at(h, i)
+        if p.kind == holes.PLAT {
+            m = sheet(c, shapes.slab(p.a, p.b, p.a / 2.0, p.b / 2.0), "turf", art.TURF, 0xffffff, 0.92)
+            core.model_set_position(m, p.x, p.y + 0.001, p.z)
+            // the turf's own edge, a little darker
+            m2 = sheet(c, loader.cube(1.0), "turf edge", art.TURF_DEEP, 0xe8f4ee, 0.9)
+            core.model_set_transform(m2, core.vec3(p.x, p.y - 0.08, p.z), parts.upright(), core.vec3(p.a, 0.16, p.b))
+        } else if p.kind == holes.BUNKER {
+            m = sheet(c, shapes.disc(p.a * 1.1, 40), "sand", art.SAND, 0xffffff, 1.0)
+            core.model_set_position(m, p.x, p.y + 0.012, p.z)
+        } else if p.kind == holes.FROST {
+            m = sheet(c, shapes.disc(p.a * 1.02, 40), "frost", art.FROST, 0xffffff, 0.2)
+            core.model_set_position(m, p.x, p.y + 0.014, p.z)
+        }
+        i = i + 1
+    }
+    th = sheet(c, shapes.disc(0.3, 32), "cup", art.THROAT, 0xffffff, 1.0)
+    core.model_set_position(th, h.cup_x, h.cup_y + 0.008, h.cup_z)
+    fl = sheet(c, loader.cube(1.0), "flag", art.FLAG, 0xffffff, 0.7)
+    core.model_set_emissive(fl, lin(0xff92c4, 16), lin(0xff92c4, 8), lin(0xff92c4, 0), 0.5)
+    c.flag = fl as ptr
+    pin = loader.sphere(0.13, 10, 8)
+    core.model_set_name(pin, "pin gem")
+    core.model_plastic(pin, 1.0, 0.94, 0.8, 0.2)
+    core.model_set_emissive(pin, lin(0xffd79a, 16), lin(0xffd79a, 8), lin(0xffd79a, 0), 2.6)
+    core.model_set_casts_shadow(pin, false)
+    engine.engine_add_model(c.e as *Engine, pin)
+    list.add_raw(c.sheets, pin as ptr)
+    c.pin = pin as ptr
+}
+
+// Everything that moves, put where the sim has it.
+frame(c: *Course, s: *Sim, dt: float) {
+    c.t = c.t + dt
+    t = c.t
+    h = s.hole as *Hole
+    pass = 0
+    while pass < PASSES {
+        m = kit_at(c.mov, pass)
+        if parts.part_count(m) > 0 { pose(c, m, s, t) }
+        pass = pass + 1
+    }
+    // the flag waves on its pole; the pin's gem bobs and turns
+    fy = 0.22 * sin(t * 1.6)
+    core.model_set_transform(c.flag as *Model, core.vec3(h.cup_x + 0.02 + 0.4 * cos(fy), h.cup_y + 1.24, h.cup_z - 0.4 * sin(fy)), core.quat_rotate(fy, core.vec3(0.0, 1.0, 0.0)), core.vec3(0.8, 0.48, 0.02 + 0.03 * fabs(sin(t * 5.0))))
+    core.model_set_transform(c.pin as *Model, core.vec3(h.cup_x, h.cup_y + 2.5 + sin(t * 1.9) * 0.13, h.cup_z), core.quat_rotate(t * 1.1, core.vec3(0.0, 1.0, 0.0)), core.vec3(1.0, 1.6, 1.0))
+}
+
+pose(c: *Course, m: *KitModel, s: *Sim, t: float) {
+    h = s.hole as *Hole
+    i = 0
+    while i < sim.size(s.movers) {
+        mv = sim.mover_at(s, i)
+        name = "p${mv.piece}"
+        if mv.kind == holes.SWEEPER {
+            parts.turn(m, name, core.quat_rotate(s.t * mv.speed, core.vec3(0.0, 1.0, 0.0)))
+        } else if mv.kind == holes.DRIFTER {
+            pod = sim.sphere_at(s, mv.idx)
+            parts.shift(m, name, pod.cx, 0.0, pod.cz)
+            parts.turn(m, name, core.quat_rotate(t * 0.9, core.vec3(0.0, 1.0, 0.0)))
+        } else if mv.kind == holes.DOOR {
+            o = sim.box_at(s, mv.idx)
+            parts.shift(m, name, 0.0, o.cy, 0.0)
+        } else if mv.kind == holes.FERRY {
+            o = sim.box_at(s, mv.idx)
+            parts.shift(m, name, o.cx, 0.0, 0.0)
+        }
+        i = i + 1
+    }
+    if s.has_windmill {
+        wb = sim.box_at(s, s.wm_box)
+        parts.turn(m, "p${wb.piece}", core.quat_rotate(s.wm_angle, core.vec3(0.0, 0.0, 1.0)))
+    }
+    i = 0
+    while i < sim.size(s.crumbles) {
+        g = sim.crumble_at(s, i)
+        tb = sim.box_at(s, g.first)
+        drop = sim.crumble_drop(g)
+        wob = 0.0
+        if g.st == 1 { wob = sin(t * 60.0) * 0.025 * (g.t / g.delay) }
+        parts.shift(m, "p${tb.piece}", wob, 0.0 - drop, 0.0)
+        tilt = 0.0
+        if g.st == 2 { tilt = g.t * 0.6 }
+        parts.turn(m, "p${tb.piece}", core.quat_rotate(tilt, core.vec3(1.0, 0.0, 0.3)))
+        i = i + 1
+    }
+    i = 0
+    while i < sim.size(s.spheres) {
+        sp = sim.sphere_at(s, i)
+        if sp.crack {
+            name = "p${sp.piece}"
+            parts.conceal(m, name, sp.broken)
+            k = 1.0 - (1.0 - sp.hp / sp.max_hp) * 0.16 + sp.flash * 0.1
+            parts.turn(m, name, core.quat_rotate(t * 0.2 + sp.flash * 2.0, core.vec3(0.0, 1.0, 0.0)))
+            if !sp.broken { parts.shift(m, name, 0.0, sp.flash * 0.04, 0.0) }
+        } else if !sp.moving {
+            // a bumper swells as it fires
+            parts.shift(m, "p${sp.piece}", 0.0, sp.pulse * 0.05, 0.0)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < sim.size(s.spins) {
+        z = sim.zone_at(s.spins, i)
+        parts.turn(m, "p${z.piece}", core.quat_rotate(s.t * z.power * (1.0 + z.hot * 1.3), core.vec3(0.0, 1.0, 0.0)))
+        i = i + 1
+    }
+    i = 0
+    while i < sim.size(s.shards) {
+        sh = sim.shard_at(s, i)
+        name = "s${i}"
+        parts.conceal(m, name, sh.got)
+        parts.shift(m, name, 0.0, sin(t * 1.4 + sh.t) * 0.09, 0.0)
+        parts.turn(m, name, core.quat_rotate(t * 1.2 + sh.t, core.vec3(0.0, 1.0, 0.0)))
+        i = i + 1
+    }
+    parts.place(m, core.vec3(0.0, 0.0, 0.0), parts.upright())
+}
+
+// The course out of the engine.
+free_course(c: *Course) {
+    e = c.e as *Engine
+    pass = 0
+    while pass < PASSES {
+        world.drop(e, kit_at(c.stat, pass))
+        world.drop(e, kit_at(c.mov, pass))
+        pass = pass + 1
+    }
+    i = 0
+    while i < list.size(c.sheets) {
+        m = list.get_raw(c.sheets, i) as *Model
+        engine.engine_remove_model(e, m)
+        core.model_free(m)
+        i = i + 1
+    }
+}

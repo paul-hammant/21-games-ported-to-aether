@@ -1,0 +1,389 @@
+// golf.rig: the camera, as the original's: it looks down each hole's own
+// lane angle (the hole's pitch and screen angle), frames the ball and the
+// flag together (an analytic fit of the points in the lens), leads a
+// rolling ball, falls back to the last shot when the ball is lost, swings
+// in close on the sink, and sits back for the menu with the hole to the
+// right of the title. Every target is eased toward, never cut to. Pure
+// numbers: the frame puts the engine's camera where `pos` and `look` say.
+
+import golf.holes
+import golf.holes (Hole, Piece)
+import golf.sim
+import golf.sim (Sim, Ball, Zone)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern atan(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern hypot(x: float, y: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.141592653589793
+const FOV = 54.0
+const ASPECT = 1.7777777777777777
+
+const MENU = 0
+const PLAY = 1
+
+struct V3 {
+    x: float
+    y: float
+    z: float
+}
+
+struct Rig {
+    yaw: float
+    pitch: float
+    dist: float
+    fx: float               // the focus now
+    fy: float
+    fz: float
+    t_yaw: float
+    t_pitch: float
+    t_dist: float
+    tx: float
+    ty: float
+    tz: float
+    base_yaw: float
+    hole_dist: float
+    menu_dist: float
+    hole_t: float
+    yaw_off: float          // the player's own turn (Q / E)
+    pitch_off: float
+    dist_mul: float         // and zoom (the wheel)
+    shake: float
+    fov_punch: float
+    // the course's bounds and centre
+    min_x: float
+    max_x: float
+    min_y: float
+    max_y: float
+    min_z: float
+    max_z: float
+    cx: float
+    cy: float
+    cz: float
+    // what the engine's camera is given
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    fov: float
+    clock: float
+}
+
+lane_yaw(pitch: float, screen: float) -> float {
+    t = tan(screen)
+    if t < 0.15 { t = 0.15 }
+    return PI + atan(sin(pitch) / t)
+}
+
+// The distance at which every point fits in the lens with a margin.
+fit(fx: float, fy: float, fz: float, xs: ptr, ys: ptr, zs: ptr, n: int, yaw: float, pitch: float, margin: float) -> float {
+    cp = cos(pitch)
+    sp = sin(pitch)
+    ox = sin(yaw) * cp
+    oy = sp
+    oz = cos(yaw) * cp
+    // right = up x forward, forward = -off
+    rx = 0.0 - oz
+    rz = ox
+    rl = sqrt(rx * rx + rz * rz)
+    rx = rx / rl
+    rz = rz / rl
+    // up' = forward x right
+    fwx = 0.0 - ox
+    fwy = 0.0 - oy
+    fwz = 0.0 - oz
+    ux = fwy * rz - fwz * 0.0
+    uy = fwz * rx - fwx * rz
+    uz = fwx * 0.0 - fwy * rx
+    ul = sqrt(ux * ux + uy * uy + uz * uz)
+    ux = ux / ul
+    uy = uy / ul
+    uz = uz / ul
+    tan_v = tan(FOV * PI / 360.0)
+    tan_h = tan_v * ASPECT
+    d = 5.0
+    i = 0
+    while i < n {
+        ax = (xs as float[])[i] - fx
+        ay = (ys as float[])[i] - fy
+        az = (zs as float[])[i] - fz
+        al = ax * ox + ay * oy + az * oz
+        x = fabs(ax * rx + az * rz)
+        y = fabs(ax * ux + ay * uy + az * uz)
+        a = al + x / (margin * tan_h) + 0.3
+        b = al + (y + 0.35) / (margin * tan_v) + 0.3
+        if a > d { d = a }
+        if b > d { d = b }
+        i = i + 1
+    }
+    return d
+}
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+new_rig() -> *Rig {
+    r = heap.new(Rig)
+    r.dist_mul = 1.0
+    r.fov = FOV
+    return r
+}
+
+// A new hole: its bounds, its lane, its opening and menu distances.
+hole(r: *Rig, s: *Sim) {
+    h = s.hole as *Hole
+    r.min_x = 1000.0
+    r.max_x = 0.0 - 1000.0
+    r.min_y = 1000.0
+    r.max_y = 0.0 - 1000.0
+    r.min_z = 1000.0
+    r.max_z = 0.0 - 1000.0
+    n = sim.size(s.plats)
+    xs = calloc(n * 6 + 2, 8)
+    ys = calloc(n * 6 + 2, 8)
+    zs = calloc(n * 6 + 2, 8)
+    k = 0
+    i = 0
+    while i < n {
+        p = sim.zone_at(s.plats, i)
+        hx = p.w / 2.0 + 0.1
+        hz = p.d / 2.0 + 0.1
+        j = 0
+        while j < 6 {
+            sx = 0.0 - 1.0
+            sz = 0.0 - 1.0
+            if j == 1 || j == 3 { sx = 1.0 }
+            if j == 2 || j == 3 { sz = 1.0 }
+            if j == 4 {
+                sx = 0.0
+                sz = 0.0 - 1.0
+            }
+            if j == 5 {
+                sx = 0.0
+                sz = 1.0
+            }
+            x = p.x + sx * hx
+            z = p.z + sz * hz
+            (xs as float[])[k] = x
+            (ys as float[])[k] = p.y + 0.05
+            (zs as float[])[k] = z
+            k = k + 1
+            j = j + 1
+        }
+        if p.x - p.w / 2.0 < r.min_x { r.min_x = p.x - p.w / 2.0 }
+        if p.x + p.w / 2.0 > r.max_x { r.max_x = p.x + p.w / 2.0 }
+        if p.z - p.d / 2.0 < r.min_z { r.min_z = p.z - p.d / 2.0 }
+        if p.z + p.d / 2.0 > r.max_z { r.max_z = p.z + p.d / 2.0 }
+        if p.y - 0.8 < r.min_y { r.min_y = p.y - 0.8 }
+        if p.y + 0.6 > r.max_y { r.max_y = p.y + 0.6 }
+        i = i + 1
+    }
+    (xs as float[])[k] = s.cup_x
+    (ys as float[])[k] = s.cup_y + 1.45
+    (zs as float[])[k] = s.cup_z
+    k = k + 1
+    (xs as float[])[k] = s.tee_x
+    (ys as float[])[k] = s.tee_y
+    (zs as float[])[k] = s.tee_z
+    k = k + 1
+    r.cx = (r.min_x + r.max_x) * 0.5
+    r.cy = (r.min_y + r.max_y) * 0.5
+    r.cz = (r.min_z + r.max_z) * 0.5
+    r.base_yaw = lane_yaw(h.pitch, 1.10 + (h.angle - 0.52) * 0.6)
+    mx = (s.tee_x + s.cup_x) * 0.5
+    my = (s.tee_y + s.cup_y) * 0.5
+    mz = (s.tee_z + s.cup_z) * 0.5
+    r.hole_dist = clampf(fit(mx, my, mz, xs, ys, zs, k, r.base_yaw, h.pitch, 0.94), 11.0, 30.0)
+    rx = cos(r.base_yaw)
+    rz = 0.0 - sin(r.base_yaw)
+    fx = r.cx - rx * 4.2
+    fz = r.cz - rz * 4.2
+    r.menu_dist = clampf(fit(fx, r.cy - 0.4, fz, xs, ys, zs, k, r.base_yaw, 0.40, 0.74), 13.0, 36.0)
+    free(xs)
+    free(ys)
+    free(zs)
+    r.yaw = r.base_yaw
+    r.pitch = h.pitch
+    b = sim.bl(s)
+    r.fx = b.px + (s.cup_x - b.px) * 0.3
+    r.fy = b.py + (s.cup_y - b.py) * 0.3
+    r.fz = b.pz + (s.cup_z - b.pz) * 0.3
+    r.hole_t = 0.0
+    r.yaw_off = 0.0
+    r.pitch_off = 0.0
+    r.dist_mul = 1.0
+    r.dist = 99.0
+    step(r, s, PLAY, 0.016)
+    r.dist = r.t_dist * 1.15
+}
+
+// The distance that frames the ball and the flag.
+framing(r: *Rig, s: *Sim, yaw: float, pitch: float) -> float {
+    b = sim.bl(s)
+    xs = calloc(1, 8)
+    ys = calloc(1, 8)
+    zs = calloc(1, 8)
+    (xs as float[])[0] = b.px
+    (ys as float[])[0] = b.py + 0.28
+    (zs as float[])[0] = b.pz
+    a = fit(r.fx, r.fy, r.fz, xs, ys, zs, 1, yaw, pitch, 0.55)
+    (xs as float[])[0] = s.cup_x
+    (ys as float[])[0] = s.cup_y + 1.45
+    (zs as float[])[0] = s.cup_z
+    c = fit(r.fx, r.fy, r.fz, xs, ys, zs, 1, yaw, pitch, 0.90)
+    free(xs)
+    free(ys)
+    free(zs)
+    f = a
+    if c > f { f = c }
+    ceil = clampf(13.0 + sim.pin_dist(s) * 0.78, 17.0, 26.0)
+    return clampf(f, 8.0, ceil)
+}
+
+// Where to look while aiming: from the ball a share of the way to the cup.
+aim_focus(r: *Rig, s: *Sim) {
+    b = sim.bl(s)
+    dx = s.cup_x - b.px
+    dz = s.cup_z - b.pz
+    dd = sqrt(dx * dx + dz * dz)
+    if dd > 0.01 {
+        dx = dx / dd
+        dz = dz / dd
+    }
+    fwx = 0.0 - sin(r.yaw)
+    fwz = 0.0 - cos(r.yaw)
+    if dx * fwx + dz * fwz < 0.15 {
+        dx = fwx
+        dz = fwz
+    }
+    k = 0.4
+    if dd > 0.1 { k = 3.4 / dd }
+    k = clampf(k, 0.10, 0.46)
+    r.tx = b.px + dx * dd * k
+    r.tz = b.pz + dz * dd * k
+    r.ty = b.py + 0.34
+}
+
+clamp_focus(r: *Rig) {
+    r.tx = clampf(r.tx, r.min_x - 1.5, r.max_x + 1.5)
+    r.tz = clampf(r.tz, r.min_z - 1.5, r.max_z + 1.5)
+    r.ty = clampf(r.ty, r.min_y - 0.5, r.max_y + 1.6)
+}
+
+kick(r: *Rig, v: float) {
+    r.shake = r.shake + v
+    if r.shake > 0.55 { r.shake = 0.55 }
+}
+
+punch(r: *Rig, v: float) {
+    r.fov_punch = r.fov_punch + v
+    if r.fov_punch > 1.0 { r.fov_punch = 1.0 }
+}
+
+step(r: *Rig, s: *Sim, mode: int, dt: float) {
+    h = s.hole as *Hole
+    r.clock = r.clock + dt
+    yaw = r.base_yaw + r.yaw_off
+    pitch = clampf(h.pitch + r.pitch_off, 0.30, 0.56)
+    moving = s.st == sim.ROLLING || s.st == sim.FALLING
+    r.hole_t = r.hole_t + dt
+    b = sim.bl(s)
+    if mode == MENU {
+        rx = cos(r.base_yaw)
+        rz = 0.0 - sin(r.base_yaw)
+        r.tx = r.cx - rx * 4.2
+        r.tz = r.cz - rz * 4.2
+        r.ty = r.cy - 0.4
+        r.t_dist = r.menu_dist * r.dist_mul
+        r.t_pitch = 0.40
+        yaw = r.base_yaw + sin(r.clock * 0.13) * 0.2 + 0.42
+    } else if s.st == sim.SUNK || (s.st == sim.DONE && !s.picked) {
+        r.tx = s.cup_x
+        r.ty = s.cup_y + 0.85
+        r.tz = s.cup_z
+        yaw = r.base_yaw + 0.34 + sin(s.sink_t * 0.35) * 0.20
+        r.t_dist = (6.6 + clampf(s.sink_t * 0.4, 0.0, 1.2)) * r.dist_mul
+        r.t_pitch = 0.33 + clampf(s.sink_t * 0.03, 0.0, 0.10)
+    } else if !moving {
+        aim_focus(r, s)
+        clamp_focus(r)
+        d = framing(r, s, yaw, pitch)
+        if r.hole_t < 0.85 {
+            k = 1.0 - pow(1.0 - r.hole_t / 0.85, 3.0)
+            from = r.hole_dist * 0.7 + d * 0.3
+            d = from + (d - from) * k
+        }
+        r.t_dist = d * r.dist_mul
+        r.t_pitch = pitch
+    } else if s.st == sim.FALLING {
+        r.tx = s.last_x
+        r.ty = s.last_y + 0.3
+        r.tz = s.last_z
+        clamp_focus(r)
+        r.t_dist = framing(r, s, yaw, pitch) * 1.06 * r.dist_mul
+        r.t_pitch = pitch
+    } else {
+        aim_focus(r, s)
+        vx = b.vx
+        vz = b.vz
+        sp = sqrt(vx * vx + vz * vz)
+        if sp > 0.6 {
+            lead = sp * 0.13
+            if lead > 1.25 { lead = 1.25 }
+            r.tx = r.tx + vx / sp * lead
+            r.tz = r.tz + vz / sp * lead
+        }
+        top = r.max_y + 0.7
+        by = b.py
+        if by > top { by = top }
+        r.ty = by + 0.12
+        clamp_focus(r)
+        tt = s.travel_t / 0.75
+        if tt > 1.0 { tt = 1.0 }
+        loop_extra = 0.0
+        if s.ride.on { loop_extra = 1.2 }
+        r.t_dist = framing(r, s, yaw, pitch) * (1.02 + 0.05 * tt) * r.dist_mul + loop_extra
+        r.t_pitch = pitch + 0.02
+        if r.t_pitch > 0.72 { r.t_pitch = 0.72 }
+    }
+    r.t_dist = clampf(r.t_dist, 6.0, 34.0)
+    r.t_yaw = yaw
+    kf = 1.0 - pow(0.0006, dt)
+    kd = 1.0 - pow(0.012, dt)
+    ky = 1.0 - pow(0.0002, dt)
+    r.fx = r.fx + (r.tx - r.fx) * kf
+    r.fy = r.fy + (r.ty - r.fy) * kf
+    r.fz = r.fz + (r.tz - r.fz) * kf
+    r.dist = r.dist + (r.t_dist - r.dist) * kd
+    r.yaw = r.yaw + (r.t_yaw - r.yaw) * ky
+    r.pitch = r.pitch + (r.t_pitch - r.pitch) * ky
+    r.shake = r.shake - dt * 1.7
+    if r.shake < 0.0 { r.shake = 0.0 }
+    r.fov_punch = r.fov_punch - dt * 3.2
+    if r.fov_punch < 0.0 { r.fov_punch = 0.0 }
+    r.fov = FOV - r.fov_punch * 2.4
+    sh = r.shake
+    cp = cos(r.pitch)
+    ox = sin(r.yaw) * cp
+    oy = sin(r.pitch)
+    oz = cos(r.yaw) * cp
+    r.px = r.fx + ox * r.dist + sin(r.clock * 61.0) * sh * 0.5
+    r.py = r.fy + oy * r.dist + sin(r.clock * 53.0 + 1.0) * sh * 0.5
+    r.pz = r.fz + oz * r.dist + sin(r.clock * 47.0 + 2.0) * sh * 0.5
+    r.lx = r.fx
+    r.ly = r.fy + 0.25
+    r.lz = r.fz
+}

@@ -1,0 +1,246 @@
+// golf.ball: the ball in its livery (rolling without slipping, squashing
+// on a hard knock, shrinking into the cup), the contact shadow and the
+// tracking ring that make a small pale ball findable, the aim: a dotted
+// preview of the real physics, a ring where it lands and where it stops,
+// and a short trail of beads behind a fast ball.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.parts
+import kit.parts (KitPool)
+import kit.shapes
+import golf.sim
+import golf.sim (Sim, Ball, Preview, Cand)
+import golf.rules
+import golf.rules (Livery)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const DOTS = 120
+const TRAIL = 24
+
+struct BallView {
+    e: ptr
+    ball: ptr               // *Model
+    shadow: ptr             // *Model
+    ring: ptr               // *Model
+    dots: ptr               // *KitPool: the preview
+    stop: ptr               // *Model: where the preview stops
+    trail: ptr              // *KitPool
+    trail_x: ptr            // float[TRAIL]
+    trail_y: ptr
+    trail_z: ptr
+    trail_n: int
+    trail_t: float
+    q: Quat                 // the ball's turn
+    squash: float
+    pop: float
+    glow: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+new_view(e: *Engine) -> *BallView {
+    v = heap.new(BallView)
+    v.e = e as ptr
+    b = loader.sphere(sim.BALL_R, 28, 20)
+    core.model_set_name(b, "ball")
+    core.model_plastic(b, 1.0, 1.0, 1.0, 0.25)
+    engine.engine_add_model(e, b)
+    v.ball = b as ptr
+    sh = shapes.disc(sim.BALL_R * 1.05, 24)
+    core.model_set_name(sh, "ball shadow")
+    core.model_matte(sh, 0.02, 0.02, 0.05)
+    core.model_set_blend(sh, core.BLEND_ALPHA)
+    core.model_set_alpha(sh, 0.6)
+    core.model_set_casts_shadow(sh, false)
+    engine.engine_add_model(e, sh)
+    v.shadow = sh as ptr
+    rg = shapes.ring(sim.BALL_R * 1.5, sim.BALL_R * 1.75, 32)
+    core.model_set_name(rg, "ball ring")
+    core.model_matte(rg, 0.0, 0.0, 0.0)
+    core.model_set_emissive(rg, 0.6, 0.85, 1.0, 1.4)
+    core.model_set_blend(rg, core.BLEND_ADD)
+    core.model_set_casts_shadow(rg, false)
+    engine.engine_add_model(e, rg)
+    v.ring = rg as ptr
+    dot = loader.sphere(0.055, 8, 6)
+    core.model_set_casts_shadow(dot, false)
+    v.dots = parts.pool(e, "aim dots", dot, DOTS) as ptr
+    core.model_set_emissive(parts.pool_mesh(v.dots as *KitPool), 1.0, 1.0, 1.0, 1.6)
+    st = shapes.ring(0.26, 0.34, 32)
+    core.model_set_name(st, "aim stop")
+    core.model_matte(st, 0.0, 0.0, 0.0)
+    core.model_set_emissive(st, lin(0xffd79a, 16), lin(0xffd79a, 8), lin(0xffd79a, 0), 2.4)
+    core.model_set_blend(st, core.BLEND_ADD)
+    core.model_set_casts_shadow(st, false)
+    core.model_set_scale(st, 0.0, 0.0, 0.0)
+    engine.engine_add_model(e, st)
+    v.stop = st as ptr
+    bead = loader.sphere(0.07, 8, 6)
+    core.model_set_casts_shadow(bead, false)
+    v.trail = parts.pool(e, "trail", bead, TRAIL) as ptr
+    v.trail_x = calloc(TRAIL, 8)
+    v.trail_y = calloc(TRAIL, 8)
+    v.trail_z = calloc(TRAIL, 8)
+    v.q = parts.upright()
+    v.pop = 1.0
+    livery(v, rules.gear_at(0))
+    return v
+}
+
+// The ball's colours and the glow of its ring and trail.
+livery(v: *BallView, g: *Livery) {
+    b = v.ball as *Model
+    core.model_plastic(b, lin(g.ball, 16), lin(g.ball, 8), lin(g.ball, 0), 0.25)
+    core.model_set_emissive(b, lin(g.emis, 16), lin(g.emis, 8), lin(g.emis, 0), 0.6)
+    core.model_set_emissive(v.ring as *Model, lin(g.glow, 16), lin(g.glow, 8), lin(g.glow, 0), 1.4)
+    core.model_set_emissive(parts.pool_mesh(v.trail as *KitPool), lin(g.glow, 16), lin(g.glow, 8), lin(g.glow, 0), 2.0)
+    v.glow = g.glow
+}
+
+// A new hole: the ball pops in on the tee.
+reset(v: *BallView) {
+    v.q = parts.upright()
+    v.pop = 0.0
+    v.trail_n = 0
+    parts.drop_from(v.trail as *KitPool, 0)
+}
+
+// A hard knock: the ball squashes and springs back.
+knock(v: *BallView) { v.squash = 1.0 }
+
+frame(v: *BallView, s: *Sim, dt: float, t: float) {
+    b = sim.bl(s)
+    if v.pop < 1.0 { v.pop = v.pop + dt * 3.4 }
+    if v.pop > 1.0 { v.pop = 1.0 }
+    pk = 1.0 - pow(1.0 - v.pop, 3.0)
+    sunk = 1.0
+    if s.st == sim.SUNK {
+        sunk = 1.0 - s.sink_t * 0.7
+        if sunk < 0.15 { sunk = 0.15 }
+    }
+    if s.st == sim.DONE && !s.picked { sunk = 0.0 }
+    v.squash = v.squash - dt * 6.0
+    if v.squash < 0.0 { v.squash = 0.0 }
+    sq = 0.0
+    if v.squash > 0.0 { sq = sin(v.squash * 3.14159) * 0.32 }
+    bs = pk * sunk
+    if bs < 0.001 { bs = 0.001 }
+    sp = sim.speed(s)
+    // rolling without slipping: about -up x vel, by distance over radius
+    if sp > 0.02 && s.st != sim.SUNK {
+        ax = b.vz
+        az = 0.0 - b.vx
+        l = sqrt(ax * ax + az * az)
+        if l > 0.0 {
+            dq = core.quat_rotate(sp * dt / sim.BALL_R, core.vec3(ax / l, 0.0, az / l))
+            v.q = core.quat_mul(dq, v.q)
+        }
+    }
+    core.model_set_transform(v.ball as *Model, core.vec3(b.px, b.py, b.pz), v.q, core.vec3(bs * (1.0 + sq * 0.7), bs * (1.0 - sq), bs * (1.0 + sq * 0.7)))
+    // the contact shadow and ring on whatever is under the ball
+    gy = ground_y(s, b)
+    air = 1.0 - (b.py - sim.BALL_R - gy) * 1.4
+    if air < 0.0 { air = 0.0 }
+    if air > 1.0 { air = 1.0 }
+    if s.st == sim.SUNK || s.st == sim.DONE { air = 0.0 }
+    k = air * bs
+    ss = 1.0 + (b.py - sim.BALL_R - gy) * 0.6
+    core.model_set_transform(v.shadow as *Model, core.vec3(b.px, gy + 0.018, b.pz), parts.upright(), core.vec3(ss * k, 1.0, ss * k))
+    rk = k * (1.0 + sin(t * 3.2) * 0.05)
+    if s.st != sim.READY { rk = rk * 0.6 }
+    core.model_set_transform(v.ring as *Model, core.vec3(b.px, gy + 0.024, b.pz), parts.upright(), core.vec3(rk, 1.0, rk))
+    // the trail: a bead every 30 ms while the ball runs fast
+    v.trail_t = v.trail_t + dt
+    if s.st == sim.ROLLING && sp > 0.9 && v.trail_t > 0.03 {
+        v.trail_t = 0.0
+        tx = v.trail_x as float[]
+        ty = v.trail_y as float[]
+        tz = v.trail_z as float[]
+        j = TRAIL - 1
+        while j > 0 {
+            tx[j] = tx[j - 1]
+            ty[j] = ty[j - 1]
+            tz[j] = tz[j - 1]
+            j = j - 1
+        }
+        tx[0] = b.px
+        ty[0] = b.py
+        tz[0] = b.pz
+        if v.trail_n < TRAIL { v.trail_n = v.trail_n + 1 }
+    } else if s.st != sim.ROLLING && v.trail_t > 0.03 && v.trail_n > 0 {
+        v.trail_t = 0.0
+        v.trail_n = v.trail_n - 1
+    }
+    pool = v.trail as *KitPool
+    j = 0
+    while j < TRAIL {
+        if j < v.trail_n && j > 0 {
+            f = 1.0 - (j as float) / (TRAIL as float)
+            sz = 0.35 + f * 0.9
+            parts.put(pool, j, core.vec3((v.trail_x as float[])[j], (v.trail_y as float[])[j], (v.trail_z as float[])[j]), core.vec3(sz, sz, sz), parts.upright(), v.glow)
+        } else {
+            parts.drop(pool, j)
+        }
+        j = j + 1
+    }
+}
+
+// The turf's height under the ball: the top of the highest ground box
+// under it within reach, else far below.
+ground_y(s: *Sim, b: *Ball) -> float {
+    best = 0.0 - 30.0
+    i = 0
+    while i < sim.size(s.boxes) {
+        o = sim.box_at(s, i)
+        i = i + 1
+        if o.off { continue }
+        if o.kind != sim.K_GROUND && o.kind != sim.K_FERRY && o.kind != sim.K_CRUMBLE { continue }
+        if b.px < o.cx - o.ex || b.px > o.cx + o.ex || b.pz < o.cz - o.ez || b.pz > o.cz + o.ez { continue }
+        top = o.cy + o.ey
+        if top <= b.py + 0.05 && top > best { best = top }
+    }
+    return best
+}
+
+// The dotted preview of a putt (nothing shown for null).
+aim(v: *BallView, pv: *Preview, t: float) {
+    pool = v.dots as *KitPool
+    if pv == null {
+        parts.drop_from(pool, 0)
+        core.model_set_scale(v.stop as *Model, 0.0, 0.0, 0.0)
+        return
+    }
+    n = sim.preview_count(pv)
+    j = 0
+    k = 0
+    while j < DOTS {
+        idx = j * 2
+        if idx < n {
+            c = sim.preview_at(pv, idx)
+            f = 1.0 - (idx as float) / ((n + 1) as float) * 0.5
+            pulse = 0.85 + 0.15 * sin(t * 6.0 - (j as float) * 0.5)
+            sz = f * pulse
+            hex = 0xffffff
+            if j % 4 == 0 { hex = 0xffd79a }
+            parts.put(pool, j, core.vec3(c.x, c.y, c.z), core.vec3(sz, sz, sz), parts.upright(), hex)
+            k = k + 1
+        } else {
+            parts.drop(pool, j)
+        }
+        j = j + 1
+    }
+    if pv.fell {
+        core.model_set_scale(v.stop as *Model, 0.0, 0.0, 0.0)
+    } else {
+        core.model_set_transform(v.stop as *Model, core.vec3(pv.end_x, pv.end_y - sim.BALL_R + 0.03, pv.end_z), parts.upright(), core.vec3(1.0, 1.0, 1.0))
+    }
+}

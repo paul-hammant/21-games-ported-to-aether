@@ -1,0 +1,129 @@
+// Moon Mini Golf on ae3d. 25 holes of mini golf on floating platforms over
+// the Moon: drag back from the ball to aim and set the power, release to
+// putt; the dotted line runs the real physics.
+//
+//     ./build.sh golf && ./shoot.sh golf <name> [GOLF_...=...]
+
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import golf.holes
+import golf.holes (Hole)
+import golf.sim
+import golf.sim (Sim, Preview)
+import golf.world
+import golf.world (World)
+import golf.links
+import golf.links (Course)
+import golf.ball
+import golf.ball (BallView)
+import golf.rig
+import golf.rig (Rig)
+import golf.pilot
+import golf.pilot (Pilot)
+
+struct Game {
+    hole: int
+    s: ptr
+    course: ptr
+    view: ptr
+    rig: ptr
+    world: ptr
+    pilot: ptr
+    time: float
+    mode: int
+}
+
+var g_game: ptr = null
+
+open_hole(g: *Game, e: *Engine, n: int) {
+    if g.course != null { links.free_course(g.course as *Course) }
+    g.hole = n
+    s = sim.new_sim(holes.get(holes.all(), n - 1))
+    g.s = s as ptr
+    g.course = links.build(e, s) as ptr
+    r = g.rig as *Rig
+    rig.hole(r, s)
+    world.around(g.world as *World, r.cx, r.cz, 20.0, n)
+    ball.reset(g.view as *BallView)
+    g.pilot = pilot.pilot(s) as ptr
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    g.world = world.new_world(e) as ptr
+    g.view = ball.new_view(e) as ptr
+    g.rig = rig.new_rig() as ptr
+    open_hole(g, e, g.hole)
+}
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    s = g.s as *Sim
+    g.time = g.time + delta
+    if core.env_int("GOLF_PILOT", 0) != 0 && s.st == sim.READY && g.time > 0.6 {
+        p = g.pilot as *Pilot
+        pilot.choose(p, s)
+        _ok = sim.shoot(s, p.angle, p.power)
+    }
+    sim.step(s, delta)
+    if s.st == sim.DONE && g.hole < 25 && core.env_int("GOLF_PILOT", 0) != 0 { open_hole(g, e, g.hole + 1) }
+    s = g.s as *Sim
+    sim.events_clear(s)
+    links.frame(g.course as *Course, s, delta)
+    ball.frame(g.view as *BallView, s, delta, g.time)
+    r = g.rig as *Rig
+    rig.step(r, s, g.mode, delta)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, r.fov)
+    core.camera_set_position(cam, core.vec3(r.px, r.py, r.pz))
+    core.camera_look_at(cam, core.vec3(r.lx, r.ly, r.lz))
+    debug_camera(cam)
+}
+
+// GOLF_CAM=x,y,z,lx,ly,lz: the camera held there, for a close shot.
+debug_camera(cam: *Camera) {
+    text = os.getenv("GOLF_CAM")
+    if text == null { return }
+    parts = string.split(text, ",")
+    if string.array_size(parts) == 6 {
+        v = calloc(6, 8)
+        k = 0
+        while k < 6 {
+            f, _err = string.to_float(string.array_get(parts, k))
+            (v as float[])[k] = f
+            k = k + 1
+        }
+        a = v as float[]
+        core.camera_set_position(cam, core.vec3(a[0], a[1], a[2]))
+        core.camera_look_at(cam, core.vec3(a[3], a[4], a[5]))
+    }
+    string.array_free(parts)
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+main() {
+    g = heap.new(Game)
+    g.hole = core.env_int("GOLF_HOLE", 1)
+    if g.hole < 1 { g.hole = 1 }
+    if g.hole > 25 { g.hole = 25 }
+    g.mode = rig.PLAY
+    if core.env_int("GOLF_MENU", 0) != 0 { g.mode = rig.MENU }
+    scripted = core.env_int("AE3D_HIDDEN", 0) != 0
+    if scripted && os.getenv("AE3D_AUDIO") == null { _e = os.setenv("AE3D_AUDIO", "0") }
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Moon Mini Golf")
+    engine.engine_set_camera_input(e, false)
+    holder = engine.object(e, "Golf", null)
+    engine.script(holder, "golf", null, start, update)
+    engine.engine_run(e)
+    engine.engine_free(e)
+}
