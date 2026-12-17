@@ -1,0 +1,460 @@
+// neon.sound: every sound made as it is heard (ae3d.synth), as the original
+// made its own with Web Audio: the effects by name (the run says which
+// through kit.juice), the engine's drone that climbs with the speed and the
+// boost, the wind, and the reactive music: ten moods (a root, a tempo, a bass
+// line and an arpeggio each), sixteen steps of saw bass, a kick on the beat,
+// a hat on the offbeat and an arpeggio, quicker with speed; and when the run
+// is hot (combo, overdrive, nitro, the tractor, heat) a second layer opens:
+// a backbeat kick, an octave-up stab and a busier hat. Ducked under a crash,
+// quiet under the pause card. Played aloud unless a run is hidden (main sets
+// AE3D_AUDIO to headless then).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.dsp
+import ae3d.synth
+
+extern pow(x: float, y: float) -> float
+
+struct Later {
+    after: float
+    voice: ptr
+    pitch: float
+    hold: float
+}
+
+struct Mood {
+    root: float
+    bpm: float
+    saw_bass: bool
+    bass: ptr                      // int[16]
+    arp: ptr                       // int[8]
+}
+
+struct Sounds {
+    mixer: ptr
+    player: ptr
+    tone: ptr                      // a triangle blip, pitched per sound (440 Hz base)
+    square: ptr
+    saw: ptr
+    sine: ptr
+    noise_band: ptr                // a swept band of noise (whooshes)
+    noise_hi: ptr
+    crash: ptr
+    thump: ptr
+    bass_saw: ptr
+    bass_sq: ptr
+    kick: ptr
+    hat: ptr
+    arp: ptr
+    stab: ptr
+    engine: ptr
+    wind: ptr
+    later: ptr                     // list of *Later
+    moods: ptr                     // list of *Mood
+    mood: int
+    step: int
+    next: float
+    clock: float
+    intensity: float
+    heat: float
+    duck: float                    // the music's level, back to 1 over the duck's time
+    duck_rate: float
+    paused: bool
+    music_on: bool
+    on: bool
+    played: int                    // effects played, for a suite
+    unknown: int
+}
+
+mood(root: float, bpm: float, saw_bass: bool, b: @keep ptr, a: @keep ptr) -> *Mood {
+    m = heap.new(Mood)
+    m.root = root
+    m.bpm = bpm
+    m.saw_bass = saw_bass
+    m.bass = b
+    m.arp = a
+    return m
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+ints(v: int[]) -> ptr {
+    p = calloc(16, 4)
+    o = p as int[]
+    k = 0
+    while k < 16 {
+        o[k] = v[k % 16]
+        k = k + 1
+    }
+    return p
+}
+
+arp8(v: int[]) -> ptr {
+    p = calloc(8, 4)
+    o = p as int[]
+    k = 0
+    while k < 8 {
+        o[k] = v[k]
+        k = k + 1
+    }
+    return p
+}
+
+// The original's ten moods, one a sector (the eleventh on repeats the last).
+moods() -> ptr {
+    l = list.new()
+    list.add_raw(l, mood(41.20, 98.0, true, ints([0, 0, 12, 0, 0, 7, 0, 12, 0, 0, 10, 0, 5, 0, 7, 12]), arp8([24, 31, 36, 31, 27, 34, 39, 34])) as ptr)
+    list.add_raw(l, mood(43.65, 106.0, true, ints([0, 0, 0, 12, 0, 7, 0, 10, 0, 0, 12, 0, 5, 5, 7, 12]), arp8([24, 36, 31, 43, 27, 39, 34, 46])) as ptr)
+    list.add_raw(l, mood(38.89, 112.0, false, ints([0, 12, 0, 0, 7, 0, 12, 0, 0, 10, 0, 7, 5, 0, 7, 0]), arp8([24, 31, 34, 31, 26, 33, 38, 33])) as ptr)
+    list.add_raw(l, mood(46.25, 118.0, true, ints([0, 0, 7, 0, 12, 0, 7, 0, 0, 5, 0, 10, 0, 7, 12, 0]), arp8([24, 31, 36, 43, 39, 43, 36, 31])) as ptr)
+    list.add_raw(l, mood(34.65, 124.0, false, ints([0, 0, 12, 12, 0, 0, 10, 10, 0, 0, 7, 7, 5, 5, 7, 0]), arp8([24, 27, 31, 34, 36, 39, 43, 46])) as ptr)
+    list.add_raw(l, mood(41.20, 130.0, true, ints([0, 12, 0, 7, 0, 12, 5, 0, 0, 10, 0, 12, 7, 0, 12, 12]), arp8([36, 43, 48, 43, 39, 46, 51, 46])) as ptr)
+    list.add_raw(l, mood(36.71, 134.0, false, ints([0, 0, 0, 5, 0, 0, 7, 0, 12, 0, 0, 10, 0, 7, 5, 3]), arp8([24, 36, 27, 39, 31, 43, 34, 46])) as ptr)
+    list.add_raw(l, mood(32.70, 140.0, true, ints([0, 0, 12, 0, 0, 0, 12, 7, 0, 0, 10, 0, 5, 0, 3, 0]), arp8([24, 31, 38, 45, 43, 38, 31, 26])) as ptr)
+    list.add_raw(l, mood(41.20, 126.0, true, ints([0, 0, 12, 0, 0, 7, 0, 12, 0, 0, 10, 0, 5, 0, 7, 12]), arp8([24, 31, 36, 31, 27, 34, 39, 34])) as ptr)
+    list.add_raw(l, mood(43.65, 138.0, false, ints([0, 12, 7, 0, 0, 12, 5, 0, 10, 0, 12, 7, 0, 5, 7, 12]), arp8([24, 36, 43, 36, 31, 43, 50, 43])) as ptr)
+    return l
+}
+
+sounds(e: *Engine) -> *Sounds {
+    s = heap.new(Sounds)
+    m = synth.mixer(48000) {
+        bus("world") { compressor(0.0 - 14.0, 6.0) }
+        bus("ui") { reverb(0.4, 0.4, 0.12) }
+        bus("ambience") { reverb(0.6, 0.5, 0.1) }
+        bus("music") { delay(0.3, 0.25, 0.18) }
+        master() { limiter(0.0 - 1.0) }
+    }
+    s.tone = synth.voice(m, "ui") {
+        triangle(440.0)
+        adsr(0.005, 0.16, 0.0, 0.06)
+        gain(0.16)
+    } as ptr
+    s.square = synth.voice(m, "ui") {
+        square(440.0, 1.0, 0.5)
+        lowpass(3400.0)
+        adsr(0.004, 0.1, 0.0, 0.05)
+        gain(0.09)
+    } as ptr
+    s.saw = synth.voice(m, "world") {
+        saw(440.0)
+        lowpass(3400.0)
+        adsr(0.01, 0.34, 0.0, 0.1)
+        gain(0.11)
+    } as ptr
+    s.sine = synth.voice(m, "ui") {
+        sine(440.0)
+        adsr(0.005, 0.2, 0.0, 0.06)
+        gain(0.28)
+    } as ptr
+    s.noise_band = synth.voice(m, "world") {
+        white(1.0)
+        bandpass(900.0, 1.6)  sweep(3.5, 0.18)
+        adsr(0.01, 0.16, 0.0, 0.05)
+        gain(0.12)
+    } as ptr
+    s.noise_hi = synth.voice(m, "world") {
+        white(1.0)
+        bandpass(2200.0, 0.9)  sweep(0.2, 0.3)
+        adsr(0.02, 0.3, 0.0, 0.08)
+        gain(0.15)
+    } as ptr
+    s.crash = synth.voice(m, "world") {
+        white(1.0)
+        lowpass(5200.0, 0.9)  sweep(0.035, 1.1)
+        adsr(0.01, 1.2, 0.0, 0.3)
+        gain(0.5)
+    } as ptr
+    s.thump = synth.voice(m, "world") {
+        sine(130.0)  sweep(0.2, 1.0)
+        adsr(0.004, 1.0, 0.0, 0.2)
+        gain(0.6)
+    } as ptr
+    s.bass_saw = synth.voice(m, "music") {
+        saw(55.0)
+        square(27.5, 0.6, 0.5)
+        lowpass(700.0, 3.0)  sweep(0.4, 0.22)
+        adsr(0.008, 0.2, 0.0, 0.06)
+        gain(0.2)
+    } as ptr
+    s.bass_sq = synth.voice(m, "music") {
+        square(55.0, 1.0, 0.5)
+        square(27.5, 0.6, 0.5)
+        lowpass(700.0, 3.0)  sweep(0.4, 0.22)
+        adsr(0.008, 0.2, 0.0, 0.06)
+        gain(0.18)
+    } as ptr
+    s.kick = synth.voice(m, "music") {
+        sine(160.0)  sweep(0.26, 0.13)
+        adsr(0.004, 0.19, 0.0, 0.05)
+        gain(0.55)
+    } as ptr
+    s.hat = synth.voice(m, "music") {
+        white(1.0)
+        highpass(7500.0)
+        adsr(0.002, 0.042, 0.0, 0.02)
+        gain(0.05)  tag("hat")
+    } as ptr
+    s.arp = synth.voice(m, "music") {
+        square(440.0, 1.0, 0.5)
+        lowpass(3400.0)  sweep(0.2, 0.14)
+        adsr(0.005, 0.13, 0.0, 0.05)
+        gain(0.06)  tag("arp")
+    } as ptr
+    s.stab = synth.voice(m, "music") {
+        square(880.0, 1.0, 0.5)
+        lowpass(3400.0)  sweep(0.2, 0.14)
+        adsr(0.005, 0.13, 0.0, 0.05)
+        gain(0.05)
+    } as ptr
+    s.engine = synth.voice(m, "world") {
+        saw(60.0)
+        saw(90.0, 0.8)
+        sine(45.0, 0.8)
+        lowpass(500.0, 3.0)  tag("tone")
+        gain(0.0)  tag("level")
+        glide(0.08)
+    } as ptr
+    s.wind = synth.voice(m, "ambience") {
+        white(1.0)
+        bandpass(700.0, 0.7)  tag("whistle")
+        gain(0.0)  tag("gain")
+        glide(0.2)
+    } as ptr
+    s.mixer = m as ptr
+    s.later = list.new()
+    s.moods = moods()
+    s.on = true
+    s.music_on = true
+    s.duck = 1.0
+    if e != null { s.player = synth.play(e, m) as ptr }
+    return s
+}
+
+strike(v: ptr, pitch: float, hold: float) {
+    synth.set_pitch(v as *SynthVoice, pitch)
+    synth.trigger(v as *SynthVoice, hold)
+}
+
+later(s: *Sounds, after: float, v: @keep ptr, pitch: float, hold: float) {
+    o = heap.new(Later)
+    o.after = after
+    o.voice = v
+    o.pitch = pitch
+    o.hold = hold
+    list.add_raw(s.later, o as ptr)
+}
+
+// A tone from f0 Hz toward f1 over its life (the original's tone(f0, f1, ...)):
+// the synth's voices sweep on their own; here f0 sets the pitch.
+hz(v: ptr, base: float, f: float) -> float { return f / base }
+
+semi(n: float) -> float { return pow(2.0, n / 12.0) }
+
+// An effect by name, `arg` its step (a combo, a chain, a tier).
+fx(s: *Sounds, name: string, arg: float) {
+    if !s.on { return }
+    s.played = s.played + 1
+    match name {
+        "checkpoint" -> {
+            strike(s.tone, 620.0 / 440.0, 0.12)
+            later(s, 0.09, s.tone, 620.0 / 440.0 * semi(5.0), 0.12)
+            later(s, 0.18, s.tone, 620.0 / 440.0 * semi(10.0), 0.12)
+        }
+        "win" -> {
+            notes = [0, 4, 7, 12, 16, 19]
+            i = 0
+            while i < 6 {
+                later(s, (i as float) * 0.1, s.saw, 330.0 / 440.0 * semi(notes[i] as float), 0.3)
+                i = i + 1
+            }
+        }
+        "swish" -> { strike(s.noise_band, 1.0, 0.12) }
+        "land" -> { strike(s.sine, 190.0 / 440.0, 0.15) }
+        "near" -> {
+            ch = arg
+            if ch < 1.0 { ch = 1.0 }
+            strike(s.noise_hi, 1.0 + (ch - 1.0) * 0.22, 0.25)
+            if ch > 1.0 { strike(s.square, 660.0 / 440.0 * semi((ch - 1.0) * 2.0), 0.08) }
+        }
+        "jump" -> { strike(s.tone, 300.0 / 440.0 * 1.8, 0.14) }
+        "orb" -> {
+            st = arg
+            if st > 10.0 { st = 10.0 }
+            strike(s.square, 780.0 / 440.0 * semi(st * 2.0), 0.07)
+            later(s, 0.06, s.square, 780.0 / 440.0 * semi(st * 2.0 + 5.0), 0.07)
+        }
+        "boost" -> {
+            strike(s.noise_hi, 0.4, 0.45)
+            strike(s.saw, 120.0 / 440.0 * 2.0, 0.3)
+        }
+        "shieldbreak" -> {
+            strike(s.square, 1400.0 / 440.0, 0.12)
+            later(s, 0.05, s.square, 1900.0 / 440.0, 0.12)
+            later(s, 0.11, s.square, 2400.0 / 440.0, 0.12)
+            strike(s.saw, 180.0 / 440.0, 0.35)
+        }
+        "power" -> {
+            strike(s.saw, 400.0 / 440.0, 0.16)
+            later(s, 0.07, s.saw, 400.0 / 440.0 * semi(4.0), 0.16)
+            later(s, 0.14, s.saw, 400.0 / 440.0 * semi(8.0), 0.16)
+        }
+        "phase" -> { strike(s.sine, 900.0 / 440.0 * 0.6, 0.18) }
+        "lock" -> { strike(s.square, 1500.0 / 440.0, 0.04) }
+        "ui" -> { strike(s.square, 520.0 / 440.0 * 1.6, 0.07) }
+        "over" -> {
+            i = 0
+            while i < 3 {
+                later(s, (i as float) * 0.15, s.saw, 220.0 / 440.0 / ((i + 1) as float), 0.5)
+                i = i + 1
+            }
+        }
+        "tier" -> {
+            n = arg
+            if n < 1.0 { n = 1.0 }
+            if n > 8.0 { n = 8.0 }
+            f = 330.0 * semi(((((n as int) - 1) * 2) % 14) as float)
+            strike(s.square, f / 440.0, 0.11)
+            later(s, 0.05, s.tone, f * 2.0 / 440.0, 0.09)
+        }
+        "warn" -> { strike(s.square, 1180.0 / 440.0, 0.03) }
+        "alarm" -> {
+            strike(s.saw, 760.0 / 440.0, 0.14)
+            later(s, 0.19, s.saw, 760.0 / 440.0, 0.14)
+        }
+        "siren" -> {
+            strike(s.saw, 420.0 / 440.0 * 1.4, 0.2)
+            later(s, 0.24, s.saw, 900.0 / 440.0 * 0.8, 0.2)
+        }
+        "slip" -> { strike(s.tone, 300.0 / 440.0 * 2.5, 0.26) }
+        "nitro" -> {
+            strike(s.saw, 220.0 / 440.0 * 3.0, 0.38)
+            strike(s.noise_hi, 0.6, 0.45)
+        }
+        "launch" -> {
+            strike(s.saw, 180.0 / 440.0 * 3.0, 0.5)
+            strike(s.noise_hi, 0.5, 0.55)
+        }
+        "mine" -> {
+            strike(s.saw, 760.0 / 440.0 * 0.5, 0.24)
+            strike(s.noise_hi, 1.1, 0.28)
+        }
+        "zap" -> {
+            strike(s.square, 1800.0 / 440.0 * 0.6, 0.2)
+            strike(s.saw, 900.0 / 440.0 * 0.6, 0.16)
+        }
+        "crash" -> {
+            strike(s.crash, 1.0, 1.2)
+            strike(s.thump, 1.0, 0.9)
+        }
+        "music" -> { set_mood(s, arg as int) }
+        _ -> {
+            s.played = s.played - 1
+            s.unknown = s.unknown + 1
+        }
+    }
+}
+
+set_mood(s: *Sounds, si: int) {
+    k = si
+    if k < 0 { k = 0 }
+    if k > list.size(s.moods) - 1 { k = list.size(s.moods) - 1 }
+    s.mood = k
+    s.step = 0
+    s.next = s.clock + 0.05
+}
+
+// The music ducked to `amount` and back over `seconds`.
+duck(s: *Sounds, amount: float, seconds: float) {
+    s.duck = amount
+    s.duck_rate = (1.0 - amount) / run_max(seconds, 0.05)
+}
+
+run_max(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// A frame: what waits its turn, the music's steps due, the engine and the
+// wind. `intensity` 0..1 is the speed; `heat` 0..1 how hot the run is.
+frame(s: *Sounds, dt: float, speed: float, boosting: bool, intensity: float, heat: float, live: bool) {
+    s.clock = s.clock + dt
+    k = list.size(s.later) - 1
+    while k >= 0 {
+        o = list.get_raw(s.later, k) as *Later
+        o.after = o.after - dt
+        if o.after <= 0.0 {
+            if s.on { strike(o.voice, o.pitch, o.hold) }
+            list.remove(s.later, k)
+            heap.free(o)
+        }
+        k = k - 1
+    }
+    if s.duck < 1.0 { s.duck = s.duck + dt * s.duck_rate }
+    if s.duck > 1.0 { s.duck = 1.0 }
+    level = s.duck
+    if s.paused { level = 0.12 }
+    if !s.on || !s.music_on { level = 0.0 }
+    m = s.mixer as *SynthMixer
+    synth.set_bus_volume(m, "music", level)
+    s.intensity = intensity
+    s.heat = heat
+    music(s)
+    // the engine
+    ek = clamp01((speed - 20.0) / 46.0)
+    eg = 0.0
+    if live && s.on && !s.paused { eg = 0.07 + ek * 0.05 }
+    boost_add = 0.0
+    if boosting { boost_add = 1.0 }
+    synth.set(s.engine as *SynthVoice, "level", eg)
+    synth.set(s.engine as *SynthVoice, "tone", 340.0 + ek * 1700.0 + boost_add * 1000.0)
+    synth.set_pitch(s.engine as *SynthVoice, (52.0 + ek * 74.0 + boost_add * 26.0) / 60.0)
+    if eg > 0.0 { synth.trigger(s.engine as *SynthVoice, 0.1) }
+    wk = clamp01((speed - 30.0) / 90.0)
+    wg = 0.0
+    if live && s.on && !s.paused { wg = 0.008 + wk * 0.04 + boost_add * 0.03 }
+    synth.set(s.wind as *SynthVoice, "gain", wg)
+    synth.set(s.wind as *SynthVoice, "whistle", 480.0 + wk * 1700.0 + boost_add * 800.0)
+    if wg > 0.0 { synth.trigger(s.wind as *SynthVoice, 0.1) }
+}
+
+clamp01(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// The steps that fall due: bass every step, a kick on the beat, a hat on the
+// offbeat, the arpeggio on the even steps; past heat 0.35 the second layer.
+music(s: *Sounds) {
+    if !s.music_on || !s.on { return }
+    md = list.get_raw(s.moods, s.mood) as *Mood
+    bpm = md.bpm + s.intensity * 34.0 + s.heat * 8.0
+    st = 60.0 / bpm / 4.0
+    guard = 0
+    while s.next < s.clock && guard < 8 {
+        k = s.step % 16
+        bass = (md.bass as int[])[k]
+        f = md.root * semi(bass as float)
+        if md.saw_bass { strike(s.bass_saw, f / 55.0, 0.2) } else { strike(s.bass_sq, f / 55.0, 0.2) }
+        if k % 4 == 0 { strike(s.kick, 1.0, 0.15) }
+        if k % 2 == 1 {
+            synth.set(s.hat as *SynthVoice, "hat", 0.05 + s.intensity * 0.04 + s.heat * 0.03)
+            strike(s.hat, 1.0 + (k as float) * 0.02, 0.03)
+        }
+        a = (md.arp as int[])[(s.step / 2) % 8]
+        if k % 2 == 0 { strike(s.arp, md.root * 4.0 * semi(a as float) / 440.0, 0.1) }
+        if s.heat > 0.35 {
+            if k % 8 == 4 { strike(s.kick, 1.0, 0.15) }
+            if k % 4 == 2 { strike(s.stab, md.root * 8.0 * semi(a as float) / 880.0, 0.1) }
+        }
+        s.step = s.step + 1
+        s.next = s.next + st
+        guard = guard + 1
+    }
+    if s.next < s.clock { s.next = s.clock + 0.05 }
+}
+
+toggle(s: *Sounds) { s.on = !s.on }

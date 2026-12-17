@@ -1,0 +1,282 @@
+// neon.demos: what NEON_DEMO=n does, as one table. A demo opens on a
+// sector (or the select), may write one pattern just up the road, may hand
+// the run to the autopilot for a while, presses lanes, the jump and the
+// boost at given seconds, starts with a pickup, or holds still for the
+// camera. Each says how many frames it wants for a shot (demo.sh asks with
+// NEON_NEEDS=1), and its words are printed when it starts, so the table is
+// its own documentation.
+//
+//     plan = demos.plan(4)
+//     demos.drive(plan, run, seconds)       // the presses due by now
+//     held = demos.boost(plan, seconds, held)
+
+import std.list
+import std.string
+import neon.run
+import neon.run (Run)
+import neon.debug
+
+const NEVER = 0.0 - 1.0
+
+struct Press {
+    at: float
+    what: string                   // "left", "right", "jump", "pause"
+    done: bool
+}
+
+struct DemoPlan {
+    number: int
+    words: string
+    frames: int
+    level: int                     // 1-based, 0 for the select
+    menu_sel: int                  // the select pointed at this sector (0-based), -1
+    screen: string                 // "pause"
+    fast: int
+    all: bool
+    skin: int
+    freeze: bool
+    pilot: bool
+    pilot_from: float
+    pilot_until: float
+    boost_from: float
+    boost_to: float
+    at: string                     // a pattern written 45 m ahead
+    travel: float
+    gift: string                   // shield, od, phase, mag, rival, heat
+    presses: ptr                   // list of *Press
+    count: int                     // demos in the table
+}
+
+demos(number: int) -> *DemoPlan {
+    p = heap.new(DemoPlan)
+    p.number = number
+    p.words = ""
+    p.frames = 240
+    p.menu_sel = -1
+    p.screen = ""
+    p.fast = 1
+    p.skin = -1
+    p.pilot_from = NEVER
+    p.pilot_until = NEVER
+    p.boost_from = NEVER
+    p.boost_to = NEVER
+    p.at = ""
+    p.gift = ""
+    p.presses = list.new()
+    return p
+}
+
+// Demo `n`: its block fills the plan when it is the chosen one.
+demo(_ctx: @into ptr, n: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p == null { return null }
+    if n > p.count { p.count = n }
+    if p.number != n { return null }
+    p.words = string.copy(words)
+    return p as ptr
+}
+
+frames(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).frames = n } }
+on_sector(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).level = n } }
+on_select(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).menu_sel = n - 1 } }
+shows(_ctx: ptr, screen: string) {
+    if _ctx == null { return }
+    (_ctx as *DemoPlan).screen = string.copy(screen)
+}
+drives_itself(_ctx: ptr, from: float, until: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    p.pilot = true
+    p.pilot_from = from
+    p.pilot_until = until
+}
+boosts_between(_ctx: ptr, from: float, to: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    p.boost_from = from
+    p.boost_to = to
+}
+meets(_ctx: ptr, pattern: string) {
+    if _ctx == null { return }
+    (_ctx as *DemoPlan).at = string.copy(pattern)
+}
+starts_at(_ctx: ptr, metres: float) { if _ctx != null { (_ctx as *DemoPlan).travel = metres } }
+starts_with(_ctx: ptr, gift: string) {
+    if _ctx == null { return }
+    (_ctx as *DemoPlan).gift = string.copy(gift)
+}
+press(_ctx: ptr, at: float, what: string) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    x = heap.new(Press)
+    x.at = at
+    x.what = string.copy(what)
+    list.add_raw(p.presses, x as ptr)
+}
+steps_a_frame(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).fast = n } }
+held_still(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).freeze = true } }
+livery(_ctx: ptr, k: int) { if _ctx != null { (_ctx as *DemoPlan).skin = k } }
+everything_open(_ctx: ptr) { if _ctx != null { (_ctx as *DemoPlan).all = true } }
+
+// The table.
+plan(number: int) -> *DemoPlan {
+    return demos(number) {
+        demo(1, "the sector select over the rolling road, every sector open, Skybridge pointed at") {
+            on_select(10) everything_open() frames(120)
+        }
+        demo(2, "Warm Up from the launch: the autopilot drives the teaching gate and the first orbs") {
+            on_sector(1) drives_itself(0.0, 999.0) frames(600)
+        }
+        demo(3, "Warm Up driven end to end by the pilot, four steps a frame: the finish and the panel") {
+            on_sector(1) drives_itself(0.0, 999.0) steps_a_frame(4) frames(900)
+        }
+        demo(4, "a barrier gate straight ahead, jumped") {
+            on_sector(2) meets("gate") starts_at(300.0) press(0.9, "jump") frames(80)
+        }
+        demo(5, "sliding pods and the reward orbs") {
+            on_sector(2) meets("pods") starts_at(300.0) frames(60)
+        }
+        demo(6, "a road void, jumped (the warning chevrons, the pit and its lips)") {
+            on_sector(3) meets("void") starts_at(300.0) press(1.15, "jump") frames(80)
+        }
+        demo(7, "a hunter drone locks the lane; the car leaves it") {
+            on_sector(7) meets("drone") starts_at(400.0) press(0.55, "left") frames(70)
+        }
+        demo(8, "a phase wall blinking cyan and magenta") {
+            on_sector(8) meets("pulse") starts_at(400.0) frames(60)
+        }
+        demo(9, "a launch ramp over a chasm, flown through its orb arc") {
+            on_sector(10) meets("ramp") starts_at(400.0) drives_itself(0.0, 99.0) frames(150)
+        }
+        demo(10, "head-on traffic in the next lanes") {
+            on_sector(9) meets("oncom") starts_at(400.0) frames(50)
+        }
+        demo(11, "a sweeper wall sliding across two lanes") {
+            on_sector(12) meets("sweep") starts_at(400.0) frames(70)
+        }
+        demo(12, "seeker mines hunting the car; boosting shatters them") {
+            on_sector(14) meets("mines") starts_at(400.0) boosts_between(0.5, 3.0) frames(100)
+        }
+        demo(13, "a plasma sentry charging and loosing a lance down the lane") {
+            on_sector(15) meets("turret") starts_at(400.0) frames(110)
+        }
+        demo(14, "a spike rake across the whole road, flown") {
+            on_sector(18) meets("spike") starts_at(3000.0) press(0.95, "jump") frames(80)
+        }
+        demo(15, "the scrape bar: stay down, pass under it") {
+            on_sector(20) meets("scrape") starts_at(400.0) frames(80)
+        }
+        demo(16, "a warp gate: through the near ring, out of the far one") {
+            on_sector(21) meets("warp") starts_at(400.0) frames(90)
+        }
+        demo(17, "the interceptor sits ahead, blocking; the slipstream") {
+            on_sector(13) starts_with("rival") drives_itself(0.0, 99.0) frames(300)
+        }
+        demo(18, "overdrive and a shield: the bubble, the double score, the heat climbing") {
+            on_sector(6) starts_with("shield od heat") drives_itself(0.0, 99.0) boosts_between(0.0, 99.0) frames(240)
+        }
+        demo(19, "the phase core: an impact shatters") {
+            on_sector(19) starts_with("phase") meets("gate") starts_at(400.0) frames(90)
+        }
+        demo(20, "a crash into a gate: the wreck, the slow motion, WIPED OUT") {
+            on_sector(2) meets("gate") starts_at(300.0) frames(260)
+        }
+        demo(21, "the pause card") {
+            on_sector(4) shows("pause") drives_itself(0.0, 99.0) frames(90)
+        }
+        demo(22, "Time Attack: orbs buy time, the clock") {
+            on_sector(17) drives_itself(0.0, 999.0) frames(400)
+        }
+        demo(23, "Endless at 2.6 km: the interceptor joins") {
+            on_sector(11) starts_at(2600.0) drives_itself(0.0, 999.0) frames(300)
+        }
+        demo(24, "Terminus, the finale, driven by the pilot") {
+            on_sector(22) drives_itself(0.0, 999.0) frames(500)
+        }
+        demo(25, "the tractor beam bending orbs in") {
+            on_sector(12) starts_with("mag") meets("orbs") starts_at(400.0) frames(80)
+        }
+        demo(26, "a nitro pad: the push, the flash") {
+            on_sector(5) meets("nitro") starts_at(400.0) frames(80)
+        }
+        demo(27, "a checkpoint gate: BOOST REFILLED") {
+            on_sector(4) starts_at(1180.0) drives_itself(0.0, 99.0) frames(100)
+        }
+        demo(28, "the GHOST livery on the select") {
+            on_select(3) everything_open() livery(3) frames(60)
+        }
+        demo(29, "Blackout, the dark sector, driven") {
+            on_sector(8) drives_itself(0.0, 999.0) starts_at(800.0) frames(240)
+        }
+        demo(30, "Warm Up won by the pilot: the SECTOR CLEARED panel and its stars") {
+            on_sector(1) drives_itself(0.0, 999.0) steps_a_frame(6) frames(700)
+        }
+    }
+}
+
+// The run set as the demo wants it, once launched.
+apply(p: *DemoPlan, r: *Run) {
+    if p.travel > 0.0 {
+        k = run.ent_count(r) - 1
+        while k >= 0 {
+            list.remove(r.ents, k)
+            k = k - 1
+        }
+        list.clear(r.gaps)
+        r.travel = p.travel
+        r.next_spawn = r.travel + 80.0
+        r.last_haz_s = r.travel
+        r.run_t = 20.0
+        r.speed = 34.0
+        r.mile = (r.travel / 500.0) as int
+        r.cp_n = 0
+        while r.cp_n < run.cp_count(r) && (r.cp_n == 0 && r.cp1 < r.travel - 5.0) { r.cp_n = r.cp_n + 1 }
+        if r.cp_n == 1 && r.cp2 < r.travel - 5.0 { r.cp_n = 2 }
+    }
+    if p.at != "" { debug.place(r, p.at) }
+    if string.contains(p.gift, "shield") == 1 { r.shield = 1.0 }
+    if string.contains(p.gift, "od") == 1 { r.od = 4.2 }
+    if string.contains(p.gift, "phase") == 1 { r.phase = 6.5 }
+    if string.contains(p.gift, "mag") == 1 { r.mag = 8.0 }
+    if string.contains(p.gift, "heat") == 1 { r.heat = 60.0 }
+    if string.contains(p.gift, "rival") == 1 { rival_on(r) }
+}
+
+rival_on(r: *Run) {
+    v = run.riv(r)
+    v.on = true
+    v.gap = 26.0
+    v.lane_f = r.lane_to
+    v.want = r.lane_to
+    v.st = run.RIV_BLOCK
+    v.st_t = 3.0
+}
+
+// The presses due by `t`.
+drive(p: *DemoPlan, r: *Run, t: float) {
+    k = 0
+    while k < list.size(p.presses) {
+        x = list.get_raw(p.presses, k) as *Press
+        if !x.done && t >= x.at && r.state == run.PLAY {
+            x.done = true
+            match x.what {
+                "left" -> { run.move(r, -1) }
+                "right" -> { run.move(r, 1) }
+                "jump" -> { run.press_jump(r) }
+                "pause" -> { run.toggle_pause(r) }
+                _ -> {}
+            }
+        }
+        k = k + 1
+    }
+}
+
+piloting(p: *DemoPlan, t: float) -> bool { return p.pilot && t >= p.pilot_from && t <= p.pilot_until }
+
+boost(p: *DemoPlan, t: float, held: bool) -> bool {
+    if p.boost_from >= 0.0 && t >= p.boost_from && t <= p.boost_to { return true }
+    return held
+}
+
+// What demo.sh is told: "<frames> ENV=value ...".
+needs(p: *DemoPlan) -> string { return "${p.frames}" }

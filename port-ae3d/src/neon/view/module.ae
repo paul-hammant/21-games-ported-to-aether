@@ -1,10 +1,12 @@
 // neon.view: the game on the engine. Each frame: the keys read into the
 // run's verbs (or the demo's pilot), the run stepped (neon.step), what it
-// said shown and played, the camera set as the original's chase lens, the
-// highway bent to where the car is, the car and everything on the road laid
-// into their pools, the HUD and the screens drawn. Modes follow the run's
-// state: the sector select (the road rolling under the hero car), play,
-// pause, the wreck or the win, the end panel.
+// said shown and played (banners and pops to neon.panels, sounds to
+// neon.sound, bursts to kit.sparks, rings of light on the tarmac), the
+// camera set as the original's chase lens, the highway bent to where the car
+// is, the car, its trails and everything on the road stamped into the pools,
+// the HUD and the screens drawn. The modes follow the run: the sector select
+// (the road rolling under the hero car), play, pause, the wreck or the win,
+// the end panel.
 
 import std.list
 import std.os
@@ -15,9 +17,12 @@ import ae3d.input
 import ae3d.input (Input)
 import ae3d.platform
 import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kit.sparks
+import kit.sparks (KitSparks)
 import neon.track
 import neon.sectors
-import neon.sectors (Sector)
+import neon.sectors (Sector, Skin)
 import neon.run
 import neon.run (Run, Ent)
 import neon.step
@@ -31,13 +36,37 @@ import neon.figs (Figs)
 import neon.cast
 import neon.cast (Cast)
 import neon.city
+import neon.panels
+import neon.panels (Panels)
+import neon.screens
+import neon.sound
+import neon.sound (Sounds)
+import neon.save
+import neon.save (Save, Finish)
+import neon.debug
+import neon.demos
+import neon.demos (DemoPlan)
 
 extern sin(x: float) -> float
 extern cos(x: float) -> float
-extern atan(x: float) -> float
 extern pow(x: float, y: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
 
 const CAM_Z = 8.05
+const TRAIL_N = 30
+const TRAIL_Z0 = 2.35
+
+struct Ring {
+    x: float
+    y: float
+    z: float
+    hex: int
+    radius: float
+    age: float
+    life: float
+}
 
 struct View {
     e: ptr
@@ -45,45 +74,126 @@ struct View {
     highway: ptr                   // *Highway
     figs: ptr                      // *Figs
     cast: ptr                      // *Cast
-    skin: int
+    panels: ptr                    // *Panels
+    sounds: ptr                    // *Sounds
+    sparks: ptr                    // *KitSparks
+    save: ptr                      // *Save
     pilot: ptr                     // *Pilot, when the run drives itself
-    sky_for: int                   // the sector whose sky is up
+    plan: ptr                      // *DemoPlan, or null
+    rings: ptr                     // list of *Ring
+    trail: ptr                     // float[TRAIL_N * 6]: the two trails' points
+    trail_n: int
+    finish: Finish
+    finished: bool
+    over_age: float
+    sky_for: int
     t: float
+    play_t: float                  // seconds since the launch
     cam_x: float
     cam_y: float
     cam_z: float
+    cam_dip: float
+    cam_dip_v: float
     fov: float
-    gen: int
+    skin: int
+    freeze: bool
+    fast: int
     log: bool
+    fps_acc: float
+    fps_n: int
+    was_air: bool
 }
 
 view(e: *Engine) -> *View {
     v = heap.new(View)
     v.e = e as ptr
     v.sky_for = -1
+    v.rings = list.new()
+    v.trail = calloc(TRAIL_N * 6, 8)
     bind(engine.engine_input(e))
     cam = engine.engine_camera(e)
     core.camera_set_near(cam, 0.4)
     core.camera_set_far(cam, 3000.0)
     engine.engine_set_shadows(e, false)
+    sv = save.load()
+    v.save = sv as ptr
+    if debug.on("NEON_ALL") { save.open_all(sv) }
+    v.skin = sv.skin
+    if core.env_int("NEON_SKIN", -1) >= 0 { v.skin = core.env_int("NEON_SKIN", 0) % sectors.skin_count() }
     r = run.run_new(20261217)
+    r.seen = sv.seen
     v.run = r as ptr
     v.highway = highway.highway(e) as ptr
     fs = figs.figs_new(e)
     v.figs = fs as ptr
     v.cast = cast.cast_new(fs) as ptr
-    si = core.env_int("NEON_LEVEL", 0)
-    if si > 0 {
-        run.launch(r, si - 1)
-    } else {
-        run.to_menu(r, 0)
+    v.panels = panels.panels_new() as ptr
+    v.sounds = sound.sounds(e) as ptr
+    v.sparks = make_sparks(e) as ptr
+    v.log = debug.on("NEON_LOG")
+    v.freeze = debug.on("NEON_FREEZE")
+    v.fast = core.env_int("NEON_FAST", 1)
+    if v.fast < 1 { v.fast = 1 }
+    dn = core.env_int("NEON_DEMO", 0)
+    level = core.env_int("NEON_LEVEL", 0)
+    if dn > 0 {
+        plan = demos.plan(dn)
+        v.plan = plan as ptr
+        println("neon demo ${dn}: ${plan.words}")
+        if plan.level > 0 { level = plan.level }
+        if plan.fast > 1 { v.fast = plan.fast }
+        if plan.all { save.open_all(sv) }
+        if plan.skin >= 0 { v.skin = plan.skin }
+        if plan.freeze { v.freeze = true }
+        if plan.menu_sel >= 0 {
+            save.open_all(sv)
+            sv.sel = plan.menu_sel
+        }
     }
-    if core.env_int("NEON_AUTO", 0) != 0 { v.pilot = pilot.pilot_new() as ptr }
-    v.log = core.env_int("NEON_LOG", 0) != 0
+    if level > 0 {
+        save.open_all(sv)
+        start(v, level - 1)
+    } else {
+        run.to_menu(r, sv.sel)
+    }
+    if debug.on("NEON_AUTO") || (v.plan != null && (v.plan as *DemoPlan).pilot) { v.pilot = pilot.pilot_new() as ptr }
+    screen_name = debug.text("NEON_SCREEN")
+    if v.plan != null && (v.plan as *DemoPlan).screen != "" { screen_name = (v.plan as *DemoPlan).screen }
+    if screen_name == "pause" && r.state == run.PLAY { run.toggle_pause(r) }
     v.fov = 55.0
     look(v)
     snap(v)
     return v
+}
+
+// A run of sector `si` begun.
+start(v: *View, si: int) {
+    r = v.run as *Run
+    run.launch(r, si)
+    debug.apply(r)
+    if v.plan != null { demos.apply(v.plan as *DemoPlan, r) }
+    v.finished = false
+    v.over_age = 0.0
+    v.play_t = 0.0
+    v.trail_n = 0
+    pn = v.panels as *Panels
+    panels.clear(pn)
+    pn.hint_t = 6.0
+    pn.shown_score = 0.0
+    snap(v)
+}
+
+make_sparks(e: *Engine) -> *KitSparks {
+    s = sparks.new()
+    sparks.kind(s, e, "cyan", 600) { colour(0x5ef2ff) size(0.3, 0.06) speed(3.0, 9.0) life(0.3, 0.6) fall(4.0) cone(80.0) glow(3.0) drag(1.0) }
+    sparks.kind(s, e, "ice", 400) { colour(0x9ffcff) size(0.32, 0.06) speed(4.0, 10.0) life(0.3, 0.6) fall(2.0) cone(80.0) glow(3.0) drag(1.0) }
+    sparks.kind(s, e, "pink", 400) { colour(0xff5ec8) size(0.3, 0.06) speed(3.0, 8.0) life(0.3, 0.5) fall(5.0) cone(75.0) glow(3.0) drag(1.0) }
+    sparks.kind(s, e, "gold", 500) { colour(0xffd75e) size(0.34, 0.06) speed(4.0, 11.0) life(0.4, 0.8) fall(4.0) cone(80.0) glow(3.0) drag(0.8) }
+    sparks.kind(s, e, "orange", 400) { colour(0xff8a00) size(0.36, 0.08) speed(3.0, 9.0) life(0.4, 0.8) fall(2.4) cone(80.0) glow(3.0) drag(0.8) }
+    sparks.kind(s, e, "red", 400) { colour(0xff2038) size(0.36, 0.08) speed(4.0, 12.0) life(0.4, 0.7) fall(5.0) cone(85.0) glow(3.0) drag(1.1) }
+    sparks.kind(s, e, "violet", 400) { colour(0xc34bff) size(0.32, 0.06) speed(3.0, 9.0) life(0.3, 0.6) fall(3.0) cone(85.0) glow(3.0) drag(1.0) }
+    sparks.kind(s, e, "white", 300) { colour(0xffffff) size(0.4, 0.06) speed(3.0, 7.0) life(0.3, 0.5) fall(1.0) cone(85.0) glow(3.0) drag(1.0) }
+    return s
 }
 
 bind(keys: *Input) {
@@ -103,6 +213,7 @@ bind(keys: *Input) {
     input.bind_key(keys, "neon_enter", platform.KEY_ENTER)
     input.bind_key(keys, "neon_retry", platform.KEY_R)
     input.bind_key(keys, "neon_mute", platform.KEY_M)
+    input.bind_key(keys, "neon_fps", platform.KEY_F)
 }
 
 lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
@@ -133,6 +244,8 @@ snap(v: *View) {
     v.cam_x = track.road_x(r.travel) + r.x * 0.975
     v.cam_z = CAM_Z
     if menu { v.cam_z = CAM_Z + 2.8 }
+    v.cam_dip = 0.0
+    v.cam_dip_v = 0.0
     v.fov = 62.0
     if menu { v.fov = 55.0 }
 }
@@ -144,12 +257,39 @@ frame(v: *View, e: *Engine, dt0: float) {
     if dt > 0.05 { dt = 0.05 }
     v.t = v.t + dt
     r = v.run as *Run
+    sv = v.save as *Save
+    pn = v.panels as *Panels
+    so = v.sounds as *Sounds
     keys(v, e)
-    held = false
     ki = engine.engine_input(e)
     held = input.held(ki, "neon_boost") || input.held(ki, "neon_boost2")
-    if v.pilot != null { pilot.drive(v.pilot as *Pilot, r, dt) }
-    step.frame(r, dt, held)
+    if v.plan != null { held = demos.boost(v.plan as *DemoPlan, v.play_t, held) }
+    n = 0
+    while n < v.fast {
+        if v.plan != null { demos.drive(v.plan as *DemoPlan, r, v.play_t) }
+        if v.pilot != null && (v.plan == null || demos.piloting(v.plan as *DemoPlan, v.play_t)) { pilot.drive(v.pilot as *Pilot, r, dt) }
+        if v.freeze && r.state == run.PLAY {
+            step.frame(r, 0.0001, false)
+        } else {
+            step.frame(r, dt, held)
+        }
+        hear(v)
+        if r.state == run.PLAY { v.play_t = v.play_t + dt }
+        n = n + 1
+    }
+    // the end of a run, once
+    if r.state == run.OVER && !v.finished {
+        v.finished = true
+        v.over_age = 0.0
+        v.finish = save.finish(sv, r)
+        _w = save.store(sv)
+        if r.won { sound.fx(so, "win", 0.0) } else { sound.fx(so, "over", 0.0) }
+    }
+    if r.state == run.OVER { v.over_age = v.over_age + dt }
+    if run.seen(r).changed {
+        run.seen(r).changed = false
+        _w2 = save.store(sv)
+    }
     look(v)
     lens(v, e, dt)
     highway.frame(v.highway as *Highway, r, v.t, v.cam_x, v.cam_z, dt)
@@ -157,34 +297,261 @@ frame(v: *View, e: *Engine, dt0: float) {
     figs.begin(fs)
     blink = r.inv > 0.0 && r.shield <= 0.0 && ((v.t * 22.0) as int) % 2 == 1
     cast.car(v.cast as *Cast, r, v.skin, v.t, blink)
+    trails(v, r, dt)
     cast.road(v.cast as *Cast, r, v.t)
     city.frame(fs, r, v.t)
+    rings(v, dt)
     figs.finish(fs)
-    if v.log && ((v.t * 2.0) as int) != (((v.t - dt) * 2.0) as int) {
-        println("neon t ${v.t} state ${r.state} travel ${r.travel as int} speed ${r.speed} score ${r.score as int} orbs ${r.orb_count} ents ${run.ent_count(r)}")
+    panels.tick(pn, dt)
+    so.paused = r.state == run.PAUSE
+    heat = 0.0
+    if r.state == run.PLAY {
+        heat = run.clampf(run.maxf((r.combo - 1) as float / 5.0, r.heat / 100.0), 0.0, 1.0)
+        if r.od > 0.0 || r.nitro > 0.0 { heat = 1.0 }
+        if r.mag > 0.0 { heat = run.maxf(heat, 0.7) }
     }
-    juice.clear(run.fx(r))
+    live = r.state == run.PLAY || r.state == run.MENU
+    sound.frame(so, dt, r.speed, r.boosting, run.clampf((r.speed - 24.0) / 38.0, 0.0, 1.0), heat, live)
+    fps(v, dt)
+    // what is over the picture
+    if r.state == run.MENU {
+        screens.menu(e, sv, v.skin, v.t)
+    } else {
+        panels.draw(pn, e, r, r.obj_done)
+        if r.state == run.PAUSE { screens.pause(e) }
+        if r.state == run.OVER { screens.over(e, r, sv, v.finish, v.over_age) }
+    }
+    if v.log && ((v.t * 2.0) as int) != (((v.t - dt) * 2.0) as int) {
+        println("neon t ${v.t} state ${r.state} travel ${r.travel as int} speed ${r.speed} lane ${r.lane_to} heat ${r.heat as int} score ${r.score as int} orbs ${r.orb_count} ents ${run.ent_count(r)} stamped ${fs.stamped} cause ${r.cause}")
+    }
+}
+
+fps(v: *View, dt: float) {
+    v.fps_acc = v.fps_acc + dt
+    v.fps_n = v.fps_n + 1
+    if v.fps_acc > 1.0 {
+        f = (v.fps_n as float) / v.fps_acc
+        if v.log { println("neon fps ${run.round_i(f)}") }
+        pn = v.panels as *Panels
+        if pn.fps != "" { pn.fps = "${run.round_i(f)} FPS" }
+        v.fps_acc = 0.0
+        v.fps_n = 0
+    }
+}
+
+// What the run said this step, shown and played.
+hear(v: *View) {
+    r = v.run as *Run
+    j = run.fx(r)
+    pn = v.panels as *Panels
+    so = v.sounds as *Sounds
+    sp = v.sparks as *KitSparks
+    k = 0
+    while k < juice.count(j) {
+        ev = juice.event(j, k)
+        if ev.kind == juice.BANNER {
+            panels.banner(pn, ev.text, ev.sub)
+        } else if ev.kind == juice.POPUP {
+            panels.pop(pn, ev.text, ev.tone)
+        } else if ev.kind == juice.SOUND {
+            sound.fx(so, ev.text, ev.amount)
+        } else if ev.kind == juice.BURST {
+            _t = sparks.throw(sp, ev.text, ev.x, ev.y, ev.z, (ev.amount + 0.5) as int)
+        } else if ev.kind == juice.FLASH {
+            panels.flash(pn, ev.amount)
+        } else if ev.kind == run.RING {
+            g = heap.new(Ring)
+            g.x = ev.x
+            g.y = ev.y
+            g.z = ev.z
+            g.hex = ev.tone
+            g.radius = ev.amount
+            g.life = 0.5
+            list.add_raw(v.rings, g as ptr)
+        } else if ev.kind == run.DUCK {
+            sound.duck(so, ev.amount, ev.x)
+        }
+        k = k + 1
+    }
+    juice.clear(j)
 }
 
 keys(v: *View, e: *Engine) {
     r = v.run as *Run
+    sv = v.save as *Save
+    so = v.sounds as *Sounds
     k = engine.engine_input(e)
     left = input.pressed(k, "neon_left") || input.pressed(k, "neon_left2")
     right = input.pressed(k, "neon_right") || input.pressed(k, "neon_right2")
     jump = input.pressed(k, "neon_jump") || input.pressed(k, "neon_jump2") || input.pressed(k, "neon_jump3")
-    pause = input.pressed(k, "neon_pause") || input.pressed(k, "neon_esc")
+    down = input.pressed(k, "neon_down") || input.pressed(k, "neon_down2")
+    up = input.pressed(k, "neon_jump2") || input.pressed(k, "neon_jump3")
+    pause = input.pressed(k, "neon_pause")
+    esc = input.pressed(k, "neon_esc")
+    enter = input.pressed(k, "neon_enter")
+    space = input.pressed(k, "neon_jump")
+    retry = input.pressed(k, "neon_retry")
+    if input.pressed(k, "neon_mute") {
+        sound.toggle(so)
+        (v.panels as *Panels).muted = !so.on
+    }
+    if input.pressed(k, "neon_fps") {
+        pn = v.panels as *Panels
+        if pn.fps == "" { pn.fps = "..." } else { pn.fps = "" }
+    }
     if r.state == run.PLAY {
         if left { run.move(r, -1) }
         if right { run.move(r, 1) }
         if jump { run.press_jump(r) }
-        if pause { run.toggle_pause(r) }
+        if pause || esc { run.toggle_pause(r) }
     } else if r.state == run.PAUSE {
-        if pause || jump { run.toggle_pause(r) }
+        if pause || space || enter { run.toggle_pause(r) }
+        if retry { start(v, r.si) }
+        if esc { to_menu(v) }
     } else if r.state == run.MENU {
-        if jump || input.pressed(k, "neon_enter") {
-            run.launch(r, r.si)
-            snap(v)
+        if left { pick(v, sv.sel - 1) }
+        if right { pick(v, sv.sel + 1) }
+        if down { skin_step(v, 1) }
+        if up { skin_step(v, -1) }
+        if space || enter { start(v, sv.sel) }
+    } else if r.state == run.OVER {
+        next_ok = r.won && r.si + 1 < sectors.count() && save.unlocked(sv, r.si + 1)
+        if enter || space || retry {
+            if next_ok && enter {
+                sv.sel = r.si + 1
+                start(v, r.si + 1)
+            } else {
+                start(v, r.si)
+            }
+        } else if esc {
+            to_menu(v)
         }
+    }
+}
+
+to_menu(v: *View) {
+    r = v.run as *Run
+    sv = v.save as *Save
+    run.to_menu(r, sv.sel)
+    sound.fx(v.sounds as *Sounds, "ui", 0.0)
+    snap(v)
+}
+
+pick(v: *View, i: int) {
+    sv = v.save as *Save
+    if save.select(sv, i) {
+        r = v.run as *Run
+        run.to_menu(r, sv.sel)
+        sound.fx(v.sounds as *Sounds, "ui", 0.0)
+        _w = save.store(sv)
+    }
+}
+
+skin_step(v: *View, d: int) {
+    sv = v.save as *Save
+    n = sectors.cycle_skin(v.skin, d, save.total_stars(sv))
+    if n != v.skin {
+        v.skin = n
+        sv.skin = n
+        sound.fx(v.sounds as *Sounds, "ui", 0.0)
+        _w = save.store(sv)
+    }
+}
+
+// ── Rings and trails ───────────────────────────────────────────────────
+
+rings(v: *View, dt: float) {
+    fs = v.figs as *Figs
+    r = v.run as *Run
+    k = list.size(v.rings) - 1
+    while k >= 0 {
+        g = list.get_raw(v.rings, k) as *Ring
+        g.age = g.age + dt
+        // the world runs past: a ring left on the tarmac falls behind
+        if r.state != run.PAUSE { g.z = g.z + r.speed * dt * r.time_scale }
+        if g.age > g.life {
+            list.remove(v.rings, k)
+            heap.free(g)
+        } else {
+            f = g.age / g.life
+            rad = g.radius * (0.25 + 0.75 * f)
+            a = (1.0 - f) * 0.9
+            figs.put(fs, figs.TORUS, figs.ADD, core.vec3(g.x, g.y, g.z), core.vec3(rad * 2.0, rad * 0.6, rad * 2.0),
+                     core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), lin(g.hex, 16) * a, lin(g.hex, 8) * a, lin(g.hex, 0) * a)
+        }
+        k = k - 1
+    }
+}
+
+// The two engine trails: points left behind the tail that the road carries
+// away, heating from the livery's colours to orange as the heat climbs.
+trails(v: *View, r: *Run, dt: float) {
+    fs = v.figs as *Figs
+    pts = v.trail as float[]
+    dz = r.speed * dt * r.time_scale
+    alive = r.state == run.PLAY || r.state == run.MENU || r.state == run.PAUSE
+    if r.state == run.PAUSE { dz = 0.0 }
+    i = 0
+    while i < v.trail_n {
+        pts[i * 6 + 2] = pts[i * 6 + 2] + dz
+        pts[i * 6 + 5] = pts[i * 6 + 5] + dz
+        i = i + 1
+    }
+    if alive && dz > 0.0 {
+        i = TRAIL_N - 1
+        while i > 0 {
+            j = 0
+            while j < 6 {
+                pts[i * 6 + j] = pts[(i - 1) * 6 + j]
+                j = j + 1
+            }
+            i = i - 1
+        }
+        yaw = track.yaw(r.travel)
+        sx = cos(yaw) * 0.54
+        sz = 0.0 - sin(yaw) * 0.54
+        wy = run.car_y(r) - 0.25
+        cx = run.car_x(r)
+        pts[0] = cx - sx
+        pts[1] = wy
+        pts[2] = TRAIL_Z0 + sz
+        pts[3] = cx + sx
+        pts[4] = wy
+        pts[5] = TRAIL_Z0 - sz
+        if v.trail_n < TRAIL_N { v.trail_n = v.trail_n + 1 }
+    }
+    if !alive { return }
+    sk = sectors.skin(v.skin)
+    hk = run.clampf(r.heat / 100.0, 0.0, 1.0) * 0.9
+    w = 0.085 + hk * 0.055
+    side = 0
+    while side < 2 {
+        hex = sk.tl
+        if side == 1 { hex = sk.tr }
+        cr = lin(hex, 16) * (1.0 - hk) + 1.0 * hk
+        cg = lin(hex, 8) * (1.0 - hk) + 0.25 * hk
+        cb = lin(hex, 0) * (1.0 - hk) + 0.02 * hk
+        i = 0
+        while i < v.trail_n - 1 {
+            o = i * 6 + side * 3
+            p = (i + 1) * 6 + side * 3
+            ax = pts[o]
+            ay = pts[o + 1]
+            az = pts[o + 2]
+            bx = pts[p]
+            by = pts[p + 1]
+            bz = pts[p + 2]
+            if bz > 6.0 { break }
+            dx = bx - ax
+            ddz = bz - az
+            len = run.maxf(0.01, sqrt(dx * dx + ddz * ddz))
+            fade = 1.0 - (i as float) / (TRAIL_N as float)
+            q = core.quat_rotate(atan2(dx, ddz), core.vec3(0.0, 1.0, 0.0))
+            figs.put(fs, figs.BOX, figs.GLOW, core.vec3((ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5), core.vec3(w * (0.4 + fade), w * 0.6, len), q,
+                     cr * fade, cg * fade, cb * fade)
+            i = i + 1
+        }
+        side = side + 1
     }
 }
 
@@ -197,22 +564,30 @@ lens(v: *View, e: *Engine, dt: float) {
     menu = r.state == run.MENU
     wreck = 0.0
     if r.state == run.OVER || r.state == run.DYING { wreck = 1.0 }
+    if v.was_air && !r.air { v.cam_dip_v = v.cam_dip_v - 3.0 }
+    v.was_air = r.air
+    v.cam_dip_v = v.cam_dip_v - v.cam_dip * 90.0 * dt
+    v.cam_dip_v = v.cam_dip_v * pow(2.718281828, 0.0 - 9.0 * dt)
+    v.cam_dip = v.cam_dip + v.cam_dip_v * dt
     v.cam_x = run.damp(v.cam_x, track.road_x(cs) + r.x * 0.975 - r.cam_kick * 1.15, 23.0, dt)
     lean = run.clampf(0.0 - r.lane_vel * 0.016, -0.20, 0.20)
-    up = 2.16 + lean * 0.8 + r.jump_y * 0.40 + wreck * 1.6
+    up = 2.16 + lean * 0.8 + r.jump_y * 0.40 + wreck * 1.6 + v.cam_dip
     if menu { up = up + 0.72 }
     v.cam_y = run.damp(v.cam_y, track.surface_y(cs, r.x) + up, 10.0, dt)
     v.cam_y = run.maxf(v.cam_y, track.surface_y(cs, r.x) + 0.95)
     want_z = CAM_Z + run.clampf((r.speed - 24.0) / 32.0, 0.0, 1.0) * 1.70
     if r.boosting { want_z = want_z + 1.15 }
     if menu { want_z = want_z + 3.4 }
-    if r.state == run.OVER { want_z = 11.6 }
-    v.cam_z = run.damp(v.cam_z, want_z, 4.5, dt)
+    if r.state == run.OVER {
+        v.cam_z = run.damp(v.cam_z, 11.6, 0.9, dt)
+    } else {
+        v.cam_z = run.damp(v.cam_z, want_z, 4.5, dt)
+    }
     menu_off = 0.0
     if menu { menu_off = -3.6 }
     sh = r.shake * r.shake
-    jx = (sin(v.t * 71.0) * 0.5) * sh * 2.2
-    jy = (sin(v.t * 53.0 + 1.3) * 0.5) * sh * 2.2
+    jx = sin(v.t * 71.0) * 0.5 * sh * 2.2
+    jy = sin(v.t * 53.0 + 1.3) * 0.5 * sh * 2.2
     px = v.cam_x + menu_off + jx + wreck * 0.5
     py = v.cam_y + jy + wreck * 0.6
     pz = v.cam_z + wreck * 3.2
@@ -221,7 +596,7 @@ lens(v: *View, e: *Engine, dt: float) {
     cam = engine.engine_camera(e)
     core.camera_set_position(cam, core.vec3(px, py, pz))
     core.camera_look_at(cam, core.vec3(tx, ty, -58.0))
-    roll = run.clampf(0.0 - r.lane_vel * 0.0075, -0.07, 0.07) - track.bank(cs) * 0.35
+    roll = run.clampf(0.0 - r.lane_vel * 0.0075, -0.07, 0.07) - track.bank(cs) * 0.35 + sin(v.t * 37.0) * sh * 0.025
     core.camera_set_roll(cam, roll)
     target_fov = 62.0
     if menu { target_fov = 55.0 }

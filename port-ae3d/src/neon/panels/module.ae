@@ -1,0 +1,442 @@
+// neon.panels: the HUD over a run (ae3d.hudvg), the original's DOM HUD
+// plates: the sector and its progress bar with the checkpoints, the score
+// and the speed, the orbs against the goal, the heat gauge and its
+// multiplier, the boost gauge, the combo (a chip and the big readout), the
+// shield, overdrive, tractor and phase chips with their timers, the three
+// badges ticking live, the threat strip (five lanes, a slot each, metres to
+// the nearest threat), the pursuit rail when the interceptor is about, the
+// danger vignette, the banner, the pops, the flash, the hint line.
+// (Named panels, not hud: ae3d.hud is the engine's.)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import neon.track
+import neon.sectors
+import neon.sectors (Sector)
+import neon.run
+import neon.run (Run, Rival)
+
+extern sin(x: float) -> float
+
+struct Pop {
+    text: string
+    hex: int
+    age: float
+    slot: int
+}
+
+struct Panels {
+    pops: ptr                      // list of *Pop
+    banner_a: string
+    banner_b: string
+    banner_t: float
+    flash: float
+    shown_score: float
+    hint_t: float
+    clock: float
+    pop_slot: int
+    pop_slot_t: float
+    muted: bool
+    fps: string
+}
+
+panels_new() -> *Panels {
+    c = heap.new(Panels)
+    c.pops = list.new()
+    c.banner_a = ""
+    c.banner_b = ""
+    c.fps = ""
+    return c
+}
+
+// ── What the run said ──────────────────────────────────────────────────
+
+banner(c: *Panels, a: string, b: string) {
+    c.banner_a = string.copy(a)
+    c.banner_b = string.copy(b)
+    c.banner_t = 2.0
+}
+
+// A floating word, in one of three slots so three at once do not overlap.
+pop(c: *Panels, text: string, hex: int) {
+    while list.size(c.pops) >= 4 {
+        old = list.get_raw(c.pops, 0) as *Pop
+        list.remove(c.pops, 0)
+        heap.free(old)
+    }
+    p = heap.new(Pop)
+    p.text = string.copy(text)
+    p.hex = hex
+    p.slot = c.pop_slot % 3
+    c.pop_slot = c.pop_slot + 1
+    c.pop_slot_t = 0.9
+    list.add_raw(c.pops, p as ptr)
+}
+
+flash(c: *Panels, amount: float) {
+    if amount > c.flash { c.flash = amount }
+}
+
+clear(c: *Panels) {
+    k = 0
+    while k < list.size(c.pops) {
+        heap.free(list.get_raw(c.pops, k) as *Pop)
+        k = k + 1
+    }
+    list.clear(c.pops)
+    c.banner_t = 0.0
+    c.flash = 0.0
+}
+
+tick(c: *Panels, dt: float) {
+    c.clock = c.clock + dt
+    if c.banner_t > 0.0 { c.banner_t = c.banner_t - dt }
+    if c.hint_t > 0.0 { c.hint_t = c.hint_t - dt }
+    c.flash = run.maxf(0.0, c.flash - dt * 4.0)
+    if c.pop_slot_t > 0.0 {
+        c.pop_slot_t = c.pop_slot_t - dt
+        if c.pop_slot_t <= 0.0 { c.pop_slot = 0 }
+    }
+    k = list.size(c.pops) - 1
+    while k >= 0 {
+        p = list.get_raw(c.pops, k) as *Pop
+        p.age = p.age + dt
+        if p.age > 1.05 {
+            list.remove(c.pops, k)
+            heap.free(p)
+        }
+        k = k - 1
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+hexa(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+plate() -> Vec4 { return hud.rgba(0.055, 0.008, 0.13, 0.78) }
+plate_rim() -> Vec4 { return hud.rgba(0.62, 0.36, 1.0, 0.38) }
+ink() -> Vec4 { return hud.rgba(0.94, 0.92, 1.0, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.70, 0.64, 0.92, 0.85) }
+cyan() -> Vec4 { return hexa(0x5ef2ff, 1.0) }
+pink() -> Vec4 { return hexa(0xff2ea6, 1.0) }
+gold() -> Vec4 { return hexa(0xffd75e, 1.0) }
+red() -> Vec4 { return hexa(0xff2038, 1.0) }
+
+thousands(n: int) -> string {
+    if n < 1000 { return "${n}" }
+    head = thousands(n / 1000)
+    tail = n % 1000
+    if tail < 10 { return "${head},00${tail}" }
+    if tail < 100 { return "${head},0${tail}" }
+    return "${head},${tail}"
+}
+
+tenths(v: float) -> string {
+    t = run.round_i(v * 10.0)
+    if t < 0 { t = 0 }
+    return "${t / 10}.${t % 10}"
+}
+
+// The size of the overlay in points and its scale.
+screen(e: *Engine) -> (float, float, float) {
+    ui = engine.engine_hud(e)
+    k = hud.scale(ui)
+    win = engine.engine_window(e)
+    return ((platform.window_fb_width(win) as float) / k, (platform.window_fb_height(win) as float) / k, k)
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+draw(c: *Panels, e: *Engine, r: *Run, objs_bits: int) {
+    sw, sh, k = screen(e)
+    ui = engine.engine_hud(e)
+    s = run.sec(r)
+    sc = r.score as int
+    gap = (sc as float) - c.shown_score
+    if gap < 0.5 { c.shown_score = sc as float } else { c.shown_score = c.shown_score + gap * 0.3 + 0.5 }
+    if c.shown_score > (sc as float) { c.shown_score = sc as float }
+    live = r.state == run.PLAY || r.state == run.DYING || r.state == run.WON || r.state == run.PAUSE
+    dimmed = r.state == run.DYING || r.state == run.WON
+    hud_a = 1.0
+    if dimmed { hud_a = 0.45 }
+    kmh = run.round_i(r.speed * 4.4)
+    heat_k = r.heat / 100.0
+    hm = sectors.heat_mul(r.heat)
+    // progress
+    prog = 0.0
+    goal_text = ""
+    label = sectors.label(s)
+    if s.ta {
+        prog = run.clampf(r.t_left / r.t_max, 0.0, 1.0)
+        goal_text = "${tenths(r.t_left)} S  -  ${r.travel as int} M"
+    } else if s.endless {
+        prog = 0.0
+        goal_text = "${r.travel as int} M"
+    } else {
+        prog = run.clampf(r.travel / s.len, 0.0, 1.0)
+        goal_text = "${r.travel as int} / ${s.len as int} M"
+    }
+    urgent = s.ta && r.t_left < 8.0
+    orb_goal = ""
+    if s.orb_goal > 0 { orb_goal = "/ ${s.orb_goal}" }
+    orb_done = s.orb_goal > 0 && r.orb_count >= s.orb_goal
+    // chips
+    combo_on = r.combo > 1 && live
+    combo_hot = r.combo >= 5
+    v = run.riv(r)
+    hdist = run.round_i(run.absf(v.gap))
+    pursuit_word = "${hdist} M AHEAD"
+    if v.gap < 0.0 { pursuit_word = "${hdist} M BACK" }
+    pursuit_k = run.clampf((v.gap + 60.0) / 180.0, 0.0, 1.0)
+    pursuit_crit = run.absf(v.gap) < 12.0
+    me = run.cur_lane(r)
+    danger = r.danger
+    banner_a = 0.0
+    if c.banner_t > 0.0 { banner_a = run.minf(1.0, run.minf(c.banner_t / 0.3, (2.0 - c.banner_t) / 0.15)) }
+    hint_a = run.clampf(c.hint_t, 0.0, 1.0)
+    fl = c.flash
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // the lens's vignette, red at the edges when the lane ahead is deadly
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                stroke(120.0, hud.rgba(0.02, 0.0, 0.05, 0.55))
+                feather(260.0)
+            }
+            if danger > 0.01 && live {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(90.0, hud.rgba(1.0, 0.05, 0.2, danger * 0.9))
+                    feather(150.0)
+                }
+            }
+            if r.boosting {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(70.0, hud.rgba(0.2, 0.85, 1.0, 0.22))
+                    feather(180.0)
+                }
+            }
+            if live {
+                group() {
+                    opacity(hud_a)
+                    // the sector and its progress, top left
+                    panel(18.0, 16.0, 330.0, 58.0) {
+                        radius(8.0)
+                        fill(plate())
+                        stroke(1.0, plate_rim())
+                        text(14.0, 9.0, 11.0, "${label}  -  ${string.to_upper(s.name)}") { colour(dim()) }
+                        text(14.0, 24.0, 15.0, goal_text) { colour(ink()) }
+                        panel(14.0, 45.0, 302.0, 5.0) {
+                            radius(2.5)
+                            fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                        }
+                        panel(14.0, 45.0, 302.0 * prog, 5.0) {
+                            radius(2.5)
+                            if urgent { fill(red()) } else { gradient(pink(), 0.25) fill(cyan()) }
+                        }
+                        if r.cp1 > 0.0 {
+                            panel(14.0 + 302.0 * 0.33 - 1.0, 42.0, 2.0, 11.0) { fill(gold()) }
+                            panel(14.0 + 302.0 * 0.66 - 1.0, 42.0, 2.0, 11.0) { fill(gold()) }
+                        }
+                    }
+                    // the badges, ticking
+                    bi = 0
+                    while bi < 3 {
+                        name, _d, _w = sectors.badge(s, bi)
+                        prog_t = sectors.badge_progress(s, bi, r.orb_count, r.best_chain, r.peak_heat, r.travel)
+                        got = (objs_bits & (1 << bi)) != 0
+                        bc = dim()
+                        if got { bc = gold() }
+                        panel(18.0, 82.0 + (bi as float) * 24.0, 200.0, 20.0) {
+                            radius(10.0)
+                            fill(hud.rgba(0.055, 0.008, 0.13, 0.6))
+                            text(10.0, 4.0, 11.0, name) { colour(bc) }
+                            text(190.0, 4.0, 11.0, prog_t) { right() colour(bc) }
+                        }
+                        bi = bi + 1
+                    }
+                    // the score, top middle, and the speed under it
+                    text(sw * 0.5, 22.0, 40.0, thousands(c.shown_score as int)) { centre() colour(ink()) outline(2.0, hud.rgba(0.1, 0.0, 0.2, 0.7)) }
+                    text(sw * 0.5, 66.0, 14.0, "${kmh} KM/H") { centre() colour(cyan()) }
+                    // orbs and heat, top right
+                    orb_col = cyan()
+                    if orb_done { orb_col = gold() }
+                    panel(sw - 230.0, 16.0, 212.0, 74.0) {
+                        radius(8.0)
+                        fill(plate())
+                        stroke(1.0, plate_rim())
+                        text(14.0, 9.0, 11.0, "ORBS") { colour(dim()) }
+                        text(70.0, 4.0, 22.0, "${r.orb_count}") { colour(orb_col) }
+                        text(120.0, 10.0, 14.0, orb_goal) { colour(dim()) }
+                        text(14.0, 38.0, 11.0, "HEAT") { colour(dim()) }
+                        text(198.0, 36.0, 13.0, "x${tenths(hm)}") { right() colour(hexa(0xff8a00, 1.0)) }
+                        panel(14.0, 56.0, 184.0, 8.0) {
+                            radius(4.0)
+                            fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                        }
+                        panel(14.0, 56.0, 184.0 * heat_k, 8.0) {
+                            radius(4.0)
+                            gradient(hexa(0xff2038, 1.0), 0.25)
+                            fill(hexa(0xffb020, 1.0))
+                        }
+                        panel(14.0 + 184.0 * 0.25, 54.0, 1.5, 12.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.35)) }
+                        panel(14.0 + 184.0 * 0.5, 54.0, 1.5, 12.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.35)) }
+                        panel(14.0 + 184.0 * 0.75, 54.0, 1.5, 12.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.35)) }
+                    }
+                    // the chips under it
+                    cy = 98.0
+                    if r.shield > 0.0 {
+                        chip(sw - 230.0, cy, "SHIELD", "ON", 0xffd75e)
+                        cy = cy + 30.0
+                    }
+                    if r.od > 0.0 {
+                        chip(sw - 230.0, cy, "OVERDRIVE  x2", tenths(r.od), 0xff5ec8)
+                        cy = cy + 30.0
+                    }
+                    if r.mag > 0.0 {
+                        chip(sw - 230.0, cy, "TRACTOR", tenths(r.mag), 0xa45cff)
+                        cy = cy + 30.0
+                    }
+                    if r.phase > 0.0 {
+                        chip(sw - 230.0, cy, "PHASE", tenths(r.phase), 0xc34bff)
+                        cy = cy + 30.0
+                    }
+                    if r.slip > 0.0 {
+                        chip(sw - 230.0, cy, "SLIPSTREAM", "", 0x9ff6ff)
+                        cy = cy + 30.0
+                    }
+                    // the big combo, right of middle
+                    if combo_on {
+                        cc = hexa(0xffb020, 1.0)
+                        if combo_hot { cc = hexa(0xff5ec8, 1.0) }
+                        text(sw - 40.0, sh * 0.42, 13.0, "COMBO") { right() colour(dim()) }
+                        text(sw - 40.0, sh * 0.42 + 14.0, 44.0, "x${r.combo}") { right() colour(cc) outline(2.0, hud.rgba(0.1, 0.0, 0.2, 0.7)) }
+                        panel(sw - 140.0, sh * 0.42 + 64.0, 100.0 * run.clampf(r.combo_t / 2.8, 0.0, 1.0), 4.0) { fill(cc) }
+                    }
+                    if r.chain > 1 {
+                        text(sw - 40.0, sh * 0.42 + 76.0, 13.0, "CHAIN x${r.chain}") { right() colour(hexa(0xff8ad2, 1.0)) }
+                    }
+                    // the threat strip and the boost, bottom middle
+                    tw = 300.0
+                    tx = sw * 0.5 - tw * 0.5
+                    ty = sh - 86.0
+                    li = 0
+                    while li < track.LANES {
+                        sev = run.th_kind(r, li)
+                        d = run.th_dist(r, li)
+                        far = d > 900.0 || d < 1.0
+                        col = hud.rgba(1.0, 1.0, 1.0, 0.10)
+                        if sev == 1 { col = hexa(0xffb020, 0.55) }
+                        if sev == 2 { col = hexa(0xff2038, 0.85) }
+                        x0 = tx + (li as float) * 60.0
+                        panel(x0 + 3.0, ty, 54.0, 22.0) {
+                            radius(5.0)
+                            fill(col)
+                            if li == me { stroke(2.0, cyan()) }
+                            if !far {
+                                mt = "${run.round_i(d)}"
+                                if d >= 100.0 { mt = "${run.round_i(d / 10.0)}0" }
+                                text(27.0, 4.0, 12.0, mt) { centre() colour(ink()) }
+                            }
+                        }
+                        li = li + 1
+                    }
+                    bcol = cyan()
+                    if r.boost < 0.3 { bcol = red() }
+                    if r.od > 0.0 { bcol = pink() }
+                    panel(tx, sh - 56.0, tw, 30.0) {
+                        radius(8.0)
+                        fill(plate())
+                        stroke(1.0, plate_rim())
+                        text(12.0, 9.0, 11.0, "BOOST") { colour(dim()) }
+                        panel(62.0, 11.0, tw - 76.0, 8.0) {
+                            radius(4.0)
+                            fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                        }
+                        panel(62.0, 11.0, (tw - 76.0) * r.boost, 8.0) {
+                            radius(4.0)
+                            fill(bcol)
+                        }
+                    }
+                    // the pursuit rail
+                    if v.on && r.state == run.PLAY {
+                        pc = hexa(0xff3a52, 0.9)
+                        if pursuit_crit { pc = hexa(0xff2038, 1.0) }
+                        panel(sw * 0.5 - 160.0, 84.0, 320.0, 26.0) {
+                            radius(8.0)
+                            fill(plate())
+                            stroke(1.5, pc)
+                            text(10.0, 7.0, 11.0, "INTERCEPTOR") { colour(pc) }
+                            panel(110.0, 11.0, 120.0, 4.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.15)) }
+                            panel(110.0 + 120.0 * (60.0 / 180.0) - 1.0, 7.0, 2.0, 12.0) { fill(cyan()) }
+                            circle(110.0 + 120.0 * pursuit_k, 13.0, 5.0) { fill(pc) }
+                            text(310.0, 7.0, 11.0, pursuit_word) { right() colour(ink()) }
+                        }
+                    }
+                }
+            }
+            // the banner
+            if banner_a > 0.0 && c.banner_a != "" {
+                group() {
+                    opacity(banner_a)
+                    panel(sw * 0.5 - 260.0, sh * 0.26, 520.0, 78.0) {
+                        radius(10.0)
+                        fill(hud.rgba(0.055, 0.008, 0.13, 0.82))
+                        stroke(1.5, pink())
+                        text(260.0, 10.0, 30.0, c.banner_a) { centre() colour(ink()) outline(1.5, hexa(0xff2ea6, 0.6)) }
+                        text(260.0, 50.0, 14.0, c.banner_b) { centre() colour(cyan()) }
+                    }
+                }
+            }
+            // the pops: near-black plates so the words read over bloom
+            pi = 0
+            while pi < list.size(c.pops) {
+                p = list.get_raw(c.pops, pi) as *Pop
+                pa = run.clampf((1.05 - p.age) / 0.3, 0.0, 1.0)
+                py = sh * 0.38 + (p.slot as float) * 54.0 - p.age * 26.0
+                pw = 26.0 + (string.length(p.text) as float) * 11.5
+                group() {
+                    opacity(pa)
+                    panel(sw * 0.5 - pw * 0.5, py, pw, 36.0) {
+                        radius(6.0)
+                        fill(hud.rgba(0.055, 0.008, 0.13, 0.88))
+                        stroke(1.0, hexa(p.hex, 0.7))
+                        text(pw * 0.5, 8.0, 19.0, p.text) { centre() colour(hexa(p.hex, 1.0)) }
+                    }
+                }
+                pi = pi + 1
+            }
+            // the hint line
+            if hint_a > 0.0 && r.state == run.PLAY {
+                group() {
+                    opacity(hint_a)
+                    text(sw * 0.5, sh - 118.0, 13.0, "A / D  CHANGE LANE   -   SPACE  JUMP   -   SHIFT  BOOST   -   P  PAUSE") { centre() colour(dim()) }
+                }
+            }
+            if c.fps != "" { text(sw - 14.0, sh - 20.0, 11.0, c.fps) { right() colour(dim()) } }
+            if c.muted { text(14.0, sh - 20.0, 11.0, "SOUND OFF (M)") { colour(dim()) } }
+            if fl > 0.0 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(1.0, 0.95, 1.0, run.minf(0.6, fl))) }
+            }
+        }
+    }
+}
+
+// A chip: a word, a value, a colour.
+chip(_ctx: ptr, x: float, y: float, word: string, value: string, hex: int) {
+    hudvg.panel(_ctx, x, y, 212.0, 24.0) {
+        radius(12.0)
+        fill(hud.rgba(0.055, 0.008, 0.13, 0.8))
+        stroke(1.5, hexa(hex, 1.0))
+        text(12.0, 5.0, 12.0, word) { colour(hexa(hex, 1.0)) }
+        text(200.0, 5.0, 12.0, value) { right() colour(ink()) }
+    }
+}
