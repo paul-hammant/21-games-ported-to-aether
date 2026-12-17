@@ -1,19 +1,44 @@
 // Moon Mini Golf on ae3d. 25 holes of mini golf on floating platforms over
 // the Moon: drag back from the ball to aim and set the power, release to
-// putt; the dotted line runs the real physics.
+// putt; the dotted line runs the real physics. Or aim with the arrows
+// (left and right turn, up and down the power) and putt with Space.
 //
 //     ./build.sh golf && ./shoot.sh golf <name> [GOLF_...=...]
+//
+// Keys: arrows aim, Space putts, Q / E turn the camera, W / X zoom, R
+// resets the view, Tab the scorecard, Escape the title, M mute. On the
+// title: Enter (or TEE OFF) a round, S the rush, L the level select.
+//
+// Debug starts (environment): GOLF_HOLE=n (hole n on its own), GOLF_ROUND=1
+// (a round from hole 1, or from GOLF_HOLE), GOLF_RUSH=1, GOLF_MENU=1 (the
+// title, the default when nothing is set), GOLF_LEVELS=1, GOLF_CARD=1,
+// GOLF_WIN=1, GOLF_LOSE=1, GOLF_ALL=1 (every hole cleared, made-up bests),
+// GOLF_DEMO=n (golf.demos), GOLF_PILOT=1 (the pilot putts),
+// GOLF_SHOT=angle,power (one putt at 0.5 s), GOLF_AIM=angle,power (the aim
+// shown), GOLF_GEAR=id (a livery), GOLF_SAVE=path, GOLF_LOG=1,
+// GOLF_CAM=x,y,z,lx,ly,lz, GOLF_EXPOSURE, GOLF_BLOOM, GOLF_SUN, GOLF_MUTE=1.
 
 import std.os
+import std.list
 import std.string
 import ae3d.core
 import ae3d.engine
 import ae3d.input
 import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
 import golf.holes
 import golf.holes (Hole)
 import golf.sim
-import golf.sim (Sim, Preview)
+import golf.sim (Sim, Preview, Ev)
+import golf.rules
+import golf.rules (Livery)
+import golf.round
+import golf.round (Round)
+import golf.saves
+import golf.saves (Record, Entry)
 import golf.world
 import golf.world (World)
 import golf.links
@@ -24,66 +49,633 @@ import golf.rig
 import golf.rig (Rig)
 import golf.pilot
 import golf.pilot (Pilot)
+import golf.panels
+import golf.panels (Ui)
+import golf.sound
+import golf.sound (Sounds)
+import golf.sparks
+import golf.sparks (Sparks)
+import golf.demos
+import golf.demos (Plan, Putt)
+
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+extern tan(x: float) -> float
+extern fabs(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const TITLE = 0
+const LEVELS = 1
+const PLAY = 2
+const CARD = 3
+const END = 4
 
 struct Game {
-    hole: int
-    s: ptr
+    mode: int
+    r: ptr                  // *Round
+    rec: ptr                // *Record
+    s: ptr                  // *Sim
     course: ptr
     view: ptr
     rig: ptr
     world: ptr
     pilot: ptr
+    ui: ptr
+    kc: ptr                 // *KitChrome
+    fx: ptr                 // *KitJuice
+    snd: ptr
+    sparks: ptr
+    plan: ptr
+    save_path: string
+    log: bool
     time: float
-    mode: int
+    hole_t: float           // since the hole opened
+    dragging: bool
+    drag_x: float
+    drag_y: float
+    aim_angle: float
+    aim_power: float
+    aim_keys: bool
+    putt_next: int          // the demo's next putt
+    lines: ptr              // the end card's lines
+    frames: int
+}
+
+struct Pair {
+    x: float
+    z: float
+}
+
+struct Cand2 {
+    x: float
+    z: float
+    ok: bool
 }
 
 var g_game: ptr = null
 
+gm() -> *Game { return g_game as *Game }
+sim_of(g: *Game) -> *Sim { return g.s as *Sim }
+rec_of(g: *Game) -> *Record { return g.rec as *Record }
+round_of(g: *Game) -> *Round { return g.r as *Round }
+ui_of(g: *Game) -> *Ui { return g.ui as *Ui }
+
+save(g: *Game) {
+    if g.save_path != "" { _ok = saves.save(rec_of(g), g.save_path) }
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// The hole opened: its sim, its course drawn, the camera's lane, the plain.
 open_hole(g: *Game, e: *Engine, n: int) {
     if g.course != null { links.free_course(g.course as *Course) }
-    g.hole = n
     s = sim.new_sim(holes.get(holes.all(), n - 1))
+    gear = saves.gear_in_use(rec_of(g))
+    s.gear.power = gear.power
+    s.gear.grip = gear.grip
+    s.gear.rest = gear.rest
+    s.gear.smash = gear.smash
     g.s = s as ptr
     g.course = links.build(e, s) as ptr
     r = g.rig as *Rig
     rig.hole(r, s)
-    world.around(g.world as *World, r.cx, r.cz, 20.0, n)
-    ball.reset(g.view as *BallView)
+    world.around(g.world as *World, r.cx, r.cz, 20.0, n, r.base_yaw)
+    v = g.view as *BallView
+    ball.livery(v, gear)
+    ball.reset(v)
     g.pilot = pilot.pilot(s) as ptr
+    g.hole_t = 0.0
+    g.putt_next = 0
+    g.dragging = false
+    g.aim_keys = false
+    g.aim_angle = atan2(s.cup_x - s.tee_x, s.cup_z - s.tee_z)
+    g.aim_power = 0.5
+    rd = round_of(g)
+    rd.index = n - 1
+    fx = g.fx as *KitJuice
+    if rd.mode == round.ROUND {
+        if n == 1 { juice.banner(fx, "ROUND - BEAT PAR", "CUSHION +${rd.cush} - EVERY STROKE OVER PAR SPENDS IT") }
+        else { juice.banner(fx, "HOLE ${n}", "CUSHION +${rd.cush} - EVERY STROKE OVER PAR SPENDS IT") }
+    } else if rd.mode == round.RUSH && n == 1 {
+        juice.banner(fx, "SHARD RUSH", "THE CLOCK NEVER STOPS - SHARDS BUY TIME")
+    } else {
+        juice.banner(fx, "HOLE ${n}", holes.get(holes.all(), n - 1).name)
+    }
 }
 
-start(state: ptr, go: *GameObject) {
-    e = engine.of(go)
-    g = g_game as *Game
-    g.world = world.new_world(e) as ptr
-    g.view = ball.new_view(e) as ptr
-    g.rig = rig.new_rig() as ptr
-    open_hole(g, e, g.hole)
+start_mode(g: *Game, e: *Engine, mode: int, n: int) {
+    g.r = round.start(mode, n - 1) as ptr
+    open_hole(g, e, n)
+    g.mode = PLAY
 }
+
+start_title(g: *Game, e: *Engine) {
+    g.r = round.start(round.ROUND, 0) as ptr
+    open_hole(g, e, 1)
+    juice.clear(g.fx as *KitJuice)
+    g.mode = TITLE
+}
+
+// ── The controls ──────────────────────────────────────────────────────
+
+controls(e: *Engine) {
+    i = engine.engine_input(e)
+    input.unbind(i, "forward")
+    input.unbind(i, "strafe")
+    input.unbind(i, "rise")
+    input.unbind(i, "look")
+    input.bind_key(i, "left", platform.KEY_LEFT)
+    input.bind_key(i, "right", platform.KEY_RIGHT)
+    input.bind_key(i, "up", platform.KEY_UP)
+    input.bind_key(i, "down", platform.KEY_DOWN)
+    input.bind_key(i, "putt", platform.KEY_SPACE)
+    input.bind_key(i, "turn_l", platform.KEY_Q)
+    input.bind_key(i, "turn_r", platform.KEY_E)
+    input.bind_key(i, "reset", platform.KEY_R)
+    input.bind_key(i, "card", platform.KEY_TAB)
+    input.bind_key(i, "back", platform.KEY_ESCAPE)
+    input.bind_key(i, "choose", platform.KEY_ENTER)
+    input.bind_key(i, "mute", platform.KEY_M)
+    input.bind_key(i, "rush", platform.KEY_S)
+    input.bind_key(i, "levels", platform.KEY_L)
+    input.bind_key(i, "zoom_in", platform.KEY_W)
+    input.bind_key(i, "zoom_out", platform.KEY_X)
+    input.bind_mouse(i, "click", platform.MOUSE_LEFT)
+}
+
+// The point at the ball's height under the screen point (px, py), in
+// points, seen by the rig's camera.
+ground_at(g: *Game, px: float, py: float, sw: float, sh: float) -> Cand2 {
+    r = g.rig as *Rig
+    b = sim.bl(sim_of(g))
+    fx = r.lx - r.px
+    fy = r.ly - r.py
+    fz = r.lz - r.pz
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    rx = 0.0 - fz
+    rz = fx
+    rl = sqrt(rx * rx + rz * rz)
+    rx = rx / rl
+    rz = rz / rl
+    ux = 0.0 - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy
+    tv = tan(r.fov * 3.14159265 / 360.0)
+    th = tv * sw / sh
+    nx = (px / sw) * 2.0 - 1.0
+    ny = 1.0 - (py / sh) * 2.0
+    dx = fx + rx * nx * th + ux * ny * tv
+    dy = fy + uy * ny * tv
+    dz = fz + rz * nx * th + uz * ny * tv
+    out = Cand2 { x: b.px, z: b.pz, ok: false }
+    if dy > 0.0 - 0.0001 { return out }
+    t = (b.py - r.py) / dy
+    out.x = r.px + dx * t
+    out.z = r.pz + dz * t
+    out.ok = true
+    return out
+}
+
+wrap(a: float) -> float {
+    v = a
+    while v > 3.14159265 { v = v - 6.2831853 }
+    while v < 0.0 - 3.14159265 { v = v + 6.2831853 }
+    return v
+}
+
+// The aim from the mouse: dragged back from where the button went down;
+// the length on the screen is the power, the way on the ground the
+// direction, snapped onto the cup within 0.30 rad.
+mouse_aim(g: *Game, mx: float, my: float, sw: float, sh: float) {
+    s = sim_of(g)
+    a = ground_at(g, g.drag_x, g.drag_y, sw, sh)
+    b = ground_at(g, mx, my, sw, sh)
+    px = sqrt((mx - g.drag_x) * (mx - g.drag_x) + (my - g.drag_y) * (my - g.drag_y))
+    least = sw
+    if sh < least { least = sh }
+    g.aim_power = clampf(px / (least * 0.34), 0.0, 1.0)
+    dx = a.x - b.x
+    dz = a.z - b.z
+    if a.ok && b.ok && dx * dx + dz * dz > 0.0004 {
+        g.aim_angle = atan2(dx, dz)
+        bl = sim.bl(s)
+        to_cup = atan2(s.cup_x - bl.px, s.cup_z - bl.pz)
+        if fabs(wrap(g.aim_angle - to_cup)) < 0.30 { g.aim_angle = to_cup }
+    }
+}
+
+putt(g: *Game, angle: float, power: float) {
+    if power <= 0.05 { return }
+    if sim.shoot(sim_of(g), angle, power) {
+        r = g.rig as *Rig
+        rig.kick(r, 0.05 + power * 0.12)
+        rig.punch(r, 0.3 + power * 0.5)
+        g.aim_keys = false
+        g.dragging = false
+    }
+}
+
+// ── The frame ─────────────────────────────────────────────────────────
 
 update(state: ptr, go: *GameObject, delta: float) {
     e = engine.of(go)
-    g = g_game as *Game
-    s = g.s as *Sim
+    g = gm()
+    keys = engine.engine_input(e)
+    sc = chrome.screen(e)
+    sw = sc.w
+    sh = sc.h
+    mx = input.mouse_frame_x(keys) / sc.k
+    my = input.mouse_frame_y(keys) / sc.k
+    click = input.pressed(keys, "click")
+    u = ui_of(g)
+    fx = g.fx as *KitJuice
+    snd = g.snd as *Sounds
+    plan = g.plan as *Plan
     g.time = g.time + delta
-    if core.env_int("GOLF_PILOT", 0) != 0 && s.st == sim.READY && g.time > 0.6 {
-        p = g.pilot as *Pilot
-        pilot.choose(p, s)
-        _ok = sim.shoot(s, p.angle, p.power)
+    if input.pressed(keys, "mute") { sound.toggle(snd) }
+    dt = juice.scaled(fx, delta)
+    if g.mode == PLAY || g.mode == CARD {
+        play_frame(g, e, keys, dt, delta, mx, my, sw, sh, click)
+    } else if g.mode == TITLE {
+        u.hover = panels.title_hit(sw, sh, mx, my)
+        if (click && u.hover == panels.B_ROUND) || input.pressed(keys, "choose") { start_mode(g, e, round.ROUND, 1) }
+        else if (click && u.hover == panels.B_RUSH) || input.pressed(keys, "rush") { start_mode(g, e, round.RUSH, 1) }
+        else if (click && u.hover == panels.B_LEVELS) || input.pressed(keys, "levels") { g.mode = LEVELS }
+        else if click && u.hover >= panels.B_GEAR && u.hover < panels.B_GEAR + rules.gear_count() {
+            lv = rules.gear_at(u.hover - panels.B_GEAR)
+            rc = rec_of(g)
+            if rules.gear_open(lv, saves.total_stars(rc), saves.total_shards(rc)) {
+                rc.gear = lv.id
+                ball.livery(g.view as *BallView, lv)
+                save(g)
+            }
+        }
+        sim.step(sim_of(g), dt)
+    } else if g.mode == LEVELS {
+        levels_frame(g, e, keys, mx, my, sw, sh, click)
+        sim.step(sim_of(g), dt)
+    } else if g.mode == END {
+        u.hover = panels.end_hit(sw, sh, mx, my)
+        r = round_of(g)
+        if (click && u.hover == panels.B_AGAIN) || input.pressed(keys, "choose") {
+            if r.mode == round.SOLO { start_mode(g, e, round.SOLO, r.index + 1) }
+            else { start_mode(g, e, r.mode, 1) }
+        } else if (click && u.hover == panels.B_LEVELS) || input.pressed(keys, "levels") {
+            g.mode = LEVELS
+        } else if (click && u.hover == panels.B_MENU) || input.pressed(keys, "back") {
+            start_title(g, e)
+        }
+        sim.step(sim_of(g), dt)
     }
-    sim.step(s, delta)
-    if s.st == sim.DONE && g.hole < 25 && core.env_int("GOLF_PILOT", 0) != 0 { open_hole(g, e, g.hole + 1) }
-    s = g.s as *Sim
+    s = sim_of(g)
+    sound.hear(snd, s, fx)
+    sound.frame(snd, s)
+    sparks.events(g.sparks as *Sparks, s)
+    sparks.frame(g.sparks as *Sparks, s, dt)
+    shake_for(g, s)
+    kc = g.kc as *KitChrome
+    chrome.hear(kc, fx)
+    chrome.step(kc, delta)
+    juice.clear(fx)
+    juice.settle(fx, delta)
     sim.events_clear(s)
-    links.frame(g.course as *Course, s, delta)
-    ball.frame(g.view as *BallView, s, delta, g.time)
+    links.frame(g.course as *Course, s, dt)
+    ball.frame(g.view as *BallView, s, dt, g.time)
+    demo_aim = plan.number > 0 && plan.aim_at >= 0.0 && g.hole_t >= plan.aim_at
+    if g.mode == PLAY && s.st == sim.READY && (g.dragging || g.aim_keys || demo_aim) {
+        if demo_aim && !g.dragging && !g.aim_keys {
+            g.aim_angle = plan.aim_angle
+            g.aim_power = plan.aim_power
+        }
+        pv = sim.preview(s, g.aim_angle, g.aim_power)
+        ball.aim(g.view as *BallView, pv, g.time)
+        u.aim_on = true
+        u.power = g.aim_power
+        u.reach = pv.reach
+    } else {
+        ball.aim(g.view as *BallView, null, g.time)
+        u.aim_on = false
+    }
     r = g.rig as *Rig
-    rig.step(r, s, g.mode, delta)
+    mode = rig.PLAY
+    if g.mode == TITLE || g.mode == LEVELS { mode = rig.MENU }
+    rig.step(r, s, mode, dt)
     cam = engine.engine_camera(e)
     core.camera_set_fov(cam, r.fov)
     core.camera_set_position(cam, core.vec3(r.px, r.py, r.pz))
     core.camera_look_at(cam, core.vec3(r.lx, r.ly, r.lz))
     debug_camera(cam)
+    rd = round_of(g)
+    if g.mode == PLAY || g.mode == CARD { panels.play(u, e, s, rd, rec_of(g)) }
+    if g.mode == CARD { panels.card(u, e, rd) }
+    if g.mode == TITLE { panels.title(u, e, rec_of(g)) }
+    if g.mode == LEVELS { panels.levels(u, e, rec_of(g)) }
+    if g.mode == END { panels.end_card(u, e, rd, rec_of(g), g.lines) }
+    if g.mode == PLAY || g.mode == CARD { chrome.overlays(kc, e) }
+    if g.log {
+        g.frames = g.frames + 1
+        if g.frames % 240 == 0 { println("golf: ${(engine.engine_fps(e) + 0.5) as int} fps") }
+    }
+}
+
+levels_frame(g: *Game, e: *Engine, keys: *Input, mx: float, my: float, sw: float, sh: float, click: bool) {
+    u = ui_of(g)
+    rc = rec_of(g)
+    u.hover = panels.levels_hit(sw, sh, mx, my)
+    if input.pressed(keys, "left") { u.sel = u.sel - 1 }
+    if input.pressed(keys, "right") { u.sel = u.sel + 1 }
+    if input.pressed(keys, "up") { u.sel = u.sel - panels.COLS }
+    if input.pressed(keys, "down") { u.sel = u.sel + panels.COLS }
+    if u.sel < 0 { u.sel = 0 }
+    if u.sel > 24 { u.sel = 24 }
+    pick = 0 - 1
+    if click && u.hover >= panels.B_HOLE { pick = u.hover - panels.B_HOLE }
+    if input.pressed(keys, "choose") { pick = u.sel }
+    if pick >= 0 && pick < rc.unlocked {
+        start_mode(g, e, round.SOLO, pick + 1)
+    } else if (click && u.hover == panels.B_BACK) || input.pressed(keys, "back") {
+        g.mode = TITLE
+    }
+}
+
+play_frame(g: *Game, e: *Engine, keys: *Input, dt: float, raw: float, mx: float, my: float, sw: float, sh: float, click: bool) {
+    s = sim_of(g)
+    r = g.rig as *Rig
+    rd = round_of(g)
+    fx = g.fx as *KitJuice
+    plan = g.plan as *Plan
+    g.hole_t = g.hole_t + dt
+    if input.pressed(keys, "card") {
+        if g.mode == CARD { g.mode = PLAY } else { g.mode = CARD }
+    }
+    if input.pressed(keys, "back") {
+        if g.mode == CARD {
+            g.mode = PLAY
+        } else {
+            start_title(g, e)
+            return
+        }
+    }
+    if input.held(keys, "turn_l") { r.yaw_off = r.yaw_off + 1.8 * raw }
+    if input.held(keys, "turn_r") { r.yaw_off = r.yaw_off - 1.8 * raw }
+    if input.held(keys, "zoom_in") { r.dist_mul = clampf(r.dist_mul - 0.8 * raw, 0.55, 1.7) }
+    if input.held(keys, "zoom_out") { r.dist_mul = clampf(r.dist_mul + 0.8 * raw, 0.55, 1.7) }
+    if input.pressed(keys, "reset") {
+        r.yaw_off = 0.0
+        r.pitch_off = 0.0
+        r.dist_mul = 1.0
+    }
+    if g.mode == PLAY && s.st == sim.READY {
+        if input.held(keys, "left") {
+            g.aim_angle = g.aim_angle + 1.1 * raw
+            g.aim_keys = true
+        }
+        if input.held(keys, "right") {
+            g.aim_angle = g.aim_angle - 1.1 * raw
+            g.aim_keys = true
+        }
+        if input.held(keys, "up") {
+            g.aim_power = clampf(g.aim_power + 0.6 * raw, 0.0, 1.0)
+            g.aim_keys = true
+        }
+        if input.held(keys, "down") {
+            g.aim_power = clampf(g.aim_power - 0.6 * raw, 0.0, 1.0)
+            g.aim_keys = true
+        }
+        if input.pressed(keys, "putt") { putt(g, g.aim_angle, g.aim_power) }
+        if click && !g.dragging {
+            g.dragging = true
+            g.drag_x = mx
+            g.drag_y = my
+            g.aim_power = 0.0
+        }
+        if g.dragging {
+            if input.held(keys, "click") {
+                mouse_aim(g, mx, my, sw, sh)
+            } else {
+                g.dragging = false
+                putt(g, g.aim_angle, g.aim_power)
+            }
+        }
+        if plan.number > 0 && g.putt_next < demos.putt_count(plan) {
+            p = demos.putt_at(plan, g.putt_next)
+            if g.hole_t >= p.at {
+                g.putt_next = g.putt_next + 1
+                putt(g, p.angle, p.power)
+            }
+        }
+        if (plan.pilot || core.env_int("GOLF_PILOT", 0) != 0) && g.hole_t > 0.6 && s.st == sim.READY {
+            pl = g.pilot as *Pilot
+            pilot.choose(pl, s)
+            putt(g, pl.angle, pl.power)
+        }
+        shot = os.getenv("GOLF_SHOT")
+        if shot != null && s.strokes == 0 && g.hole_t > 0.5 {
+            ap = pair(shot)
+            putt(g, ap.x, ap.z)
+        }
+    }
+    sim.step(s, dt)
+    round.hear(rd, s, rec_of(g), fx)
+    if g.log { log_events(s) }
+    if sim.count_events(s, sim.EV_SINK) > 0 || sim.count_events(s, sim.EV_PICKUP) > 0 { save(g) }
+    if round.tick(rd, raw, fx) {
+        rush_end(g, false)
+        return
+    }
+    if s.st == sim.DONE {
+        nxt = round.next_step(rd)
+        if nxt == round.NEXT {
+            open_hole(g, e, rd.index + 2)
+        } else if nxt == round.SOLO_DONE {
+            solo_end(g)
+        } else if rd.mode == round.RUSH {
+            rush_end(g, true)
+        } else {
+            round_end(g, nxt == round.WIN)
+        }
+    }
+}
+
+// The camera's shake and punch, the ball's squash and the hit-stop for
+// what happened.
+shake_for(g: *Game, s: *Sim) {
+    r = g.rig as *Rig
+    fx = g.fx as *KitJuice
+    v = g.view as *BallView
+    i = 0
+    while i < sim.event_count(s) {
+        e = sim.event_at(s, i)
+        i = i + 1
+        k = e.kind
+        if k == sim.EV_BOUNCE {
+            kk = e.v * 0.03
+            if kk > 0.3 { kk = 0.3 }
+            rig.kick(r, kk)
+            if e.v > 3.5 {
+                juice.hit_stop(fx, 0.06)
+                rig.punch(r, 0.5)
+                ball.knock(v)
+            }
+        } else if k == sim.EV_BUMP || k == sim.EV_PAD || k == sim.EV_PORTAL {
+            rig.kick(r, 0.22)
+            juice.hit_stop(fx, 0.05)
+            ball.knock(v)
+        } else if k == sim.EV_GATE {
+            rig.kick(r, 0.18)
+            rig.punch(r, 0.16)
+            juice.hit_stop(fx, 0.045)
+            ball.knock(v)
+        } else if k == sim.EV_SINK {
+            rig.kick(r, 0.24)
+            rig.punch(r, 0.7)
+            juice.hit_stop(fx, 0.14)
+        } else if k == sim.EV_LOST || k == sim.EV_RIFT {
+            rig.kick(r, 0.3)
+            juice.hit_stop(fx, 0.06)
+            juice.flash(fx)
+        } else if k == sim.EV_SHARD {
+            rig.kick(r, 0.07)
+            rig.punch(r, 0.18)
+            juice.hit_stop(fx, 0.05)
+        } else if k == sim.EV_SHATTER || k == sim.EV_ORBIT {
+            rig.kick(r, 0.26)
+            rig.punch(r, 0.5)
+        } else if k == sim.EV_LOOP {
+            rig.kick(r, 0.16)
+            rig.punch(r, 0.5)
+        } else if k == sim.EV_DROP {
+            rig.kick(r, 0.18)
+        }
+    }
+}
+
+log_events(s: *Sim) {
+    i = 0
+    while i < sim.event_count(s) {
+        e = sim.event_at(s, i)
+        if e.kind != sim.EV_BOUNCE { println("golf: hole ${s.index + 1} t=${s.t} event ${e.kind} at ${e.x},${e.y},${e.z} v=${e.v} n=${e.n}") }
+        i = i + 1
+    }
+}
+
+// ── The ends ──────────────────────────────────────────────────────────
+
+line(g: *Game, s: string) { list.add(g.lines, s) }
+
+round_end(g: *Game, win: bool) {
+    r = round_of(g)
+    rc = rec_of(g)
+    u = ui_of(g)
+    list.clear(g.lines)
+    pars = calloc(25, 4)
+    i = 0
+    while i < 25 {
+        (pars as int[])[i] = holes.get(holes.all(), i).par
+        i = i + 1
+    }
+    tp = round.par_played(r, pars)
+    ts = round.strokes(r)
+    npl = round.played(r)
+    diff = ts - tp
+    rec = win && npl > 0 && ts >= npl && saves.round_done(rc, ts, r.pts)
+    if !win && r.pts > rc.pts { rc.pts = r.pts }
+    u.end_kind = round.WIN
+    if !win { u.end_kind = round.LOSE }
+    u.end_title = rules.end_title(win, diff)
+    d = "E"
+    if diff > 0 { d = "+${diff}" }
+    if diff < 0 { d = "${diff}" }
+    sub = "${ts} STROKES OVER ${npl} HOLES - VS PAR ${tp} (${d})"
+    if !win { sub = "CUSHION SPENT ON HOLE ${r.index + 1} - ${sub}" }
+    if rec { sub = "${sub} - NEW RECORD!" } else if rc.best > 0 { sub = "${sub} - BEST ${rc.best}" }
+    u.end_sub = sub
+    line(g, "RANK ${rules.rank(r.pts)} - ${panels.thousands(r.pts)} MOON PTS")
+    need = rules.next_rank_need(r.pts)
+    if need > 0 { line(g, "${panels.thousands(need)} TO ${rules.next_rank(r.pts)}") } else { line(g, "TOP RANK REACHED") }
+    line(g, "BEST STREAK x${panels.tenths(rules.streak_mul(r.best_streak))}   BEST ${panels.thousands(rc.pts)} PTS")
+    if !win {
+        line(g, "THE CUSHION RAN OUT. UNDER-PAR HOLES PAY IT BACK -")
+        line(g, "A BIRDIE IS +1, AN EAGLE +2, A PICKED-UP HOLE COSTS THREE.")
+    }
+    line(g, "ALL-TIME  ${saves.total_stars(rc)}/75 STARS  -  ${saves.total_shards(rc)} SHARDS  -  GEAR ${saves.gears_open(rc)}/${rules.gear_count()}")
+    fx = g.fx as *KitJuice
+    if win { juice.sound(fx, "win", 1.0) } else { juice.sound(fx, "lose", 1.0) }
+    save(g)
+    g.mode = END
+}
+
+solo_end(g: *Game) {
+    r = round_of(g)
+    rc = rec_of(g)
+    u = ui_of(g)
+    s = sim_of(g)
+    h = s.hole as *Hole
+    list.clear(g.lines)
+    sc = round.score(r, r.index)
+    u.end_kind = round.SOLO_DONE
+    u.end_title = rules.solo_title(sc, h.par)
+    st = rules.stars(sc, h.par)
+    u.end_sub = "HOLE ${h.number} - ${h.name} - ${sc} STROKES - PAR ${h.par}"
+    b = saves.hole(rc, r.index)
+    if r.last_new_best { line(g, "NEW PERSONAL BEST") } else { line(g, "BEST EVER ${b.s}") }
+    line(g, "RATING ${st} / 3 STARS   -   SHARDS ${s.got} / ${sim.size(s.shards)}")
+    if s.got >= 3 { line(g, "SHARD SWEEP - EVERY SPECIMEN RECOVERED") } else { line(g, "${3 - s.got} SHARDS LEFT ON THE COURSE - COME BACK FOR THEM") }
+    line(g, "${panels.thousands(r.last_points)} MOON PTS")
+    juice.sound(g.fx as *KitJuice, "win", 1.0)
+    save(g)
+    g.mode = END
+}
+
+rush_end(g: *Game, win: bool) {
+    r = round_of(g)
+    rc = rec_of(g)
+    u = ui_of(g)
+    list.clear(g.lines)
+    rec = saves.rush_done(rc, r.rush_score, r.rush_holes)
+    u.end_kind = round.TIME_UP
+    u.end_title = "TIME UP"
+    if win { u.end_title = "COURSE CLEARED" }
+    what = "${r.rush_holes} HOLES PLAYED"
+    if win { what = "ALL 25 HOLES" }
+    u.end_sub = "${what} - ${r.rush_got} SHARDS - ${rules.rush_rank(r.rush_score)}"
+    if rec { u.end_sub = "${u.end_sub} - NEW RECORD!" } else { u.end_sub = "${u.end_sub} - BEST ${panels.thousands(rc.rush)}" }
+    line(g, "SCORE ${panels.thousands(r.rush_score)}   -   RANK ${rules.rush_rank(r.rush_score)}")
+    line(g, "SHARDS ${r.rush_got}   -   HOLES ${r.rush_holes} / 25   -   CLOCK BANKED +${(r.rush_banked + 0.5) as int} S")
+    line(g, "LOCAL TOP 5")
+    i = 0
+    while i < list.size(rc.board) {
+        en = saves.entry(rc, i)
+        line(g, "${i + 1}. ${rules.rush_rank(en.score)} - ${en.holes} HOLES - ${panels.thousands(en.score)}")
+        i = i + 1
+    }
+    need = rules.rush_next_need(r.rush_score)
+    if need > 0 { line(g, "NEXT RANK IN ${panels.thousands(need)} PTS") }
+    if win { juice.sound(g.fx as *KitJuice, "win", 1.0) } else { juice.sound(g.fx as *KitJuice, "lose", 1.0) }
+    save(g)
+    g.mode = END
+}
+
+// ── Starting ──────────────────────────────────────────────────────────
+
+pair(text: string) -> Pair {
+    out = Pair { x: 0.0, z: 0.0 }
+    parts = string.split(text, ",")
+    if string.array_size(parts) == 2 {
+        a, _e1 = string.to_float(string.array_get(parts, 0))
+        b, _e2 = string.to_float(string.array_get(parts, 1))
+        out.x = a
+        out.z = b
+    }
+    string.array_free(parts)
+    return out
 }
 
 // GOLF_CAM=x,y,z,lx,ly,lz: the camera held there, for a close shot.
@@ -106,17 +698,126 @@ debug_camera(cam: *Camera) {
     string.array_free(parts)
 }
 
-extern calloc(count: int, size: int) -> ptr
+// A round's card with made-up scores (for the end and the card's shots).
+made_up(g: *Game) {
+    r = round_of(g)
+    i = 0
+    while i < 25 {
+        p = holes.get(holes.all(), i).par
+        v = p - 1 + (i % 3)
+        if v < 1 { v = 1 }
+        (r.scores as int[])[i] = v
+        i = i + 1
+    }
+    r.pts = 9480
+    r.best_streak = 5
+}
+
+made_up_round(g: *Game, e: *Engine, win: bool) {
+    start_mode(g, e, round.ROUND, 25)
+    made_up(g)
+    if !win {
+        r = round_of(g)
+        i = 12
+        while i < 25 {
+            (r.scores as int[])[i] = 0 - 1
+            i = i + 1
+        }
+        r.index = 11
+        r.cush_dead = true
+    }
+    round_end(g, win)
+}
+
+made_up_card(g: *Game, e: *Engine) {
+    start_mode(g, e, round.ROUND, 14)
+    made_up(g)
+    r = round_of(g)
+    i = 13
+    while i < 25 {
+        (r.scores as int[])[i] = 0 - 1
+        i = i + 1
+    }
+    g.mode = CARD
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = gm()
+    controls(e)
+    g.world = world.new_world(e) as ptr
+    g.view = ball.new_view(e) as ptr
+    g.rig = rig.new_rig() as ptr
+    g.ui = panels.new_ui() as ptr
+    g.kc = chrome.new() as ptr
+    g.fx = juice.new() as ptr
+    g.snd = sound.voices(e) as ptr
+    if core.env_int("GOLF_MUTE", 0) != 0 { sound.toggle(g.snd as *Sounds) }
+    g.sparks = sparks.new_sparks(e) as ptr
+    g.lines = list.new()
+    plan = g.plan as *Plan
+    n = core.env_int("GOLF_HOLE", 0)
+    if n > 25 { n = 25 }
+    if plan.number > 0 {
+        st = plan.start
+        if st == demos.START_HOLE { start_mode(g, e, round.SOLO, plan.hole) }
+        else if st == demos.START_TITLE { start_title(g, e) }
+        else if st == demos.START_LEVELS {
+            start_title(g, e)
+            g.mode = LEVELS
+        } else if st == demos.START_RUSH { start_mode(g, e, round.RUSH, 1) }
+        else if st == demos.START_ROUND { start_mode(g, e, round.ROUND, 1) }
+        else if st == demos.START_WIN || st == demos.START_LOSE { made_up_round(g, e, st == demos.START_WIN) }
+        else if st == demos.START_CARD { made_up_card(g, e) }
+        return
+    }
+    if core.env_int("GOLF_WIN", 0) != 0 || core.env_int("GOLF_LOSE", 0) != 0 {
+        made_up_round(g, e, core.env_int("GOLF_WIN", 0) != 0)
+    } else if core.env_int("GOLF_CARD", 0) != 0 {
+        made_up_card(g, e)
+    } else if core.env_int("GOLF_RUSH", 0) != 0 {
+        start_mode(g, e, round.RUSH, 1)
+    } else if core.env_int("GOLF_ROUND", 0) != 0 {
+        first = n
+        if first < 1 { first = 1 }
+        start_mode(g, e, round.ROUND, first)
+    } else if n >= 1 {
+        start_mode(g, e, round.SOLO, n)
+    } else {
+        start_title(g, e)
+        if core.env_int("GOLF_LEVELS", 0) != 0 { g.mode = LEVELS }
+    }
+    aim = os.getenv("GOLF_AIM")
+    if aim != null && g.mode == PLAY {
+        ap = pair(aim)
+        g.aim_angle = ap.x
+        g.aim_power = ap.z
+        g.aim_keys = true
+    }
+}
 
 main() {
     g = heap.new(Game)
-    g.hole = core.env_int("GOLF_HOLE", 1)
-    if g.hole < 1 { g.hole = 1 }
-    if g.hole > 25 { g.hole = 25 }
-    g.mode = rig.PLAY
-    if core.env_int("GOLF_MENU", 0) != 0 { g.mode = rig.MENU }
+    g.log = core.env_int("GOLF_LOG", 0) != 0
+    plan = demos.plan(core.env_int("GOLF_DEMO", 0))
+    g.plan = plan as ptr
+    if plan.number > 0 && core.env_int("GOLF_NEEDS", 0) != 0 {
+        println("${plan.frames}")
+        return 0
+    }
+    if plan.number > 0 { println("golf: demo ${plan.number}: ${plan.words}") }
+    rec = saves.record(25)
+    g.rec = rec as ptr
+    path = os.getenv("GOLF_SAVE")
+    g.save_path = ""
+    if path != null { g.save_path = path }
     scripted = core.env_int("AE3D_HIDDEN", 0) != 0
     if scripted && os.getenv("AE3D_AUDIO") == null { _e = os.setenv("AE3D_AUDIO", "0") }
+    if g.save_path == "" && !scripted { g.save_path = "golf.save" }
+    _l = saves.load(rec, g.save_path)
+    if core.env_int("GOLF_ALL", 0) != 0 || plan.all { saves.clear_all(rec, null) }
+    gear = os.getenv("GOLF_GEAR")
+    if gear != null { rec.gear = gear }
     g_game = g as ptr
     e = engine.engine_new()
     engine.engine_set_size(e, 1280, 720)
@@ -125,5 +826,7 @@ main() {
     holder = engine.object(e, "Golf", null)
     engine.script(holder, "golf", null, start, update)
     engine.engine_run(e)
+    save(g)
     engine.engine_free(e)
+    return 0
 }

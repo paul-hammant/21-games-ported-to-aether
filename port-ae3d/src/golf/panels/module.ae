@@ -1,0 +1,483 @@
+// golf.panels: the original's DOM and CSS, drawn with ae3d.hudvg in points:
+// navy glass panels with a cyan rim, pastel ink.
+//
+//   play:   the hole card top left (HOLE 3 - SATELLITE SWEEP, par and the
+//           stroke limit, the tip), the score strip top right (moon points,
+//           the streak, the cushion's pips, the shards), the rush clock in
+//           the middle in SHARD RUSH, the power gauge and the reach while
+//           aiming, the pin's distance, the key line at the bottom.
+//   title:  MOON MINI GOLF, the blurb, TEE OFF / SHARD RUSH / SELECT HOLE,
+//           the ball gear row, the best chips.
+//   levels: 25 holes, seven to a row: number, name, par, stars, shards.
+//   card:   the scorecard: every hole's par and score, the totals.
+//   end:    the round's, the rush's or the single hole's result.
+// Buttons are hit-tested here (button_at) so the frame and the drawing
+// agree on where they are.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.chrome
+import kit.chrome (KitScreen)
+import golf.holes
+import golf.holes (Hole)
+import golf.sim
+import golf.sim (Sim)
+import golf.rules
+import golf.rules (Livery)
+import golf.round
+import golf.round (Round)
+import golf.saves
+import golf.saves (Record, HoleBest, Entry)
+
+extern sin(x: float) -> float
+extern fabs(x: float) -> float
+
+const PAD = 18.0
+const COLS = 7
+
+// What a click on a screen means.
+const B_NONE = 0 - 1
+const B_ROUND = 0
+const B_RUSH = 1
+const B_LEVELS = 2
+const B_AGAIN = 3
+const B_MENU = 4
+const B_BACK = 5
+const B_GEAR = 10           // + the livery's index
+const B_HOLE = 100          // + the hole's index
+
+struct Ui {
+    hover: int              // the button under the mouse
+    sel: int                // the level select's chosen tile
+    aim_on: bool
+    power: float
+    reach: float
+    end_title: string
+    end_sub: string
+    end_kind: int           // round.WIN, LOSE, SOLO_DONE, TIME_UP
+    end_new: bool
+    t: float
+}
+
+new_ui() -> *Ui {
+    u = heap.new(Ui)
+    u.hover = B_NONE
+    u.end_title = ""
+    u.end_sub = ""
+    return u
+}
+
+hexc(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+glass() -> Vec4 { return hud.rgba(0.05, 0.06, 0.16, 0.72) }
+rim() -> Vec4 { return hexc(0x7fe6ff, 0.35) }
+ink() -> Vec4 { return hexc(0xf2f4ff, 1.0) }
+dim() -> Vec4 { return hexc(0x93a6cc, 1.0) }
+gold() -> Vec4 { return hexc(0xffcf6b, 1.0) }
+mint() -> Vec4 { return hexc(0x7ff0c4, 1.0) }
+pink() -> Vec4 { return hexc(0xff8fbe, 1.0) }
+cyan() -> Vec4 { return hexc(0x7fe6ff, 1.0) }
+
+// ── Where the buttons are ─────────────────────────────────────────────
+
+struct Rect {
+    x: float
+    y: float
+    w: float
+    h: float
+}
+
+title_button(i: int, sh: float) -> Rect {
+    return Rect { x: 64.0 + (i as float) * 196.0, y: sh * 0.62, w: 180.0, h: 46.0 }
+}
+
+gear_button(i: int, sh: float) -> Rect {
+    return Rect { x: 64.0 + (i as float) * 84.0, y: sh * 0.62 + 92.0, w: 76.0, h: 64.0 }
+}
+
+tile(i: int, sw: float, sh: float) -> Rect {
+    w = 150.0
+    h = 92.0
+    gap = 10.0
+    x0 = sw * 0.5 - ((COLS as float) * w + ((COLS - 1) as float) * gap) * 0.5
+    y0 = sh * 0.5 - (4.0 * h + 3.0 * gap) * 0.5 + 24.0
+    c = i % COLS
+    r = i / COLS
+    return Rect { x: x0 + (c as float) * (w + gap), y: y0 + (r as float) * (h + gap), w: w, h: h }
+}
+
+end_button(i: int, sw: float, sh: float) -> Rect {
+    return Rect { x: sw * 0.5 - 290.0 + (i as float) * 200.0, y: sh * 0.5 + 196.0, w: 180.0, h: 44.0 }
+}
+
+inside(r: Rect, x: float, y: float) -> bool { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h }
+
+// The button under (x, y) on a screen.
+title_hit(sw: float, sh: float, x: float, y: float) -> int {
+    i = 0
+    while i < 3 {
+        if inside(title_button(i, sh), x, y) { return B_ROUND + i }
+        i = i + 1
+    }
+    i = 0
+    while i < rules.gear_count() {
+        if inside(gear_button(i, sh), x, y) { return B_GEAR + i }
+        i = i + 1
+    }
+    return B_NONE
+}
+
+levels_hit(sw: float, sh: float, x: float, y: float) -> int {
+    i = 0
+    while i < 25 {
+        if inside(tile(i, sw, sh), x, y) { return B_HOLE + i }
+        i = i + 1
+    }
+    if inside(Rect { x: sw * 0.5 - 80.0, y: sh - 64.0, w: 160.0, h: 40.0 }, x, y) { return B_BACK }
+    return B_NONE
+}
+
+end_hit(sw: float, sh: float, x: float, y: float) -> int {
+    if inside(end_button(0, sw, sh), x, y) { return B_AGAIN }
+    if inside(end_button(1, sw, sh), x, y) { return B_LEVELS }
+    if inside(end_button(2, sw, sh), x, y) { return B_MENU }
+    return B_NONE
+}
+
+// ── Drawing helpers ───────────────────────────────────────────────────
+
+button(_ctx: ptr, r: Rect, words: string, hot: bool, lead: bool) {
+    p = hudvg.panel(_ctx, r.x, r.y, r.w, r.h)
+    hudvg.radius(p as ptr, r.h * 0.5)
+    if lead {
+        hudvg.fill(p as ptr, hexc(0x7fe6ff, 0.95))
+        hudvg.gradient(p as ptr, hexc(0x9df0cd, 0.95), 0.0)
+    } else {
+        hudvg.fill(p as ptr, hud.rgba(0.08, 0.10, 0.24, 0.8))
+        hudvg.stroke(p as ptr, 1.5, hexc(0x7fe6ff, 0.6))
+    }
+    if hot { hudvg.stroke(p as ptr, 2.5, hexc(0xffffff, 0.95)) }
+    t = hudvg.text(p as ptr, r.w * 0.5, r.h * 0.5, 15.0, words)
+    hudvg.centre(t as ptr)
+    if lead { hudvg.colour(t as ptr, hexc(0x0b1020, 1.0)) } else { hudvg.colour(t as ptr, ink()) }
+}
+
+// n of 3 stars as discs (gold) and rings (dim), from (x, y).
+stars(_ctx: ptr, x: float, y: float, n: int, size: float) {
+    i = 0
+    while i < 3 {
+        c = hudvg.circle(_ctx, x + (i as float) * size * 1.3, y, size * 0.5)
+        if i < n { hudvg.fill(c as ptr, gold()) } else { hudvg.stroke(c as ptr, 1.5, hexc(0x93a6cc, 0.7)) }
+        i = i + 1
+    }
+}
+
+// n of `of` shards as small diamonds.
+shards(_ctx: ptr, x: float, y: float, n: int, of: int, size: float) {
+    i = 0
+    while i < of {
+        g = hudvg.group(_ctx)
+        hudvg.translate(g as ptr, x + (i as float) * size * 1.25, y)
+        hudvg.rotate(g as ptr, 0.125)
+        p = hudvg.panel(g as ptr, 0.0 - size * 0.32, 0.0 - size * 0.32, size * 0.64, size * 0.64)
+        hudvg.radius(p as ptr, 1.5)
+        if i < n { hudvg.fill(p as ptr, gold()) } else { hudvg.stroke(p as ptr, 1.3, hexc(0x93a6cc, 0.7)) }
+        i = i + 1
+    }
+}
+
+thousands(n: int) -> string {
+    if n < 1000 { return "${n}" }
+    r = n % 1000
+    pad = "${r}"
+    if r < 10 { pad = "00${r}" } else if r < 100 { pad = "0${r}" }
+    return "${thousands(n / 1000)},${pad}"
+}
+
+tenths(v: float) -> string {
+    t = ((v * 10.0) + 0.5) as int
+    return "${t / 10}.${t % 10}"
+}
+
+// ── Play ──────────────────────────────────────────────────────────────
+
+play(u: *Ui, e: *Engine, s: *Sim, r: *Round, rec: *Record) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    h = s.hole as *Hole
+    u.t = u.t + 0.016
+    title = "HOLE ${h.number} - ${h.name}"
+    limit = sim.max_strokes(s)
+    stroke_txt = "PAR ${h.par}   STROKE ${s.strokes} / ${limit}"
+    best = saves.hole(rec, h.number - 1)
+    best_txt = "BEST -"
+    if best.played { best_txt = "BEST ${best.s}" }
+    pin = "${tenths(sim.pin_dist(s))} M TO THE PIN"
+    rush = r.mode == round.RUSH
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // the hole card
+            panel(PAD, PAD, 330.0, 96.0) {
+                radius(14.0)
+                fill(glass())
+                stroke(1.0, rim())
+                shadow(0.0, 4.0, 12.0, hud.rgba(0.0, 0.0, 0.0, 0.4))
+                text(16.0, 12.0, 17.0, title) { colour(ink()) }
+                text(16.0, 38.0, 13.0, stroke_txt) { colour(cyan()) }
+                text(314.0, 38.0, 12.0, best_txt) { right() colour(dim()) }
+                text(16.0, 62.0, 11.5, h.tip) { colour(gold()) }
+            }
+            // the score strip
+            panel(sw - PAD - 260.0, PAD, 260.0, 96.0) {
+                radius(14.0)
+                fill(glass())
+                stroke(1.0, rim())
+                text(16.0, 10.0, 11.0, "MOON PTS") { colour(dim()) }
+                text(244.0, 6.0, 22.0, thousands(r.pts)) { right() colour(ink()) }
+                if r.streak >= 1 {
+                    text(244.0, 34.0, 12.0, "STREAK x${r.streak}  ${tenths(rules.streak_mul(r.streak))}") { right() colour(gold()) }
+                }
+                text(16.0, 58.0, 11.0, "SHARDS") { colour(dim()) }
+                shards(76.0, 64.0, s.got, sim.size(s.shards), 14.0)
+                if r.mode == round.ROUND {
+                    text(140.0, 58.0, 11.0, "CUSHION") { colour(dim()) }
+                    j = 0
+                    while j < 12 {
+                        c2 = circle(206.0 + ((j % 6) as float) * 7.0, 61.0 + ((j / 6) as float) * 8.0, 2.6) { }
+                        if j < r.cush { hudvg.fill(c2 as ptr, mint()) } else { hudvg.fill(c2 as ptr, hexc(0x93a6cc, 0.25)) }
+                        j = j + 1
+                    }
+                }
+            }
+            // the rush clock
+            if rush {
+                hot = r.rush_t < 15.0
+                panel(sw * 0.5 - 120.0, PAD, 240.0, 70.0) {
+                    radius(14.0)
+                    fill(glass())
+                    stroke(1.5, hexc(0xffcf6b, 0.6))
+                    if hot { text(120.0, 6.0, 34.0, tenths(r.rush_t)) { centre() colour(pink()) } }
+                    else { text(120.0, 6.0, 34.0, tenths(r.rush_t)) { centre() colour(gold()) } }
+                    text(120.0, 48.0, 11.0, "${thousands(r.rush_score)} PTS - ${r.rush_got} SHARDS") { centre() colour(ink()) }
+                }
+            }
+            // the pin's distance
+            text(sw * 0.5, sh - 82.0, 13.0, pin) { centre() colour(ink()) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.5)) }
+            // the power gauge while aiming
+            if u.aim_on {
+                panel(sw * 0.5 - 160.0, sh - 64.0, 320.0, 16.0) {
+                    radius(8.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.14))
+                }
+                panel(sw * 0.5 - 160.0, sh - 64.0, 320.0 * u.power, 16.0) {
+                    radius(8.0)
+                    fill(hexc(0x9df0cd, 0.95))
+                    gradient(hexc(0xffcf6b, 0.95), 0.0)
+                }
+                text(sw * 0.5 + 172.0, sh - 66.0, 13.0, "${(u.power * 100.0 + 0.5) as int}%") { colour(ink()) }
+                text(sw * 0.5 - 172.0, sh - 66.0, 13.0, "REACHES ${tenths(u.reach)} M") { right() colour(dim()) }
+            } else {
+                text(sw * 0.5, sh - 40.0, 12.0, "DRAG BACK FROM THE BALL - ARROWS AIM, SPACE PUTTS - Q E TURN - TAB CARD - ESC MENU") { centre() colour(hexc(0xc9d4f0, 0.8)) }
+            }
+        }
+    }
+}
+
+// ── The title ─────────────────────────────────────────────────────────
+
+title(u: *Ui, e: *Engine, rec: *Record) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    cur = saves.gear_in_use(rec)
+    ts = saves.total_stars(rec)
+    tsh = saves.total_shards(rec)
+    best = "BEST -"
+    if rec.best > 0 { best = "BEST ${rec.best}" }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            j = 0
+            while j < 12 {
+                a = 0.5 * (1.0 - (j as float) / 12.0)
+                panel(0.0, 0.0, sw * (0.22 + 0.03 * (j as float)), sh) { fill(hud.rgba(0.03, 0.03, 0.10, a * 0.16)) }
+                j = j + 1
+            }
+            text(64.0, sh * 0.13, 13.0, "LOW GRAVITY - 25 HOLES") { colour(cyan()) }
+            text(64.0, sh * 0.13 + 26.0, 72.0, "MOON") { colour(ink()) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.3)) }
+            text(64.0, sh * 0.13 + 100.0, 72.0, "MINI GOLF") { colour(hexc(0xcfe8ff, 1.0)) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.3)) }
+            text(64.0, sh * 0.13 + 190.0, 15.0, "Drag back from the ball and release to putt. The dotted arc") { colour(ink()) }
+            text(64.0, sh * 0.13 + 212.0, 15.0, "previews every shot. Roll over a moon shard and it takes a") { colour(ink()) }
+            text(64.0, sh * 0.13 + 234.0, 15.0, "stroke off your score - three on a hole is a sweep.") { colour(gold()) }
+            button(title_button(0, sh), "TEE OFF ->", u.hover == B_ROUND, true)
+            button(title_button(1, sh), "SHARD RUSH", u.hover == B_RUSH, false)
+            button(title_button(2, sh), "SELECT HOLE", u.hover == B_LEVELS, false)
+            text(64.0, sh * 0.62 + 66.0, 11.0, "BALL GEAR - EARNED WITH STARS AND SHARDS      ${ts} STARS   ${tsh} SHARDS   ${best}   RUSH BEST ${thousands(rec.rush)}") { colour(dim()) }
+            gi = 0
+            while gi < rules.gear_count() {
+                g = rules.gear_at(gi)
+                gr = gear_button(gi, sh)
+                ok = rules.gear_open(g, ts, tsh)
+                pn = panel(gr.x, gr.y, gr.w, gr.h) {
+                    radius(10.0)
+                    fill(hud.rgba(0.06, 0.07, 0.18, 0.8))
+                }
+                if g.id == cur.id { hudvg.stroke(pn as ptr, 2.0, gold()) } else if u.hover == B_GEAR + gi { hudvg.stroke(pn as ptr, 1.5, ink()) } else { hudvg.stroke(pn as ptr, 1.0, rim()) }
+                ball_c = hexc(g.ball, 1.0)
+                if !ok { ball_c = hexc(0x55597a, 1.0) }
+                circle(gr.x + gr.w * 0.5, gr.y + 22.0, 13.0) { fill(ball_c) stroke(2.0, hexc(g.glow, 0.8)) }
+                if ok { text(gr.x + gr.w * 0.5, gr.y + 44.0, 8.5, g.name) { centre() colour(ink()) } }
+                else { text(gr.x + gr.w * 0.5, gr.y + 44.0, 8.5, "${g.stars}* ${g.shards}<>") { centre() colour(dim()) } }
+                gi = gi + 1
+            }
+            text(64.0, sh - 36.0, 11.0, "ROUND: 25 holes against par.   SHARD RUSH: a clock that never stops - shards buy time, the cup banks points.") { colour(dim()) }
+        }
+    }
+}
+
+// ── The level select ──────────────────────────────────────────────────
+
+levels(u: *Ui, e: *Engine, rec: *Record) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    t = holes.all()
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.02, 0.02, 0.08, 0.62)) }
+            text(sw * 0.5, 34.0, 30.0, "SELECT HOLE") { centre() colour(ink()) }
+            text(sw * 0.5, 72.0, 12.0, "${saves.total_stars(rec)} / 75 STARS   ${saves.total_shards(rec)} / 75 SHARDS   - ARROWS AND ENTER, OR CLICK A HOLE") { centre() colour(dim()) }
+            i = 0
+            while i < 25 {
+                h = holes.get(t, i)
+                b = saves.hole(rec, i)
+                tr = tile(i, sw, sh)
+                open = i < rec.unlocked
+                hot = u.sel == i || u.hover == B_HOLE + i
+                pn = panel(tr.x, tr.y, tr.w, tr.h) {
+                    radius(12.0)
+                    fill(hud.rgba(0.06, 0.08, 0.20, 0.85))
+                }
+                if hot { hudvg.stroke(pn as ptr, 2.5, ink()) } else if b.played { hudvg.stroke(pn as ptr, 1.0, hexc(0xffcf6b, 0.5)) } else { hudvg.stroke(pn as ptr, 1.0, rim()) }
+                text(tr.x + 12.0, tr.y + 8.0, 22.0, "${i + 1}") { colour(ink()) }
+                text(tr.x + tr.w - 10.0, tr.y + 12.0, 11.0, "PAR ${h.par}") { right() colour(cyan()) }
+                text(tr.x + 12.0, tr.y + 40.0, 9.5, h.name) { colour(dim()) }
+                if open {
+                    stars(tr.x + 18.0, tr.y + 70.0, b.st, 11.0)
+                    shards(tr.x + 90.0, tr.y + 70.0, b.sh, 3, 11.0)
+                    if b.played { text(tr.x + tr.w - 10.0, tr.y + 62.0, 12.0, "${b.s}") { right() colour(gold()) } }
+                } else {
+                    text(tr.x + 12.0, tr.y + 62.0, 10.0, "CLEAR HOLE ${i} TO OPEN") { colour(hexc(0x93a6cc, 0.6)) }
+                }
+                i = i + 1
+            }
+            button(Rect { x: sw * 0.5 - 80.0, y: sh - 64.0, w: 160.0, h: 40.0 }, "BACK", u.hover == B_BACK, false)
+        }
+    }
+}
+
+// ── The scorecard ─────────────────────────────────────────────────────
+
+card(u: *Ui, e: *Engine, r: *Round) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    t = holes.all()
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(sw * 0.5 - 420.0, 70.0, 840.0, sh - 140.0) {
+                radius(18.0)
+                fill(hud.rgba(0.04, 0.05, 0.14, 0.92))
+                stroke(1.0, rim())
+                text(420.0, 18.0, 24.0, "SCORECARD") { centre() colour(ink()) }
+                col = 0
+                while col < 2 {
+                    x0 = 30.0 + (col as float) * 400.0
+                    text(x0, 60.0, 10.0, "HOLE") { colour(dim()) }
+                    text(x0 + 290.0, 60.0, 10.0, "PAR") { right() colour(dim()) }
+                    text(x0 + 360.0, 60.0, 10.0, "YOU") { right() colour(dim()) }
+                    j = 0
+                    while j < 13 {
+                        i = col * 13 + j
+                        if i < 25 {
+                            h = holes.get(t, i)
+                            y = 80.0 + (j as float) * 26.0
+                            text(x0, y, 12.0, "${i + 1}  ${h.name}") { colour(ink()) }
+                            text(x0 + 290.0, y, 12.0, "${h.par}") { right() colour(dim()) }
+                            v = round.score(r, i)
+                            if v >= 0 {
+                                c = ink()
+                                if v < h.par { c = mint() }
+                                if v > h.par { c = pink() }
+                                text(x0 + 360.0, y, 13.0, "${v}") { right() colour(c) }
+                            } else if i == r.index {
+                                text(x0 + 360.0, y, 12.0, "...") { right() colour(gold()) }
+                            } else {
+                                text(x0 + 360.0, y, 12.0, "-") { right() colour(dim()) }
+                            }
+                        }
+                        j = j + 1
+                    }
+                    col = col + 1
+                }
+                text(430.0, 80.0 + 12.0 * 26.0, 13.0, "TOTAL ${round.strokes(r)} OVER ${round.played(r)} HOLES - ${thousands(r.pts)} MOON PTS") { colour(gold()) }
+                text(420.0, sh - 140.0 - 30.0, 11.0, "TAB TO KEEP PUTTING") { centre() colour(dim()) }
+            }
+        }
+    }
+}
+
+// ── The end ───────────────────────────────────────────────────────────
+
+end_card(u: *Ui, e: *Engine, r: *Round, rec: *Record, lines: ptr) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    again = "PLAY AGAIN"
+    if u.end_kind == round.LOSE { again = "RETRY ROUND" }
+    if r.mode == round.RUSH { again = "RUN IT AGAIN" }
+    if r.mode == round.SOLO { again = "PLAY IT AGAIN" }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.02, 0.02, 0.08, 0.5)) }
+            panel(sw * 0.5 - 320.0, sh * 0.5 - 250.0, 640.0, 500.0) {
+                radius(20.0)
+                fill(hud.rgba(0.04, 0.05, 0.15, 0.94))
+                stroke(1.5, rim())
+                shadow(0.0, 6.0, 20.0, hud.rgba(0.0, 0.0, 0.0, 0.5))
+                text(320.0, 26.0, 36.0, u.end_title) { centre() colour(ink()) }
+                text(320.0, 76.0, 12.0, u.end_sub) { centre() colour(dim()) }
+                j = 0
+                while j < list.size(lines) {
+                    ln, _err = list.get_string(lines, j)
+                    c = ink()
+                    if j == 0 { c = gold() }
+                    text(320.0, 120.0 + (j as float) * 30.0, 15.0, ln) { centre() colour(c) }
+                    j = j + 1
+                }
+            }
+            button(end_button(0, sw, sh), again, u.hover == B_AGAIN, true)
+            button(end_button(1, sw, sh), "SELECT HOLE", u.hover == B_LEVELS, false)
+            button(end_button(2, sw, sh), "MAIN MENU", u.hover == B_MENU, false)
+        }
+    }
+}
