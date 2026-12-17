@@ -1,0 +1,416 @@
+// ghosthunt.sound: every sound made as it is heard (ae3d.synth), none from
+// a file, as the original made its own with Web Audio oscillators and
+// noise bursts. The shutter's snap (a click of bright noise and a falling
+// square), a miss, a capture's chime climbing with the chain, a heart lost,
+// the wail of a wisp that has seen you, a sprinter's or a lurker's charge,
+// the hound's growl and snarl (R29: the timing tell made audible), spirit
+// sense's rising shimmer, the lock's tick, the win's arpeggio and the
+// loss's fall, a bounty's bell, a denial, a blast, the storm's rising
+// roar, the salt's hiss, an ember's ticking fuse quickening, the house
+// stirring, footsteps on old boards, a heartbeat as a wisp closes, the low
+// drone of the house, and the procedural score: a slow minor pulse whose
+// bell arpeggio busies with danger and whose tempo climbs with the Vigil.
+//
+// A hidden run (AE3D_HIDDEN) opens no sound device: the mixer runs on
+// headless (ae3d.audio), so a shot never plays aloud.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.audio
+import ae3d.dsp
+import ae3d.synth
+import ghosthunt.rules
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+
+exports (Sounds, sounds, play, steps, heartbeat, music, arpeggio, set_volume, MINOR)
+
+struct Sounds {
+    mixer: ptr
+    player: ptr
+    snap: ptr
+    click: ptr
+    miss: ptr
+    chime: ptr
+    hurt: ptr
+    wail: ptr
+    charge: ptr
+    growl: ptr
+    snarl: ptr
+    sense: ptr
+    tick: ptr
+    bell: ptr
+    deny: ptr
+    boom: ptr
+    storm: ptr
+    salt: ptr
+    fuse: ptr
+    stir: ptr
+    step: ptr
+    heart: ptr
+    drone: ptr
+    bass: ptr
+    arp: ptr
+    hat: ptr
+    lose: ptr
+    whistle: ptr
+    heart_t: float
+    mus_t: float
+    mus_step: int
+    arp_left: int           // a win's arpeggio still to play
+    arp_t: float
+    volume: float
+}
+
+sounds(e: *Engine) -> *Sounds {
+    s = heap.new(Sounds)
+    if core.env_int("AE3D_HIDDEN", 0) != 0 && core.env_int("GHOSTHUNT_SOUND", 0) == 0 {
+        if audio.of(e) == null { _a = audio.attach_headless(e, 48000) }
+    }
+    m = synth.mixer(48000) {
+        bus("house") { reverb(0.85, 0.5, 0.32) }
+        bus("world") { compressor(0.0 - 14.0, 3.0) }
+        bus("ui") { reverb(0.5, 0.4, 0.15) }
+        bus("music") {
+            reverb(0.9, 0.5, 0.4)
+            delay(0.375, 0.3, 0.2)
+        }
+        master() { limiter(0.0 - 1.0) }
+    }
+    // the shutter: a click of bright noise and a square chirp falling 1700 -> 900
+    s.snap = synth.voice(m, "world") {
+        white(1.0)
+        bandpass(3800.0, 1.4)
+        adsr(0.001, 0.07, 0.0, 0.03)
+        gain(0.5)
+    } as ptr
+    s.click = synth.voice(m, "world") {
+        square(1700.0, 1.0, 0.5)  sweep(0.53, 0.04)
+        adsr(0.001, 0.04, 0.0, 0.02)
+        gain(0.09)
+    } as ptr
+    s.miss = synth.voice(m, "ui") {
+        triangle(220.0)  sweep(0.68, 0.1)
+        adsr(0.002, 0.1, 0.0, 0.05)
+        gain(0.08)
+    } as ptr
+    // a capture: three rising partials struck like a glass, higher with the chain
+    s.chime = synth.voice(m, "ui") {
+        fm(740.0) {
+            op(1.0, 1.0)
+            op(1.5, 0.6)
+            op(2.0, 0.4)
+        }
+        adsr(0.002, 0.34, 0.0, 0.3)
+        gain(0.17)
+    } as ptr
+    s.hurt = synth.voice(m, "world") {
+        saw(120.0)  sweep(0.42, 0.45)
+        brown(0.8)
+        lowpass(900.0)
+        adsr(0.003, 0.45, 0.0, 0.2)
+        drive(2.0, 0.6)
+        gain(0.3)
+    } as ptr
+    s.wail = synth.voice(m, "house") {
+        saw(330.0)  sweep(0.5, 1.4)
+        lowpass(1200.0)  lfo(5.0, 0.2)
+        adsr(0.2, 1.2, 0.0, 0.4)
+        gain(0.035)
+    } as ptr
+    s.charge = synth.voice(m, "world") {
+        saw(180.0)  sweep(3.4, 0.55)
+        white(0.3)
+        bandpass(900.0, 2.0)
+        adsr(0.01, 0.55, 0.0, 0.1)
+        gain(0.1)
+    } as ptr
+    s.growl = synth.voice(m, "world") {
+        saw(74.0)  sweep(0.7, 0.7)
+        square(111.0, 0.3, 0.5)
+        brown(0.4)
+        lowpass(420.0, 1.2)
+        adsr(0.05, 0.7, 0.0, 0.2)
+        gain(0.17)
+    } as ptr
+    s.snarl = synth.voice(m, "world") {
+        saw(300.0)  sweep(0.4, 0.22)
+        white(0.6)
+        bandpass(1500.0, 0.7)
+        adsr(0.004, 0.22, 0.0, 0.1)
+        drive(2.2, 0.6)
+        gain(0.2)
+    } as ptr
+    s.sense = synth.voice(m, "ui") {
+        sine(880.0)  sweep(2.0, 0.5)
+        sine(1320.0, 0.5)
+        adsr(0.02, 0.5, 0.0, 0.3)
+        gain(0.12)
+    } as ptr
+    s.tick = synth.voice(m, "ui") {
+        sine(1400.0)  tag("tone")
+        adsr(0.001, 0.035, 0.0, 0.02)
+        gain(0.035)
+    } as ptr
+    // a bell: bounties, the chain's reward, a grain back, a star
+    s.bell = synth.voice(m, "ui") {
+        fm(1046.0) {
+            op(1.0, 1.0)
+            op(3.0, 0.8)
+        }
+        adsr(0.002, 0.5, 0.0, 0.4)
+        gain(0.12)
+    } as ptr
+    s.deny = synth.voice(m, "ui") {
+        square(150.0, 1.0, 0.5)  sweep(0.6, 0.16)
+        lowpass(1200.0)
+        adsr(0.002, 0.16, 0.0, 0.05)
+        gain(0.09)
+    } as ptr
+    s.boom = synth.voice(m, "world") {
+        saw(70.0)  sweep(0.4, 0.8)
+        brown(1.0)
+        lowpass(220.0, 1.0)
+        adsr(0.002, 0.8, 0.0, 0.6)
+        drive(2.4, 0.6)
+        gain(0.4)
+    } as ptr
+    s.storm = synth.voice(m, "world") {
+        saw(180.0)  sweep(4.0, 0.9)
+        sine(720.0, 0.5)
+        white(0.2)
+        bandpass(900.0, 1.2)  lfo(9.0, 0.4)
+        adsr(0.05, 0.9, 0.0, 0.4)
+        gain(0.16)
+    } as ptr
+    s.salt = synth.voice(m, "world") {
+        sine(2600.0)  sweep(0.27, 0.22)
+        white(0.6)
+        highpass(4000.0)
+        adsr(0.002, 0.3, 0.0, 0.15)
+        gain(0.08)
+    } as ptr
+    s.fuse = synth.voice(m, "world") {
+        square(1500.0, 1.0, 0.5)  tag("pitch")
+        adsr(0.001, 0.04, 0.0, 0.01)
+        gain(0.05)  tag("loud")
+    } as ptr
+    s.stir = synth.voice(m, "house") {
+        sine(84.0)  sweep(0.66, 0.9)
+        brown(0.3)
+        lowpass(300.0)
+        adsr(0.1, 0.9, 0.0, 0.5)
+        gain(0.14)
+    } as ptr
+    // footsteps on old boards: a thump and the board's knock
+    s.step = synth.voice(m, "world") {
+        brown(1.0)
+        bandpass(300.0, 1.1)  tag("board")
+        sine(86.0, 0.5)
+        adsr(0.002, 0.055, 0.0, 0.03)
+        gain(0.13)  tag("loud")
+    } as ptr
+    s.heart = synth.voice(m, "world") {
+        sine(58.0)  sweep(0.7, 0.16)
+        adsr(0.005, 0.16, 0.0, 0.1)
+        gain(0.18)  tag("loud")
+    } as ptr
+    // the house's drone: 52, 52.6 and 104.2 Hz, beating slowly
+    s.drone = synth.voice(m, "house") {
+        sine(52.0)
+        sine(52.6, 1.0)
+        sine(104.2, 0.6)
+        held()
+        gain(0.02)
+    } as ptr
+    // the score: a heartbeat bass and a sparse bell arpeggio in a minor key
+    s.bass = synth.voice(m, "music") {
+        sine(55.0)  tag("root")
+        triangle(110.0, 0.25)
+        adsr(0.005, 0.34, 0.0, 0.2)
+        gain(0.22)
+    } as ptr
+    s.arp = synth.voice(m, "music") {
+        sine(220.0)  tag("note")
+        sine(442.0, 0.4)
+        adsr(0.003, 0.5, 0.0, 0.4)
+        gain(0.05)  tag("loud")
+    } as ptr
+    s.hat = synth.voice(m, "music") {
+        white(1.0)
+        highpass(5200.0)
+        adsr(0.001, 0.1, 0.0, 0.03)
+        gain(0.04)  tag("loud")
+    } as ptr
+    s.lose = synth.voice(m, "world") {
+        saw(240.0)  sweep(0.24, 1.1)
+        brown(0.5)
+        lowpass(800.0)
+        adsr(0.01, 1.1, 0.0, 0.5)
+        gain(0.2)
+    } as ptr
+    s.whistle = synth.voice(m, "world") {
+        saw(420.0)  sweep(3.0, 0.5)
+        bandpass(1200.0, 3.0)
+        adsr(0.02, 0.5, 0.0, 0.1)
+        gain(0.05)
+    } as ptr
+    s.mixer = m as ptr
+    s.player = synth.play(e, m) as ptr
+    synth.note_on(s.drone as *SynthVoice)
+    s.volume = 1.0
+    return s
+}
+
+set_volume(s: *Sounds, v: float) {
+    s.volume = v
+    m = s.mixer as *SynthMixer
+    synth.set_bus_volume(m, "world", v)
+    synth.set_bus_volume(m, "ui", v)
+    synth.set_bus_volume(m, "house", v)
+    synth.set_bus_volume(m, "music", v)
+}
+
+hit(v: ptr, hold: float) { synth.trigger(v as *SynthVoice, hold) }
+
+pitched(v: ptr, ratio: float, hold: float) {
+    sv = v as *SynthVoice
+    synth.set_pitch(sv, ratio)
+    synth.trigger(sv, hold)
+}
+
+// A sound the hunt asked for (rules.SND_*), with its number (a chain's
+// length, an ember's fuse spent).
+play(s: *Sounds, which: int, x: float) {
+    match which {
+        rules.SND_SNAP -> {
+            hit(s.snap, 0.03)
+            hit(s.click, 0.02)
+        }
+        rules.SND_MISS -> { hit(s.miss, 0.05) }
+        rules.SND_CAPTURE -> { pitched(s.chime, 1.0 + x * 0.09, 0.1) }
+        rules.SND_HURT -> { hit(s.hurt, 0.2) }
+        rules.SND_WAIL -> { pitched(s.wail, 0.9 + (x - (x as int) as float) * 0.3 + 0.1, 0.6) }
+        rules.SND_CHARGE -> { hit(s.charge, 0.3) }
+        rules.SND_GROWL -> { hit(s.growl, 0.4) }
+        rules.SND_SNARL -> { hit(s.snarl, 0.1) }
+        rules.SND_SENSE -> { hit(s.sense, 0.2) }
+        rules.SND_LOCK -> { hit(s.tick, 0.02) }
+        rules.SND_WIN -> {
+            s.arp_left = 4
+            s.arp_t = 0.0
+        }
+        rules.SND_LOSE -> { hit(s.lose, 0.6) }
+        rules.SND_UI -> { pitched(s.tick, 0.44, 0.04) }
+        rules.SND_BOUNTY -> { pitched(s.bell, 1.0, 0.15) }
+        rules.SND_DENY -> { hit(s.deny, 0.08) }
+        rules.SND_BOOM -> { hit(s.boom, 0.4) }
+        rules.SND_STORM -> { hit(s.storm, 0.5) }
+        rules.SND_SALT -> { hit(s.salt, 0.12) }
+        rules.SND_TICK -> {
+            v = s.fuse as *SynthVoice
+            synth.set(v, "pitch", 1500.0 + x * 900.0)
+            synth.trigger(v, 0.02)
+        }
+        rules.SND_STIR -> { hit(s.stir, 0.5) }
+        rules.SND_READY -> { pitched(s.bell, 0.63, 0.1) }
+        rules.SND_RECHARGED -> { pitched(s.tick, 0.84, 0.05) }
+        rules.SND_SEANCE -> {
+            pitched(s.stir, 0.95, 1.2)
+            pitched(s.wail, 1.0, 0.8)
+        }
+        rules.SND_BIRTH -> { pitched(s.charge, 1.7, 0.2) }
+        rules.SND_MEND -> { pitched(s.bell, 0.63, 0.2) }
+        rules.SND_SCREECH -> {
+            pitched(s.snarl, 4.5, 0.4)
+            hit(s.boom, 0.3)
+        }
+        rules.SND_CROWN -> {
+            if x > 0.5 { pitched(s.sense, 1.0, 0.3) } else { pitched(s.deny, 1.07, 0.2) }
+        }
+        rules.SND_STAR -> { pitched(s.bell, 0.84 + x * 0.21, 0.1) }
+        rules.SND_POLT -> {
+            if x > 0.5 { hit(s.whistle, 0.2) } else { pitched(s.snap, 0.42, 0.1) }
+        }
+        rules.SND_GRAIN -> { pitched(s.bell, 1.5, 0.1) }
+        _ -> { }
+    }
+}
+
+// A footfall, louder at a run.
+steps(s: *Sounds, running: bool, seed: float) {
+    v = s.step as *SynthVoice
+    loud = 0.11
+    if running { loud = 0.17 }
+    synth.set(v, "loud", loud * (0.8 + 0.4 * (seed - (seed as int) as float)))
+    synth.set(v, "board", 240.0 + 120.0 * (seed * 7.0 - ((seed * 7.0) as int) as float))
+    synth.trigger(v, 0.03)
+}
+
+// A heartbeat while a wisp is close: faster and louder as it closes.
+heartbeat(s: *Sounds, danger: float, dt: float) {
+    s.heart_t = s.heart_t - dt
+    if danger <= 0.35 || s.heart_t > 0.0 { return }
+    s.heart_t = 0.85 - danger * 0.35
+    v = s.heart as *SynthVoice
+    synth.set(v, "loud", 0.16 * danger)
+    synth.trigger(v, 0.05)
+}
+
+const MINOR = 7
+
+minor(k: int) -> int {
+    match k % 7 {
+        0 -> { return 0 }
+        1 -> { return 3 }
+        2 -> { return 5 }
+        3 -> { return 7 }
+        4 -> { return 10 }
+        5 -> { return 12 }
+        _ -> { return 15 }
+    }
+}
+
+// The score, a step clock of eighth notes: a slow minor pulse that
+// tightens with `intensity` (danger) and speeds up with the Vigil's wave.
+music(s: *Sounds, dt: float, intensity: float, level: int, wave: int) {
+    s.mus_t = s.mus_t - dt
+    // the win's arpeggio: 523, 659, 784, 1046, an eighth apart
+    if s.arp_left > 0 {
+        s.arp_t = s.arp_t - dt
+        if s.arp_t <= 0.0 {
+            k = 4 - s.arp_left
+            ratio = 1.0
+            if k == 1 { ratio = 1.26 }
+            if k == 2 { ratio = 1.5 }
+            if k == 3 { ratio = 2.0 }
+            pitched(s.chime, 0.707 * ratio, 0.2)
+            s.arp_left = s.arp_left - 1
+            s.arp_t = 0.12
+        }
+    }
+    if s.mus_t > 0.0 { return }
+    w = (wave as float) * 2.2
+    if w > 40.0 { w = 40.0 }
+    bpm = 66.0 + intensity * 26.0 + w
+    s.mus_t = 60.0 / bpm / 2.0
+    st = s.mus_step % 16
+    s.mus_step = s.mus_step + 1
+    root = pow(2.0, ((level % 4) as float) / 12.0)
+    if st % 4 == 0 { pitched(s.bass, root, 0.1) }
+    if st % 8 == 4 && intensity > 0.18 {
+        synth.set(s.hat as *SynthVoice, "loud", 0.05 + intensity * 0.05)
+        synth.trigger(s.hat as *SynthVoice, 0.03)
+    }
+    if intensity > 0.10 && (st % 2 == 0 || intensity > 0.6) && st % 8 != 7 {
+        n = minor(st * 3 + level)
+        synth.set(s.arp as *SynthVoice, "loud", 0.035 + intensity * 0.03)
+        pitched(s.arp, root * pow(2.0, (n as float) / 12.0), 0.2)
+    }
+}
+
+arpeggio(s: *Sounds) {
+    s.arp_left = 4
+    s.arp_t = 0.0
+}
