@@ -1,0 +1,670 @@
+// bumper.art: the game's pictures, painted in code (the original drew 26
+// CanvasTextures on a 2D canvas). The playmat (round 27's repaint: a
+// smooth printed field, concentric vinyl rings, a dotted polar grid, ticks
+// at the lip, the teal pinstripe, the aqua swim lane, the candy medallion
+// with its gold star), the danger stripe that hugs the lip, the posts'
+// barber stripes, the launch pads' pinwheel, the beach ball, the oil, the
+// crates' letters, the weak planks and their holes, the wind's floor
+// arrows, the surf's lane.
+//
+// Shapes are laid onto a kit.paint draft with an edge softened over a
+// pixel (discs, rings, arcs, stars, polygons), then registered.
+//
+//     art.all()                 // once
+//     core.model_set_texture(m, art.MAT)
+
+import std.string
+import ae3d.core
+import kit.paint
+import kit.paint (KitCanvas)
+import kit.rng
+import kit.rng (KitRng)
+import bumper.cups
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+extern floor(x: float) -> float
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+
+// The mat is the biggest floor any cup uses, edge to edge.
+const R0 = 13.0
+
+const MAT = "bumper://mat"
+const STRIPE = "bumper://stripe"
+const POST = "bumper://post"
+const PAD = "bumper://pad"
+const BALL = "bumper://ball"
+const OIL = "bumper://oil"
+const HAZARD = "bumper://hazard"
+const PLANK = "bumper://plank"
+const HOLE = "bumper://hole"
+const ARROW = "bumper://arrow"
+const LANE = "bumper://lane"
+const SKIRT = "bumper://skirt"
+const PARASOL = "bumper://parasol"
+const SEATRING = "bumper://seatring"
+
+crate(k: int) -> string { return "bumper://crate${k}" }
+
+var g_done = false
+
+// ── Painting ───────────────────────────────────────────────────────────
+
+chan(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// Pixel (x, y) toward a colour by `a`, its alpha raised to opaque by `a`.
+lay(c: *KitCanvas, x: int, y: int, hex: int, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h || a <= 0.0 { return }
+    px = c.px as float[]
+    o = (y * c.w + x) * 4
+    k = a
+    if k > 1.0 { k = 1.0 }
+    px[o] = px[o] + (chan(hex, 16) - px[o]) * k
+    px[o + 1] = px[o + 1] + (chan(hex, 8) - px[o + 1]) * k
+    px[o + 2] = px[o + 2] + (chan(hex, 0) - px[o + 2]) * k
+    px[o + 3] = px[o + 3] + (1.0 - px[o + 3]) * k
+}
+
+cover(d: float) -> float {
+    // a signed distance in pixels (negative inside) as how much a pixel is covered
+    v = 0.5 - d
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// A disc centred on (cx, cy), r in pixels.
+disc(c: *KitCanvas, cx: float, cy: float, r: float, hex: int, a: float) {
+    x0 = floor(cx - r - 2.0) as int
+    x1 = floor(cx + r + 2.0) as int
+    y0 = floor(cy - r - 2.0) as int
+    y1 = floor(cy + r + 2.0) as int
+    y = y0
+    while y <= y1 {
+        x = x0
+        while x <= x1 {
+            dx = (x as float) + 0.5 - cx
+            dy = (y as float) + 0.5 - cy
+            lay(c, x, y, hex, a * cover(sqrt(dx * dx + dy * dy) - r))
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A ring stroke: radius r, w wide (pixels).
+ring(c: *KitCanvas, cx: float, cy: float, r: float, w: float, hex: int, a: float) {
+    arc(c, cx, cy, r, w, 0.0, TAU, hex, a)
+}
+
+// Part of a ring stroke from angle a0 to a1 (radians, anticlockwise in the
+// picture's own axes: x right, y down).
+arc(c: *KitCanvas, cx: float, cy: float, r: float, w: float, a0: float, a1: float, hex: int, a: float) {
+    ro = r + w * 0.5
+    x0 = floor(cx - ro - 2.0) as int
+    x1 = floor(cx + ro + 2.0) as int
+    y0 = floor(cy - ro - 2.0) as int
+    y1 = floor(cy + ro + 2.0) as int
+    whole = a1 - a0 >= TAU - 0.0001
+    y = y0
+    while y <= y1 {
+        x = x0
+        while x <= x1 {
+            dx = (x as float) + 0.5 - cx
+            dy = (y as float) + 0.5 - cy
+            d = fabs(sqrt(dx * dx + dy * dy) - r) - w * 0.5
+            k = cover(d)
+            if k > 0.0 && !whole {
+                ang = atan2(dy, dx)
+                if ang < 0.0 { ang = ang + TAU }
+                lo = a0
+                while lo < 0.0 { lo = lo + TAU }
+                hi = lo + (a1 - a0)
+                if !((ang >= lo && ang <= hi) || (ang + TAU >= lo && ang + TAU <= hi)) { k = 0.0 }
+            }
+            lay(c, x, y, hex, a * k)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A filled band between two radii from angle a0 to a1 (a wedge of a ring).
+band(c: *KitCanvas, cx: float, cy: float, r0: float, r1: float, a0: float, a1: float, hex: int, a: float) {
+    arc(c, cx, cy, (r0 + r1) * 0.5, r1 - r0, a0, a1, hex, a)
+}
+
+// Is (px, py) inside a star of n points about (cx, cy)?
+in_star(px: float, py: float, cx: float, cy: float, ro: float, ri: float, n: int, rot: float) -> bool {
+    dx = px - cx
+    dy = py - cy
+    r = sqrt(dx * dx + dy * dy)
+    if r > ro { return false }
+    if r < ri { return true }
+    ang = atan2(dy, dx) - rot
+    seg = TAU / (n as float)
+    t = ang / seg
+    t = t - floor(t)
+    // the outline between a point (t = 0) and a notch (t = 0.5) is straight
+    u = t * 2.0
+    if u > 1.0 { u = 2.0 - u }
+    // the polygon edge from (ro at 0) to (ri at seg/2), as a radius at this angle
+    a1 = seg * 0.5 * u
+    p0x = ro
+    p0y = 0.0
+    p1x = ri * cos(seg * 0.5)
+    p1y = ri * sin(seg * 0.5)
+    // the ray at angle a1 meets the edge p0-p1
+    ex = p1x - p0x
+    ey = p1y - p0y
+    dxr = cos(a1)
+    dyr = sin(a1)
+    den = dxr * ey - dyr * ex
+    if fabs(den) < 0.000001 { return r <= ro }
+    s = (p0x * ey - p0y * ex) / den
+    return r <= s
+}
+
+// A star of n points, 2x2 samples a pixel.
+star(c: *KitCanvas, cx: float, cy: float, ro: float, ri: float, n: int, rot: float, hex: int, a: float) {
+    x0 = floor(cx - ro - 2.0) as int
+    x1 = floor(cx + ro + 2.0) as int
+    y0 = floor(cy - ro - 2.0) as int
+    y1 = floor(cy + ro + 2.0) as int
+    y = y0
+    while y <= y1 {
+        x = x0
+        while x <= x1 {
+            k = 0.0
+            if in_star((x as float) + 0.25, (y as float) + 0.25, cx, cy, ro, ri, n, rot) { k = k + 0.25 }
+            if in_star((x as float) + 0.75, (y as float) + 0.25, cx, cy, ro, ri, n, rot) { k = k + 0.25 }
+            if in_star((x as float) + 0.25, (y as float) + 0.75, cx, cy, ro, ri, n, rot) { k = k + 0.25 }
+            if in_star((x as float) + 0.75, (y as float) + 0.75, cx, cy, ro, ri, n, rot) { k = k + 0.25 }
+            lay(c, x, y, hex, a * k)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A star's outline: the star, then a slightly smaller one in the fill
+// laid back over it.
+star_inked(c: *KitCanvas, cx: float, cy: float, ro: float, ri: float, rot: float, fill: int, ink: int, w: float) {
+    star(c, cx, cy, ro + w, ri + w * 0.8, 5, rot, ink, 1.0)
+    star(c, cx, cy, ro, ri, 5, rot, fill, 1.0)
+}
+
+// A rectangle (pixels), opaque by `a`.
+box(c: *KitCanvas, x0: float, y0: float, x1: float, y1: float, hex: int, a: float) {
+    y = floor(y0) as int
+    while (y as float) < y1 {
+        x = floor(x0) as int
+        while (x as float) < x1 {
+            lay(c, x, y, hex, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A glyph of a 5 by 7 bitmap (rows top down, '#' set), cell pixels square.
+glyph(c: *KitCanvas, rows: string, x0: float, y0: float, cell: float, hex: int) {
+    k = 0
+    while k < 35 {
+        if string.char_at(rows, k) == 35 {
+            gx = x0 + ((k % 5) as float) * cell
+            gy = y0 + ((k / 5) as float) * cell
+            box(c, gx, gy, gx + cell, gy + cell, hex, 1.0)
+        }
+        k = k + 1
+    }
+}
+
+// ── The pictures ───────────────────────────────────────────────────────
+
+all() {
+    if g_done { return }
+    g_done = true
+    mat()
+    stripe()
+    post()
+    pad()
+    ball()
+    oil()
+    planks()
+    arrows()
+    skirt()
+    parasol()
+    seat_ring()
+    k = 0
+    while k < cups.POWS {
+        crate_face(k)
+        k = k + 1
+    }
+}
+
+// The playmat, R0 a side from the middle: world (x, z) is pixel
+// (512 + x * PPU, 512 + z * PPU).
+mat() {
+    n = 1024
+    ppu = (n as float) / (2.0 * R0)
+    C = (n as float) * 0.5
+    c = paint.draft(n, n) { clear(0xf4e4c4) }
+    px = c.px as float[]
+    // 1. the field: a smooth printed gradient, warm ivory to sand
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            wx = ((x as float) + 0.5 - C) / ppu
+            wz = ((y as float) + 0.5 - C) / ppu
+            t = sqrt(wx * wx + wz * wz) / R0
+            if t > 1.0 { t = 1.0 }
+            hex = 0
+            col_r = 0.0
+            col_g = 0.0
+            col_b = 0.0
+            if t < 0.45 {
+                k = t / 0.45
+                col_r = lerp(1.0, 0.984, k)
+                col_g = lerp(0.980, 0.941, k)
+                col_b = lerp(0.941, 0.855, k)
+            } else if t < 0.78 {
+                k = (t - 0.45) / 0.33
+                col_r = lerp(0.984, 0.965, k)
+                col_g = lerp(0.941, 0.902, k)
+                col_b = lerp(0.855, 0.776, k)
+            } else {
+                k = (t - 0.78) / 0.22
+                col_r = lerp(0.965, 0.933, k)
+                col_g = lerp(0.902, 0.863, k)
+                col_b = lerp(0.776, 0.722, k)
+            }
+            o = (y * n + x) * 4
+            px[o] = col_r
+            px[o + 1] = col_g
+            px[o + 2] = col_b
+            px[o + 3] = 1.0
+            x = x + 1
+        }
+        y = y + 1
+    }
+    // concentric printed rings: a vinyl record's rhythm
+    i = 0
+    while i < 9 {
+        ring(c, C, C, (3.9 + (i as float) * 0.92) * ppu, 2.2, 0x96693a, 0.13)
+        i = i + 1
+    }
+    // the dotted polar grid
+    ri = 0
+    while ri < 7 {
+        rr = (3.7 + (ri as float) * 1.15) * ppu
+        cnt = 22 + ri * 7
+        j = 0
+        while j < cnt {
+            a = (j as float) / (cnt as float) * TAU + (ri as float) * 0.21
+            disc(c, C + cos(a) * rr, C + sin(a) * rr, 2.3, 0x96693a, 0.20)
+            j = j + 1
+        }
+        ri = ri + 1
+    }
+    // short ticks at the lip only, no apex, no wedge
+    i = 0
+    while i < 48 {
+        a = (i as float) / 48.0 * TAU
+        band(c, C, C, R0 * 0.86 * ppu, R0 * 0.94 * ppu, a - 0.006, a + 0.006, 0x8c602c, 0.20)
+        i = i + 1
+    }
+    // printed doodles in the field's ink
+    g = rng.seeded(2027)
+    i = 0
+    while i < 30 {
+        a = rng.unit(g) * 7.0
+        rr = rng.between(g, R0 * 0.30, R0 * 0.93) * ppu
+        x = C + cos(a) * rr
+        yy = C + sin(a) * rr
+        rot = rng.unit(g) * 7.0
+        if i % 3 == 0 { star(c, x, yy, 0.40 * ppu, 0.17 * ppu, 5, rot, 0x0f93b8, 0.28) }
+        else if i % 3 == 1 { ring(c, x, yy, 0.26 * ppu, 0.11 * ppu, 0x0f93b8, 0.24) }
+        else { disc(c, x, yy, 0.19 * ppu, 0xe04a3d, 0.20) }
+        i = i + 1
+    }
+    // the double pinstripe: a heavy ring and a hairline
+    ring(c, C, C, R0 * 0.815 * ppu, 10.0, 0x0b565c, 0.88)
+    ring(c, C, C, R0 * 0.786 * ppu, 3.5, 0x0b565c, 0.55)
+    // the aqua swim lane, inked edges, a dashed centre line, wavelets
+    r0 = R0 * 0.455 * ppu
+    r1 = R0 * 0.665 * ppu
+    lane_band(c, C, r0, r1)
+    ring(c, C, C, r1, 7.0, 0x0a4653, 1.0)
+    ring(c, C, C, r0, 7.0, 0x0a4653, 1.0)
+    rm = (r0 + r1) * 0.5
+    nd = 26
+    i = 0
+    while i < nd {
+        a0 = (i as float) / (nd as float) * TAU
+        arc(c, C, C, rm, 0.26 * ppu, a0, a0 + TAU / (nd as float) * 0.44, 0xf2feff, 1.0)
+        i = i + 1
+    }
+    i = 0
+    while i < nd * 3 {
+        a = (i as float) / ((nd * 3) as float) * TAU
+        off = 0.60 * ppu
+        if i % 2 == 0 { off = 0.0 - off }
+        arc(c, C, C, rm + off, 0.10 * ppu, a, a + 0.11, 0xffffff, 0.26)
+        i = i + 1
+    }
+    // the centre medallion: teal rings and a gold star
+    disc(c, C, C, 3.10 * ppu, 0xfff6e6, 1.0)
+    disc(c, C, C, 2.60 * ppu, 0x17a2b4, 1.0)
+    disc(c, C, C, 2.10 * ppu, 0x0c6580, 1.0)
+    ring(c, C, C, 3.10 * ppu, 8.0, 0x0a4653, 1.0)
+    ring(c, C, C, 2.60 * ppu, 6.0, 0x0a4653, 1.0)
+    ring(c, C, C, 2.10 * ppu, 7.0, 0x0a4653, 1.0)
+    up = 0.0 - PI / 2.0
+    star(c, C, C + 0.12 * ppu, 1.84 * ppu, 0.76 * ppu, 5, up, 0xffa800, 1.0)
+    star_inked(c, C, C, 1.84 * ppu, 0.76 * ppu, up, 0xffd23f, 0x0a4653, 3.5)
+    star(c, C - 0.05 * ppu, C - 0.18 * ppu, 1.26 * ppu, 0.44 * ppu, 5, up, 0xffffff, 0.5)
+    i = 0
+    while i < 4 {
+        a = PI / 4.0 + (i as float) * PI / 2.0
+        rr = R0 * 0.745 * ppu
+        star(c, C + cos(a) * rr, C + sin(a) * rr, 0.48 * ppu, 0.20 * ppu, 5, a, 0x0c6580, 0.5)
+        i = i + 1
+    }
+    // fine printed grain, and a cool bowl shade toward the lip
+    i = 0
+    while i < 3200 {
+        a = rng.unit(g) * 7.0
+        rr = sqrt(rng.unit(g)) * R0 * ppu
+        x = C + cos(a) * rr
+        yy = C + sin(a) * rr
+        hex = 0x0b464e
+        al = 0.05
+        if rng.unit(g) < 0.5 {
+            hex = 0xffffff
+            al = 0.12
+        }
+        box(c, x, yy, x + 2.4, yy + 2.4, hex, al)
+        i = i + 1
+    }
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = (x as float) + 0.5 - C
+            dy = (y as float) + 0.5 - C
+            t = (sqrt(dx * dx + dy * dy) / C - 0.70) / 0.30
+            if t > 0.0 {
+                if t > 1.0 { t = 1.0 }
+                lay(c, x, y, 0x0a4654, 0.30 * t)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, MAT)
+    paint.discard(c)
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// The swim lane's band, its teal running light to dark across the picture.
+lane_band(c: *KitCanvas, C: float, r0: float, r1: float) {
+    y = floor(C - r1 - 2.0) as int
+    while (y as float) < C + r1 + 2.0 {
+        x = floor(C - r1 - 2.0) as int
+        while (x as float) < C + r1 + 2.0 {
+            dx = (x as float) + 0.5 - C
+            dy = (y as float) + 0.5 - C
+            d = sqrt(dx * dx + dy * dy)
+            k = cover(d - r1) * cover(r0 - d)
+            if k > 0.0 {
+                t = (dx + dy + 2.0 * r1) / (4.0 * r1)
+                hex = 0x0f93b8
+                if t < 0.5 { hex = mix_hex(0x1fb0cf, 0x0f93b8, t * 2.0) } else { hex = mix_hex(0x0f93b8, 0x28bcd8, t * 2.0 - 1.0) }
+                lay(c, x, y, hex, k)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+mix_hex(a: int, b: int, t: float) -> int {
+    r = ((a >> 16) & 255) as float * (1.0 - t) + ((b >> 16) & 255) as float * t
+    g = ((a >> 8) & 255) as float * (1.0 - t) + ((b >> 8) & 255) as float * t
+    bb = (a & 255) as float * (1.0 - t) + (b & 255) as float * t
+    return ((r + 0.5) as int << 16) | ((g + 0.5) as int << 8) | ((bb + 0.5) as int)
+}
+
+// The danger stripe that hugs the lip: u goes round (two wedges a repeat),
+// v from the inner edge (0) to the lip (1). An ink line inside, tomato and
+// cream wedges, a thin ink line, the dark rubber band under the coping.
+stripe() {
+    w = 256
+    h = 64
+    c = paint.draft(w, h) { fill(0xfff6e6) }
+    box(c, 0.0, 0.0, (w as float) * 0.5, (h as float), 0xff4436, 1.0)
+    box(c, 0.0, 0.0, (w as float), (h as float) * 0.10, 0x2b2118, 1.0)
+    box(c, 0.0, (h as float) * 0.78, (w as float), (h as float) * 0.82, 0x2b2118, 0.65)
+    box(c, 0.0, (h as float) * 0.82, (w as float), (h as float), 0x302620, 0.85)
+    paint.register(c, STRIPE)
+    paint.discard(c)
+}
+
+// The posts' barber stripes, diagonal tomato on cream.
+post() {
+    n = 64
+    c = paint.draft(n, n) { fill(0xfff6e6) }
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            t = ((x + y) % 26) as float
+            if t < 13.0 { lay(c, x, y, 0xff5a4d, 1.0) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, POST)
+    paint.discard(c)
+}
+
+// A launch pad's top: twelve tomato and gold wedges, a cream middle, an arrow.
+pad() {
+    n = 256
+    C = 128.0
+    c = paint.draft(n, n) { fill(0xfff6e6) }
+    i = 0
+    while i < 12 {
+        hex = 0xffc72e
+        if i % 2 == 1 { hex = 0xff5a4d }
+        band(c, C, C, 0.0, 126.0, (i as float) / 12.0 * TAU, ((i + 1) as float) / 12.0 * TAU, hex, 1.0)
+        i = i + 1
+    }
+    disc(c, C, C, 66.0, 0xfff6e6, 1.0)
+    // an up arrow, in ink
+    box(c, C - 10.0, C - 6.0, C + 10.0, C + 40.0, 0x2b2118, 1.0)
+    k = 0
+    while k < 30 {
+        yy = C - 40.0 + (k as float)
+        half = (k as float) * 0.95
+        box(c, C - half, yy, C + half, yy + 1.0, 0x2b2118, 1.0)
+        k = k + 1
+    }
+    paint.register(c, PAD)
+    paint.discard(c)
+}
+
+// The beach ball: six coloured gores round it, white caps.
+ball() {
+    w = 256
+    h = 128
+    c = paint.draft(w, h) { fill(0xffffff) }
+    cols = [0xff5a4d, 0xfff6e6, 0x3aa9ff, 0xffc72e, 0x5fd98a, 0xfff6e6]
+    i = 0
+    while i < 6 {
+        x0 = (i as float) / 6.0 * (w as float)
+        box(c, x0, 0.0, x0 + (w as float) / 6.0, (h as float), cols[i], 1.0)
+        i = i + 1
+    }
+    box(c, 0.0, 0.0, (w as float), (h as float) * 0.12, 0xffffff, 1.0)
+    box(c, 0.0, (h as float) * 0.88, (w as float), (h as float), 0xffffff, 1.0)
+    paint.register(c, BALL)
+    paint.discard(c)
+}
+
+// The oil: near black with a thin petrol sheen; its rim a hazard stripe.
+oil() {
+    n = 256
+    C = 128.0
+    c = paint.draft(n, n) { clear(0x16141c) }
+    disc(c, C, C, 124.0, 0x1c1a24, 1.0)
+    ring(c, C - 14.0, C + 10.0, 70.0, 10.0, 0x5a3c8a, 0.35)
+    ring(c, C + 18.0, C - 12.0, 44.0, 8.0, 0x2c7a8a, 0.35)
+    ring(c, C - 6.0, C - 30.0, 26.0, 6.0, 0x8a7a2c, 0.30)
+    disc(c, C - 30.0, C - 36.0, 18.0, 0xffffff, 0.08)
+    paint.register(c, OIL)
+    paint.discard(c)
+    w = 256
+    h = 32
+    d = paint.draft(w, h) { fill(0xffd23f) }
+    k = 0
+    while k < h {
+        x = 0
+        while x < w {
+            t = ((x + k) % 32) as float
+            if t < 16.0 { lay(d, x, k, 0x2b2118, 1.0) }
+            x = x + 1
+        }
+        k = k + 1
+    }
+    paint.register(d, HAZARD)
+    paint.discard(d)
+}
+
+// A weak plank: badly jointed boards; and the hole it leaves: the sea far below.
+planks() {
+    n = 128
+    c = paint.draft(n, n) { fill(0xd9a86a) }
+    k = 0
+    while k < 5 {
+        box(c, 0.0, (k as float) * 25.6, (n as float), (k as float) * 25.6 + 2.5, 0x7a5030, 0.8)
+        box(c, ((k * 37) % 100) as float, (k as float) * 25.6, ((k * 37) % 100) as float + 2.5, (k as float) * 25.6 + 25.6, 0x7a5030, 0.7)
+        k = k + 1
+    }
+    ring(c, 64.0, 64.0, 60.0, 5.0, 0xffd23f, 0.9)
+    paint.register(c, PLANK)
+    paint.discard(c)
+    d = paint.draft(n, n) { fill(0x0a4f86) }
+    disc(d, 64.0, 64.0, 46.0, 0x0a3a66, 1.0)
+    disc(d, 64.0, 64.0, 30.0, 0x072a4c, 1.0)
+    ring(d, 64.0, 64.0, 58.0, 8.0, 0x2b2118, 1.0)
+    paint.register(d, HOLE)
+    paint.discard(d)
+}
+
+// The wind's warning painted on the floor, and the surf's lane: chevrons.
+arrows() {
+    w = 64
+    h = 128
+    c = paint.draft(w, h) { fill(0xd8f6ff) }
+    k = 0
+    while k < 3 {
+        y0 = 12.0 + (k as float) * 40.0
+        j = 0
+        while j < 18 {
+            yy = y0 + (j as float)
+            half = 4.0 + (j as float) * 1.4
+            box(c, 32.0 - half, yy, 32.0 - half + 8.0, yy + 1.0, 0x2f8fd8, 1.0)
+            box(c, 32.0 + half - 8.0, yy, 32.0 + half, yy + 1.0, 0x2f8fd8, 1.0)
+            j = j + 1
+        }
+        k = k + 1
+    }
+    paint.register(c, ARROW)
+    paint.discard(c)
+    d = paint.draft(128, 32) { fill(0x7fe0ff) }
+    k = 0
+    while k < 32 {
+        x = 0
+        while x < 128 {
+            t = ((x + (if_abs(k - 16))) % 32) as float
+            if t < 10.0 { lay(d, x, k, 0xffffff, 0.9) }
+            x = x + 1
+        }
+        k = k + 1
+    }
+    paint.register(d, LANE)
+    paint.discard(d)
+}
+
+if_abs(v: int) -> int {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+// The circus skirt round the island's side: tomato and cream panels.
+skirt() {
+    c = paint.draft(64, 16) { fill(0xfff6e6) }
+    box(c, 0.0, 0.0, 32.0, 16.0, 0xff5a4d, 1.0)
+    paint.register(c, SKIRT)
+    paint.discard(c)
+}
+
+// The rafts' parasols: eight candy gores.
+parasol() {
+    c = paint.draft(128, 16) { fill(0xfff6e6) }
+    i = 0
+    while i < 4 {
+        box(c, (i as float) * 32.0, 0.0, (i as float) * 32.0 + 16.0, 16.0, 0xff5a4d, 1.0)
+        i = i + 1
+    }
+    paint.register(c, PARASOL)
+    paint.discard(c)
+}
+
+// The hot seat's ring on the mat.
+seat_ring() {
+    n = 128
+    c = paint.draft(n, n) { clear(0xff4d8d) }
+    i = 0
+    while i < 16 {
+        hex = 0xff4d8d
+        if i % 2 == 1 { hex = 0xfff6e6 }
+        band(c, 64.0, 64.0, 48.0, 62.0, (i as float) / 16.0 * TAU, ((i + 1) as float) / 16.0 * TAU, hex, 1.0)
+        i = i + 1
+    }
+    ring(c, 64.0, 64.0, 47.0, 2.0, 0x2b2118, 1.0)
+    paint.register(c, SEATRING)
+    paint.discard(c)
+}
+
+// A crate's face: its colour, a cream border, its letter in ink.
+crate_face(kind: int) {
+    p = cups.pow(kind)
+    c = paint.draft(64, 64) { fill(0xfff6e6) }
+    box(c, 5.0, 5.0, 59.0, 59.0, p.hex, 1.0)
+    rows = glyph_rows(p.letter)
+    glyph(c, rows, 17.0, 11.0, 6.0, 0x2b2118)
+    paint.register(c, crate(kind))
+    paint.discard(c)
+}
+
+// B M S O N P X, 5 by 7.
+glyph_rows(ch: string) -> string {
+    if ch == "B" { return "####.#...##...#####.#...##...#####." }
+    if ch == "M" { return "#...###.###.#.##...##...##...##...#" }
+    if ch == "S" { return ".#####....#.....###.....#....#####." }
+    if ch == "O" { return ".###.#...##...##...##...##...#.###." }
+    if ch == "N" { return "#...###..##.#.##..###...##...##...#" }
+    if ch == "P" { return "####.#...##...#####.#....#....#...." }
+    if ch == "X" { return "#...##...#.#.#..#..#.#.#...##...#.." }
+    return "..................................."
+}

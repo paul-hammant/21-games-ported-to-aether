@@ -1,0 +1,197 @@
+// bumper.toys: the five toy bumper cars, each a kit.parts model in glossy
+// clear-coated plastic. A fat bumper ring in the team colour (the widest
+// thing on the car, what you read from the camera), a cream trim on it, a
+// shell in a lighter tone, the cowl and the deck, a cream spine, head
+// lamps, fins, an ink chevron on the hood so the heading reads from above;
+// the driver with a big head and a cap; googly eyes on the cowl, tilted up
+// at the camera; a tall antenna with a glowing tip; wheels under the ring.
+// Each toy has its kit: BRUISER a ring of steel studs and a heavy brow,
+// WOBBLES a bubble canopy and a white flag, ZIGGY twin rockets with
+// flames, MOJO a striped cattle paddle and a bull-horn.
+//
+//     t = toys.build(e, hex, role)
+//     toys.pose(t, c, time)        // where the sim's car is, leaning, squashed, tumbling
+
+import ae3d.core
+import ae3d.engine
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import kit.look
+import bumper.cups
+import bumper.sim
+import bumper.sim (Car)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const PI = 3.141592653589793
+const VIS = 1.27
+
+struct Toy {
+    m: ptr                  // *KitModel
+    hex: int
+    role: int
+    shown: bool
+}
+
+// An sRGB hex times k, or toward white by k.
+scaled(hex: int, k: float) -> int {
+    r = (((hex >> 16) & 255) as float * k + 0.5) as int
+    g = (((hex >> 8) & 255) as float * k + 0.5) as int
+    b = ((hex & 255) as float * k + 0.5) as int
+    if r > 255 { r = 255 }
+    if g > 255 { g = 255 }
+    if b > 255 { b = 255 }
+    return (r << 16) | (g << 8) | b
+}
+
+lighter(hex: int, k: float) -> int {
+    r = ((hex >> 16) & 255) as float
+    g = ((hex >> 8) & 255) as float
+    b = (hex & 255) as float
+    r = r + (255.0 - r) * k
+    g = g + (255.0 - g) * k
+    b = b + (255.0 - b) * k
+    return (((r + 0.5) as int) << 16) | (((g + 0.5) as int) << 8) | ((b + 0.5) as int)
+}
+
+// The paint a car is made from, by role colour.
+base(hex: int) -> int { return scaled(hex, 0.88) }
+dark(hex: int) -> int { return scaled(hex, 0.56) }
+light(hex: int) -> int { return lighter(hex, 0.34) }
+
+car_model(e: *Engine, hex: int, role: int, name: string) -> *KitModel {
+    cream = 0xfff6e6
+    ink = 0x2b2118
+    b = base(hex)
+    d = dark(hex)
+    l = light(hex)
+    m = parts.model(e, name) {
+        // the bumper ring, its shade under it, its cream trim
+        shape(shapes.torus(0.88, 0.27, 40, 16), 0.0, 0.40, 0.0, 1.0, 1.0, 1.0, hex)
+        shape(shapes.torus(0.88, 0.20, 40, 10), 0.0, 0.24, 0.0, 1.02, 0.7, 1.02, 0x6a6470)
+        shape(shapes.torus(0.90, 0.10, 40, 10), 0.0, 0.60, 0.0, 1.0, 1.0, 1.0, cream)
+        // the shell, the cowl, the deck, the spine
+        shape(shapes.rounded_box(1.30, 0.70, 1.60, 0.30, 3), 0.0, 0.82, 0.0, 1.0, 1.0, 1.0, l)
+        shape(shapes.rounded_box(1.06, 0.34, 0.70, 0.16, 3), 0.0, 1.10, 0.40, 1.0, 1.0, 1.0, b)
+        shape(shapes.rounded_box(0.92, 0.30, 0.50, 0.13, 3), 0.0, 1.10, 0.0 - 0.52, 1.0, 1.0, 1.0, b)
+        box(0.0, 1.18, 0.0 - 0.06, 0.30, 0.06, 1.44, cream)
+        // head lamps, fins
+        blob(0.0 - 0.40, 0.94, 0.78, 0.10, 0.10, 0.055, 0xffe98a)
+        blob(0.40, 0.94, 0.78, 0.10, 0.10, 0.055, 0xffe98a)
+        box_turned(0.0 - 0.44, 1.26, 0.0 - 0.60, 0.16, 0.30, 0.62, d, 0.0 - 0.16, 0.0, 0.0)
+        box_turned(0.44, 1.26, 0.0 - 0.60, 0.16, 0.30, 0.62, d, 0.0 - 0.16, 0.0, 0.0)
+        // the ink chevron on the hood: a flat triangle pointing forward
+        cone_turned(0.0, 1.27, 0.62, 0.30, 0.52, ink, PI / 2.0, 0.0, 0.0)
+        // the driver: torso, a big head, a cap with a brim, a pom
+        cyl(0.0, 1.22, 0.0 - 0.16, 0.24, 0.40, cream)
+        ball(0.0, 1.60, 0.0 - 0.16, 0.34, 0xf9c489)
+        blob(0.0, 1.70, 0.0 - 0.16, 0.355, 0.24, 0.355, b)
+        box_turned(0.0, 1.66, 0.04, 0.62, 0.055, 0.32, cream, 0.18, 0.0, 0.0)
+        box(0.0, 1.95, 0.0 - 0.18, 0.13, 0.05, 0.50, cream)
+        ball(0.0, 2.03, 0.0 - 0.16, 0.085, cream)
+        // googly eyes on the cowl, tilted up at the camera
+        blob(0.0 - 0.31, 1.22, 0.46, 0.235, 0.235, 0.17, 0xffffff)
+        blob(0.31, 1.22, 0.46, 0.235, 0.235, 0.17, 0xffffff)
+        ball(0.0 - 0.31, 1.31, 0.58, 0.108, 0x241d16)
+        ball(0.31, 1.31, 0.58, 0.108, 0x241d16)
+        ball(0.0 - 0.27, 1.39, 0.63, 0.045, 0xffffff)
+        ball(0.35, 1.39, 0.63, 0.045, 0xffffff)
+        // the antenna and its glowing tip
+        cyl(0.0, 1.66, 0.0 - 0.62, 0.05, 1.30, 0xe6ebf2)
+        shape(shapes.icosahedron(0.135), 0.0, 2.38, 0.0 - 0.62, 1.0, 1.0, 1.0, 0xfff3b0)
+        // wheels under the ring
+        cyl_x(0.0 - 0.66, 0.32, 0.52, 0.36, 0.30, 0x2f2b33)
+        cyl_x(0.66, 0.32, 0.52, 0.36, 0.30, 0x2f2b33)
+        cyl_x(0.0 - 0.66, 0.32, 0.0 - 0.52, 0.36, 0.30, 0x2f2b33)
+        cyl_x(0.66, 0.32, 0.0 - 0.52, 0.36, 0.30, 0x2f2b33)
+        if role == cups.BULLY {
+            // BRUISER: steel studs round the bumper, a heavy brow
+            k = 0
+            while k < 10 {
+                a = (k as float) / 10.0 * 2.0 * PI
+                ball(cos(a) * 0.88, 0.62, sin(a) * 0.88, 0.10, 0xcfd6e2)
+                k = k + 1
+            }
+            box_turned(0.0, 1.40, 0.34, 0.54, 0.33, 0.43, d, 0.5, 0.0, 0.0)
+        } else if role == cups.COWARD {
+            // WOBBLES: a bubble canopy and a little white flag
+            blob(0.0, 1.36, 0.0 - 0.16, 0.62, 0.66, 0.62, 0xd8f6ff)
+            box(0.22, 2.18, 0.0 - 0.62, 0.42, 0.26, 0.03, cream)
+        } else if role == cups.HERDER {
+            // MOJO: a striped cattle paddle and a bull-horn
+            shape_turned(shapes.rounded_box(1.62, 0.66, 0.16, 0.08, 3), 0.0, 0.66, 1.24, 1.0, 1.0, 1.0, 0xff5a4d, 0.0 - 0.22, 0.0, 0.0)
+            box_turned(0.0, 0.66, 1.33, 1.5, 0.14, 0.02, cream, 0.0 - 0.22, 0.0, 0.0)
+            cyl_turned(0.0, 1.06, 1.06, 0.07, 0.7, 0x3b3542, 0.5, 0.0, 0.0)
+            shape_turned(shapes.torus(0.34, 0.09, 18, 8), 0.0, 1.72, 0.30, 1.0, 1.0, 1.0, cream, PI / 2.0, 0.0, 0.0)
+        } else if role == cups.WILD {
+            // ZIGGY: twin rocket tubes with flames
+            cyl_turned(0.0 - 0.34, 1.22, 0.0 - 0.78, 0.19, 0.62, 0x3b3542, PI / 2.0, 0.0, 0.0)
+            cyl_turned(0.34, 1.22, 0.0 - 0.78, 0.19, 0.62, 0x3b3542, PI / 2.0, 0.0, 0.0)
+            cone_turned(0.0 - 0.34, 1.22, 0.0 - 1.24, 0.16, 0.5, 0xffa02e, 0.0 - PI / 2.0, 0.0, 0.0)
+            cone_turned(0.34, 1.22, 0.0 - 1.24, 0.16, 0.5, 0xffa02e, 0.0 - PI / 2.0, 0.0, 0.0)
+        }
+    }
+    finish(m)
+    return m
+}
+
+// Every mesh of a car in glossy clear-coated plastic; the antenna's tip
+// and the rockets' flames glow.
+finish(m: *KitModel) {
+    k = 0
+    while k < parts.MOST_KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            core.model_set_pbr(mesh, 0.0, 0.30)
+            core.model_set_clearcoat(mesh, 1.0, 0.07)
+        }
+        k = k + 1
+    }
+}
+
+build(e: *Engine, hex: int, role: int) -> *Toy {
+    t = heap.new(Toy)
+    t.hex = hex
+    t.role = role
+    t.m = car_model(e, hex, role, "Toy ${hex}") as ptr
+    t.shown = true
+    return t
+}
+
+// A new paint (a skin): every colour made from the old one moved over.
+repaint(t: *Toy, hex: int) {
+    if hex == t.hex { return }
+    m = t.m as *KitModel
+    parts.repaint(m, t.hex, hex)
+    parts.repaint(m, base(t.hex), base(hex))
+    parts.repaint(m, dark(t.hex), dark(hex))
+    parts.repaint(m, light(t.hex), light(hex))
+    t.hex = hex
+    parts.place(m, m.at, m.facing)
+}
+
+// The car where the sim has it: its heading, its lean, its tumble when it
+// falls, its size (BIG), its bob on the springs.
+pose(t: *Toy, c: *Car) {
+    m = t.m as *KitModel
+    if !c.active || (!c.alive && c.in_sea) || (!c.alive && !c.falling) {
+        if t.shown {
+            parts.show(m, false)
+            t.shown = false
+        }
+        return
+    }
+    t.shown = true
+    up = core.vec3(0.0, 1.0, 0.0)
+    q = core.quat_rotate(c.h + c.fall_ry, up)
+    tilt = core.quat_mul(core.quat_rotate(c.tilt_x + c.fall_rx, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(c.tilt_z + c.fall_rz, core.vec3(0.0, 0.0, 1.0)))
+    q = core.quat_mul(q, tilt)
+    // the squash spring reads as a little sink and swell
+    squash = c.sq
+    if squash < 0.55 { squash = 0.55 }
+    if squash > 1.35 { squash = 1.35 }
+    parts.resize(m, VIS * c.scl * (0.85 + 0.15 * squash))
+    parts.place(m, core.vec3(c.x, c.y, c.z), q)
+}

@@ -1,0 +1,107 @@
+// Bumper Brawl on ae3d. Toy-plastic sumo with bumper cars: shove the other
+// toys off the round island into the sea; last car rolling wins the round,
+// first to three rounds takes the cup.
+//
+//     ./build.sh bumper && ./shoot.sh bumper <name> [BUMPER_...=...]
+
+import std.os
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car)
+import bumper.bout
+import bumper.bout (Hands)
+import bumper.island
+import bumper.island (Island)
+import bumper.toys
+import bumper.toys (Toy)
+import bumper.rig
+import bumper.rig (Rig)
+import bumper.props
+import bumper.props (Props)
+
+extern calloc(count: int, size: int) -> ptr
+
+struct Game {
+    s: ptr
+    pl: ptr
+    rig: ptr
+    props: ptr
+    toys: ptr               // ptr[5] of *Toy
+    time: float
+}
+
+var g_game: ptr = null
+
+gm() -> *Game { return g_game as *Game }
+
+toy(g: *Game, k: int) -> *Toy { return (g.toys as ptr[])[k] as *Toy }
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = gm()
+    s = g.s as *Sim
+    dt = delta
+    if dt > 0.05 { dt = 0.05 }
+    g.time = g.time + dt
+    h = bout.no_hands()
+    if core.env_int("BUMPER_PILOT", 0) != 0 { h.pilot = true }
+    bout.step(s, dt, h)
+    island.frame(g.pl as *Island, s.r, g.time, s.cheer, dt)
+    juice.clear(s.fx as *KitJuice)
+    k = 0
+    while k < cups.TOYS {
+        toys.pose(toy(g, k), sim.car(s, k))
+        k = k + 1
+    }
+    props.frame(g.props as *Props, s, g.time, dt)
+    r = g.rig as *Rig
+    rig.step(r, s, s.st == sim.MENU, 1280.0 / 720.0, dt)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, r.fov)
+    core.camera_set_position(cam, core.vec3(r.px, r.py, r.pz))
+    core.camera_look_at(cam, core.vec3(r.lx, r.ly, r.lz))
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = gm()
+    g.pl = island.build(e) as ptr
+    g.toys = calloc(cups.TOYS, 8)
+    k = 0
+    while k < cups.TOYS {
+        role = cups.role(k)
+        (g.toys as ptr[])[k] = toys.build(e, role.hex, role.role) as ptr
+        k = k + 1
+    }
+    g.rig = rig.new_rig() as ptr
+    g.props = props.build(e) as ptr
+    s = g.s as *Sim
+    if core.env_int("BUMPER_PLAY", 0) != 0 { sim.start_match(s, sim.BRAWL) }
+    rd = core.env_int("BUMPER_ROUND", 0)
+    if rd > 0 {
+        sim.start_match(s, sim.BRAWL)
+        sim.begin_round(s, rd)
+    }
+}
+
+main() {
+    g = heap.new(Game)
+    cup = core.env_int("BUMPER_CUP", 1) - 1
+    g.s = sim.new_sim(cup, 1, core.env_int("BUMPER_SEED", 20261217)) as ptr
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Bumper Brawl")
+    engine.engine_set_camera_input(e, false)
+    holder = engine.object(e, "Bumper", null)
+    engine.script(holder, "bumper", null, start, update)
+    engine.engine_run(e)
+    engine.engine_free(e)
+    return 0
+}

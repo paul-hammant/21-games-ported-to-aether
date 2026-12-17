@@ -1,0 +1,834 @@
+// bumper.props: everything on the floor and over it, drawn from the sim
+// each frame. The striped bumper posts with gold caps, the spinning bar
+// with its tomato knobs, the oil slick and its hazard rim, the launch pads
+// (a pinwheel under a cyan dome), the beach ball, the gust fans (a candy
+// drum with a pinwheel on top, a lamp going green, amber, red, pale, an
+// arrow painted on the floor), the weak planks and the holes they leave,
+// the seagull and its shadow, PINCH the crab, the crates (a letter a
+// side), the bomb over its carrier, the hot seat's cushion, the surf's
+// crest and its painted lane, the bounty crown, your YOU pennant, and the
+// rings that pulse out over the floor.
+//
+//     p = props.build(e)
+//     props.frame(p, s, time, dt)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import kit.look
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car, Post, Pad, Fan, Plank, Gull, Crab, Crate, Ring)
+import bumper.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+const N_RINGS = 40
+const N_CRATES = 6
+
+struct Pulse {
+    x: float
+    z: float
+    y: float
+    hex: int
+    s0: float
+    s1: float
+    dur: float
+    age: float
+}
+
+struct Props {
+    posts: ptr              // list of *KitModel, 3
+    bar_arm: ptr            // *Model
+    bar_tip_a: ptr
+    bar_tip_b: ptr
+    oil: ptr                // *Model
+    oil_rim: ptr
+    pads: ptr               // list of *KitModel, 2
+    ball: ptr               // *Model
+    ball_shadow: ptr
+    fans: ptr               // list of *KitModel, 2
+    arrows: ptr             // list of *Model, 2
+    planks: ptr             // list of *Model, 2
+    holes: ptr              // list of *Model, 2
+    heat_rings: ptr         // list of *Model, 2
+    gulls: ptr              // list of *KitModel, 2
+    gull_shadows: ptr       // list of *Model, 2
+    crab: ptr               // *KitModel
+    crab_shadow: ptr
+    crates: ptr             // list of *KitPool, one a kind
+    crate_marks: ptr        // *KitPool
+    bomb: ptr               // *KitModel
+    bomb_ring: ptr          // *Model
+    seat: ptr               // *KitModel
+    seat_ring: ptr          // *Model
+    crest: ptr              // *KitModel
+    lane: ptr               // *Model
+    crown: ptr              // *KitModel
+    pennant: ptr            // *KitModel
+    rings: ptr              // *KitPool
+    pulses: ptr             // list of *Pulse, N_RINGS
+    next: int
+}
+
+lin(hex: int) -> Vec3 { return look.colour(hex) }
+up() -> Vec3 { return core.vec3(0.0, 1.0, 0.0) }
+yaw(a: float) -> Quat { return core.quat_rotate(a, up()) }
+none_q() -> Quat { return yaw(0.0) }
+
+gloss_all(m: *KitModel, rough: float) {
+    k = 0
+    while k < parts.MOST_KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            core.model_set_pbr(mesh, 0.0, rough)
+            core.model_set_clearcoat(mesh, 1.0, 0.08)
+        }
+        k = k + 1
+    }
+}
+
+added(e: *Engine, m: *Model, name: string) -> *Model {
+    core.model_set_name(m, name)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+flat(e: *Engine, m: *Model, name: string, tex: string, alpha: float) -> *Model {
+    if tex != "" { core.model_set_texture(m, tex) }
+    core.model_plastic(m, 1.0, 1.0, 1.0, 0.5)
+    core.model_set_casts_shadow(m, false)
+    if alpha < 1.0 {
+        core.model_set_alpha(m, alpha)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+    }
+    return added(e, m, name)
+}
+
+hide_model(m: *Model) { core.model_set_scale(m, 0.0, 0.0, 0.0) }
+
+// ── Building ───────────────────────────────────────────────────────────
+
+post_model(e: *Engine, k: int) -> *KitModel {
+    m = parts.model(e, "Post ${k}") {
+        cyl(0.0, 0.08, 0.0, 0.77, 0.16, 0x3b3542)
+        shape(shapes.frustum(0.42, 0.5, 1.5, 20), 0.0, 0.85, 0.0, 1.0, 1.0, 1.0, 0xffffff)
+        shape(shapes.torus(0.5, 0.11, 20, 8), 0.0, 0.34, 0.0, 1.0, 1.0, 1.0, 0x3b3542)
+        ball(0.0, 1.68, 0.0, 0.46, 0xffc72e)
+    }
+    core.model_set_texture(parts.mesh_of(m, parts.KINDS), art.POST)
+    gloss_all(m, 0.3)
+    return m
+}
+
+pad_model(e: *Engine, k: int) -> *KitModel {
+    m = parts.model(e, "Pad ${k}") {
+        shape(shapes.frustum(1.24, 1.36, 0.22, 28), 0.0, 0.12, 0.0, 1.0, 1.0, 1.0, 0xffffff)
+        shape(shapes.torus(1.34, 0.15, 28, 10), 0.0, 0.10, 0.0, 1.0, 1.0, 1.0, 0x3b3542)
+        shape(shapes.torus(1.12, 0.10, 26, 8), 0.0, 0.26, 0.0, 1.0, 1.0, 1.0, 0x7fe0ff)
+        blob(0.0, 0.2, 0.0, 0.9, 0.36, 0.9, 0xbff2ff)
+    }
+    core.model_set_texture(parts.mesh_of(m, parts.KINDS), art.PAD)
+    gloss_all(m, 0.3)
+    parts.glow(m, parts.KINDS + 2, 0x7fe0ff, 0.8)
+    return m
+}
+
+fan_model(e: *Engine, k: int) -> *KitModel {
+    m = parts.model(e, "Fan ${k}") {
+        cyl(0.0, 0.13, 0.0, 0.8, 0.26, 0x3b3542)
+        cyl(0.0, 0.9, 0.0, 0.2, 1.5, 0x9aa4b2)
+        cone_turned(0.0, 1.28, 0.5, 0.52, 0.86, 0x3aa9ff, PI / 2.0, 0.0, 0.0)
+        shape(shapes.torus(0.5, 0.1, 20, 8), 0.0, 1.28, 0.16, 1.0, 1.0, 1.0, 0xfff6e6)
+        cyl(0.0, 1.62, 0.0, 0.64, 0.62, 0x2f8fd8)
+        shape(shapes.torus(1.14, 0.09, 26, 8), 0.0, 1.9, 0.0, 1.0, 1.0, 1.0, 0xfff6e6)
+        ball(0.0, 1.94, 0.0, 0.2, 0xffc72e)
+        group("blades", 0.0, 1.94, 0.0) {
+            k2 = 0
+            while k2 < 5 {
+                a = (k2 as float) / 5.0 * TAU
+                hex = 0xfff6e6
+                if k2 % 2 == 1 { hex = 0xff5a4d }
+                box_turned(sin(a) * 0.56, 0.0, cos(a) * 0.56, 0.34, 0.07, 1.02, hex, 0.3, a, 0.0)
+                k2 = k2 + 1
+            }
+        }
+        group("green", 0.0, 2.32, 0.0) { ball(0.0, 0.0, 0.0, 0.19, 0x8ef0b6) }
+        group("amber", 0.0, 2.32, 0.0) { ball(0.0, 0.0, 0.0, 0.19, 0xffc72e) }
+        group("red", 0.0, 2.32, 0.0) { ball(0.0, 0.0, 0.0, 0.19, 0xff5a4d) }
+        group("pale", 0.0, 2.32, 0.0) { ball(0.0, 0.0, 0.0, 0.19, 0xd8f6ff) }
+    }
+    gloss_all(m, 0.25)
+    return m
+}
+
+gull_model(e: *Engine, k: int) -> *KitModel {
+    m = parts.model(e, "Gull ${k}") {
+        blob(0.0, 0.0, 0.0, 0.5, 0.46, 0.78, 0xfffaf0)
+        ball(0.0, 0.34, 0.62, 0.33, 0xfffaf0)
+        blob(0.0, 0.42, 0.6, 0.345, 0.2, 0.345, 0x59636f)
+        cone_turned(0.0, 0.3, 1.1, 0.19, 0.72, 0xffa62e, PI / 2.0, 0.0, 0.0)
+        ball(0.0 - 0.17, 0.42, 0.85, 0.075, 0x2b2118)
+        ball(0.17, 0.42, 0.85, 0.075, 0x2b2118)
+        box_turned(0.0, 0.06, 0.0 - 0.78, 0.5, 0.08, 0.5, 0xc9d4e0, 0.0 - 0.25, 0.0, 0.0)
+        group("wing_l", 0.0 - 0.34, 0.18, 0.05) {
+            box(0.0 - 0.78, 0.0, 0.0 - 0.04, 1.5, 0.09, 0.62, 0xfffaf0)
+            box(0.0 - 1.6, 0.0, 0.0 - 0.08, 0.44, 0.08, 0.5, 0xc9d4e0)
+        }
+        group("wing_r", 0.34, 0.18, 0.05) {
+            box(0.78, 0.0, 0.0 - 0.04, 1.5, 0.09, 0.62, 0xfffaf0)
+            box(1.6, 0.0, 0.0 - 0.08, 0.44, 0.08, 0.5, 0xc9d4e0)
+        }
+    }
+    gloss_all(m, 0.34)
+    parts.resize(m, 1.3)
+    return m
+}
+
+crab_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Pinch") {
+        blob(0.0, 0.55, 0.0, 1.1, 0.5, 0.85, 0xff5a3d)
+        blob(0.0, 0.78, 0.0 - 0.1, 0.8, 0.3, 0.6, 0xff7a5a)
+        // eyes on stalks
+        cyl(0.0 - 0.3, 1.05, 0.5, 0.06, 0.5, 0xff5a3d)
+        cyl(0.3, 1.05, 0.5, 0.06, 0.5, 0xff5a3d)
+        ball(0.0 - 0.3, 1.34, 0.5, 0.17, 0xffffff)
+        ball(0.3, 1.34, 0.5, 0.17, 0xffffff)
+        ball(0.0 - 0.3, 1.38, 0.63, 0.08, 0x241d16)
+        ball(0.3, 1.38, 0.63, 0.08, 0x241d16)
+        // legs
+        k2 = 0
+        while k2 < 3 {
+            z = 0.0 - 0.45 + (k2 as float) * 0.42
+            box_turned(0.0 - 1.15, 0.32, z, 0.7, 0.12, 0.14, 0xe0442a, 0.0, 0.0, 0.6)
+            box_turned(1.15, 0.32, z, 0.7, 0.12, 0.14, 0xe0442a, 0.0, 0.0, 0.0 - 0.6)
+            k2 = k2 + 1
+        }
+        // claws
+        group("claw_l", 0.0 - 0.9, 0.6, 0.9) {
+            blob(0.0, 0.0, 0.2, 0.36, 0.28, 0.42, 0xff5a3d)
+            blob(0.12, 0.0, 0.55, 0.14, 0.14, 0.3, 0xe0442a)
+            blob(0.0 - 0.12, 0.0, 0.55, 0.14, 0.14, 0.3, 0xe0442a)
+        }
+        group("claw_r", 0.9, 0.6, 0.9) {
+            blob(0.0, 0.0, 0.2, 0.36, 0.28, 0.42, 0xff5a3d)
+            blob(0.12, 0.0, 0.55, 0.14, 0.14, 0.3, 0xe0442a)
+            blob(0.0 - 0.12, 0.0, 0.55, 0.14, 0.14, 0.3, 0xe0442a)
+        }
+    }
+    gloss_all(m, 0.3)
+    return m
+}
+
+bomb_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Bomb") {
+        ball(0.0, 0.0, 0.0, 0.5, 0x2b2a33)
+        cyl(0.0, 0.5, 0.0, 0.16, 0.18, 0x6a6470)
+        cyl_turned(0.08, 0.7, 0.0, 0.04, 0.32, 0xd9b27a, 0.0, 0.0, 0.0 - 0.5)
+        ball(0.18, 0.88, 0.0, 0.12, 0xffd23f)
+        ball(0.0 - 0.18, 0.18, 0.4, 0.1, 0xffffff)
+    }
+    gloss_all(m, 0.2)
+    return m
+}
+
+seat_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Hot seat") {
+        cyl(0.0, 0.12, 0.0, 1.5, 0.24, 0xff4d8d)
+        blob(0.0, 0.42, 0.0, 1.35, 0.32, 1.35, 0xff86b0)
+        blob(0.0, 0.62, 0.0, 0.5, 0.18, 0.5, 0xfff6e6)
+        k2 = 0
+        while k2 < 8 {
+            a = (k2 as float) / 8.0 * TAU
+            ball(cos(a) * 1.1, 0.52, sin(a) * 1.1, 0.12, 0xfff6e6)
+            k2 = k2 + 1
+        }
+    }
+    gloss_all(m, 0.3)
+    return m
+}
+
+crest_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Surf") {
+        k2 = 0
+        while k2 < 13 {
+            x = ((k2 - 6) as float) * 1.0
+            blob(x, 0.5, 0.0, 0.8, 0.7, 0.9, 0xeafcff)
+            blob(x + 0.5, 1.1, 0.0 - 0.2, 0.55, 0.5, 0.6, 0xffffff)
+            k2 = k2 + 1
+        }
+        box(0.0, 0.25, 0.4, 13.0, 0.5, 1.2, 0x7fe0ff)
+    }
+    gloss_all(m, 0.2)
+    return m
+}
+
+crown_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Crown") {
+        shape(shapes.frustum(0.5, 0.42, 0.36, 18), 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0xffc72e)
+        k2 = 0
+        while k2 < 5 {
+            a = (k2 as float) / 5.0 * TAU
+            cone(cos(a) * 0.4, 0.32, sin(a) * 0.4, 0.14, 0.34, 0xffc72e)
+            ball(cos(a) * 0.4, 0.52, sin(a) * 0.4, 0.07, 0xffe27a)
+            ball(cos(a + 0.63) * 0.47, 0.02, sin(a + 0.63) * 0.47, 0.07, 0xff5a4d)
+            k2 = k2 + 1
+        }
+    }
+    gloss_all(m, 0.15)
+    parts.glow(m, parts.KIND_CONE, 0xffc72e, 0.35)
+    return m
+}
+
+pennant_model(e: *Engine) -> *KitModel {
+    m = parts.model(e, "YOU") {
+        cone_turned(0.0, 0.0, 0.0, 0.42, 0.75, 0xfff6e6, PI, 0.0, 0.0)
+        cyl(0.0, 0.42, 0.0, 0.46, 0.18, 0xff5a4d)
+        ball(0.0, 0.6, 0.0, 0.14, 0xfff6e6)
+    }
+    gloss_all(m, 0.25)
+    parts.glow(m, parts.KIND_CONE, 0xfff6e6, 0.3)
+    return m
+}
+
+build(e: *Engine) -> *Props {
+    art.all()
+    p = heap.new(Props)
+    p.posts = list.new()
+    k = 0
+    while k < 3 {
+        m = post_model(e, k)
+        parts.show(m, false)
+        list.add_raw(p.posts, m as ptr)
+        k = k + 1
+    }
+    arm = shapes.frustum(0.34, 0.34, 1.0, 18)
+    core.model_set_texture(arm, art.POST)
+    core.model_plastic(arm, 1.0, 1.0, 1.0, 0.26)
+    core.model_set_clearcoat(arm, 1.0, 0.08)
+    p.bar_arm = added(e, arm, "Bar") as ptr
+    ta = loader.sphere(0.54, 20, 14)
+    c = lin(0xff5a4d)
+    core.model_plastic(ta, c.x, c.y, c.z, 0.16)
+    core.model_set_clearcoat(ta, 1.0, 0.06)
+    p.bar_tip_a = added(e, ta, "Bar tip") as ptr
+    tb = loader.sphere(0.54, 20, 14)
+    core.model_plastic(tb, c.x, c.y, c.z, 0.16)
+    core.model_set_clearcoat(tb, 1.0, 0.06)
+    p.bar_tip_b = added(e, tb, "Bar tip") as ptr
+    p.oil = flat(e, shapes.disc(2.5, 44), "Oil", art.OIL, 1.0) as ptr
+    core.model_set_pbr(p.oil as *Model, 0.0, 0.08)
+    core.model_set_clearcoat(p.oil as *Model, 1.0, 0.02)
+    p.oil_rim = flat(e, ring_uv(2.34, 2.78, 44, 8.0), "Oil rim", art.HAZARD, 1.0) as ptr
+    p.pads = list.new()
+    k = 0
+    while k < 2 {
+        m = pad_model(e, k)
+        parts.show(m, false)
+        list.add_raw(p.pads, m as ptr)
+        k = k + 1
+    }
+    bl = loader.sphere(sim.BALL_R, 28, 20)
+    core.model_set_texture(bl, art.BALL)
+    core.model_plastic(bl, 1.0, 1.0, 1.0, 0.26)
+    core.model_set_clearcoat(bl, 1.0, 0.08)
+    p.ball = added(e, bl, "Beach ball") as ptr
+    p.ball_shadow = shadow_disc(e, 1.15, 0.24) as ptr
+    p.fans = list.new()
+    p.arrows = list.new()
+    k = 0
+    while k < 2 {
+        m = fan_model(e, k)
+        parts.show(m, false)
+        list.add_raw(p.fans, m as ptr)
+        a = flat(e, shapes.slab(2.3, sim.FAN_LEN, 1.0, 1.0), "Wind arrow", art.ARROW, 0.4)
+        hide_model(a)
+        list.add_raw(p.arrows, a as ptr)
+        k = k + 1
+    }
+    p.planks = list.new()
+    p.holes = list.new()
+    p.heat_rings = list.new()
+    k = 0
+    while k < 2 {
+        pk = flat(e, shapes.slab(1.0, 1.0, 1.0, 1.0), "Plank", art.PLANK, 1.0)
+        hide_model(pk)
+        list.add_raw(p.planks, pk as ptr)
+        h = flat(e, shapes.disc(0.5, 32), "Hole", art.HOLE, 1.0)
+        hide_model(h)
+        list.add_raw(p.holes, h as ptr)
+        hr = shapes.torus(1.0, 0.06, 32, 6)
+        hc = lin(0xffd23f)
+        core.model_set_emissive(hr, hc.x, hc.y, hc.z, 1.2)
+        core.model_set_casts_shadow(hr, false)
+        added(e, hr, "Plank heat")
+        hide_model(hr)
+        list.add_raw(p.heat_rings, hr as ptr)
+        k = k + 1
+    }
+    p.gulls = list.new()
+    p.gull_shadows = list.new()
+    k = 0
+    while k < 2 {
+        m = gull_model(e, k)
+        parts.show(m, false)
+        list.add_raw(p.gulls, m as ptr)
+        sd = shadow_disc(e, 1.0, 0.3)
+        hide_model(sd)
+        list.add_raw(p.gull_shadows, sd as ptr)
+        k = k + 1
+    }
+    p.crab = crab_model(e) as ptr
+    parts.show(p.crab as *KitModel, false)
+    p.crates = list.new()
+    k = 0
+    while k < cups.POWS {
+        mesh = shapes.rounded_box(1.2, 1.2, 1.2, 0.26, 3)
+        core.model_set_texture(mesh, art.crate(k))
+        pool = parts.pool(e, "Crates ${k}", mesh, N_CRATES)
+        core.model_set_pbr(mesh, 0.0, 0.3)
+        core.model_set_clearcoat(mesh, 1.0, 0.1)
+        list.add_raw(p.crates, pool as ptr)
+        k = k + 1
+    }
+    mk = shapes.ring(0.7, 0.95, 28)
+    core.model_set_casts_shadow(mk, false)
+    p.crate_marks = parts.pool(e, "Crate marks", mk, 16) as ptr
+    core.model_set_emissive(mk, 1.0, 1.0, 1.0, 0.4)
+    p.bomb = bomb_model(e) as ptr
+    parts.show(p.bomb as *KitModel, false)
+    br = shapes.ring(1.5, 1.9, 36)
+    rc = lin(0xff5a4d)
+    core.model_matte(br, rc.x, rc.y, rc.z)
+    core.model_set_emissive(br, rc.x, rc.y, rc.z, 1.0)
+    core.model_set_casts_shadow(br, false)
+    p.bomb_ring = added(e, br, "Bomb ring") as ptr
+    hide_model(br)
+    p.seat = seat_model(e) as ptr
+    parts.show(p.seat as *KitModel, false)
+    p.seat_ring = flat(e, shapes.slab(2.0 * sim.SEAT_R + 0.6, 2.0 * sim.SEAT_R + 0.6, 1.0, 1.0), "Seat ring", art.SEATRING, 0.85) as ptr
+    hide_model(p.seat_ring as *Model)
+    p.crest = crest_model(e) as ptr
+    parts.show(p.crest as *KitModel, false)
+    p.lane = flat(e, shapes.slab(1.0, 1.0, 6.0, 1.0), "Surf lane", art.LANE, 0.5) as ptr
+    hide_model(p.lane as *Model)
+    p.crown = crown_model(e) as ptr
+    parts.show(p.crown as *KitModel, false)
+    p.pennant = pennant_model(e) as ptr
+    parts.show(p.pennant as *KitModel, false)
+    rg = shapes.ring(0.86, 1.0, 40)
+    core.model_set_casts_shadow(rg, false)
+    p.rings = parts.pool(e, "Pulses", rg, N_RINGS) as ptr
+    core.model_set_blend(rg, core.BLEND_ADD)
+    core.material_set_blend(core.model_material_at(rg, 0), core.BLEND_ADD)
+    core.model_set_exposure(rg, 20.0)
+    p.pulses = list.new()
+    k = 0
+    while k < N_RINGS {
+        u = heap.new(Pulse)
+        u.age = 99.0
+        list.add_raw(p.pulses, u as ptr)
+        k = k + 1
+    }
+    return p
+}
+
+// A ring whose picture goes round `repeat` times.
+ring_uv(inner: float, outer: float, segments: int, repeat: float) -> *Model {
+    m = core.model_new()
+    k = 0
+    while k <= segments {
+        u = (k as float) / (segments as float)
+        a = u * TAU
+        core.mesh_push_vertex(m.mesh, core.vec3(cos(a) * inner, 0.0, sin(a) * inner), u * repeat, 0.0, up())
+        core.mesh_push_vertex(m.mesh, core.vec3(cos(a) * outer, 0.0, sin(a) * outer), u * repeat, 1.0, up())
+        k = k + 1
+    }
+    k = 0
+    while k < segments {
+        i = k * 2
+        core.mesh_push_triangle(m.mesh, i, i + 3, i + 1)
+        core.mesh_push_triangle(m.mesh, i, i + 2, i + 3)
+        k = k + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+shadow_disc(e: *Engine, r: float, alpha: float) -> *Model {
+    d = shapes.disc(r, 28)
+    c = lin(0x2a1a12)
+    core.model_matte(d, c.x, c.y, c.z)
+    core.model_set_alpha(d, alpha)
+    core.model_set_blend(d, core.BLEND_ALPHA)
+    core.model_set_casts_shadow(d, false)
+    return added(e, d, "Shadow")
+}
+
+flat_at(m: *Model, x: float, y: float, z: float, s: float, a: float) {
+    core.model_set_position(m, x, y, z)
+    core.model_set_rotation(m, yaw(a))
+    core.model_set_scale(m, s, 1.0, s)
+}
+
+// ── Each frame ─────────────────────────────────────────────────────────
+
+frame(p: *Props, s: *Sim, t: float, dt: float) {
+    r = s.r
+    // posts (hidden when the floor has crumbled from under them)
+    k = 0
+    while k < 3 {
+        m = list.get_raw(p.posts, k) as *KitModel
+        if k < list.size(s.posts) {
+            ps = sim.post_at(s, k)
+            on = sim.hyp(ps.x, ps.z) < r - 0.7
+            parts.show(m, on)
+            if on {
+                parts.resize(m, 1.0 + ps.squash * 0.12)
+                parts.place(m, core.vec3(ps.x, 0.0, ps.z), yaw(t * 0.5 + (k as float)))
+            }
+        } else {
+            parts.show(m, false)
+        }
+        k = k + 1
+    }
+    // the bar
+    arm = p.bar_arm as *Model
+    if s.bar_on {
+        ca = cos(s.bar_angle)
+        sa = sin(s.bar_angle)
+        q = core.quat_mul(yaw(0.0 - s.bar_angle), core.quat_rotate(PI / 2.0, core.vec3(0.0, 0.0, 1.0)))
+        core.model_set_position(arm, 0.0, 0.66, 0.0)
+        core.model_set_rotation(arm, q)
+        core.model_set_scale(arm, 1.0, s.bar_len, 1.0)
+        h = s.bar_len * 0.5
+        core.model_set_position(p.bar_tip_a as *Model, ca * h, 0.66, sa * h)
+        core.model_set_scale(p.bar_tip_a as *Model, 1.0, 1.0, 1.0)
+        core.model_set_position(p.bar_tip_b as *Model, 0.0 - ca * h, 0.66, 0.0 - sa * h)
+        core.model_set_scale(p.bar_tip_b as *Model, 1.0, 1.0, 1.0)
+    } else {
+        hide_model(arm)
+        hide_model(p.bar_tip_a as *Model)
+        hide_model(p.bar_tip_b as *Model)
+    }
+    // the oil
+    if sim.oil_showing(s) {
+        flat_at(p.oil as *Model, s.oil_x, 0.015, s.oil_z, 1.0, t * 0.15)
+        flat_at(p.oil_rim as *Model, s.oil_x, 0.02, s.oil_z, 1.0, 0.0 - t * 0.3)
+    } else {
+        hide_model(p.oil as *Model)
+        hide_model(p.oil_rim as *Model)
+    }
+    // launch pads
+    k = 0
+    while k < 2 {
+        m = list.get_raw(p.pads, k) as *KitModel
+        if k < list.size(s.pads) {
+            pd = sim.pad_at(s, k)
+            on = sim.hyp(pd.x, pd.z) < r - 1.2
+            parts.show(m, on)
+            if on {
+                parts.resize(m, 1.0 - pd.squash * 0.2)
+                parts.place(m, core.vec3(pd.x, 0.0, pd.z), yaw(pd.yaw))
+            }
+        } else {
+            parts.show(m, false)
+        }
+        k = k + 1
+    }
+    // the beach ball
+    bm = p.ball as *Model
+    bs = p.ball_shadow as *Model
+    if s.ball_on {
+        sq = 1.0 - s.b_squash * 0.34
+        if sq < 0.6 { sq = 0.6 }
+        core.model_set_position(bm, s.ball_x, s.ball_y, s.ball_z)
+        core.model_set_scale(bm, 1.02 / sqrt(sq), sq, 1.02 / sqrt(sq))
+        core.model_set_rotation(bm, core.quat_mul(core.quat_rotate(s.b_roll * 0.7, core.vec3(1.0, 0.0, 0.0)), yaw(s.b_roll * 0.35)))
+        air = sim.clamp((s.ball_y - sim.BALL_R) / 4.0, 0.0, 1.0)
+        flat_at(bs, s.ball_x, 0.035, s.ball_z, 1.0 - air * 0.4, 0.0)
+    } else {
+        hide_model(bm)
+        hide_model(bs)
+    }
+    // fans
+    k = 0
+    while k < 2 {
+        m = list.get_raw(p.fans, k) as *KitModel
+        ar = list.get_raw(p.arrows, k) as *Model
+        if k < list.size(s.fans) {
+            f = sim.fan_at(s, k)
+            on = sim.hyp(f.x, f.z) < r + 0.4
+            parts.show(m, on)
+            if on {
+                parts.turn(m, "blades", yaw(f.turn))
+                parts.conceal(m, "green", f.st != sim.IDLE)
+                parts.conceal(m, "amber", !(f.st == sim.CHARGE && f.t > sim.FAN_CHARGE * 0.45))
+                parts.conceal(m, "red", !(f.st == sim.CHARGE && f.t <= sim.FAN_CHARGE * 0.45))
+                parts.conceal(m, "pale", f.st != sim.BLOW)
+                // local +z points out to sea
+                parts.place(m, core.vec3(f.x, 0.0, f.z), yaw(PI / 2.0 - f.a))
+                ca = cos(f.a)
+                sa = sin(f.a)
+                al = 0.20 + 0.08 * sin(t * 3.0)
+                if f.st == sim.CHARGE { al = 0.3 + 0.5 * fabs_of(sin((1.0 - f.t / sim.FAN_CHARGE) * 13.0)) }
+                if f.st == sim.BLOW { al = 0.55 + 0.35 * sin(t * 24.0) }
+                core.model_set_alpha(ar, al)
+                d = sim.FAN_LEN * 0.5 + 0.4
+                core.model_set_position(ar, f.x + ca * d, 0.035, f.z + sa * d)
+                core.model_set_rotation(ar, yaw(PI / 2.0 - f.a))
+                core.model_set_scale(ar, 1.0, 1.0, 1.0)
+            } else {
+                hide_model(ar)
+            }
+        } else {
+            parts.show(m, false)
+            hide_model(ar)
+        }
+        k = k + 1
+    }
+    // weak planks and their holes
+    k = 0
+    while k < 2 {
+        pk = list.get_raw(p.planks, k) as *Model
+        hl = list.get_raw(p.holes, k) as *Model
+        hr = list.get_raw(p.heat_rings, k) as *Model
+        if k < list.size(s.planks) && sim.hyp(sim.plank_at(s, k).x, sim.plank_at(s, k).z) <= r - 1.0 {
+            pl = sim.plank_at(s, k)
+            size = pl.r / 0.42
+            wob = 0.0
+            if pl.heat > 0.5 { wob = sin(t * 22.0) * 0.02 * pl.heat }
+            core.model_set_position(pk, pl.x, 0.028, pl.z)
+            core.model_set_rotation(pk, yaw(pl.yaw + wob))
+            core.model_set_scale(pk, size, 1.0, size)
+            open = pl.st == sim.OPEN || (pl.st == sim.REFILL && pl.t > 0.0 && pl.t < 1.0 + 0.001)
+            if pl.st == sim.OPEN { flat_at(hl, pl.x, 0.04, pl.z, size * 0.92, pl.yaw) }
+            else if pl.st == sim.REFILL && pl.t < 1.0 { flat_at(hl, pl.x, 0.04, pl.z, size * 0.92 * pl.t, pl.yaw) }
+            else { hide_model(hl) }
+            heat = pl.heat
+            if pl.st == sim.OPEN { heat = 0.6 + 0.35 * sin(t * 7.0) }
+            if heat > 0.02 || open {
+                core.model_set_position(hr, pl.x, 0.06, pl.z)
+                rs = pl.r * (1.02 - pl.heat * 0.12)
+                core.model_set_scale(hr, rs, 1.0, rs)
+            } else {
+                hide_model(hr)
+            }
+        } else {
+            hide_model(pk)
+            hide_model(hl)
+            hide_model(hr)
+        }
+        k = k + 1
+    }
+    // gulls
+    k = 0
+    while k < 2 {
+        m = list.get_raw(p.gulls, k) as *KitModel
+        sd = list.get_raw(p.gull_shadows, k) as *Model
+        if k < list.size(s.gulls) {
+            g = sim.gull_at(s, k)
+            parts.show(m, true)
+            fx = g.dx
+            fz = g.dz
+            if g.st == sim.CIRCLE {
+                fx = 0.0 - sin(g.a)
+                fz = cos(g.a)
+            }
+            fl = sin(g.flap) * 0.62
+            if g.st == sim.DIVE { fl = sin(g.flap) * 0.18 }
+            parts.turn(m, "wing_l", core.quat_rotate(0.0 - fl, core.vec3(0.0, 0.0, 1.0)))
+            parts.turn(m, "wing_r", core.quat_rotate(fl, core.vec3(0.0, 0.0, 1.0)))
+            q = yaw(atan2(fx, fz))
+            if g.st == sim.DIVE { q = core.quat_mul(q, core.quat_rotate(0.5, core.vec3(1.0, 0.0, 0.0))) }
+            parts.place(m, core.vec3(g.x, g.y, g.z), q)
+            ss = 2.6
+            if g.st == sim.AIM { ss = sim.lerp(2.6, 1.5, 1.0 - g.t / sim.GULL_AIM) }
+            if g.st == sim.DIVE { ss = 1.2 }
+            flat_at(sd, g.x, 0.06, g.z, ss * 0.5, 0.0)
+        } else {
+            parts.show(m, false)
+            hide_model(sd)
+        }
+        k = k + 1
+    }
+    // the crab
+    cm = p.crab as *KitModel
+    if list.size(s.crabs) > 0 && sim.hyp(sim.crab_at(s, 0).x, sim.crab_at(s, 0).z) < r + 0.6 {
+        cr = sim.crab_at(s, 0)
+        parts.show(cm, true)
+        snap = 0.5 + 0.5 * sin(cr.ph * 1.4)
+        if cr.cd > 0.0 { snap = 1.0 }
+        parts.shift(cm, "claw_l", 0.0, 0.0, snap * 0.12)
+        parts.shift(cm, "claw_r", 0.0, 0.0, snap * 0.12)
+        bob = fabs_of(sin(cr.ph)) * 0.13
+        q = core.quat_mul(yaw(cr.h), core.quat_rotate(cr.flip * 2.6, core.vec3(1.0, 0.0, 0.0)))
+        parts.place(cm, core.vec3(cr.x, bob - cr.flip * 0.35 + cr.flip * 1.2, cr.z), q)
+    } else {
+        parts.show(cm, false)
+    }
+    // crates
+    kind = 0
+    while kind < cups.POWS {
+        pool = list.get_raw(p.crates, kind) as *KitPool
+        used = 0
+        k = 0
+        while k < list.size(s.crates) {
+            cb = sim.crate_at(s, k)
+            if cb.kind == kind && used < N_CRATES {
+                y = cb.y
+                if cb.landed { y = cb.y + sin(cb.t * 3.0) * 0.12 }
+                sz = 1.0
+                if cb.life < 2.5 { sz = sim.clamp(cb.life / 2.5, 0.0, 1.0) }
+                parts.put(pool, used, core.vec3(cb.x, y, cb.z), core.vec3(sz, sz, sz), yaw(cb.t * 1.8), 0xffffff)
+                used = used + 1
+            }
+            k = k + 1
+        }
+        parts.drop_from(pool, used)
+        kind = kind + 1
+    }
+    marks = p.crate_marks as *KitPool
+    k = 0
+    while k < list.size(s.crates) && k < 16 {
+        cb = sim.crate_at(s, k)
+        sc = 1.0
+        if !cb.landed { sc = sim.clamp(1.6 - cb.y * 0.06, 0.6, 1.6) }
+        parts.put(marks, k, core.vec3(cb.x, 0.03, cb.z), core.vec3(sc, 1.0, sc), none_q(), cups.pow(cb.kind).hex)
+        k = k + 1
+    }
+    parts.drop_from(marks, k)
+    // the bomb over its carrier
+    bomb = p.bomb as *KitModel
+    br = p.bomb_ring as *Model
+    if s.pot_on && sim.car(s, s.pot_car).alive && !sim.car(s, s.pot_car).in_sea {
+        c = sim.car(s, s.pot_car)
+        kf = sim.clamp(s.pot_t / sim.POT_FUSE, 0.0, 1.0)
+        fast = 6.0 + (1.0 - kf) * 18.0
+        pulse = 1.0 + sin(t * fast) * (0.08 + (1.0 - kf) * 0.16)
+        dl = sim.hyp(c.x, c.z)
+        cd = 0.0
+        if dl > 0.4 { cd = 1.0 / dl }
+        parts.show(bomb, true)
+        sc = 1.25 * pulse
+        if c.falling { sc = sc * 0.6 }
+        parts.resize(bomb, sc)
+        parts.place(bomb, core.vec3(c.x - c.x * cd * 0.9, c.y + 3.75 * c.scl + sin(t * 4.2) * 0.13, c.z - c.z * cd * 0.9), yaw(t * 2.1))
+        core.model_set_position(br, c.x, 0.06, c.z)
+        rs = 1.0 + sin(t * fast * 0.5) * 0.06
+        core.model_set_scale(br, rs, 1.0, rs)
+    } else {
+        parts.show(bomb, false)
+        hide_model(br)
+    }
+    // the hot seat
+    seat = p.seat as *KitModel
+    if s.seat_on {
+        parts.show(seat, true)
+        parts.place(seat, core.vec3(s.seat_x, s.seat_y, s.seat_z), yaw(s.seat_ph * 0.5))
+        sp = 0.5
+        if s.seat_holder != sim.NOBODY { sp = 1.4 }
+        flat_at(p.seat_ring as *Model, s.seat_x, 0.05, s.seat_z, 1.0, s.seat_ph * sp)
+    } else {
+        parts.show(seat, false)
+        hide_model(p.seat_ring as *Model)
+    }
+    // the surf: its crest and its painted lane
+    crest = p.crest as *KitModel
+    lane = p.lane as *Model
+    if s.surge_on {
+        parts.show(crest, true)
+        w = sim.clamp(r * 2.0 + 5.0, 6.0, 30.0) / 13.0
+        parts.resize(crest, 1.0)
+        pp = s.surge_p
+        // the crest faces the way it rolls; its width across the plate
+        q = yaw(atan2(s.surge_dx, s.surge_dz))
+        parts.resize(crest, w)
+        lift = 0.0
+        if s.surge_st == sim.WARN { lift = 0.0 - 0.6 + 0.3 * sin(t * 9.0) }
+        parts.place(crest, core.vec3(s.surge_dx * pp, lift, s.surge_dz * pp), q)
+        al = 0.55 + 0.35 * fabs_of(sin(t * 6.5))
+        if s.surge_st == sim.RUN { al = sim.clamp(1.0 - (pp + r) / (r * 2.0 + 6.0), 0.0, 1.0) * 0.55 }
+        core.model_set_alpha(lane, al)
+        core.model_set_position(lane, 0.0, 0.05, 0.0)
+        core.model_set_rotation(lane, yaw(atan2(0.0 - s.surge_dz, s.surge_dx)))
+        core.model_set_scale(lane, r * 2.0 + 5.0, 1.0, sim.SURGE_BAND * 2.15)
+    } else {
+        parts.show(crest, false)
+        hide_model(lane)
+    }
+    // the bounty crown
+    crown = p.crown as *KitModel
+    if s.bounty != sim.NOBODY && sim.car(s, s.bounty).alive && !sim.car(s, s.bounty).in_sea {
+        c = sim.car(s, s.bounty)
+        parts.show(crown, true)
+        sc = 1.4 * (1.0 + sin(t * 5.2) * 0.07)
+        if c.falling { sc = sc * 0.7 }
+        parts.resize(crown, sc)
+        parts.place(crown, core.vec3(c.x, c.y + 3.25 * c.scl + sin(t * 3.1) * 0.13, c.z), yaw(t * 1.4))
+    } else {
+        parts.show(crown, false)
+    }
+    // your pennant
+    pen = p.pennant as *KitModel
+    me = sim.player(s)
+    if me.alive && !me.in_sea && me.active {
+        parts.show(pen, true)
+        sc = 1.2 * (1.0 + sin(t * 4.6) * 0.05)
+        if me.falling { sc = sc * 0.72 }
+        parts.resize(pen, sc)
+        parts.place(pen, core.vec3(me.x, me.y + 2.9 * me.scl + sin(t * 3.4) * 0.15, me.z), yaw(t * 1.2))
+    } else {
+        parts.show(pen, false)
+    }
+    // the ring pulses
+    k = 0
+    while k < list.size(s.rings) {
+        rg = sim.ring_at(s, k)
+        u = list.get_raw(p.pulses, p.next) as *Pulse
+        p.next = (p.next + 1) % N_RINGS
+        u.x = rg.x
+        u.z = rg.z
+        u.y = rg.y
+        u.hex = rg.hex
+        u.s0 = rg.s0
+        u.s1 = rg.s1
+        u.dur = rg.dur
+        u.age = 0.0
+        k = k + 1
+    }
+    rp = p.rings as *KitPool
+    k = 0
+    while k < N_RINGS {
+        u = list.get_raw(p.pulses, k) as *Pulse
+        if u.age < u.dur {
+            u.age = u.age + dt
+            kk = sim.clamp(u.age / u.dur, 0.0, 1.0)
+            e = 1.0 - (1.0 - kk) * (1.0 - kk)
+            sz = u.s0 + (u.s1 - u.s0) * e
+            fade = (1.0 - kk) * 0.9
+            col = lin(u.hex)
+            parts.move(rp, k, core.vec3(u.x, u.y + 0.03, u.z), core.vec3(sz, 1.0, sz), none_q())
+            parts.tint(rp, k, col.x * fade, col.y * fade, col.z * fade)
+        } else {
+            parts.drop(rp, k)
+        }
+        k = k + 1
+    }
+}
+
+fabs_of(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}

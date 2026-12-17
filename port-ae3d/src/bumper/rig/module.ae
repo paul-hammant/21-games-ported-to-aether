@@ -1,0 +1,329 @@
+// bumper.rig: the original's box-fitting camera. In play it looks down the
+// island from the front (a 0.80 rad pitch, 41 degrees), and fits the box
+// of what matters into the part of the screen no HUD sits on: the lip (a
+// ring opened out to the teeter zone while a car hangs over it), the base
+// of the island under it, and every live car with room for its pennant.
+// It pulls back at once and eases back in. When you go over the lip it
+// commits to your fall (the death cam); while you are out it watches the
+// toy most likely to win. On the title it orbits slowly and puts the whole
+// island in the free two thirds of the screen beside the menu.
+//
+//     r = rig.new_rig()
+//     rig.step(r, s, menu, aspect, dt)    // then r.px.. (eye), r.lx.. (look at), r.fov
+
+import std.list
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+
+const PI = 3.141592653589793
+const BASE_FOV = 41.0
+const PITCH = 0.80
+
+struct Rig {
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    fov: float
+    d: float
+    orbit: float
+    kick: float             // the boost's fov kick
+    shake_x: float
+    shake_y: float
+    started: bool
+    // the safe rect, as shares of the screen (left, top, right, bottom)
+    sl: float
+    st: float
+    sr: float
+    sb: float
+    pts: ptr                // float[3 * 200], the fit's points
+    n: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+new_rig() -> *Rig {
+    r = heap.new(Rig)
+    r.fov = BASE_FOV
+    r.d = 22.0
+    r.orbit = 0.6
+    r.pts = calloc(600, 8)
+    return r
+}
+
+clamp(v: float, lo: float, hi: float) -> float { return sim.clamp(v, lo, hi) }
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+pt(r: *Rig, x: float, y: float, z: float) {
+    if r.n >= 200 { return }
+    p = r.pts as float[]
+    p[r.n * 3] = x
+    p[r.n * 3 + 1] = y
+    p[r.n * 3 + 2] = z
+    r.n = r.n + 1
+}
+
+struct Fit {
+    tx: float
+    ty: float
+    tz: float
+    d: float
+}
+
+// The pivot and the distance that fit every point in the safe rect, seen
+// from the front at `pitch` (the original's frameSolve, a few passes).
+solve(r: *Rig, tx0: float, ty0: float, tz0: float, d0: float, pitch: float, fov: float, aspect: float) -> Fit {
+    tan_h = tan(fov * PI / 360.0)
+    sp = sin(pitch)
+    cp = cos(pitch)
+    // the camera's axes: forward, right, up
+    fy = 0.0 - sp
+    fz = 0.0 - cp
+    uy = cp
+    uz = 0.0 - sp
+    // the safe rect in NDC
+    nx0 = r.sl * 2.0 - 1.0
+    nx1 = r.sr * 2.0 - 1.0
+    ny0 = 1.0 - r.sb * 2.0
+    ny1 = 1.0 - r.st * 2.0
+    tx = tx0
+    ty = ty0
+    tz = tz0
+    d = d0
+    pass = 0
+    p = r.pts as float[]
+    while pass < 6 {
+        ex = tx
+        ey = ty + sp * d
+        ez = tz + cp * d
+        lo_x = 1.0e9
+        hi_x = 0.0 - 1.0e9
+        lo_y = 1.0e9
+        hi_y = 0.0 - 1.0e9
+        k = 0
+        while k < r.n {
+            vx = p[k * 3] - ex
+            vy = p[k * 3 + 1] - ey
+            vz = p[k * 3 + 2] - ez
+            z = vy * fy + vz * fz
+            if z < 0.5 { z = 0.5 }
+            x = vx / (z * tan_h * aspect)
+            y = (vy * uy + vz * uz) / (z * tan_h)
+            if x < lo_x { lo_x = x }
+            if x > hi_x { hi_x = x }
+            if y < lo_y { lo_y = y }
+            if y > hi_y { hi_y = y }
+            k = k + 1
+        }
+        // centre the box in the rect: slide the pivot on the camera's own axes
+        cx = (lo_x + hi_x) * 0.5 - (nx0 + nx1) * 0.5
+        cy = (lo_y + hi_y) * 0.5 - (ny0 + ny1) * 0.5
+        tx = tx + cx * d * tan_h * aspect
+        ty = ty + cy * d * tan_h * uy
+        tz = tz + cy * d * tan_h * uz
+        // and fill it: the distance by the tighter of the two ratios
+        kx = (hi_x - lo_x) / (nx1 - nx0)
+        ky = (hi_y - lo_y) / (ny1 - ny0)
+        kk = kx
+        if ky > kk { kk = ky }
+        d = d * (0.35 + 0.65 * kk)
+        if d < 8.0 { d = 8.0 }
+        pass = pass + 1
+    }
+    return Fit { tx: tx, ty: ty, tz: tz, d: d }
+}
+
+step(r: *Rig, s: *Sim, menu: bool, aspect: float, dt: float) {
+    R = s.r
+    p = sim.player(s)
+    pitch = PITCH
+    tx = 0.0
+    ty = 0.7
+    tz = 0.0
+    if menu {
+        // the title: orbiting, the island in the free area right of the menu
+        r.orbit = r.orbit + dt * 0.10
+        pitch = 0.62
+        r.sl = 0.40
+        r.st = 0.07
+        r.sr = 0.96
+        r.sb = 0.93
+        r.n = 0
+        k = 0
+        while k < 24 {
+            a = (k as float) / 24.0 * 2.0 * PI
+            pt(r, cos(a) * (R + 1.5), 0.15, sin(a) * (R + 1.5))
+            pt(r, cos(a) * R * 0.9, 0.0 - 2.4, sin(a) * R * 0.9)
+            k = k + 1
+        }
+        f = solve(r, 0.0, 0.4, 0.0, R * 2.4, pitch, BASE_FOV + 2.0, aspect)
+        // the fit was made looking from +z; turned to the orbit's side
+        ca = cos(r.orbit)
+        sa = sin(r.orbit)
+        place(r, f.tx * ca + f.tz * sa, f.ty, 0.0 - f.tx * sa + f.tz * ca, f.d, pitch, r.orbit, BASE_FOV + 2.0, dt, true)
+        return
+    }
+    r.sl = 0.01
+    r.st = 0.14
+    r.sr = 0.99
+    r.sb = 0.94
+    // the focus: you weigh most, the others share the rest, the middle pulls
+    spectate = sim.NOBODY
+    if s.is_out {
+        bw = 0.0 - 1.0e9
+        k = 0
+        while k < cups.TOYS {
+            c = sim.car(s, k)
+            if c.alive && !c.falling {
+                v = (c.wins as float) * 10.0 - sim.hyp(c.x, c.z) / R * 2.0
+                if c.last_hit == 0 { v = v + 6.0 }
+                if v > bw {
+                    bw = v
+                    spectate = k
+                }
+            }
+            k = k + 1
+        }
+    }
+    fx = 0.0
+    fz = 0.0
+    ws = 0.5
+    over_lip = false
+    spread = 0.0
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        if c.alive && !c.in_sea {
+            w = 0.8
+            if k == 0 { w = 2.15 }
+            if k == spectate { w = 3.2 }
+            fx = fx + c.x * w
+            fz = fz + c.z * w
+            ws = ws + w
+            if (c.teeter_t > 0.0 || c.falling) && sim.hyp(c.x, c.z) > R - 2.4 { over_lip = true }
+            q = k + 1
+            while q < cups.TOYS {
+                o = sim.car(s, q)
+                if o.alive {
+                    dd = sim.hyp(c.x - o.x, c.z - o.z)
+                    if dd > spread { spread = dd }
+                }
+                q = q + 1
+            }
+        }
+        k = k + 1
+    }
+    tx = fx / ws
+    tz = fz / ws
+    tight = clamp(1.0 - spread * 0.5 / (R * 1.45), 0.0, 1.0)
+    lean = tight * 0.09 * R
+    if over_lip { lean = 0.0 }
+    fl = sim.hyp(tx, tz)
+    if fl > 0.001 {
+        m = fl
+        if lean < m { m = lean }
+        tx = tx * m / fl
+        tz = tz * m / fl
+    }
+    // the fit: the lip (opened to the teeter zone when someone hangs over
+    // it), the island's base, every live car
+    r.n = 0
+    anchor = R * 1.035
+    if over_lip { anchor = R + 2.3 }
+    k = 0
+    while k < 24 {
+        a = (k as float) / 24.0 * 2.0 * PI
+        pt(r, cos(a) * anchor, 0.15, sin(a) * anchor)
+        k = k + 1
+    }
+    if !over_lip {
+        k = 0
+        while k < 10 {
+            a = (k as float) / 10.0 * 2.0 * PI
+            pt(r, cos(a) * R * 0.9, 0.0 - 2.35, sin(a) * R * 0.9)
+            // the circus skirt's hem, nearer the camera than the belly
+            pt(r, cos(a) * (R + 0.4), 0.0 - 1.95, sin(a) * (R + 0.4))
+            k = k + 1
+        }
+    }
+    pt(r, 0.0, 0.6, 0.0)
+    k = 0
+    while k < cups.TOYS {
+        c = sim.car(s, k)
+        if c.alive && !c.in_sea && !(c.falling && c.y < 0.0 - 3.0) {
+            cy = clamp(c.y, 0.0, 2.2)
+            q = 0
+            while q < 4 {
+                a = (q as float) * PI / 2.0 + 0.78
+                pt(r, c.x + cos(a) * 2.5 * c.scl, 0.12, c.z + sin(a) * 2.5 * c.scl)
+                q = q + 1
+            }
+            pt(r, c.x, cy + 2.35 * c.scl, c.z)
+        }
+        k = k + 1
+    }
+    tan_h = tan(BASE_FOV * PI / 360.0)
+    asp = aspect
+    if asp < 0.75 { asp = 0.75 }
+    guess = R * 1.5
+    if R / (tan_h * asp) * 1.1 > guess { guess = R / (tan_h * asp) * 1.1 }
+    f = solve(r, tx, 0.7, tz, guess, pitch, r.fov, aspect)
+    tx = f.tx
+    ty = f.ty
+    tz = f.tz
+    // the death cam: your fall gets the shot
+    dive = 0.0
+    if p.alive && !p.in_sea && (p.falling || p.teeter_t > 0.0) && sim.hyp(p.x, p.z) > R - 2.0 {
+        tx = lerp(tx, p.x, 0.82)
+        tz = lerp(tz, p.z, 0.82)
+        ty = lerp(ty, clamp(p.y, 0.0 - 7.0, 1.5) * 0.55 + 1.1, 0.75)
+        dive = R * 0.92
+        if dive < 11.0 { dive = 11.0 }
+        pitch = 0.62
+    }
+    // out at once, in gently
+    want = f.d
+    if want < 11.5 { want = 11.5 }
+    if want > r.d { r.d = want } else { r.d = lerp(r.d, want, 1.0 - exp(0.0 - 5.5 * dt)) }
+    if dive > 0.0 && r.d > dive { r.d = dive }
+    // the boost's fov kick
+    sp = sim.hyp(p.vx, p.vz)
+    want_kick = clamp(sp - 6.5, 0.0, 7.0) * 0.45
+    if p.boost_t > 0.0 { want_kick = want_kick + 3.6 }
+    if want_kick > 4.5 { want_kick = 4.5 }
+    r.kick = lerp(r.kick, want_kick, 1.0 - exp(0.0 - 7.0 * dt))
+    place(r, tx, ty, tz, r.d, pitch, 0.0, BASE_FOV - r.kick, dt, false)
+}
+
+// The eye and the look-at eased toward where the fit wants them.
+place(r: *Rig, tx: float, ty: float, tz: float, d: float, pitch: float, orbit: float, fov: float, dt: float, menu: bool) {
+    ex = tx + sin(orbit) * cos(pitch) * d
+    ey = ty + sin(pitch) * d
+    ez = tz + cos(orbit) * cos(pitch) * d
+    a = 1.0 - exp(0.0 - 22.0 * dt)
+    b = 1.0 - exp(0.0 - 18.0 * dt)
+    if !r.started || menu {
+        a = 1.0
+        b = 1.0
+        r.started = !menu
+    }
+    r.px = lerp(r.px, ex, a)
+    r.py = lerp(r.py, ey, a)
+    r.pz = lerp(r.pz, ez, a)
+    r.lx = lerp(r.lx, tx, b)
+    r.ly = lerp(r.ly, ty, b)
+    r.lz = lerp(r.lz, tz, b)
+    r.fov = fov
+}
+
+// After a cut (a new round, the title): no easing on the next frame.
+cut(r: *Rig) { r.started = false }

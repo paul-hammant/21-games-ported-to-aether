@@ -1,0 +1,631 @@
+// bumper.island: the place. A round toy island hanging over a bright sea:
+// the printed playmat (bumper.art) clipped to the floor's radius as it
+// shrinks and sinks, the tomato and cream danger stripe that always hugs
+// the lip, the cream coping stones, the circus skirt down the side, the
+// warm plastic belly with its gold knob; the sea with its splash ripples,
+// a dark pool under the island; the crowd on round rafts under parasols,
+// beach balls, ducks and sailboats out on the water; puffs of cloud below
+// the island and the sky above. The light: the sun up behind the island
+// so every toy throws its shadow toward the camera, a cool rim, a warm
+// kick from below; a whisper of bloom, a warm grade.
+//
+//     pl = island.build(e)
+//     island.frame(pl, r, time, cheer, dt)    // the floor's radius now, the crowd's cheer
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.water
+import ae3d.water (Simulation)
+import ae3d.ripples
+import ae3d.ripples (Ripples)
+import kit.look
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import kit.rng
+import kit.rng (KitRng)
+import bumper.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+const SEA_Y = 0.0 - 17.0
+const MAT_SEG = 120
+const N_SKIRT = 64
+const N_CURB = 48
+const N_POD = 8
+const N_CLOUD = 34
+const N_DEBRIS = 90
+
+struct Floater {
+    a: float
+    r: float
+    y: float
+    s: float
+    spin: float
+    ph: float
+}
+
+struct Debris {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    rx: float
+    ry: float
+    spin: float
+    sx: float
+    sy: float
+    sz: float
+    life: float
+}
+
+struct Island {
+    e: ptr
+    mat: ptr                // *Model: the printed disc, its rim at the floor's radius
+    stripe: ptr             // *Model: the danger ring
+    belly: ptr              // *Model
+    band: ptr               // *Model: the collar
+    side: ptr               // *Model: the under-skirt
+    knob: ptr
+    shade: ptr              // *Model: the dark pool under the island
+    shade2: ptr
+    shade3: ptr
+    skirt: ptr              // *KitPool
+    curb: ptr               // *KitPool
+    sea: ptr                // *Simulation
+    waves: ptr              // *Ripples
+    drawn_r: float
+    // the sea's toys and the crowd
+    floaters: ptr           // list of *Floater: balls 0..3, ducks 4..6, boats 7..10
+    ball_pool: ptr
+    duck_pool: ptr
+    hull_pool: ptr
+    sail_pool: ptr
+    rafts: ptr              // *KitPool: the ring, the rim, the parasol, the pole, two fans each
+    raft_rims: ptr
+    parasols: ptr
+    poles: ptr
+    fans: ptr
+    heads: ptr
+    pod_a: ptr              // float[N_POD]
+    pod_ph: ptr
+    pod_s: ptr
+    clouds: ptr             // *KitPool
+    debris: ptr             // *KitPool
+    bits: ptr               // list of *Debris, N_DEBRIS
+    next_bit: int
+    key: ptr                // *Light
+    rim: ptr
+    kick: ptr
+}
+
+lin(hex: int) -> Vec3 { return look.colour(hex) }
+
+upright() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+yaw(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+plastic(m: *Model, hex: int, rough: float, coat: float) {
+    c = lin(hex)
+    core.model_plastic(m, c.x, c.y, c.z, rough)
+    if coat > 0.0 { core.model_set_clearcoat(m, coat, 0.08) }
+}
+
+// The playmat: a disc whose rim is moved to the floor's radius, its picture
+// pinned to the world so the print does not shrink with it.
+mat_mesh() -> *Model {
+    m = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    core.mesh_push_vertex(m.mesh, core.vec3(0.0, 0.0, 0.0), 0.5, 0.5, up)
+    k = 0
+    while k <= MAT_SEG {
+        a = (k as float) / (MAT_SEG as float) * TAU
+        core.mesh_push_vertex(m.mesh, core.vec3(cos(a), 0.0, sin(a)), 0.5, 0.5, up)
+        k = k + 1
+    }
+    k = 0
+    while k < MAT_SEG {
+        core.mesh_push_triangle(m.mesh, 0, k + 2, k + 1)
+        k = k + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The danger stripe: a ring from 1.62 inside the lip out to it, its
+// picture going round twelve times (24 wedges).
+stripe_mesh() -> *Model {
+    m = core.model_new()
+    up = core.vec3(0.0, 1.0, 0.0)
+    k = 0
+    while k <= MAT_SEG {
+        u = (k as float) / (MAT_SEG as float) * 12.0
+        a = (k as float) / (MAT_SEG as float) * TAU
+        core.mesh_push_vertex(m.mesh, core.vec3(cos(a), 0.0, sin(a)), u, 0.0, up)
+        core.mesh_push_vertex(m.mesh, core.vec3(cos(a), 0.0, sin(a)), u, 1.0, up)
+        k = k + 1
+    }
+    k = 0
+    while k < MAT_SEG {
+        i = k * 2
+        core.mesh_push_triangle(m.mesh, i, i + 1, i + 3)
+        core.mesh_push_triangle(m.mesh, i, i + 3, i + 2)
+        k = k + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The mat and the stripe moved to a radius.
+reshape(pl: *Island, r: float) {
+    m = pl.mat as *Model
+    k = 0
+    while k <= MAT_SEG {
+        a = (k as float) / (MAT_SEG as float) * TAU
+        x = cos(a) * r
+        z = sin(a) * r
+        core.mesh_set_position(m.mesh, k + 1, core.vec3(x, 0.0, z))
+        core.mesh_set_uv(m.mesh, k + 1, 0.5 + x / (2.0 * art.R0), 0.5 + z / (2.0 * art.R0))
+        k = k + 1
+    }
+    core.model_geometry_changed(m)
+    core.model_recalculate_bounds(m)
+    s = pl.stripe as *Model
+    r_in = r - 1.84
+    if r_in < 0.3 { r_in = 0.3 }
+    k = 0
+    while k <= MAT_SEG {
+        a = (k as float) / (MAT_SEG as float) * TAU
+        core.mesh_set_position(s.mesh, k * 2, core.vec3(cos(a) * r_in, 0.0, sin(a) * r_in))
+        core.mesh_set_position(s.mesh, k * 2 + 1, core.vec3(cos(a) * r, 0.0, sin(a) * r))
+        k = k + 1
+    }
+    core.model_geometry_changed(s)
+    core.model_recalculate_bounds(s)
+    core.model_set_scale(pl.belly as *Model, r, 1.0, r)
+    core.model_set_scale(pl.band as *Model, r, 1.0, r)
+    core.model_set_scale(pl.side as *Model, r, 1.0, r)
+    core.model_set_scale(pl.knob as *Model, r * 0.135, r * 0.085, r * 0.135)
+    core.model_set_scale(pl.shade as *Model, r * 2.3, 1.0, r * 2.3)
+    core.model_set_scale(pl.shade2 as *Model, r * 2.3, 1.0, r * 2.3)
+    core.model_set_scale(pl.shade3 as *Model, r * 2.3, 1.0, r * 2.3)
+    // the circus skirt, panels overlapping so there is no gap
+    sk = pl.skirt as *KitPool
+    k = 0
+    while k < N_SKIRT {
+        a = (k as float) / (N_SKIRT as float) * TAU
+        w = TAU * r / (N_SKIRT as float) * 1.2
+        hex = 0xfff6e6
+        if k % 2 == 1 { hex = 0xff5a4d }
+        parts.put(sk, k, core.vec3(cos(a) * (r + 0.30), 0.0 - 0.92, sin(a) * (r + 0.30)), core.vec3(w, 2.0, 0.6), yaw(PI / 2.0 - a), hex)
+        k = k + 1
+    }
+    // the coping: a ring of chunky cream stones on the lip
+    cb = pl.curb as *KitPool
+    k = 0
+    while k < N_CURB {
+        a = (k as float) / (N_CURB as float) * TAU
+        w = TAU * r / (N_CURB as float) * 1.12
+        hex = 0xffeed2
+        if k % 2 == 1 { hex = 0xfff6e6 }
+        parts.put(cb, k, core.vec3(cos(a) * (r + 0.06), 0.12, sin(a) * (r + 0.06)), core.vec3(w, 0.5, 0.9), yaw(PI / 2.0 - a), hex)
+        k = k + 1
+    }
+    pl.drawn_r = r
+}
+
+added(e: *Engine, m: *Model, name: string) -> *Model {
+    core.model_set_name(m, name)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+// The light and the look: the hour's sky, the sun behind the island.
+light(pl: *Island, e: *Engine) {
+    look.set(e) {
+        hour(14.0)
+        exposure(core.env_float("BUMPER_EXPOSURE", 0.25))
+        bloom(core.env_float("BUMPER_BLOOM", 1.6), 0.18)
+        clouds(0.30, 0.5)
+        contact(0.5, 0.8)
+        shadows(60.0)
+    }
+    key = engine.engine_light(e)
+    if key != null {
+        key.direction = core.v3_normalize(core.vec3(0.0 - 0.52, 0.70, 0.0 - 0.49))
+        key.color = lin(0xfff2d4)
+        key.intensity = core.env_float("BUMPER_SUN", 3.4)
+        pl.key = key as ptr
+    }
+    rim = core.light_directional(core.v3_normalize(core.vec3(16.0, 9.0, 30.0)), lin(0xa9dcff), 0.9)
+    engine.engine_add_light(e, rim)
+    pl.rim = rim as ptr
+    kick = core.light_directional(core.v3_normalize(core.vec3(0.0 - 18.0, 0.0 - 6.0, 0.0 - 12.0)), lin(0xffab63), 0.4)
+    engine.engine_add_light(e, kick)
+    pl.kick = kick as ptr
+    engine.engine_set_shadows(e, true)
+    engine.engine_set_clear_color(e, 0.22, 0.55, 0.85)
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.4)
+    core.camera_set_far(cam, 1400.0)
+}
+
+// The sea: the engine's water, a toy blue, its ripples for the splashes.
+sea(pl: *Island, e: *Engine) {
+    sea = water.simulation_new(700.0, 0.05)
+    water.simulation_set_wave_scale(sea, 90.0)
+    c = lin(0x1592d8)
+    water.simulation_set_color(sea, c.x * 0.55, c.y * 0.6, c.z * 0.7)
+    water.simulation_set_sky_capture(sea, true)
+    water.simulation_set_reflection(sea, 0.45)
+    water.simulation_set_normal_strength(sea, 1.2)
+    water.simulation_set_opacity(sea, 1.0)
+    // without a shore's depth fade the body is not drawn at all (ENGINE_GAPS)
+    water.simulation_set_shore(sea, 0.4, 0.0)
+    water.simulation_set_foam(sea, true, 0.6)
+    water.simulation_set_crest_light(sea, 0.6, 0.95, 1.0, 0.5)
+    waves = ripples.ripples_new(256, 120.0, 0.0, 0.0)
+    water.simulation_set_ripples(sea, waves)
+    surface = water.simulation_build(sea, 256)
+    if surface != null {
+        core.model_set_position(surface, 0.0, SEA_Y, 0.0)
+        core.model_set_casts_shadow(surface, false)
+        engine.engine_add_model(e, surface)
+        pl.sea = sea as ptr
+        pl.waves = waves as ptr
+    }
+    // a dark pool on the water under the island, so it sits in the sea
+    // (three discs, each fainter and wider, for a soft edge)
+    shade = pool_disc(e, 0.55, 0.16, 0.12)
+    _s2 = pool_disc(e, 0.8, 0.12, 0.14)
+    pl.shade2 = _s2 as ptr
+    _s3 = pool_disc(e, 1.0, 0.08, 0.16)
+    pl.shade3 = _s3 as ptr
+    pl.shade = shade as ptr
+}
+
+pool_disc(e: *Engine, size: float, alpha: float, lift: float) -> *Model {
+    shade = shapes.disc(size, 48)
+    core.model_set_name(shade, "Island pool")
+    sc = lin(0x03305c)
+    core.model_matte(shade, sc.x, sc.y, sc.z)
+    core.model_set_alpha(shade, alpha)
+    core.model_set_blend(shade, core.BLEND_ALPHA)
+    core.model_set_casts_shadow(shade, false)
+    core.model_set_position(shade, 0.0, SEA_Y + lift, 0.0)
+    engine.engine_add_model(e, shade)
+    return shade
+}
+
+// A splash where something hits the sea.
+splash(pl: *Island, x: float, z: float, size: float) {
+    if pl.waves == null { return }
+    ripples.ripples_disturb(pl.waves as *Ripples, x, z, 1.2 * size, 0.5 * size)
+}
+
+// The island itself.
+body(pl: *Island, e: *Engine) {
+    m = mat_mesh()
+    core.model_set_texture(m, art.MAT)
+    core.model_plastic(m, 1.0, 1.0, 1.0, 0.82)
+    core.model_set_position(m, 0.0, 0.002, 0.0)
+    pl.mat = added(e, m, "Playmat") as ptr
+    s = stripe_mesh()
+    core.model_set_texture(s, art.STRIPE)
+    core.model_plastic(s, 1.0, 1.0, 1.0, 0.6)
+    core.model_set_position(s, 0.0, 0.012, 0.0)
+    pl.stripe = added(e, s, "Danger stripe") as ptr
+    belly = shapes.frustum(1.0, 0.52, 2.4, 44)
+    plastic(belly, 0xffe0bd, 0.66, 0.0)
+    core.model_set_position(belly, 0.0, 0.0 - 1.30, 0.0)
+    core.model_set_casts_shadow(belly, false)
+    pl.belly = added(e, belly, "Island belly") as ptr
+    band = shapes.frustum_open(1.0, 1.012, 0.34, 48)
+    plastic(band, 0xfff6e6, 0.42, 0.5)
+    core.model_set_double_sided(band, true)
+    core.model_set_position(band, 0.0, 0.0 - 0.20, 0.0)
+    core.model_set_casts_shadow(band, false)
+    pl.band = added(e, band, "Island collar") as ptr
+    side = shapes.frustum_open(1.0, 1.0, 1.5, 40)
+    plastic(side, 0xf2c79e, 0.55, 0.0)
+    core.model_set_double_sided(side, true)
+    core.model_set_position(side, 0.0, 0.0 - 0.78, 0.0)
+    core.model_set_casts_shadow(side, false)
+    pl.side = added(e, side, "Island side") as ptr
+    knob = loader.sphere(1.0, 24, 16)
+    plastic(knob, 0xffc72e, 0.28, 1.0)
+    core.model_set_position(knob, 0.0, 0.0 - 2.55, 0.0)
+    core.model_set_casts_shadow(knob, false)
+    pl.knob = added(e, knob, "Island knob") as ptr
+    stone = shapes.rounded_box(1.0, 1.0, 1.0, 0.09, 2)
+    core.model_set_casts_shadow(stone, false)
+    pl.skirt = parts.pool(e, "Circus skirt", stone, N_SKIRT) as ptr
+    core.model_set_pbr(stone, 0.0, 0.62)
+    stone2 = shapes.rounded_box(1.0, 1.0, 1.0, 0.09, 2)
+    core.model_set_casts_shadow(stone2, false)
+    pl.curb = parts.pool(e, "Coping", stone2, N_CURB) as ptr
+    core.model_set_pbr(stone2, 0.0, 0.4)
+    core.model_set_clearcoat(stone2, 0.65, 0.22)
+    chunk = shapes.rounded_box(1.0, 1.0, 1.0, 0.09, 2)
+    pl.debris = parts.pool(e, "Debris", chunk, N_DEBRIS) as ptr
+    core.model_set_pbr(chunk, 0.0, 0.5)
+    pl.bits = list.new()
+    k = 0
+    while k < N_DEBRIS {
+        list.add_raw(pl.bits, heap.new(Debris) as ptr)
+        k = k + 1
+    }
+}
+
+// The crowd on rafts, and the toys on the water.
+floaters(pl: *Island, e: *Engine) {
+    g = rng.seeded(1188)
+    pl.floaters = list.new()
+    k = 0
+    while k < 11 {
+        f = heap.new(Floater)
+        f.a = rng.unit(g) * TAU
+        f.ph = rng.unit(g) * TAU
+        f.spin = rng.between(g, 0.0 - 1.0, 1.0)
+        if k < 4 {
+            f.r = rng.between(g, 58.0, 96.0)
+            f.s = rng.between(g, 1.5, 2.4)
+            f.y = SEA_Y + 0.6
+        } else if k < 7 {
+            f.r = rng.between(g, 62.0, 104.0)
+            f.s = rng.between(g, 1.6, 2.2)
+            f.y = SEA_Y + 0.4
+        } else {
+            f.r = rng.between(g, 150.0, 260.0)
+            f.s = rng.between(g, 5.0, 8.0)
+            f.y = SEA_Y + 0.5
+        }
+        list.add_raw(pl.floaters, f as ptr)
+        k = k + 1
+    }
+    bm = loader.sphere(1.0, 22, 16)
+    core.model_set_texture(bm, art.BALL)
+    pl.ball_pool = parts.pool(e, "Sea balls", bm, 4) as ptr
+    gloss(bm)
+    duck = shapes.empty()
+    shapes.add(duck, loader.sphere(1.0, 14, 10), core.vec3(0.0, 0.0, 0.0), core.vec3(0.9, 0.62, 1.1), upright())
+    shapes.add(duck, loader.sphere(1.0, 14, 10), core.vec3(0.0, 0.62, 0.62), core.vec3(0.46, 0.46, 0.46), upright())
+    shapes.add(duck, loader.sphere(1.0, 10, 8), core.vec3(0.0, 0.56, 1.12), core.vec3(0.22, 0.10, 0.26), upright())
+    duck = shapes.done(duck)
+    pl.duck_pool = parts.pool(e, "Ducks", duck, 3) as ptr
+    gloss(duck)
+    hull = shapes.empty()
+    shapes.add(hull, shapes.rounded_box(1.0, 0.5, 2.6, 0.2, 2), core.vec3(0.0, 0.1, 0.0), core.vec3(1.0, 1.0, 1.0), upright())
+    shapes.add(hull, shapes.frustum(0.05, 0.05, 2.8, 6), core.vec3(0.0, 1.6, 0.0), core.vec3(1.0, 1.0, 1.0), upright())
+    hull = shapes.done(hull)
+    pl.hull_pool = parts.pool(e, "Boats", hull, 4) as ptr
+    gloss(hull)
+    sail = shapes.empty()
+    shapes.add(sail, shapes.cone(1.0, 2.4, 3), core.vec3(0.0, 1.7, 0.2), core.vec3(0.5, 1.0, 0.05), upright())
+    sail = shapes.done(sail)
+    pl.sail_pool = parts.pool(e, "Sails", sail, 4) as ptr
+    // the crowd
+    pl.pod_a = calloc(N_POD, 8)
+    pl.pod_ph = calloc(N_POD, 8)
+    pl.pod_s = calloc(N_POD, 8)
+    k = 0
+    while k < N_POD {
+        (pl.pod_a as float[])[k] = (k as float) / (N_POD as float) * TAU + 0.31
+        (pl.pod_ph as float[])[k] = rng.unit(g) * TAU
+        (pl.pod_s as float[])[k] = rng.between(g, 0.95, 1.12)
+        k = k + 1
+    }
+    raft = shapes.torus(1.0, 0.40, 22, 12)
+    pl.rafts = parts.pool(e, "Rafts", raft, N_POD) as ptr
+    gloss(raft)
+    rim = shapes.torus(1.0, 0.20, 22, 10)
+    pl.raft_rims = parts.pool(e, "Raft rims", rim, N_POD) as ptr
+    gloss(rim)
+    umb = shapes.cone(1.0, 0.52, 14)
+    core.model_set_texture(umb, art.PARASOL)
+    pl.parasols = parts.pool(e, "Parasols", umb, N_POD) as ptr
+    pole = shapes.frustum(0.055, 0.055, 1.0, 6)
+    pl.poles = parts.pool(e, "Parasol poles", pole, N_POD) as ptr
+    fan = shapes.empty()
+    shapes.add(fan, loader.sphere(1.0, 12, 8), core.vec3(0.0, 0.0, 0.0), core.vec3(0.36, 0.44, 0.36), upright())
+    fan = shapes.done(fan)
+    pl.fans = parts.pool(e, "Crowd", fan, N_POD * 2) as ptr
+    gloss(fan)
+    head = loader.sphere(1.0, 12, 8)
+    pl.heads = parts.pool(e, "Crowd heads", head, N_POD * 2) as ptr
+    // clouds: a low deck under the island, a bank on the horizon
+    puff = shapes.empty()
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(0.0, 0.0, 0.0), core.vec3(1.0, 0.74, 0.9), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(1.05, 0.0 - 0.10, 0.2), core.vec3(0.8, 0.59, 0.72), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(0.0 - 1.02, 0.0 - 0.08, 0.0 - 0.1), core.vec3(0.74, 0.55, 0.67), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(0.46, 0.44, 0.0 - 0.15), core.vec3(0.64, 0.47, 0.58), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(0.0 - 0.52, 0.38, 0.2), core.vec3(0.6, 0.44, 0.54), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(1.74, 0.0 - 0.18, 0.1), core.vec3(0.52, 0.38, 0.47), upright())
+    shapes.add(puff, loader.sphere(1.0, 14, 10), core.vec3(0.0 - 1.72, 0.0 - 0.16, 0.05), core.vec3(0.48, 0.36, 0.43), upright())
+    puff = shapes.done(puff)
+    core.model_set_casts_shadow(puff, false)
+    pl.clouds = parts.pool(e, "Clouds", puff, N_CLOUD) as ptr
+    cw = lin(0xdff3ff)
+    core.model_set_emissive(puff, cw.x, cw.y, cw.z, 0.55)
+    k = 0
+    while k < N_CLOUD {
+        far = k >= 16
+        a = 0.0
+        rad = 0.0
+        sc = 0.0
+        y = 0.0
+        if far {
+            a = ((k - 16) as float) / 18.0 * TAU + rng.between(g, 0.0 - 0.25, 0.25)
+            rad = rng.between(g, 380.0, 660.0)
+            sc = rng.between(g, 30.0, 58.0)
+            y = SEA_Y + rng.between(g, 10.0, 26.0)
+        } else {
+            a = (k as float) / 16.0 * TAU + rng.between(g, 0.0 - 0.3, 0.3)
+            rad = rng.between(g, 120.0, 270.0)
+            sc = rng.between(g, 8.0, 15.0)
+            y = SEA_Y + rng.between(g, 2.0, 11.0)
+        }
+        parts.put(pl.clouds as *KitPool, k, core.vec3(cos(a) * rad, y, sin(a) * rad), core.vec3(sc, sc * 0.6, sc), yaw(rng.unit(g) * TAU), 0xf3fbff)
+        k = k + 1
+    }
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+gloss(m: *Model) {
+    core.model_set_pbr(m, 0.0, 0.24)
+    core.model_set_clearcoat(m, 1.0, 0.06)
+}
+
+build(e: *Engine) -> *Island {
+    art.all()
+    pl = heap.new(Island)
+    pl.e = e as ptr
+    light(pl, e)
+    sea(pl, e)
+    body(pl, e)
+    floaters(pl, e)
+    pl.drawn_r = 0.0 - 1.0
+    reshape(pl, 10.4)
+    return pl
+}
+
+// Crumbs of the edge thrown into the sea when the floor shrinks.
+crumble(pl: *Island, r: float, n: int, g: *KitRng) {
+    k = 0
+    while k < n {
+        pl.next_bit = (pl.next_bit + 1) % N_DEBRIS
+        d = list.get_raw(pl.bits, pl.next_bit) as *Debris
+        a = (k as float) / (n as float) * TAU + rng.between(g, 0.0 - 0.05, 0.05)
+        d.life = rng.between(g, 2.6, 3.6)
+        d.x = cos(a) * r
+        d.z = sin(a) * r
+        d.y = rng.between(g, 0.0 - 0.6, 0.2)
+        sp = rng.between(g, 0.6, 3.2)
+        d.vx = cos(a) * sp
+        d.vz = sin(a) * sp
+        d.vy = rng.between(g, 1.5, 5.5)
+        d.rx = rng.unit(g) * TAU
+        d.ry = rng.unit(g) * TAU
+        d.spin = rng.between(g, 0.0 - 4.0, 4.0)
+        s = rng.between(g, 0.7, 1.5)
+        d.sx = s * rng.between(g, 0.7, 1.3)
+        d.sy = s * rng.between(g, 0.5, 1.1)
+        d.sz = s * rng.between(g, 0.7, 1.3)
+        hex = 0x3aa9ff
+        u = rng.unit(g)
+        if u < 0.45 { hex = 0xff5a4d } else if u < 0.72 { hex = 0xfff6e6 }
+        parts.put(pl.debris as *KitPool, pl.next_bit, core.vec3(d.x, d.y, d.z), core.vec3(d.sx, d.sy, d.sz), yaw(d.ry), hex)
+        k = k + 1
+    }
+}
+
+// One frame of the place: the floor at radius r; the sea and its toys;
+// the crowd jumping by its cheer.
+frame(pl: *Island, r: float, t: float, cheer: float, dt: float) {
+    if fabs_of(r - pl.drawn_r) > 0.004 { reshape(pl, r) }
+    if pl.sea != null { water.simulation_update(pl.sea as *Simulation, dt) }
+    // the debris tumbles into the sea
+    db = pl.debris as *KitPool
+    k = 0
+    while k < N_DEBRIS {
+        d = list.get_raw(pl.bits, k) as *Debris
+        if d.life > 0.0 {
+            d.life = d.life - dt
+            d.vy = d.vy - 26.0 * dt
+            d.x = d.x + d.vx * dt
+            d.y = d.y + d.vy * dt
+            d.z = d.z + d.vz * dt
+            d.rx = d.rx + d.spin * dt
+            d.ry = d.ry + d.spin * 0.7 * dt
+            if d.y < SEA_Y + 0.4 {
+                d.life = 0.0
+                splash(pl, d.x, d.z, 0.5)
+            }
+            if d.life <= 0.0 { parts.drop(db, k) }
+            else {
+                q = core.quat_mul(yaw(d.ry), core.quat_rotate(d.rx, core.vec3(1.0, 0.0, 0.0)))
+                parts.move(db, k, core.vec3(d.x, d.y, d.z), core.vec3(d.sx, d.sy, d.sz), q)
+            }
+        }
+        k = k + 1
+    }
+    // the toys on the water bob and drift
+    k = 0
+    while k < 11 {
+        f = list.get_raw(pl.floaters, k) as *Floater
+        f.a = f.a + f.spin * dt * 0.05
+        x = cos(f.a) * f.r
+        z = sin(f.a) * f.r
+        bob = sin(t * 1.1 + f.ph) * 0.22
+        tilt = sin(t * 0.9 + f.ph) * 0.09
+        q = core.quat_mul(yaw(f.a + t * 0.05), core.quat_rotate(tilt, core.vec3(1.0, 0.0, 0.0)))
+        at = core.vec3(x, f.y + bob, z)
+        sz = core.vec3(f.s, f.s, f.s)
+        if k < 4 { parts.put(pl.ball_pool as *KitPool, k, at, sz, q, 0xffffff) }
+        else if k < 7 { parts.put(pl.duck_pool as *KitPool, k - 4, at, sz, q, 0xffd23f) }
+        else {
+            hx = 0x3aa9ff
+            if k % 2 == 1 { hx = 0xff5a4d }
+            parts.put(pl.hull_pool as *KitPool, k - 7, at, sz, q, hx)
+            parts.put(pl.sail_pool as *KitPool, k - 7, at, sz, q, 0xfff6e6)
+        }
+        k = k + 1
+    }
+    // the crowd orbits well out, on round rafts under parasols
+    pal = [0xff5a4d, 0xffc72e, 0x3aa9ff, 0x5fd98a]
+    k = 0
+    while k < N_POD {
+        a = (pl.pod_a as float[])[k] + dt * 0.026
+        (pl.pod_a as float[])[k] = a
+        ph = (pl.pod_ph as float[])[k]
+        s = (pl.pod_s as float[])[k]
+        rr = r + 9.5
+        if rr < 22.0 { rr = 22.0 }
+        rr = rr + sin(ph) * 0.5
+        yb = 0.0 - 1.6 + sin(t * 0.9 + ph) * 0.24
+        x = cos(a) * rr
+        z = sin(a) * rr
+        bob = sin(t * 1.3 + ph) * 0.10
+        q = yaw(0.0 - a)
+        hx = 0x3aa9ff
+        if k % 2 == 1 { hx = 0xff5a4d }
+        parts.put(pl.rafts as *KitPool, k, core.vec3(x, yb + bob, z), core.vec3(1.15 * s, 1.0 * s, 1.15 * s), q, hx)
+        parts.put(pl.raft_rims as *KitPool, k, core.vec3(x, yb + 0.10 + bob, z), core.vec3(1.15 * s, 1.0, 1.15 * s), q, 0xfff6e6)
+        bx = 0.0 - cos(a)
+        bz = 0.0 - sin(a)
+        parts.put(pl.parasols as *KitPool, k, core.vec3(x + bx * 0.80 * s, yb + 2.32 + bob, z + bz * 0.80 * s), core.vec3(1.06 * s, 1.06 * s, 1.06 * s), q, 0xffffff)
+        parts.put(pl.poles as *KitPool, k, core.vec3(x + bx * 0.80 * s, yb + 1.32 + bob, z + bz * 0.80 * s), core.vec3(1.0, 2.2 * s, 1.0), upright(), 0xfff6e6)
+        j = 0
+        while j < 2 {
+            off = ((j - 1) as float) * 0.78 + 0.39
+            sph = ph + (j as float) * 2.1
+            jump = sin(t * 9.0 + sph)
+            if jump < 0.0 { jump = 0.0 }
+            jump = jump * cheer * 0.6
+            ox = 0.0 - cos(a) * off * s
+            oz = 0.0 - sin(a) * off * s
+            yy = yb + 0.40 + bob + sin(t * 2.2 + sph) * 0.05 + jump
+            parts.put(pl.fans as *KitPool, k * 2 + j, core.vec3(x + ox, yy, z + oz), core.vec3(0.9 * s, 0.9 * s, 0.9 * s), q, pal[(k * 2 + j) % 4])
+            parts.put(pl.heads as *KitPool, k * 2 + j, core.vec3(x + ox, yy + 0.52 * 0.9 * s, z + oz), core.vec3(0.26 * s, 0.26 * s, 0.26 * s), q, 0xf9c489)
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+fabs_of(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
