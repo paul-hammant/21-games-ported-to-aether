@@ -1,0 +1,445 @@
+// lakefish.place: the lake and its shore, made in code: the engine's water
+// with its ripples, the basin and the sand, the grass and the far hills, the
+// forest, the pier with the barrel and the crate and the tackle, the lamp,
+// the rowboat, the cabin and the campfire across the water. A light (the
+// look) recolours the shore and lights the lamps.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.water
+import ae3d.water (Simulation)
+import ae3d.ripples
+import ae3d.ripples (Ripples)
+import kit.look
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import kit.rng
+import kit.rng (KitRng)
+import lakefish.mood
+import lakefish.mood (Mood)
+import lakefish.board
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+const PI = 3.14159265358979
+
+struct Place {
+    e: ptr
+    sea: ptr                    // *Simulation
+    waves: ptr                  // *Ripples
+    sea_model: ptr
+    basin: ptr                  // *Model: the lake bed up to the shore
+    sand: ptr
+    wet: ptr
+    grass: ptr
+    flame: ptr                  // *KitModel
+    rowboat: ptr                // *KitModel
+    lamp_glass: ptr             // *Model
+    lamp_light: ptr             // *Light
+    deck_fill: ptr
+    deck_fill2: ptr
+    deck_lamp: ptr
+    camp_light: ptr
+    window: ptr                 // *Model
+    boat_light: ptr
+    wake_t: float
+    t: float
+    camp_base: float
+}
+
+lin(hex: int) -> Vec3 { return look.colour(hex) }
+
+tinted(m: *Model, hex: int) -> *Model {
+    c = lin(hex)
+    core.model_matte(m, c.x, c.y, c.z)
+    return m
+}
+
+// A flat model at a height, added to the engine.
+laid(e: *Engine, m: *Model, hex: int, y: float, name: string, shadow: bool) -> *Model {
+    tinted(m, hex)
+    core.model_set_name(m, name)
+    core.model_set_position(m, 0.0, y, 0.0)
+    core.model_set_casts_shadow(m, shadow)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+glow_light(p: Vec3, hex: int, strength: float, range: float, shadows: bool) -> *Light {
+    l = core.light_point(p, lin(hex), strength, range)
+    core.light_set_shadows(l, shadows)
+    return l
+}
+
+// ── Water and shore ────────────────────────────────────────────────────
+
+lake(e: *Engine, pl: *Place) {
+    sea = water.simulation_new(150.0, 0.06)
+    water.simulation_set_wave_scale(sea, 160.0)
+    water.simulation_set_color(sea, 0.01, 0.07, 0.09)
+    water.simulation_set_sky_capture(sea, true)
+    water.simulation_set_reflection(sea, 0.6)
+    water.simulation_set_normal_strength(sea, 1.5)
+    water.simulation_set_opacity(sea, 1.0)
+    water.simulation_set_shore(sea, 0.4, 0.9)
+    water.simulation_set_foam(sea, true, 0.5)
+    waves = ripples.ripples_new(256, 120.0, 0.0, 0.0)
+    water.simulation_set_ripples(sea, waves)
+    surface = water.simulation_build(sea, 256)
+    if surface != null {
+        core.model_set_position(surface, 0.0, 0.0, 0.0)
+        engine.engine_add_model(e, surface)
+        pl.sea = sea as ptr
+        pl.waves = waves as ptr
+        pl.sea_model = surface as ptr
+    }
+    // the basin: the bed a few metres down, rising to the beach
+    bed = shapes.lathe(72) {
+        at(0.0, -3.2)
+        at(20.0, -3.2)
+        at(38.0, -2.4)
+        at(46.0, -1.0)
+        at(50.0, 0.1)
+        at(52.5, 0.55)
+    }
+    pl.basin = laid(e, bed, 0x8a7a5a, 0.0, "Basin", false) as ptr
+    pl.sand = laid(e, shapes.ring(51.0, 63.0, 72), 0xc9a86e, 0.62, "Sand", true) as ptr
+    pl.wet = laid(e, shapes.ring(48.5, 52.5, 72), 0x8d7a52, 0.28, "Wet sand", false) as ptr
+    pl.grass = laid(e, shapes.ring(59.0, 420.0, 80), 0x4f7a3c, 0.95, "Grass", true) as ptr
+}
+
+// ── The forest and the far hills ───────────────────────────────────────
+
+grove(x: float, z: float) -> float {
+    return 0.5 + 0.5 * sin(x * 0.055 + 1.3) * cos(z * 0.047 - 0.7)
+}
+
+forest(e: *Engine) {
+    g = rng.seeded(1701)
+    _m = parts.model(e, "Forest") {
+        jitter(0.10)
+        placed = 0
+        guard = 0
+        while placed < 230 && guard < 4000 {
+            guard = guard + 1
+            a = rng.between(g, 0.0, 6.2832)
+            r = rng.between(g, 62.0, 95.0)
+            if placed > 150 { r = rng.between(g, 95.0, 190.0) }
+            x = cos(a) * r
+            z = sin(a) * r
+            if num_abs(x) < 11.0 && z > 30.0 { continue }
+            if rng.unit(g) > 0.28 + 0.72 * grove(x, z) { continue }
+            s = rng.between(g, 1.3, 2.4) * (0.82 + 0.36 * grove(x * 1.7, z * 1.7))
+            broad = rng.unit(g) < 0.34
+            back = num_clamp((r - 60.0) / 90.0)
+            hue = rng.unit(g)
+            leaf = 0x2c5a30
+            if hue > 0.66 { leaf = 0x3a6a34 } else if hue > 0.33 { leaf = 0x244d2e }
+            if back > 0.5 { leaf = 0x20443a }
+            y = 0.95
+            // the trunk and then either three tiers of fir or a broadleaf crown
+            cyl(x, y + 0.75 * s, z, 0.22 * s, 1.5 * s, 0x3a2a1c)
+            if broad {
+                ball(x, y + 3.4 * s, z, 1.3 * s, leaf)
+                ball(x + 0.5 * s, y + 4.2 * s, z, 0.9 * s, leaf)
+                ball(x - 0.6 * s, y + 2.9 * s, z + 0.3 * s, 0.8 * s, leaf)
+            } else {
+                cone(x, y + 2.6 * s, z, 1.55 * s, 2.0 * s, leaf)
+                cone(x, y + 3.7 * s, z, 1.15 * s, 1.7 * s, leaf)
+                cone(x, y + 4.7 * s, z, 0.72 * s, 1.4 * s, leaf)
+            }
+            placed = placed + 1
+        }
+    }
+}
+
+num_abs(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+num_clamp(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// Three layers of far ridges, each a row of overlapping lumps, paler with
+// distance. Each layer is lit by its own colour (an emissive) and not the
+// low sun's, so the far hills stay blue and grey under a gold sky; the fog
+// does the rest.
+hills(e: *Engine) {
+    g = rng.seeded(404)
+    layer = 0
+    while layer < 3 {
+        z0 = -230.0
+        w = 1300.0
+        hgt = 38.0
+        col = 0x4b6558
+        if layer == 1 {
+            z0 = -330.0
+            w = 1800.0
+            hgt = 62.0
+            col = 0x5f7488
+        } else if layer == 2 {
+            z0 = -470.0
+            w = 2400.0
+            hgt = 90.0
+            col = 0x8a9db0
+        }
+        m = parts.model(e, "Hills ${layer}") {
+            k = 0
+            while k < 46 {
+                x = rng.between(g, 0.0 - w * 0.5, w * 0.5)
+                h = hgt * rng.between(g, 0.4, 1.0)
+                rx = rng.between(g, 60.0, 130.0)
+                blob(x, h * 0.25, z0 + rng.between(g, -30.0, 30.0), rx, h, rx * 0.6, 0x050505)
+                k = k + 1
+            }
+        }
+        mesh = parts.mesh_of(m, parts.KIND_BALL)
+        c = lin(col)
+        core.model_set_emissive(mesh, c.x, c.y, c.z, 0.9)
+        core.model_set_casts_shadow(mesh, false)
+        layer = layer + 1
+    }
+}
+
+// ── The pier ───────────────────────────────────────────────────────────
+
+pier(e: *Engine, pl: *Place) {
+    _d = parts.model(e, "Pier") {
+        jitter(0.07)
+        // the deck: boards across, alternate shades, a dark seam between
+        k = 0
+        while k < 30 {
+            z = 44.1 + (k as float) * 0.46 + 0.23
+            hex = 0x8a6a46
+            if k % 3 == 1 { hex = 0x7d5f3e } else if k % 3 == 2 { hex = 0x967650 }
+            box(0.0, 0.92, z, 2.8, 0.18, 0.43, hex)
+            k = k + 1
+        }
+        // stringers under it
+        box(-1.0, 0.76, 51.0, 0.14, 0.14, 14.0, 0x4e3a24)
+        box(1.0, 0.76, 51.0, 0.14, 0.14, 14.0, 0x4e3a24)
+        // posts, braces, the mossy waterline rings
+        px = 0
+        while px < 6 {
+            x = -1.2
+            if px % 2 == 1 { x = 1.2 }
+            z = 45.2 + ((px / 2) as float) * 5.8
+            cyl(x, -0.95, z, 0.15, 3.4, 0x4e3a24)
+            box(x, 0.35, z + 0.9, 0.10, 0.10, 1.1, 0x4e3a24)
+            cyl(x, 0.02, z, 0.20, 0.34, 0x36482c)
+            px = px + 1
+        }
+        // the rod rack at the head
+        cyl(-0.55, 1.25 + 0.25, 44.9, 0.035, 0.5, 0x6a4c2e)
+        cyl(0.55, 1.25 + 0.25, 44.9, 0.035, 0.5, 0x6a4c2e)
+        box(0.0, 1.48, 44.9, 1.25, 0.05, 0.05, 0x6a4c2e)
+        // the barrel, the crate, the bucket, the rope
+        cyl(1.02, 1.01 + 0.43, 53.6, 0.33, 0.86, 0x7a5230)
+        cyl(1.02, 1.01 + 0.18, 53.6, 0.345, 0.05, 0x8b8f96)
+        cyl(1.02, 1.01 + 0.68, 53.6, 0.345, 0.05, 0x8b8f96)
+        box_turned(-1.0, 1.01 + 0.25, 55.2, 0.62, 0.5, 0.5, 0x6a4c2e, 0.0, 0.4, 0.0)
+        box_turned(-1.0, 1.01 + 0.41, 55.2, 0.64, 0.06, 0.52, 0x503721, 0.0, 0.4, 0.0)
+        cyl(1.05, 1.14, 50.4, 0.16, 0.24, 0x4b6d84)
+        cyl(1.05, 1.21, 50.4, 0.15, 0.02, 0x2b6d80)
+        cyl(1.05, 1.05, 48.4, 0.13, 0.05, 0xd8c49a)
+        cyl(1.05, 1.09, 48.4, 0.11, 0.05, 0xd8c49a)
+        // the tackle tray with its lures, on the left
+        box_turned(-1.02, 1.06 + 0.05, 49.5, 0.66, 0.10, 0.42, 0x8a6a3e, 0.0, 0.55, 0.0)
+        box_turned(-1.02, 1.06 + 0.2, 49.28, 0.66, 0.30, 0.05, 0x7a5c34, -0.5, 0.55, 0.0)
+        ball(-1.13, 1.17, 49.4, 0.045, 0xc46a6a)
+        ball(-1.07, 1.17, 49.5, 0.045, 0xd8dde6)
+        ball(-1.01, 1.17, 49.55, 0.045, 0x7ff0d0)
+        ball(-0.95, 1.17, 49.6, 0.045, 0xff9a3c)
+        ball(-0.89, 1.17, 49.65, 0.045, 0xe8e4ff)
+        // the cooler, lid ajar, on the right
+        box_turned(1.0, 1.01 + 0.22, 50.6, 0.72, 0.44, 0.46, 0xd6d9cf, 0.0, -0.35, 0.0)
+        box_turned(1.0, 1.01 + 0.5, 50.55, 0.74, 0.09, 0.48, 0x2f5f68, 0.0, -0.35, 0.0)
+        // the creel at the pier head
+        cyl(-1.12, 1.16, 47.2, 0.19, 0.30, 0x50604a)
+        ball(-1.12, 1.30, 47.2, 0.17, 0x9fb4c6)
+        // the lantern post
+        cyl(-1.05, 0.9 + 1.05, 45.9, 0.065, 2.1, 0x2b2620)
+        cone(-1.05, 0.9 + 2.42, 45.9, 0.19, 0.16, 0x2b2620)
+        ball(-1.05, 0.9 + 2.53, 45.9, 0.04, 0x2b2620)
+        // a deck lantern and the bait tins
+        cyl(-1.16, 1.05, 51.4, 0.15, 0.07, 0x2b2620)
+        cone(-1.16, 1.05 + 0.31, 51.4, 0.15, 0.11, 0x2b2620)
+        cyl(-0.55, 1.02, 51.9, 0.06, 0.02, 0xb8c0c8)
+        cyl(-0.33, 1.02, 51.96, 0.06, 0.02, 0xb8c0c8)
+        cyl(-0.11, 1.02, 52.02, 0.06, 0.02, 0xb8c0c8)
+        // the landing net's hoop and handle where the fish lands
+        cyl(board.NETX, board.NETY - 0.12, board.NETZ, 0.46, 0.02, 0x2f3d38)
+        cyl_z(board.NETX, board.NETY - 0.02, board.NETZ + 1.1, 0.03, 0.9, 0x5a4530)
+        cyl_z(board.NETX, board.NETY - 0.02, board.NETZ + 1.4, 0.045, 0.24, 0x241a12)
+    }
+    // the net's hoop: rubber and a pale tape
+    hoop = shapes.torus(0.52, 0.035, 26, 6)
+    hc = lin(0x8a7650)
+    core.model_matte(hoop, hc.x, hc.y, hc.z)
+    core.model_set_position(hoop, board.NETX, board.NETY, board.NETZ)
+    core.model_set_name(hoop, "Net hoop")
+    engine.engine_add_model(e, hoop)
+    // the lamp's glass, the deck lantern's glass: lit models of their own
+    glass = loader.cube(1.0)
+    c = lin(0xffdca8)
+    core.model_matte(glass, c.x, c.y, c.z)
+    core.model_set_emissive(glass, 1.0, 0.7, 0.36, 0.1)
+    core.model_set_position(glass, -1.05, 0.9 + 2.24, 45.9)
+    core.model_set_scale(glass, 0.24, 0.28, 0.24)
+    core.model_set_name(glass, "Lamp glass")
+    core.model_set_casts_shadow(glass, false)
+    engine.engine_add_model(e, glass)
+    pl.lamp_glass = glass as ptr
+    deck = loader.cube(1.0)
+    core.model_matte(deck, c.x, c.y, c.z)
+    core.model_set_emissive(deck, 1.0, 0.7, 0.36, 1.2)
+    core.model_set_position(deck, -1.16, 1.2, 51.4)
+    core.model_set_scale(deck, 0.2, 0.22, 0.2)
+    core.model_set_name(deck, "Deck lantern glass")
+    core.model_set_casts_shadow(deck, false)
+    engine.engine_add_model(e, deck)
+    // the lamps themselves
+    pl.lamp_light = glow_light(core.vec3(-1.05, 3.1, 45.9), 0xffb45e, 0.0, 26.0, false) as ptr
+    engine.engine_add_light(e, pl.lamp_light as *Light)
+    pl.deck_lamp = glow_light(core.vec3(-1.16, 1.35, 51.4), 0xffb45e, 2.6, 9.0, false) as ptr
+    engine.engine_add_light(e, pl.deck_lamp as *Light)
+    pl.deck_fill = glow_light(core.vec3(0.0, 3.1, 49.5), 0xffc890, 7.0, 16.0, false) as ptr
+    engine.engine_add_light(e, pl.deck_fill as *Light)
+    pl.deck_fill2 = glow_light(core.vec3(1.4, 2.4, 46.5), 0xffd8a8, 3.2, 12.0, false) as ptr
+    engine.engine_add_light(e, pl.deck_fill2 as *Light)
+}
+
+// The rowboat moored beside the pier, and the cabin and campfire across.
+scenery(e: *Engine, pl: *Place) {
+    pl.rowboat = parts.model(e, "Rowboat") {
+        // the hull as a ring of planks, the bench seats, the oars
+        k = 0
+        while k < 9 {
+            t = ((k as float) - 4.0) / 4.0
+            box(t * 0.62, 0.30 + t * t * 0.22, 0.0, 0.14, 0.06, 2.4 - t * t * 1.0, 0x9c6634)
+            k = k + 1
+        }
+        box(0.0, 0.16, 0.0, 0.9, 0.06, 2.3, 0xb07a44)
+        box(0.0, 0.40, 0.0, 1.35, 0.07, 0.32, 0xb07a44)
+        box(0.0, 0.40, -0.75, 1.35, 0.07, 0.32, 0xb07a44)
+        box(0.0, 0.40, 0.75, 1.35, 0.07, 0.32, 0xb07a44)
+        cyl_z(-0.5, 0.6, -0.2, 0.03, 2.1, 0xb07a44)
+        cyl_z(0.5, 0.6, -0.2, 0.03, 2.1, 0xb07a44)
+        box(0.7, 0.55, 0.0, 0.12, 0.10, 2.6, 0xb07a44)
+        box(-0.7, 0.55, 0.0, 0.12, 0.10, 2.6, 0xb07a44)
+    } as ptr
+    parts.place(pl.rowboat as *KitModel, core.vec3(-5.4, 0.0, 49.5), core.quat_rotate(0.6, core.vec3(0.0, 1.0, 0.0)))
+    // the far shore: the cabin, its jetty, the campfire
+    _c = parts.model(e, "Cabin") {
+        jitter(0.05)
+        k = 0
+        while k < 6 {
+            cyl_x(16.0, 1.0 + 0.28 + (k as float) * 0.44, -52.0, 0.22, 3.4, 0x7a5230)
+            k = k + 1
+        }
+        box(16.0, 3.0, -52.0, 3.9, 0.3, 3.4, 0x5a3a28)
+        box_turned(16.0, 3.4, -52.8, 4.2, 0.2, 2.4, 0x6a4a3a, 0.9, 0.0, 0.0)
+        box_turned(16.0, 3.4, -51.2, 4.2, 0.2, 2.4, 0x5a3a2c, -0.9, 0.0, 0.0)
+        box(17.1, 3.5, -52.6, 0.4, 1.4, 0.4, 0x6a5a4a)
+        box(16.9, 0.78, -50.5, 0.9, 1.5, 0.1, 0x4a3020)
+        box(16.0, 0.4, -49.8, 3.0, 0.1, 1.0, 0x6a4c2e)
+        // a jetty of its own and a dinghy
+        box(13.0, 0.5, -46.5, 1.2, 0.12, 5.0, 0x6a4c2e)
+        box(15.5, 0.25, -44.0, 2.0, 0.3, 0.9, 0xb07a44)
+    }
+    wnd = loader.cube(1.0)
+    wc = lin(0xffe9c4)
+    core.model_matte(wnd, wc.x, wc.y, wc.z)
+    core.model_set_emissive(wnd, 1.0, 0.8, 0.5, 0.25)
+    core.model_set_position(wnd, 15.1, 2.35, -50.28)
+    core.model_set_scale(wnd, 0.9, 0.7, 0.05)
+    core.model_set_casts_shadow(wnd, false)
+    engine.engine_add_model(e, wnd)
+    pl.window = wnd as ptr
+    pl.flame = parts.model(e, "Campfire") {
+        cone(0.0, 0.25, 0.0, 0.22, 0.5, 0xff8a24)
+        cone(0.0, 0.18, 0.0, 0.14, 0.4, 0xffd25a)
+    } as ptr
+    core.model_set_emissive(parts.mesh_of(pl.flame as *KitModel, parts.KIND_CONE), 1.0, 0.55, 0.15, 1.5)
+    _l = parts.model(e, "Campfire logs") {
+        cyl_turned(9.0, 1.1, -46.5, 0.12, 0.9, 0x4a3020, 0.0, 0.0, 1.2)
+        cyl_turned(9.0, 1.1, -46.5, 0.12, 0.9, 0x3a2418, 0.0, 0.0, -1.2)
+        ball(8.5, 1.05, -46.0, 0.2, 0x6a6a6a)
+        ball(9.5, 1.05, -46.1, 0.22, 0x5a5a5a)
+        ball(9.2, 1.05, -47.0, 0.2, 0x707070)
+    }
+    pl.camp_light = glow_light(core.vec3(9.0, 2.1, -46.5), 0xffa24a, 0.6, 30.0, false) as ptr
+    engine.engine_add_light(e, pl.camp_light as *Light)
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+build(e: *Engine) -> *Place {
+    pl = heap.new(Place)
+    pl.e = e as ptr
+    lake(e, pl)
+    forest(e)
+    hills(e)
+    pier(e, pl)
+    scenery(e, pl)
+    return pl
+}
+
+// A trip's light on the shore, the lamps, the fire: after look.apply.
+light(pl: *Place, l: *Mood) {
+    c = lin(l.grass)
+    core.model_matte(pl.grass as *Model, c.x, c.y, c.z)
+    s = lin(l.sand)
+    core.model_matte(pl.sand as *Model, s.x, s.y, s.z)
+    w = lin(l.sand)
+    core.model_matte(pl.wet as *Model, w.x * 0.7, w.y * 0.7, w.z * 0.7)
+    sea = pl.sea as *Simulation
+    d = lin(l.deep)
+    water.simulation_set_color(sea, d.x, d.y, d.z)
+    water.simulation_set_amplitude(sea, 0.06 * l.water_k)
+    water.simulation_set_reflection(sea, l.reflect)
+    lamp = pl.lamp_light as *Light
+    lamp.intensity = l.lamp
+    core.model_set_emissive(pl.lamp_glass as *Model, 1.0, 0.7, 0.36, 0.1 + l.lamp * 0.5)
+    pl.camp_base = l.camp
+    core.model_set_emissive(pl.window as *Model, 1.0, 0.8, 0.5, l.window)
+    (pl.deck_fill as *Light).intensity = 7.0 * l.fill
+    (pl.deck_fill2 as *Light).intensity = 3.2 * l.fill
+}
+
+// The scene's own life: the sea steps, the fire flickers, the boat rocks.
+frame(pl: *Place, dt: float) {
+    pl.t = pl.t + dt
+    t = pl.t
+    water.simulation_update(pl.sea as *Simulation, dt)
+    k = 0.78 + sin(t * 13.0) * 0.13 + sin(t * 29.5) * 0.07
+    flame = pl.flame as *KitModel
+    parts.place(flame, core.vec3(9.0, 1.05, -46.5), core.quat_rotate(t * 2.2, core.vec3(0.0, 1.0, 0.0)))
+    parts.resize(flame, k)
+    (pl.camp_light as *Light).intensity = (pl.camp_light as *Light).intensity * 0.0 + camp_base(pl) * (0.82 + sin(t * 17.0) * 0.12 + sin(t * 7.0) * 0.06)
+    sea = pl.sea as *Simulation
+    h = water.simulation_height_at(sea, -5.4, 49.5)
+    q = core.quat_mul(core.quat_rotate(0.6, core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(sin(t * 0.9) * 0.04, core.vec3(0.0, 0.0, 1.0)))
+    parts.place(pl.rowboat as *KitModel, core.vec3(-5.4, h * 0.8, 49.5), q)
+}
+
+camp_base(pl: *Place) -> float { return pl.camp_base }
+
+// The surface's height at a place: what rides it (the bobber, the fish).
+height(pl: *Place, x: float, z: float) -> float {
+    return water.simulation_height_at(pl.sea as *Simulation, x, z)
+}
+
+// A drop into the water: the ripples' own dip, `size` metres wide.
+disturb(pl: *Place, x: float, z: float, size: float, depth: float) {
+    ripples.ripples_disturb(pl.waves as *Ripples, x, z, size, depth)
+}

@@ -1,0 +1,198 @@
+// lakefish.rig: the camera, a pure function of the trip's state: a hard cut
+// to a new framing whenever the fishing state changes, and a slow settle
+// into it. Ready and charge (over the angler's right shoulder, the cast lane
+// open), the cast (follows the line out), the wait (the bobber, nudged
+// toward the closing shadow), the strike (punched in), the heron (swung
+// toward the bird), the duel (a dolly in on the fish as the line comes in),
+// the landing (a low camera on the net), the trophy (the weigh-in shot), the
+// title and the result cards (drifting over the pier).
+
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import lakefish.board
+import lakefish.board (Run, Duel, Fish)
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const PLAY = 0
+const MENU = 1
+const RESULT = 2
+
+const K_TROPHY = 20
+
+struct Rig {
+    px: float                   // where the lens is
+    py: float
+    pz: float
+    lx: float                   // what it looks at
+    ly: float
+    lz: float
+    fov: float
+    want_px: float
+    want_py: float
+    want_pz: float
+    want_lx: float
+    want_ly: float
+    want_lz: float
+    want_fov: float
+    last: int                   // the framing last frame, for the cut
+    cut: bool                   // it cut this frame
+}
+
+rig() -> *Rig {
+    g = heap.new(Rig)
+    g.px = 2.2
+    g.py = 3.2
+    g.pz = 52.0
+    g.lx = 0.0
+    g.ly = 1.2
+    g.lz = 38.0
+    g.fov = 55.0
+    g.want_fov = 55.0
+    g.last = -1
+    return g
+}
+
+want(g: *Rig, ax: float, ay: float, az: float, lx: float, ly: float, lz: float, fov: float) {
+    g.want_px = ax
+    g.want_py = ay
+    g.want_pz = az
+    g.want_lx = lx
+    g.want_ly = ly
+    g.want_lz = lz
+    g.want_fov = fov
+}
+
+// The camera for this frame. `kind` is PLAY, MENU or RESULT; `shake` is how
+// far to throw it about (kit.juice's sway).
+update(g: *Rig, r: *Run, kind: int, dt: float, shake: float, gen: *KitRng) {
+    t = r.t
+    g.cut = false
+    if r.trophy != null && kind == PLAY {
+        kk = num.clamp(r.trophy_t / 1.0, 0.0, 1.0)
+        want(g, board.NETX + 3.05 - kk * 0.20, board.NETY + 2.05, board.NETZ + 2.45, board.NETX - 0.45, board.NETY + 0.06, board.NETZ - 0.25, 38.0)
+        snap = g.last != K_TROPHY
+        g.last = K_TROPHY
+        g.cut = snap
+        settle(g, dt, snap, 0.02, 0.004, 0.002)
+        return
+    }
+    st = r.state
+    if kind == RESULT {
+        st = 30
+    } else if kind == MENU {
+        st = 31
+    }
+    lx = r.lure_x
+    lz = r.lure_z
+    dx = lx
+    dz = lz - board.PIERZ
+    ln = num.most(num.hypot(dx, dz), 0.001)
+    ux = dx / ln
+    uz = dz / ln
+    px = 0.0 - uz
+    pz = ux
+    if st == 30 {
+        a = sin(t * 0.11)
+        want(g, -6.4 + a * 0.5, 3.45, 50.8 + a * 0.4, 2.6 + a * 0.4, 1.7, 31.5, 56.0)
+    } else if st == 31 {
+        a = sin(t * 0.09)
+        want(g, 2.15 + a * 0.55, 3.35 + sin(t * 0.13) * 0.22, 51.6 + a * 0.5, -2.9 + a * 0.9, 1.75, 40.4, 54.0)
+    } else if st == board.S_READY || st == board.S_CHARGE {
+        aim = r.aim
+        ch = 0.0
+        if st == board.S_CHARGE { ch = r.power }
+        want(g, 3.05 + sin(aim) * 0.7, 3.45 + ch * 0.26, 52.2 + ch * 1.6, -1.15 + sin(aim) * 7.0, 1.30 + ch * 1.1, 37.0 - cos(aim) * 2.0, 58.0 + ch * 7.0)
+    } else if st == board.S_CAST {
+        want(g, 2.8, 3.6, 52.4, num.lerp(0.0, lx, 0.45), num.lerp(2.6, 1.1, num.clamp(r.cast_t * 1.6, 0.0, 1.0)), num.lerp(42.0, lz, 0.5), 50.0)
+    } else if st == board.S_WAIT || st == board.S_BITE {
+        bite = st == board.S_BITE
+        h = board.heron_of(r)
+        hunting = h.state == board.H_HOVER || h.state == board.H_DIVE || (h.state == board.H_IN && h.t > 1.1)
+        look_x = num.lerp(0.0, lx, 0.55)
+        look_z = num.lerp(board.PIERZ, lz, 0.55)
+        cf = board.candidate_of(r)
+        if !bite && cf != null && (cf.state == board.F_ATTRACT || cf.state == board.F_INSPECT) {
+            cd = num.hypot(cf.x - lx, cf.z - lz)
+            if cd < 18.0 {
+                b = num.clamp(1.0 - cd / 18.0, 0.0, 1.0) * 0.34
+                look_x = num.lerp(look_x, cf.x, b)
+                look_z = num.lerp(look_z, cf.z, b)
+            }
+        }
+        if hunting {
+            want(g, 0.0 - ux * 5.6 + px * 2.9, 4.3, board.PIERZ - uz * 5.6 + pz * 2.9,
+                 num.lerp(look_x, h.x, 0.60), num.lerp(0.9, num.most(2.2, h.y), 0.80), num.lerp(look_z, h.z, 0.60), 60.0)
+        } else if bite {
+            want(g, 0.0 - ux * 2.7 + px * 1.75, 2.55, board.PIERZ - uz * 2.7 + pz * 1.75,
+                 num.lerp(look_x, lx, 0.62), 0.85, num.lerp(look_z, lz, 0.62), 40.0)
+        } else {
+            d = num.clamp(num.hypot(lx, lz - board.PIERZ), 4.0, 30.0)
+            k = num.clamp(d / 26.0, 0.0, 1.0)
+            want(g, 0.0 - ux * 3.7 + px * 2.55, 2.80 + k * 0.30, board.PIERZ - uz * 3.7 + pz * 2.55, look_x, 0.66, look_z, 50.0 - k * 4.0)
+        }
+    } else if st == board.S_FIGHT {
+        d = board.duel_of(r)
+        near = num.clamp(1.0 - d.dist / num.most(1.0, d.d0), 0.0, 1.0)
+        surge = 0.0
+        if d.surging { surge = 0.4 } else if d.run > 0.0 { surge = 0.25 }
+        side = 3.55 + near * 0.20
+        jit = 0.0
+        if d.reeling && !d.surging { jit = 0.018 }
+        push = num.clamp(1.0 - d.dist / num.most(1.0, d.d0), 0.0, 1.0)
+        cam_z = board.PIERZ + 4.55 - num.clamp(d.dist - 5.0, 0.0, 26.0) * 0.30
+        cam_x = num.lerp(px * side, lx * 0.62, 0.35 + push * 0.25)
+        mix = 0.40 + push * 0.10
+        jx = (rng.unit(gen) * 2.0 - 1.0) * jit
+        jy = (rng.unit(gen) * 2.0 - 1.0) * jit
+        want(g, cam_x + jx, 2.75 - near * 0.35 + surge * 0.05 + jy, cam_z,
+             num.lerp(lx, 0.0, mix), 0.95 + near * 0.05, num.lerp(lz, board.PIERZ, mix), 46.0 - push * 9.0 + surge * 2.0)
+    } else if st == board.S_LAND {
+        l = board.landing_of(r)
+        f = l.fish as *Fish
+        if l.phase == 1 {
+            kk = num.clamp(l.t / 1.15, 0.0, 1.0)
+            want(g, board.NETX + 2.70 - kk * 0.20, board.NETY + 1.80, board.NETZ + 2.20, board.NETX - 0.25, board.NETY + 0.06, board.NETZ - 0.18, 38.0)
+        } else {
+            fx = f.x
+            fy = f.y_off + 0.5
+            fz = f.z
+            want(g, 2.9 - ux * 1.0 + px * 2.4, 2.9, board.PIERZ - uz * 1.0 + pz * 2.4 + 4.6,
+                 num.lerp(fx, board.NETX, 0.45), num.lerp(fy, 1.7, 0.55), num.lerp(fz, board.NETZ, 0.45), 44.0)
+        }
+    }
+    snap = st != g.last
+    g.last = st
+    g.cut = snap
+    settle(g, dt, snap, 0.0009, 0.00012, 0.002)
+    if shake > 0.0 {
+        g.px = g.px + (rng.unit(gen) * 2.0 - 1.0) * shake * 1.6
+        g.py = g.py + (rng.unit(gen) * 2.0 - 1.0) * shake * 1.3
+        g.lx = g.lx + (rng.unit(gen) * 2.0 - 1.0) * shake * 0.9
+    }
+    g.py = num.most(g.py, 1.35)
+}
+
+// The camera eased toward its framing, or cut to it.
+settle(g: *Rig, dt: float, snap: bool, pos_rate: float, look_rate: float, fov_rate: float) {
+    kp = 1.0 - pow(pos_rate, dt)
+    kl = 1.0 - pow(look_rate, dt)
+    if snap {
+        kp = 1.0
+        kl = 1.0
+    }
+    g.px = num.lerp(g.px, g.want_px, kp)
+    g.py = num.lerp(g.py, g.want_py, kp)
+    g.pz = num.lerp(g.pz, g.want_pz, kp)
+    g.lx = num.lerp(g.lx, g.want_lx, kl)
+    g.ly = num.lerp(g.ly, g.want_ly, kl)
+    g.lz = num.lerp(g.lz, g.want_lz, kl)
+    if snap {
+        g.fov = g.want_fov
+    } else if num.abs(g.fov - g.want_fov) > 0.02 {
+        g.fov = num.lerp(g.fov, g.want_fov, 1.0 - pow(fov_rate, dt))
+    }
+}

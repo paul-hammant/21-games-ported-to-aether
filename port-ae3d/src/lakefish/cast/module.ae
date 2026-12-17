@@ -1,0 +1,450 @@
+// lakefish.cast: what is on the pier and in the water that moves: the
+// angler (shoulders, arms, hat), the rod in two parts that bends under
+// load, the bobber, the fishing line, the weed that holds a hooked fish, and
+// the fish themselves, one model of parts for each kind (body, belly, fins,
+// tail, eyes, markings), kept in pools so a fish that goes is the next that
+// comes. Made of kit.parts.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.look
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import lakefish.rules
+import lakefish.rules (Species)
+import lakefish.board
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern asin(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+const PI = 3.14159265358979
+const LINE_N = 22
+
+const ARM_R_REST = 1.16
+const ARM_L_REST = 0.72
+const ROD_REST = -1.15
+const ROD_BACK = -0.42
+const ROD_FWD = -1.62
+
+struct Cast {
+    e: ptr
+    angler: ptr                 // *KitModel
+    rod: ptr                    // *KitModel: the butt, the grip, the reel
+    tip: ptr                    // *KitModel: the thin upper section
+    bobber: ptr                 // *KitModel
+    line: ptr                   // *KitPool
+    weed: ptr                   // *KitModel
+    pools: ptr                  // list (by species) of lists of *KitModel in the water
+    spare: ptr                  // list (by species) of lists of *KitModel not in use
+    rod_x: float                // the rod's turn and bend now
+    rod_bend: float
+    tip_x: float                // where the rod's tip is, in the world
+    tip_y: float
+    tip_z: float
+    reel_turn: float
+}
+
+up_axis() -> Vec3 { return core.vec3(0.0, 1.0, 0.0) }
+x_axis() -> Vec3 { return core.vec3(1.0, 0.0, 0.0) }
+z_axis() -> Vec3 { return core.vec3(0.0, 0.0, 1.0) }
+
+rot_x(a: float) -> Quat { return core.quat_rotate(a, x_axis()) }
+rot_y(a: float) -> Quat { return core.quat_rotate(a, up_axis()) }
+rot_z(a: float) -> Quat { return core.quat_rotate(a, z_axis()) }
+
+// Three.js's default turn: about x, then y, then z of the thing.
+euler(rx: float, ry: float, rz: float) -> Quat {
+    return core.quat_mul(rot_x(rx), core.quat_mul(rot_y(ry), rot_z(rz)))
+}
+
+// A colour made darker or lighter (an sRGB hex, a share).
+shade(hex: int, k: float) -> int {
+    r = ((hex >> 16) & 255) as float * k
+    g = ((hex >> 8) & 255) as float * k
+    b = (hex & 255) as float * k
+    if r > 255.0 { r = 255.0 }
+    if g > 255.0 { g = 255.0 }
+    if b > 255.0 { b = 255.0 }
+    return ((r as int) << 16) + ((g as int) << 8) + (b as int)
+}
+
+// ── The angler ─────────────────────────────────────────────────────────
+
+// One arm hung from the shoulder (the group's own origin): the upper arm,
+// the elbow, the forearm bent by `bend`, the cuff and the hand.
+arm_parts(_ctx: ptr, bend: float, shirt: int, cuff: int, skin: int) {
+    parts.blob(_ctx, 0.0, -0.135, 0.0, 0.062, 0.14, 0.062, shirt)
+    parts.ball(_ctx, 0.0, -0.245, 0.0, 0.062, shirt)
+    cb = cos(bend)
+    sb = sin(bend)
+    parts.blob(_ctx, 0.0, -0.245 - 0.11 * cb, -0.11 * sb, 0.050, 0.11, 0.050, shirt)
+    parts.cyl(_ctx, 0.0, -0.245 - 0.185 * cb, -0.185 * sb, 0.058, 0.05, cuff)
+    parts.blob(_ctx, 0.0, -0.245 - 0.225 * cb, -0.225 * sb, 0.05, 0.06, 0.046, skin)
+}
+
+angler(e: *Engine) -> *KitModel {
+    skin = 0xd9a077
+    shirt = 0xa8502f
+    cuff = 0x7d3a22
+    pants = 0x4a4238
+    vest = 0x66703f
+    strap = 0x2e261c
+    hat = 0xc9a76e
+    boot = 0x2f3a2c
+    return parts.model(e, "Angler") {
+        jitter(0.03)
+        // legs, knees and boots
+        side = -1.0
+        while side < 2.0 {
+            cyl(side * 0.13, 0.44, 0.0, 0.115, 0.66, pants)
+            ball(side * 0.13, 0.44, -0.03, 0.105, pants)
+            box(side * 0.13, 0.075, -0.05, 0.19, 0.15, 0.33, boot)
+            ball(side * 0.13, 0.09, -0.20, 0.10, boot)
+            side = side + 2.0
+        }
+        // hips, bib, belt, satchel
+        cyl(0.0, 0.80, 0.0, 0.20, 0.24, pants)
+        box(0.0, 0.98, -0.155, 0.30, 0.30, 0.06, vest)
+        cyl(0.0, 0.90, 0.0, 0.215, 0.05, strap)
+        box(0.0, 0.90, -0.17, 0.07, 0.06, 0.03, 0xd8b45a)
+        box_turned(-0.235, 0.80, 0.02, 0.15, 0.17, 0.11, 0x6b5330, 0.0, 0.2, 0.0)
+        // torso, shoulders, braces, collar
+        blob(0.0, 1.12, 0.0, 0.25, 0.30, 0.19, shirt)
+        blob(0.0, 1.34, 0.0, 0.34, 0.11, 0.12, shirt)
+        box(0.115, 1.12, -0.175, 0.085, 0.40, 0.02, vest)
+        box(-0.115, 1.12, -0.175, 0.085, 0.40, 0.02, vest)
+        box(0.115, 1.12, 0.17, 0.085, 0.40, 0.02, vest)
+        box(-0.115, 1.12, 0.17, 0.085, 0.40, 0.02, vest)
+        cyl(0.0, 1.40, -0.02, 0.12, 0.05, cuff)
+        // neck, head, beard, eyes, nose, hat
+        cyl(0.0, 1.44, 0.0, 0.07, 0.10, skin)
+        blob(0.0, 1.58, 0.0, 0.175, 0.19, 0.17, skin)
+        blob(0.0, 1.52, -0.02, 0.15, 0.12, 0.15, 0x5b4632)
+        ball(0.07, 1.60, -0.158, 0.026, 0x2a1c14)
+        ball(-0.07, 1.60, -0.158, 0.026, 0x2a1c14)
+        cone_turned(0.0, 1.56, -0.19, 0.042, 0.10, skin, -1.5708, 0.0, 0.0)
+        cyl(0.0, 1.695, 0.0, 0.33, 0.035, hat)
+        cyl(0.0, 1.795, 0.0, 0.19, 0.20, hat)
+        cyl(0.0, 1.725, 0.0, 0.205, 0.045, 0x6b4a2a)
+        // the tackle box on the deck beside him
+        box_turned(-0.72, 0.12 - 0.88, 0.30, 0.42, 0.20, 0.26, 0x415049, 0.0, 0.5, 0.0)
+        // the arms hang from the shoulders and turn there
+        group("armR", 0.245, 1.335, -0.01) { arm_parts(-0.55, shirt, cuff, skin) }
+        group("armL", -0.245, 1.335, -0.01) { arm_parts(-0.85, shirt, cuff, skin) }
+    }
+}
+
+// ── The rod, the bobber, the line, the weed ────────────────────────────
+
+rod_butt(e: *Engine) -> *KitModel {
+    return parts.model(e, "Rod") {
+        cyl(0.0, 1.15, 0.0, 0.038, 2.3, 0x3a2a1c)
+        ball(0.0, 2.3, 0.0, 0.05, 0x1a1410)
+        cyl(0.0, 0.2, 0.0, 0.035, 0.34, 0x20180f)
+        cyl_x(0.0, 0.42, 0.06, 0.05, 0.09, 0x9aa0a8)
+        group("reel", 0.0, 0.42, 0.06) {
+            box(0.0, 0.0, 0.085, 0.03, 0.03, 0.17, 0xd8d8dc)
+            ball(0.0, 0.0, 0.17, 0.04, 0xd8d8dc)
+        }
+    }
+}
+
+rod_tip(e: *Engine) -> *KitModel {
+    return parts.model(e, "Rod tip") {
+        cyl(0.0, 0.85, 0.0, 0.02, 1.7, 0x5a3f26)
+    }
+}
+
+bobber(e: *Engine) -> *KitModel {
+    return parts.model(e, "Bobber") {
+        ball(0.0, 0.05, 0.0, 0.32, 0xe8443a)
+        ball(0.0, -0.10, 0.0, 0.30, 0xf5f0e0)
+        cyl(0.0, 0.47, 0.0, 0.04, 0.46, 0x2a2a2a)
+    }
+}
+
+// A clump of filament weed, standing where the hooked fish is held.
+weed(e: *Engine) -> *KitModel {
+    return parts.model(e, "Weed") {
+        jitter(0.12)
+        blob(0.0, 0.0, 0.0, 0.42, 0.14, 0.38, 0x2c4a26)
+        k = 0
+        while k < 9 {
+            a = (k as float) * 0.7
+            x = sin(a * 1.7) * 0.3
+            z = cos(a * 1.3) * 0.28
+            h = 0.5 + 0.1 * ((k % 4) as float)
+            box_turned(x, 0.1 + h * 0.5, z, 0.12, h, 0.02, 0x3f7a3a, sin(a) * 0.4, a, cos(a) * 0.5)
+            k = k + 1
+        }
+    }
+}
+
+// ── Fish ───────────────────────────────────────────────────────────────
+
+fin_tail(_ctx: ptr, l: float, h: float, hex: int) {
+    // the forked tail, the pivot at the body's rear: two lobes and the stalk
+    parts.cyl_x(_ctx, -0.06 * l, 0.0, 0.0, h * 0.14, l * 0.22, hex)
+    parts.box_turned(_ctx, -0.34 * l, 0.28 * h, 0.0, 0.46 * l, 0.50 * h, 0.012 * l, hex, 0.0, 0.0, 0.42)
+    parts.box_turned(_ctx, -0.34 * l, -0.28 * h, 0.0, 0.46 * l, 0.50 * h, 0.012 * l, hex, 0.0, 0.0, -0.42)
+}
+
+fish_model(e: *Engine, species: int) -> *KitModel {
+    s = rules.species_at(species)
+    if s.junk { return boot_model(e, s) }
+    slim = s.slim > 0.0
+    k = 0.88
+    if slim { k = 0.88 * 0.94 }
+    l = s.size * k
+    if slim { l = l * 1.18 }
+    h = s.size * k * 0.74
+    if slim {
+        h = s.size * k * 0.62
+    } else if s.key == "cat" {
+        h = s.size * k * 0.74
+    } else if s.key == "bass" {
+        h = s.size * k * 0.88
+    }
+    body = s.body
+    belly = s.belly
+    fin = shade(s.body, 0.82)
+    m = parts.model(e, "Fish ${s.name}") {
+        jitter(0.025)
+        blob(0.0, 0.0, 0.0, 0.89 * l, 0.53 * h, 0.40 * l, body)
+        blob(0.02 * l, -0.20 * h, 0.0, 0.85 * l, 0.34 * h, 0.405 * l, belly)
+        cone_turned(0.95 * l, 0.0, 0.0, 0.44 * h, 0.52 * l, body, 0.0, 0.0, -1.5708)
+        // dorsal, anal and the two pectorals
+        box_turned(0.0, 0.62 * h, 0.0, 0.58 * l, 0.40 * h, 0.012 * l, fin, 0.0, 0.0, 0.15)
+        box_turned(-0.30 * l, -0.52 * h, 0.0, 0.30 * l, 0.28 * h, 0.012 * l, fin, 0.0, 0.0, -0.3)
+        box_turned(0.28 * l, -0.20 * h, 0.34 * l, 0.30 * l, 0.014 * l, 0.16 * l, fin, 0.5, 0.0, -0.5)
+        box_turned(0.28 * l, -0.20 * h, -0.34 * l, 0.30 * l, 0.014 * l, 0.16 * l, fin, -0.5, 0.0, -0.5)
+        // gill line, mouth, eyes (iris, pupil)
+        box_turned(0.55 * l, 0.0, 0.0, 0.03 * l, 0.80 * h, 0.80 * l, shade(body, 0.45), 0.0, 0.0, 0.0)
+        side = -1.0
+        while side < 2.0 {
+            ball(0.76 * l, 0.20 * h, side * 0.36 * h, 0.115 * h, 0xe8d79a)
+            ball(0.78 * l, 0.20 * h, side * 0.40 * h, 0.072 * h, 0x07070a)
+            side = side + 2.0
+        }
+        // the markings of the species
+        if s.mark == 1 {
+            i = 0
+            while i < 9 {
+                u = (i as float) / 8.0
+                ball(0.55 * l - u * 0.9 * l, 0.12 * h + ((i % 3) as float) * 0.12 * h, 0.40 * l * (1.0 - u * 0.18), 0.05 * h, shade(body, 0.5))
+                ball(0.55 * l - u * 0.9 * l, 0.12 * h + ((i % 3) as float) * 0.12 * h, -0.40 * l * (1.0 - u * 0.18), 0.05 * h, shade(body, 0.5))
+                i = i + 1
+            }
+        } else if s.mark == 2 {
+            i = 0
+            while i < 6 {
+                u = (i as float) / 5.0
+                x = 0.45 * l - u * 0.8 * l
+                box(x, 0.10 * h, 0.395 * l, 0.07 * l, 0.62 * h, 0.01 * l, shade(body, 0.55))
+                box(x, 0.10 * h, -0.395 * l, 0.07 * l, 0.62 * h, 0.01 * l, shade(body, 0.55))
+                i = i + 1
+            }
+        } else if s.mark == 3 {
+            i = 0
+            while i < 5 {
+                u = (i as float) / 4.0
+                x = 0.40 * l - u * 0.7 * l
+                blob(x, 0.12 * h, 0.39 * l, 0.10 * l, 0.16 * h, 0.012 * l, shade(body, 0.55))
+                blob(x, 0.12 * h, -0.39 * l, 0.10 * l, 0.16 * h, 0.012 * l, shade(body, 0.55))
+                i = i + 1
+            }
+        }
+        // the extras: a catfish's whiskers, a sturgeon's scutes and long nose
+        if s.key == "cat" {
+            w = 0
+            while w < 4 {
+                sd = -1.0
+                if w % 2 == 1 { sd = 1.0 }
+                cyl_turned(1.08 * l, -0.12 * h, sd * 0.2 * h, 0.012 * l, 0.5 * l, 0xd8cdb4, sd * (0.5 + ((w / 2) as float) * 0.4), 0.0, 1.3)
+                w = w + 1
+            }
+        }
+        if s.key == "sturgeon" {
+            i = 0
+            while i < 7 {
+                cone(0.55 * l - ((i as float) * 0.17) * l, 0.60 * h, 0.0, 0.13 * h, 0.34 * h, 0x8d9299)
+                i = i + 1
+            }
+            cone_turned(1.25 * l, 0.0, 0.0, 0.30 * h, 0.75 * l, body, 0.0, 0.0, -1.5708)
+        }
+        group("tail", -0.70 * l, 0.0, 0.0) { fin_tail(l, h, fin) }
+    }
+    skin(m, s)
+    return m
+}
+
+// The old boot, trailing weed: the one thing that is not a fish.
+boot_model(e: *Engine, s: *Species) -> *KitModel {
+    l = s.size * 0.8
+    leather = s.body
+    sole = s.belly
+    m = parts.model(e, "Old boot") {
+        jitter(0.04)
+        cyl(0.0, l * 0.55, 0.0, l * 0.28, l * 1.5, leather)
+        blob(l * 0.42, 0.0, 0.0, l * 0.5, l * 0.24, l * 0.30, leather)
+        box(l * 0.22, -l * 0.28, 0.0, l * 1.5, l * 0.14, l * 0.66, sole)
+        cyl(0.0, l * 1.25, 0.0, l * 0.30, l * 0.12, sole)
+        i = 0
+        while i < 4 {
+            cone_turned(-l * 0.3 + (i as float) * l * 0.18, -l * 0.15, ((i % 2) as float) * l * 0.2 - l * 0.1, l * 0.09, l * 0.7, 0x3f6b34, 0.0, 0.0, 0.8 - (i as float) * 0.5)
+            i = i + 1
+        }
+        group("tail", 0.0, 0.0, 0.0) { cyl(0.0, 0.0, 0.0, 0.001, 0.001, leather) }
+    }
+    return m
+}
+
+// A species' translucence and glow, on every mesh of its model.
+skin(m: *KitModel, s: *Species) {
+    k = 0
+    while k < parts.KINDS {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            if s.clear > 0.0 {
+                core.model_set_blend(mesh, core.BLEND_ALPHA)
+                core.model_set_alpha(mesh, 1.0 - s.clear * 0.55)
+                c = look.colour(0x24404c)
+                core.model_set_emissive(mesh, c.x, c.y, c.z, 0.7)
+            }
+            if s.glow != 0 {
+                c = look.colour(s.glow)
+                core.model_set_emissive(mesh, c.x, c.y, c.z, 0.45)
+            }
+            core.model_set_casts_shadow(mesh, false)
+        }
+        k = k + 1
+    }
+}
+
+// A fish, taken fresh or from the ones put by.
+acquire(c: *Cast, species: int) -> *KitModel {
+    spare = list.get_raw(c.spare, species) as ptr
+    if list.size(spare) > 0 {
+        n = list.size(spare) - 1
+        m = list.get_raw(spare, n) as *KitModel
+        list.remove(spare, n)
+        parts.show(m, true)
+        return m
+    }
+    return fish_model(c.e as *Engine, species)
+}
+
+// A fish put by, out of sight, for the next.
+release(c: *Cast, species: int, m: *KitModel) {
+    parts.show(m, false)
+    list.add_raw(list.get_raw(c.spare, species) as ptr, m as ptr)
+}
+
+// The fish models of a species it is likely to need, built ahead so the
+// first of them does not hitch a frame.
+warm(c: *Cast, species: int, n: int) {
+    k = 0
+    while k < n {
+        m = fish_model(c.e as *Engine, species)
+        release(c, species, m)
+        k = k + 1
+    }
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+build(e: *Engine) -> *Cast {
+    c = heap.new(Cast)
+    c.e = e as ptr
+    c.angler = angler(e) as ptr
+    c.rod = rod_butt(e) as ptr
+    c.tip = rod_tip(e) as ptr
+    c.bobber = bobber(e) as ptr
+    c.weed = weed(e) as ptr
+    parts.show(c.weed as *KitModel, false)
+    seg = loader.cube(1.0)
+    core.model_set_casts_shadow(seg, false)
+    c.line = parts.pool(e, "Line", seg, LINE_N) as ptr
+    c.pools = list.new()
+    c.spare = list.new()
+    k = 0
+    while k < rules.species_count() {
+        list.add_raw(c.pools, list.new() as ptr)
+        list.add_raw(c.spare, list.new() as ptr)
+        k = k + 1
+    }
+    c.rod_x = ROD_REST
+    return c
+}
+
+// ── Posing ─────────────────────────────────────────────────────────────
+
+// The angler, the rod and the line for a frame: `yaw` is the body's turn,
+// `rod_rot` the rod's lift (ROD_REST is out over the water), `bend` how far
+// the upper section bows, `pump` the arms' work at the reel, `bob_y` the
+// swell under his boots. Leaves the rod's tip in the cast.
+pose(c: *Cast, yaw: float, rod_rot: float, bend: float, pump: float, bob_y: float, jitter_x: float, reel_turn: float) {
+    body = rot_y(yaw)
+    at = core.vec3(0.0, 1.0 + bob_y, board.PIERZ)
+    a = c.angler as *KitModel
+    parts.turn(a, "armR", core.quat_mul(rot_x(ARM_R_REST + pump * 0.55), rot_z(-0.10)))
+    parts.turn(a, "armL", core.quat_mul(rot_x(ARM_L_REST - pump * 0.35), rot_z(0.42)))
+    parts.place(a, at, body)
+    // the rod hangs from the hands: the butt, then the tip at its top
+    pivot = core.v3_add(at, core.quat_apply(body, core.vec3(0.34 + jitter_x, 1.18, -0.18)))
+    q = core.quat_mul(body, rot_x(rod_rot))
+    r = c.rod as *KitModel
+    parts.turn(r, "reel", rot_x(reel_turn))
+    parts.place(r, pivot, q)
+    joint = core.v3_add(pivot, core.quat_apply(q, core.vec3(0.0, 2.3, 0.0)))
+    q2 = core.quat_mul(q, rot_x(0.0 - bend))
+    t = c.tip as *KitModel
+    parts.place(t, joint, q2)
+    tip = core.v3_add(joint, core.quat_apply(q2, core.vec3(0.0, 1.7, 0.0)))
+    c.tip_x = tip.x
+    c.tip_y = tip.y
+    c.tip_z = tip.z
+    c.rod_x = rod_rot
+    c.rod_bend = bend
+}
+
+// The line from the rod's tip to `to`, sagging by `sag`, in a colour and a
+// thin width; hidden when `on` is false.
+line(c: *Cast, to: Vec3, sag: float, hex: int, width: float, wobble: float, seed: float, on: bool) {
+    pool = c.line as *KitPool
+    if !on {
+        parts.drop_from(pool, 0)
+        return
+    }
+    prev = core.vec3(c.tip_x, c.tip_y, c.tip_z)
+    k = 1
+    while k < LINE_N {
+        u = (k as float) / ((LINE_N - 1) as float)
+        x = c.tip_x + (to.x - c.tip_x) * u
+        y = c.tip_y + (to.y - c.tip_y) * u - sin(u * PI) * sag
+        z = c.tip_z + (to.z - c.tip_z) * u
+        if wobble > 0.0 {
+            x = x + sin(seed * 31.0 + (k as float) * 1.7) * wobble
+            z = z + cos(seed * 27.0 + (k as float) * 2.3) * wobble
+        }
+        p = core.vec3(x, y, z)
+        d = core.v3_sub(p, prev)
+        len = sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+        if len > 0.0001 {
+            yaw = atan2(d.x, d.z)
+            flat = sqrt(d.x * d.x + d.z * d.z)
+            pitch = 0.0 - atan2(d.y, flat)
+            q = core.quat_mul(rot_y(yaw), rot_x(pitch))
+            mid = core.v3_mul(core.v3_add(p, prev), 0.5)
+            parts.put(pool, k - 1, mid, core.vec3(width, width, len * 1.04), q, hex)
+        }
+        prev = p
+        k = k + 1
+    }
+    parts.drop_from(pool, LINE_N - 1)
+}

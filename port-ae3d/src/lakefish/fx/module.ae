@@ -1,0 +1,361 @@
+// lakefish.fx: what is drawn on and over the water besides the models: the
+// rings that spread from a splash, a nibble or a wake (additive discs laid
+// on the surface), the dark fish shapes under it, the soft pools (the chum's
+// slick, a rise, the pool under a hooked fish), and the bursts of spray,
+// bread, silt and confetti on ae3d.particles, one emitter of its own colour
+// for each. The rules say what happened (kit.juice); the view hands the
+// events here.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.particles
+import kit.look
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import lakefish.pictures
+import lakefish.place
+import lakefish.place (Place)
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const RINGS = 48
+const SOFTS = 24
+const SHADOWS = 40
+const MARKS = 24
+const TARGETS = 2
+const DOTS = 16
+
+struct Ring {
+    x: float
+    z: float
+    t: float
+    life: float
+    widest: float
+    r: float
+    g: float
+    b: float
+    live: bool
+}
+
+// An alpha-blended pool in four strengths: a model of its own for each, since
+// the renderers do not agree on a copy's own alpha, and a model's does.
+struct Buckets {
+    pools: ptr                  // list of *KitPool
+    levels: ptr                 // float[4]
+    counts: ptr                 // int[4]
+    most: int
+}
+
+struct Fx {
+    e: ptr
+    rings: ptr                  // list of *Ring
+    ring_next: int
+    ring_pool: ptr              // *KitPool
+    shadows: ptr                // *Buckets
+    softs: ptr                  // *Buckets
+    marks_pool: ptr
+    target_pool: ptr
+    dots_pool: ptr
+    mark_n: int
+    target_n: int
+    dot_n: int
+    // the emitters, by the burst's name
+    spray: ptr
+    gold: ptr
+    white: ptr
+    green: ptr
+    red: ptr
+    brown: ptr
+    mint: ptr
+    bread: ptr
+    silt: ptr
+    pink: ptr
+    stars: ptr
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+emitter(e: *Engine, hex: int, glow: float, speed: float, up: float, gravity: float, life: float, size: float, seed: int) -> ptr {
+    em = particles.emitter(e, 400)
+    particles.set_rate(em, 0.0)
+    particles.set_color(em, lin(hex, 16), lin(hex, 8), lin(hex, 0))
+    particles.set_direction(em, core.vec3(0.0, 1.0, 0.0), up * 3.14159 / 180.0)
+    particles.set_speed(em, speed * 0.35, speed)
+    particles.set_lifetime(em, life * 0.6, life)
+    particles.set_gravity(em, core.vec3(0.0, 0.0 - gravity, 0.0))
+    particles.set_drag(em, 1.2)
+    particles.set_size(em, size, size * 0.4)
+    particles.set_seed(em, (seed * 7919 + 13) as long)
+    if glow > 0.0 {
+        particles.set_blend(em, core.BLEND_ADD)
+        particles.set_glow(em, glow)
+    }
+    core.model_set_name(particles.emitter_model(em), "Lake bits")
+    return em as ptr
+}
+
+// A flat model tinted, textured, blended, as a pool of `most` copies.
+flat_pool(e: *Engine, name: string, mesh: *Model, picture: string, additive: bool, most: int) -> ptr {
+    if picture != "" { core.model_set_texture(mesh, picture) }
+    if additive {
+        core.model_set_blend(mesh, core.BLEND_ADD)
+    } else {
+        core.model_set_blend(mesh, core.BLEND_ALPHA)
+    }
+    core.model_set_casts_shadow(mesh, false)
+    core.model_set_double_sided(mesh, true)
+    p = parts.pool(e, name, mesh, most)
+    // an alpha-blended pool fades by each copy's alpha; an additive one
+    // (the renderers differ on an additive copy's alpha) by its colour
+    if !additive {
+        k = 0
+        while k < most {
+            _a = core.model_set_instance_alpha(mesh, k, 0.0)
+            k = k + 1
+        }
+    }
+    return p as ptr
+}
+
+// Four pools of `most` copies, a strength each.
+buckets(e: *Engine, name: string, picture: string, a: float, b: float, c: float, d: float, most: int) -> *Buckets {
+    out = heap.new(Buckets)
+    out.pools = list.new()
+    out.most = most
+    out.levels = calloc(4, 8)
+    out.counts = calloc(4, 4)
+    lv = out.levels as float[]
+    lv[0] = a
+    lv[1] = b
+    lv[2] = c
+    lv[3] = d
+    k = 0
+    while k < 4 {
+        m = loader.quad(1.0, 1.0)
+        core.model_set_texture(m, picture)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.model_set_alpha(m, lv[k])
+        core.model_set_casts_shadow(m, false)
+        core.model_set_double_sided(m, true)
+        list.add_raw(out.pools, parts.pool(e, "${name} ${k}", m, most) as ptr)
+        k = k + 1
+    }
+    return out
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// The pool whose strength is nearest `alpha`, or -1 for none worth drawing.
+bucket_of(b: *Buckets, alpha: float) -> int {
+    lv = b.levels as float[]
+    if alpha < lv[0] * 0.5 { return -1 }
+    best = 0
+    bd = 100.0
+    k = 0
+    while k < 4 {
+        d = alpha - lv[k]
+        if d < 0.0 { d = 0.0 - d }
+        if d < bd {
+            bd = d
+            best = k
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// A copy in the nearest strength.
+put_bucket(b: *Buckets, x: float, y: float, z: float, wide: float, deep: float, yaw: float, hex: int, alpha: float) {
+    k = bucket_of(b, alpha)
+    if k < 0 { return }
+    counts = b.counts as int[]
+    if counts[k] >= b.most { return }
+    pool = list.get_raw(b.pools, k) as *KitPool
+    parts.put(pool, counts[k], core.vec3(x, y, z), core.vec3(wide, 1.0, deep), core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0)), hex)
+    counts[k] = counts[k] + 1
+}
+
+clear_buckets(b: *Buckets) {
+    counts = b.counts as int[]
+    k = 0
+    while k < 4 {
+        parts.drop_from(list.get_raw(b.pools, k) as *KitPool, counts[k])
+        counts[k] = 0
+        k = k + 1
+    }
+}
+
+build(e: *Engine) -> *Fx {
+    pictures.all()
+    f = heap.new(Fx)
+    f.e = e as ptr
+    f.rings = list.new()
+    k = 0
+    while k < RINGS {
+        r = heap.new(Ring)
+        list.add_raw(f.rings, r as ptr)
+        k = k + 1
+    }
+    // the ring is an annulus whose soft edges come from its inner radius
+    f.ring_pool = flat_pool(e, "Ripples", shapes.ring(0.62, 1.0, 40), "", true, RINGS)
+    f.shadows = buckets(e, "Fish shadows", pictures.SHADOW, 0.20, 0.34, 0.50, 0.72, SHADOWS) as ptr
+    f.softs = buckets(e, "Soft pools", pictures.SOFT, 0.10, 0.22, 0.38, 0.62, SOFTS) as ptr
+    f.marks_pool = flat_pool(e, "Marks", shapes.ring(0.80, 1.0, 40), "", true, MARKS)
+    f.target_pool = flat_pool(e, "Target", loader.quad(1.0, 1.0), pictures.TARGET, false, TARGETS)
+    dot = shapes.disc(1.0, 10)
+    core.model_set_blend(dot, core.BLEND_ADD)
+    core.model_set_casts_shadow(dot, false)
+    f.dots_pool = parts.pool(e, "Aim dots", dot, DOTS) as ptr
+    f.spray = emitter(e, 0xdff2f8, 0.0, 3.0, 60.0, 9.0, 0.8, 0.16, 1)
+    f.gold = emitter(e, 0xffd257, 1.2, 4.0, 60.0, 4.0, 1.1, 0.2, 2)
+    f.white = emitter(e, 0xeaf6fa, 0.0, 2.6, 50.0, 8.0, 0.6, 0.14, 3)
+    f.green = emitter(e, 0x8fd06a, 0.0, 2.2, 55.0, 7.0, 0.7, 0.16, 4)
+    f.red = emitter(e, 0xff8a6a, 1.0, 3.0, 60.0, 6.0, 0.8, 0.18, 5)
+    f.brown = emitter(e, 0xd8c8a8, 0.0, 2.0, 55.0, 7.0, 0.7, 0.16, 6)
+    f.mint = emitter(e, 0x9ff8d0, 1.4, 3.2, 60.0, 4.0, 0.9, 0.2, 7)
+    f.bread = emitter(e, 0xd8b070, 0.0, 1.2, 80.0, 1.1, 2.4, 0.16, 8)
+    f.silt = emitter(e, 0x9a8a62, 0.0, 0.5, 70.0, -0.6, 1.0, 0.18, 9)
+    f.pink = emitter(e, 0xff9ec4, 0.6, 3.0, 40.0, 5.0, 1.5, 0.15, 10)
+    f.stars = emitter(e, 0xffd257, 1.2, 3.0, 40.0, 5.0, 1.5, 0.15, 11)
+    return f
+}
+
+emitter_named(f: *Fx, name: string) -> ptr {
+    if name == "spray" { return f.spray }
+    if name == "gold" { return f.gold }
+    if name == "white" { return f.white }
+    if name == "green" { return f.green }
+    if name == "red" { return f.red }
+    if name == "brown" { return f.brown }
+    if name == "mint" { return f.mint }
+    if name == "bread" { return f.bread }
+    if name == "silt" { return f.silt }
+    if name == "confetti" { return f.pink }
+    return f.spray
+}
+
+// A burst of bits of a kind at a place.
+burst(f: *Fx, name: string, x: float, y: float, z: float, n: int) {
+    em = emitter_named(f, name) as *Emitter
+    particles.set_position(em, core.vec3(x, y, z))
+    particles.burst(em, n)
+    if name == "confetti" {
+        e2 = f.stars as *Emitter
+        particles.set_position(e2, core.vec3(x, y, z))
+        particles.burst(e2, n / 2)
+    }
+}
+
+// ── Rings on the water ─────────────────────────────────────────────────
+
+ring_colour(kind: string) -> int {
+    if kind == "ripple_red" { return 0xff8a6a }
+    if kind == "ripple_gold" { return 0xffe9b0 }
+    if kind == "ripple_green" { return 0xbfe8a0 }
+    if kind == "ripple_cyan" { return 0xbfefff }
+    if kind == "ripple_brown" { return 0xd8c8a0 }
+    return 0xcfe8f0
+}
+
+ring_add(f: *Fx, x: float, z: float, widest: float, life: float, kind: string) {
+    r = list.get_raw(f.rings, f.ring_next) as *Ring
+    f.ring_next = (f.ring_next + 1) % RINGS
+    hex = ring_colour(kind)
+    r.x = x
+    r.z = z
+    r.t = 0.0
+    r.life = life
+    r.widest = widest
+    r.r = lin(hex, 16)
+    r.g = lin(hex, 8)
+    r.b = lin(hex, 0)
+    r.live = true
+}
+
+up() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+// The rings spread and fade, riding the swell.
+rings_frame(f: *Fx, pl: *Place, dt: float) {
+    pool = f.ring_pool as *KitPool
+    k = 0
+    while k < RINGS {
+        r = list.get_raw(f.rings, k) as *Ring
+        if r.live {
+            r.t = r.t + dt
+            u = r.t / r.life
+            if u >= 1.0 {
+                r.live = false
+                parts.drop(pool, k)
+            } else {
+                s = (0.14 + u * 0.82) * r.widest
+                if s < 0.05 { s = 0.05 }
+                a = 0.30 * (1.0 - u) * (1.0 - u)
+                parts.put(pool, k, core.vec3(r.x, 0.04 + place.height(pl, r.x, r.z), r.z), core.vec3(s, 1.0, s), up(), 0xffffff)
+                parts.tint(pool, k, r.r * a * 1.6, r.g * a * 1.6, r.b * a * 1.6)
+            }
+        } else {
+            parts.drop(pool, k)
+        }
+        k = k + 1
+    }
+}
+
+// ── The pools of shadow and soft light ─────────────────────────────────
+
+begin_flat(f: *Fx) {
+    f.mark_n = 0
+    f.target_n = 0
+    f.dot_n = 0
+}
+
+// A glowing ring in any plane (a tell ring facing the lens, the strike
+// window on the water, a swelling rise): additive, `radius` outer.
+mark(f: *Fx, x: float, y: float, z: float, radius: float, q: Quat, hex: int, alpha: float) {
+    if f.mark_n >= MARKS || alpha < 0.01 { return }
+    pool = f.marks_pool as *KitPool
+    parts.put(pool, f.mark_n, core.vec3(x, y, z), core.vec3(radius, radius, radius), q, hex)
+    parts.tint(pool, f.mark_n, lin(hex, 16) * alpha, lin(hex, 8) * alpha, lin(hex, 0) * alpha)
+    f.mark_n = f.mark_n + 1
+}
+
+// The painted target on the water.
+target(f: *Fx, x: float, y: float, z: float, size: float, yaw: float, alpha: float) {
+    if f.target_n >= TARGETS || alpha < 0.01 { return }
+    pool = f.target_pool as *KitPool
+    parts.put(pool, f.target_n, core.vec3(x, y, z), core.vec3(size, 1.0, size), core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0)), 0xffffff)
+    _a = core.model_set_instance_alpha(parts.pool_mesh(pool), f.target_n, alpha)
+    f.target_n = f.target_n + 1
+}
+
+// A small glowing puck (the aim arc's dots).
+dot(f: *Fx, x: float, y: float, z: float, size: float, hex: int, alpha: float) {
+    if f.dot_n >= DOTS || alpha < 0.01 { return }
+    pool = f.dots_pool as *KitPool
+    parts.put(pool, f.dot_n, core.vec3(x, y, z), core.vec3(size, size, size), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)), hex)
+    parts.tint(pool, f.dot_n, lin(hex, 16) * alpha, lin(hex, 8) * alpha, lin(hex, 0) * alpha)
+    f.dot_n = f.dot_n + 1
+}
+
+// A fish shape under the water, `wide` by `deep`, head along `yaw`, `alpha` dark.
+shadow(f: *Fx, x: float, y: float, z: float, wide: float, deep: float, yaw: float, alpha: float) {
+    put_bucket(f.shadows as *Buckets, x, y, z, wide, deep, yaw, 0x08202c, alpha)
+}
+
+// A soft round pool of colour on the water.
+soft(f: *Fx, x: float, y: float, z: float, wide: float, deep: float, yaw: float, hex: int, alpha: float) {
+    put_bucket(f.softs as *Buckets, x, y, z, wide, deep, yaw, hex, alpha)
+}
+
+end_flat(f: *Fx) {
+    clear_buckets(f.shadows as *Buckets)
+    clear_buckets(f.softs as *Buckets)
+    parts.drop_from(f.marks_pool as *KitPool, f.mark_n)
+    parts.drop_from(f.target_pool as *KitPool, f.target_n)
+    parts.drop_from(f.dots_pool as *KitPool, f.dot_n)
+}

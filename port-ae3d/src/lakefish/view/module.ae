@@ -1,0 +1,521 @@
+// lakefish.view: the game on the engine. Each frame: the pointer and keys
+// made into a Pad, the trip stepped (lakefish.sim), what happened played
+// (the sounds, the bursts and rings, the banners and floats), the models of
+// the lake laid where the rules put them (lakefish.stage), the camera cut
+// and settled (lakefish.rig), the HUD drawn (lakefish.panels). Four modes:
+// the title and the trip select over a slow drift past the pier, a trip in
+// play (or paused), and the weigh-in after it.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
+import ae3d.weather
+import ae3d.weather (Weather)
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import lakefish.rules
+import lakefish.rules (Trip)
+import lakefish.board
+import lakefish.board (Run, Fish)
+import lakefish.sim
+import lakefish.sim (Pad)
+import lakefish.mood
+import lakefish.mood (Mood)
+import lakefish.place
+import lakefish.place (Place)
+import lakefish.fx
+import lakefish.fx (Fx)
+import lakefish.stage
+import lakefish.stage (Stage)
+import lakefish.cast
+import lakefish.cast (Cast)
+import lakefish.rig
+import lakefish.rig (Rig)
+import lakefish.panels
+import lakefish.sound
+import lakefish.sound (Sounds)
+import lakefish.shelf
+import lakefish.shelf (Shelf)
+import lakefish.demos
+import lakefish.demos (DemoPlan)
+import lakefish.debug
+
+const TITLE = 0
+const SELECT = 1
+const PLAY = 2
+const RESULT = 3
+
+struct View {
+    e: ptr
+    mode: int
+    paused: bool
+    place: ptr
+    fx: ptr
+    stage: ptr
+    rig: ptr
+    sounds: ptr
+    chrome: ptr
+    juice: ptr
+    camp: ptr                   // *KitCampaign
+    shelf: ptr                  // *Shelf
+    run: ptr                    // *Run
+    pad: ptr                    // *Pad
+    plan: ptr                   // *DemoPlan
+    weather: ptr
+    mood: ptr
+    gen: ptr                    // *KitRng: the camera's shake
+    sel: int                    // the trip chosen in the select
+    t: float
+    run_t: float                // seconds into the trip, for a demo
+    frames: int
+    record: KitRecord
+    unlocked: string            // a lure just earned
+    recorded: bool
+    seen_x: float
+    seen_y: float
+    mouse_read: bool
+    has_mouse: bool
+    aim: float
+    show_fps: bool
+}
+
+// ── Making it ──────────────────────────────────────────────────────────
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    bind(engine.engine_input(e))
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.1)
+    core.camera_set_far(cam, 3000.0)
+    pl = place.build(e)
+    v.place = pl as ptr
+    ef = fx.build(e)
+    v.fx = ef as ptr
+    v.stage = stage.build(e, pl, ef) as ptr
+    v.rig = rig.rig() as ptr
+    v.sounds = sound.build(e) as ptr
+    v.chrome = chrome.new() as ptr
+    v.juice = juice.new() as ptr
+    v.pad = sim.pad() as ptr
+    v.camp = campaign.open("lakefish", rules.trip_count()) as ptr
+    v.shelf = shelf.open() as ptr
+    v.weather = weather.weather_new(e) as ptr
+    v.gen = rng.seeded(4242) as ptr
+    sh = v.shelf as *Shelf
+    if debug.lure() >= 0 { sh.lure = debug.lure() }
+    v.plan = demos.plan(debug.demo()) as ptr
+    plan = v.plan as *DemoPlan
+    if plan.number > 0 { println("lakefish: demo ${plan.number}: ${plan.words}") }
+    start_screen(v)
+    return v
+}
+
+bind(keys: *Input) {
+    input.bind_key(keys, "lf_cast_key", platform.KEY_SPACE)
+    input.bind_mouse(keys, "lf_cast", platform.MOUSE_LEFT)
+    input.bind_axis(keys, "lf_steer", platform.KEY_D, platform.KEY_A)
+    input.bind_axis(keys, "lf_steer_arrows", platform.KEY_RIGHT, platform.KEY_LEFT)
+    input.bind_key(keys, "lf_chum", platform.KEY_E)
+    input.bind_key(keys, "lf_shoo", platform.KEY_S)
+    input.bind_key(keys, "lf_reel_in", platform.KEY_R)
+    input.bind_key(keys, "lf_pause", platform.KEY_ESCAPE)
+    input.bind_key(keys, "lf_accept", platform.KEY_ENTER)
+    input.bind_key(keys, "lf_menu", platform.KEY_M)
+    input.bind_key(keys, "lf_left", platform.KEY_LEFT)
+    input.bind_key(keys, "lf_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "lf_up", platform.KEY_UP)
+    input.bind_key(keys, "lf_down", platform.KEY_DOWN)
+    input.bind_key(keys, "lf_1", platform.KEY_1)
+    input.bind_key(keys, "lf_2", platform.KEY_2)
+    input.bind_key(keys, "lf_3", platform.KEY_3)
+    input.bind_key(keys, "lf_4", platform.KEY_4)
+    input.bind_key(keys, "lf_5", platform.KEY_5)
+    input.bind_key(keys, "lf_music", platform.KEY_N)
+}
+
+lure_of(v: *View) -> int { return (v.shelf as *Shelf).lure }
+
+// The screen the program opens on: the title, or straight into a trip.
+start_screen(v: *View) {
+    camp = v.camp as *KitCampaign
+    plan = v.plan as *DemoPlan
+    v.sel = campaign.first_playable(camp, debug.all())
+    want = debug.screen()
+    if plan.number > 0 {
+        begin_trip(v, plan.trip)
+        if plan.screen == "result" { v.mode = RESULT }
+    } else if debug.level() >= 0 {
+        begin_trip(v, num.clamp_int(debug.level(), 0, rules.trip_count() - 1))
+    } else if want == "select" {
+        make_idle_run(v)
+        v.mode = SELECT
+    } else if want == "pause" {
+        begin_trip(v, v.sel)
+        v.paused = true
+    } else if want == "result" {
+        begin_trip(v, v.sel)
+        r = v.run as *Run
+        r.caught = 3
+        r.score = 1200
+        r.time_left = 30.0
+        board.end_trip(r, true, "Goal complete!")
+        v.mode = RESULT
+    } else {
+        make_idle_run(v)
+        v.mode = TITLE
+    }
+}
+
+// A lake with nothing played on it, for the title and the select to drift over.
+make_idle_run(v: *View) {
+    r = sim.start_trip(v.sel, debug.seed(), lure_of(v), v.juice as *KitJuice)
+    adopt(v, r)
+    v.mode = TITLE
+}
+
+// The run taken up: the stage cleared, the light set, the shelf wired in.
+adopt(v: *View, r: *Run) {
+    e = v.e as *Engine
+    v.run = r as ptr
+    sh = v.shelf as *Shelf
+    r.pb = sh.pb
+    r.journal = sh.journal
+    stage.begin_trip(v.stage as *Stage, r)
+    t = board.trip_of(r)
+    pal = t.pal
+    if debug.palette() >= 0 { pal = debug.palette() }
+    l = mood.for_palette(pal)
+    v.mood = l as ptr
+    mood.apply(e, l)
+    place.light(v.place as *Place, l)
+    wx = v.weather as *Weather
+    if l.rain > 0.0 {
+        weather.weather_set(wx, weather.STORM, l.rain)
+    } else {
+        weather.weather_set(wx, weather.CLEAR, 0.0)
+    }
+    chrome.reset(v.chrome as *KitChrome)
+    v.recorded = false
+    v.unlocked = ""
+    v.run_t = 0.0
+    v.paused = false
+}
+
+// A trip begun.
+begin_trip(v: *View, i: int) {
+    plan = v.plan as *DemoPlan
+    r = sim.start_trip(i, debug.seed(), lure_of(v), v.juice as *KitJuice)
+    if debug.auto() || (plan.number > 0 && plan.auto) { r.auto = true }
+    adopt(v, r)
+    v.mode = PLAY
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    v.frames = v.frames + 1
+    keys = engine.engine_input(e)
+    d = num.least(dt, 0.05)
+    if input.pressed(keys, "lf_music") {
+        so = v.sounds as *Sounds
+        so.music_on = !so.music_on
+    }
+    if v.mode == TITLE {
+        title_frame(v, e, keys, d)
+    } else if v.mode == SELECT {
+        select_frame(v, e, keys, d)
+    } else if v.mode == PLAY {
+        play_frame(v, e, keys, d)
+    } else {
+        result_frame(v, e, keys, d)
+    }
+}
+
+// The models, the bursts and rings, the sounds, the camera for a frame,
+// whatever the mode: `kind` is the rig's PLAY, MENU or RESULT.
+show(v: *View, e: *Engine, dt: float, kind: int) {
+    r = v.run as *Run
+    jx = v.juice as *KitJuice
+    ef = v.fx as *Fx
+    pl = v.place as *Place
+    ch = v.chrome as *KitChrome
+    rg = v.rig as *Rig
+    k = 0
+    while k < juice.count(jx) {
+        ev = juice.event(jx, k)
+        if ev.kind == juice.BURST {
+            if string.starts_with(ev.text, "ripple") == 1 {
+                fx.ring_add(ef, ev.x, ev.z, ev.amount, ev.y, ev.text)
+                if ev.amount > 3.0 { place.disturb(pl, ev.x, ev.z, 0.8, 0.05) }
+            } else {
+                fx.burst(ef, ev.text, ev.x, ev.y, ev.z, num.round(ev.amount))
+            }
+        }
+        k = k + 1
+    }
+    sound.frame(v.sounds as *Sounds, jx, r, dt, kind == rig.PLAY)
+    chrome.hear(ch, jx)
+    chrome.step(ch, dt)
+    sway = juice.sway(jx)
+    juice.settle(jx, dt)
+    juice.clear(jx)
+    place.frame(pl, dt)
+    if debug.log() && v.frames % 60 == 0 { println("lakefish: sea at (0,30) ${place.height(pl, 0.0, 30.0)} at (5,20) ${place.height(pl, 5.0, 20.0)}") }
+    rig.update(rg, r, kind, dt, sway, v.gen as *KitRng)
+    cam = engine.engine_camera(e)
+    px = rg.px
+    py = rg.py
+    pz = rg.pz
+    lx = rg.lx
+    ly = rg.ly
+    lz = rg.lz
+    fov = rg.fov
+    if os.getenv("LAKEFISH_CAM") != null {
+        px = num_at("LAKEFISH_CAM", 0)
+        py = num_at("LAKEFISH_CAM", 1)
+        pz = num_at("LAKEFISH_CAM", 2)
+        lx = num_at("LAKEFISH_CAM", 3)
+        ly = num_at("LAKEFISH_CAM", 4)
+        lz = num_at("LAKEFISH_CAM", 5)
+        fov = num_at("LAKEFISH_CAM", 6)
+    }
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(lx, ly, lz))
+    core.camera_set_fov(cam, fov)
+    r.cam_x = px
+    r.cam_z = pz
+    stage.frame(v.stage as *Stage, r, dt, core.vec3(px, py, pz))
+    cs = (v.stage as *Stage).cast as *Cast
+    r.tip_x = cs.tip_x
+    r.tip_y = cs.tip_y
+    r.tip_z = cs.tip_z
+    fx.rings_frame(ef, pl, dt)
+    chrome.overlays(ch, e)
+}
+
+// Number k of a comma-separated environment variable.
+num_at(name: string, k: int) -> float {
+    text = os.getenv(name)
+    if text == null { return 0.0 }
+    parts = string.split(text, ",")
+    if string.array_size(parts) <= k {
+        string.array_free(parts)
+        return 0.0
+    }
+    v, err = string.to_float(string.array_get(parts, k))
+    string.array_free(parts)
+    if err != "" { return 0.0 }
+    return v
+}
+
+// ── The title and the select ───────────────────────────────────────────
+
+title_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    r = v.run as *Run
+    sim.idle(r, dt)
+    show(v, e, dt, rig.MENU)
+    saved = "Earn stars to unlock lures, trips and the legend."
+    camp = v.camp as *KitCampaign
+    if campaign.total_stars(camp) > 0 { saved = "${campaign.total_stars(camp)} stars earned" }
+    panels.title(e, saved, v.t)
+    if input.pressed(keys, "lf_accept") || input.pressed(keys, "lf_cast") || input.pressed(keys, "lf_cast_key") {
+        sound_ui(v)
+        v.mode = SELECT
+    }
+}
+
+sound_ui(v: *View) {
+    jx = v.juice as *KitJuice
+    juice.sound(jx, "ui", 0.0)
+}
+
+select_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    r = v.run as *Run
+    camp = v.camp as *KitCampaign
+    sh = v.shelf as *Shelf
+    sim.idle(r, dt)
+    show(v, e, dt, rig.MENU)
+    n = rules.trip_count()
+    want = v.sel
+    if input.pressed(keys, "lf_right") { want = want + 1 }
+    if input.pressed(keys, "lf_left") { want = want - 1 }
+    if input.pressed(keys, "lf_down") { want = want + 5 }
+    if input.pressed(keys, "lf_up") { want = want - 5 }
+    want = num.clamp_int(want, 0, n - 1)
+    if want != v.sel && campaign.unlocked(camp, want, debug.all()) {
+        v.sel = want
+        sound_ui(v)
+    }
+    total = campaign.total_stars(camp)
+    li = 0
+    while li < rules.lure_count() {
+        name = "lf_${li + 1}"
+        if input.pressed(keys, name) && (total >= rules.lure_at(li).stars || debug.all()) {
+            sh.lure = li
+            r.lure_id = li
+            sound_ui(v)
+            if debug.saving() { _s = shelf.save(sh) }
+        }
+        li = li + 1
+    }
+    panels.select(e, camp, v.sel, sh.lure, debug.all(), sh.journal, sh.pb)
+    if input.pressed(keys, "lf_accept") || input.pressed(keys, "lf_cast") {
+        sound_ui(v)
+        begin_trip(v, v.sel)
+    } else if input.pressed(keys, "lf_pause") {
+        v.mode = TITLE
+    }
+}
+
+// ── A trip ─────────────────────────────────────────────────────────────
+
+// The pointer's place across the frame, -1 to 1.
+pointer_aim(v: *View, e: *Engine, keys: *Input) -> float {
+    win = engine.engine_window(e)
+    ww = platform.window_width(win) as float
+    mxp = input.mouse_x(keys)
+    myp = input.mouse_y(keys)
+    if !v.mouse_read {
+        v.mouse_read = true
+        v.seen_x = mxp
+        v.seen_y = myp
+    }
+    if mxp != v.seen_x || myp != v.seen_y {
+        v.has_mouse = true
+        v.seen_x = mxp
+        v.seen_y = myp
+    }
+    if !v.has_mouse { return 0.0 }
+    return num.clamp(mxp / num.most(ww, 1.0) * 2.0 - 1.0, -1.0, 1.0)
+}
+
+play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    r = v.run as *Run
+    p = v.pad as *Pad
+    plan = v.plan as *DemoPlan
+    if input.pressed(keys, "lf_pause") && r.mode == board.M_PLAY {
+        v.paused = !v.paused
+    }
+    if v.paused {
+        if input.pressed(keys, "lf_reel_in") {
+            begin_trip(v, r.trip)
+            return
+        }
+        if input.pressed(keys, "lf_menu") {
+            make_select(v)
+            return
+        }
+        show(v, e, 0.0, rig.PLAY)
+        panels.play(e, r, v.chrome as *KitChrome, 0.0, true)
+        panels.paused(e)
+        return
+    }
+    // the player's hands
+    p.pressed = false
+    p.released = false
+    p.chum = false
+    p.shoo = false
+    p.reel_in = false
+    down = input.held(keys, "lf_cast") || input.held(keys, "lf_cast_key")
+    if input.pressed(keys, "lf_cast") || input.pressed(keys, "lf_cast_key") { p.pressed = true }
+    if input.released(keys, "lf_cast") || input.released(keys, "lf_cast_key") { p.released = true }
+    p.down = down
+    p.aim = pointer_aim(v, e, keys)
+    p.steer = input.axis(keys, "lf_steer") + input.axis(keys, "lf_steer_arrows")
+    if p.steer > 1.0 { p.steer = 1.0 }
+    if p.steer < -1.0 { p.steer = -1.0 }
+    if r.pad_steer != 0.0 { p.steer = r.pad_steer }
+    p.chum = input.pressed(keys, "lf_chum")
+    p.shoo = input.pressed(keys, "lf_shoo")
+    p.reel_in = input.pressed(keys, "lf_reel_in")
+    if plan.number > 0 {
+        demos.step(plan, r, p, v.run_t)
+    }
+    v.run_t = v.run_t + dt
+    steps = debug.fast()
+    s = 0
+    while s < steps {
+        sim.step(r, p, dt)
+        p.pressed = false
+        p.released = false
+        p.chum = false
+        p.shoo = false
+        p.reel_in = false
+        s = s + 1
+    }
+    if debug.log() && r.state != r.bot_state_seen {
+        r.bot_state_seen = r.state
+        println("lakefish: t ${num.fixed(r.t, 1)} state ${r.state} score ${r.score} caught ${r.caught}")
+    }
+    show(v, e, dt, rig.PLAY)
+    if debug.hud() { panels.play(e, r, v.chrome as *KitChrome, 0.0, false) }
+    if r.mode != board.M_PLAY { settle_trip(v, r) }
+    if r.save_dirty && debug.saving() {
+        r.save_dirty = false
+        _s = shelf.save(v.shelf as *Shelf)
+    }
+}
+
+// Back to the trip select.
+make_select(v: *View) {
+    v.sel = num.clamp_int(v.sel, 0, rules.trip_count() - 1)
+    r = sim.start_trip(v.sel, debug.seed(), lure_of(v), v.juice as *KitJuice)
+    adopt(v, r)
+    v.mode = SELECT
+}
+
+// A trip just ended: a win goes into the campaign, once, and the card comes up.
+settle_trip(v: *View, r: *Run) {
+    if v.recorded { return }
+    v.recorded = true
+    v.mode = RESULT
+    if r.mode != board.M_WIN { return }
+    camp = v.camp as *KitCampaign
+    won_bonus = 0
+    if r.bonus_done { won_bonus = 1 }
+    v.record = campaign.record(camp, r.trip, r.stars_won, r.score, r.time_left, won_bonus)
+    k = 0
+    while k < rules.lure_count() {
+        lu = rules.lure_at(k)
+        if campaign.earned(v.record, lu.stars) && lu.stars > 0 { v.unlocked = lu.name }
+        k = k + 1
+    }
+    plan = v.plan as *DemoPlan
+    if debug.saving() && !r.auto && plan.number == 0 { _s = campaign.save(camp) }
+}
+
+result_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    r = v.run as *Run
+    camp = v.camp as *KitCampaign
+    sim.idle(r, dt)
+    if !v.recorded { settle_trip(v, r) }
+    show(v, e, dt, rig.RESULT)
+    has_next = r.mode == board.M_WIN && r.trip + 1 < rules.trip_count() && campaign.unlocked(camp, r.trip + 1, debug.all())
+    best = campaign.best(camp, r.trip)
+    panels.result(e, r, v.record, best, has_next, v.unlocked)
+    if input.pressed(keys, "lf_accept") {
+        next = r.trip
+        if has_next { next = r.trip + 1 }
+        v.sel = next
+        begin_trip(v, next)
+    } else if input.pressed(keys, "lf_reel_in") {
+        begin_trip(v, r.trip)
+    } else if input.pressed(keys, "lf_menu") || input.pressed(keys, "lf_pause") {
+        v.sel = r.trip
+        make_select(v)
+    }
+}

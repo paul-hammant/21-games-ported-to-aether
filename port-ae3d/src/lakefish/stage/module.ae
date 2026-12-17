@@ -1,0 +1,661 @@
+// lakefish.stage: the run put on the water, a frame at a time: where every
+// fish is and which way it points, the bobber and the line, the angler's
+// turn and the rod's bend, the heron, the motorboat, the bait thief, the
+// drifting logs, the rises and the leaping fish, the chum's slick, the aim
+// guide and the rings that read the strike. Everything the rules decided
+// (lakefish.sim) becomes a transform here; nothing here decides anything.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.look
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import lakefish.rules
+import lakefish.rules (Species)
+import lakefish.board
+import lakefish.board (Run, Fish, Duel, Heron, Boat, Thief, Log, Rise, Leaper, Bolt)
+import lakefish.fish
+import lakefish.cast
+import lakefish.cast (Cast)
+import lakefish.place
+import lakefish.place (Place)
+import lakefish.fx
+import lakefish.fx (Fx)
+import lakefish.sim
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+
+const PI = 3.14159265358979
+const BOLT_N = 14
+const MAX_LOGS = 6
+
+struct Stage {
+    e: ptr
+    cast: ptr                   // *Cast
+    pl: ptr                     // *Place
+    fx: ptr                     // *Fx
+    heron: ptr                  // *KitModel
+    boat: ptr
+    thief: ptr
+    thief_eyes: ptr
+    logs: ptr                   // list of *KitModel
+    leaps: ptr                  // *KitPool
+    bolt: ptr                   // *KitPool
+    fish_light: ptr             // *Light
+    bolt_light: ptr
+    rod_rot: float
+    rod_rx: float               // the upper section's own turn (three.js's rodBend.rotation.x)
+    yaw: float
+    reel_turn: float
+    wing: float
+    cam_x: float
+    cam_y: float
+    cam_z: float
+}
+
+// ── The models that only the lake's hazards use ────────────────────────
+
+heron_model(e: *Engine) -> *KitModel {
+    grey = 0xb9c6d8
+    dark = 0x454e5e
+    pale = 0xf2f5f8
+    beak = 0xf0c04a
+    return parts.model(e, "Heron") {
+        blob(0.0, 0.0, 0.0, 0.51, 0.29, 0.29, grey)
+        cone_turned(-0.62, 0.0, 0.0, 0.22, 0.7, dark, 0.0, 0.0, 1.5708)
+        // the S-curved neck
+        cyl_turned(0.55, 0.40, 0.0, 0.085, 0.62, pale, 0.0, 0.0, 0.35)
+        cyl_turned(0.67, 0.92, 0.0, 0.075, 0.58, pale, 0.0, 0.0, -0.5)
+        cyl_turned(0.55, 1.40, 0.0, 0.066, 0.5, pale, 0.0, 0.0, -0.75)
+        ball(0.62, 1.64, 0.0, 0.15, pale)
+        cone_turned(0.42, 1.74, 0.0, 0.05, 0.4, dark, 0.0, 0.0, 1.9)
+        cone_turned(1.02, 1.52, 0.0, 0.055, 0.62, beak, 0.0, 0.0, -1.5708)
+        ball(0.8, 1.7, 0.10, 0.035, 0x120e08)
+        ball(0.8, 1.7, -0.10, 0.035, 0x120e08)
+        cyl_turned(-0.18, -0.32, 0.13, 0.025, 0.5, beak, 0.25, 0.0, 0.0)
+        cyl_turned(-0.18, -0.32, -0.13, 0.025, 0.5, beak, -0.25, 0.0, 0.0)
+        group("wingR", -0.05, 0.20, 0.20) {
+            box(0.0, 0.0, 0.82, 0.60, 0.02, 1.65, grey)
+            box(-0.12, 0.0, 1.85, 0.40, 0.02, 0.85, dark)
+        }
+        group("wingL", -0.05, 0.20, -0.20) {
+            box(0.0, 0.0, -0.82, 0.60, 0.02, 1.65, grey)
+            box(-0.12, 0.0, -1.85, 0.40, 0.02, 0.85, dark)
+        }
+    }
+}
+
+boat_model(e: *Engine) -> *KitModel {
+    hull = 0x8d3b2e
+    deck = 0xd8cdb4
+    trim = 0x24303a
+    return parts.model(e, "Motorboat") {
+        // a stretched, tapered hull with a raked bow and a transom
+        blob(0.0, 0.30, 0.0, 2.3, 0.30, 0.66, hull)
+        cone_turned(2.5, 0.30, 0.0, 0.62, 1.5, hull, 0.0, 0.0, -1.5708)
+        box(0.0, 0.55, 0.0, 4.0, 0.10, 1.02, deck)
+        box(-0.25, 0.95, 0.0, 1.15, 0.72, 1.0, deck)
+        box(-0.25, 1.12, 0.0, 1.2, 0.34, 1.04, 0x1d3340)
+        cyl_turned(1.5, 0.80, 0.0, 0.035, 1.0, trim, 0.0, 0.0, 1.5708)
+        box(-2.15, 0.42, 0.0, 0.34, 0.5, 0.34, trim)
+        box(-2.3, 1.25, 0.0, 0.5, 0.3, 0.02, 0xffcf6a)
+        ball(-0.25, 1.42, 0.0, 0.12, 0xffe08a)
+    }
+}
+
+thief_model(e: *Engine) -> *KitModel {
+    return parts.model(e, "Bait thief") {
+        blob(0.0, 0.0, 0.0, 0.75, 0.31, 0.30, 0x2e3a44)
+        blob(0.0, 0.26, 0.0, 0.4, 0.2, 0.02, 0x24303a)
+        group("tail", -0.62, 0.0, 0.0) {
+            box_turned(-0.3, 0.45, 0.0, 0.5, 0.8, 0.02, 0x1a242c, 0.0, 0.0, 0.4)
+            box_turned(-0.3, -0.45, 0.0, 0.5, 0.8, 0.02, 0x1a242c, 0.0, 0.0, -0.4)
+        }
+    }
+}
+
+thief_eyes(e: *Engine) -> *KitModel {
+    m = parts.model(e, "Thief eyes") {
+        ball(0.5, 0.14, 0.20, 0.11, 0xffd257)
+        ball(0.5, 0.14, -0.20, 0.11, 0xffd257)
+    }
+    c = look.colour(0xff9a3c)
+    core.model_set_emissive(parts.mesh_of(m, parts.KIND_BALL), c.x, c.y, c.z, 1.4)
+    return m
+}
+
+// A drifting log: a trunk, a few stubs, the pale cut ends.
+log_model(e: *Engine) -> *KitModel {
+    return parts.model(e, "Driftwood") {
+        jitter(0.06)
+        cyl_x(0.0, 0.0, 0.0, 0.27, 3.5, 0x6b5238)
+        cyl_x(1.76, 0.0, 0.0, 0.2, 0.02, 0xc8a878)
+        cyl_x(-1.76, 0.0, 0.0, 0.2, 0.02, 0xc8a878)
+        cyl_turned(-0.9, 0.3, 0.1, 0.07, 0.5, 0x6b5238, 0.5, 0.0, 0.3)
+        cyl_turned(0.4, 0.3, -0.1, 0.06, 0.45, 0x6b5238, -0.6, 0.0, -0.4)
+        cyl_turned(1.2, 0.28, 0.05, 0.06, 0.4, 0x6b5238, 0.3, 0.0, 0.5)
+    }
+}
+
+build(e: *Engine, pl: *Place, fxs: *Fx) -> *Stage {
+    s = heap.new(Stage)
+    s.e = e as ptr
+    s.pl = pl as ptr
+    s.fx = fxs as ptr
+    s.cast = cast.build(e) as ptr
+    s.heron = heron_model(e) as ptr
+    parts.show(s.heron as *KitModel, false)
+    s.boat = boat_model(e) as ptr
+    parts.show(s.boat as *KitModel, false)
+    s.thief = thief_model(e) as ptr
+    parts.show(s.thief as *KitModel, false)
+    s.thief_eyes = thief_eyes(e) as ptr
+    parts.show(s.thief_eyes as *KitModel, false)
+    s.logs = list.new()
+    k = 0
+    while k < MAX_LOGS {
+        m = log_model(e)
+        parts.show(m, false)
+        list.add_raw(s.logs, m as ptr)
+        k = k + 1
+    }
+    leap = shapes.octahedron(1.0)
+    core.model_set_casts_shadow(leap, false)
+    s.leaps = parts.pool(e, "Leapers", leap, 8) as ptr
+    seg = loader.cube(1.0)
+    cc = look.colour(0xeaf6ff)
+    core.model_matte(seg, 0.0, 0.0, 0.0)
+    core.model_set_emissive(seg, cc.x, cc.y, cc.z, 3.0)
+    core.model_set_blend(seg, core.BLEND_ADD)
+    core.model_set_casts_shadow(seg, false)
+    s.bolt = parts.pool(e, "Lightning", seg, BOLT_N) as ptr
+    fl = core.light_point(core.vec3(0.0, 0.5, 40.0), look.colour(0xa8e4ff), 0.0, 11.0)
+    core.light_set_shadows(fl, false)
+    engine.engine_add_light(e, fl)
+    s.fish_light = fl as ptr
+    bl = core.light_point(core.vec3(0.0, 7.0, 0.0), look.colour(0xdff0ff), 0.0, 60.0)
+    core.light_set_shadows(bl, false)
+    engine.engine_add_light(e, bl)
+    s.bolt_light = bl as ptr
+    s.rod_rot = cast.ROD_REST
+    return s
+}
+
+// A new trip: the water's own clutter put to rights.
+begin_trip(s: *Stage, r: *Run) {
+    cs = s.cast as *Cast
+    // every fish model back in its pool
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.view != null {
+            cast.release(cs, f.view_species, f.view as *KitModel)
+            f.view = null
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < MAX_LOGS {
+        parts.show(list.get_raw(s.logs, k) as *KitModel, false)
+        k = k + 1
+    }
+    s.rod_rot = cast.ROD_REST
+    s.rod_rx = 0.0
+}
+
+up() -> Quat { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+
+// ── The fish ───────────────────────────────────────────────────────────
+
+fish_frame(s: *Stage, r: *Run) {
+    cs = s.cast as *Cast
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    k = 0
+    while k < board.fish_count(r) {
+        f = board.fish_at(r, k)
+        if f.state == board.F_GONE {
+            if f.view != null {
+                cast.release(cs, f.view_species, f.view as *KitModel)
+                f.view = null
+            }
+        } else {
+            if f.view != null && (f.view_species != f.species || f.view_serial != f.serial) {
+                cast.release(cs, f.view_species, f.view as *KitModel)
+                f.view = null
+            }
+            if f.view == null {
+                f.view = cast.acquire(cs, f.species) as ptr
+                f.view_species = f.species
+                f.view_serial = f.serial
+            }
+            m = f.view as *KitModel
+            sea = place.height(pl, f.x, f.z)
+            y = sea + f.y_off
+            if f.state == board.F_LANDED { y = f.y_off }
+            parts.turn(m, "tail", cast.rot_y(f.tail))
+            parts.resize(m, f.scale)
+            parts.place(m, core.vec3(f.x, y, f.z), cast.euler(f.pitch, f.yaw, f.roll))
+            if f.state != board.F_LANDED {
+                fx.shadow(ef, f.x, sea + 0.06, f.z, 3.4 * f.shadow_size, 1.7 * f.shadow_size, f.yaw, f.shadow)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// ── Pose: the angler, the rod, the bobber, the line ────────────────────
+
+angler_frame(s: *Stage, r: *Run, dt: float) {
+    cs = s.cast as *Cast
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    t = r.t
+    lure_x = r.lure_x
+    lure_z = r.lure_z
+    d = board.duel_of(r)
+    st = r.state
+    // the body turns to the cast, then to the lure
+    want_yaw = sin(t * 0.5) * 0.03
+    if r.mode == board.M_PLAY && (st == board.S_READY || st == board.S_CHARGE) {
+        want_yaw = 0.0 - r.aim
+    } else if r.mode == board.M_PLAY && (st == board.S_WAIT || st == board.S_BITE || st == board.S_FIGHT || st == board.S_LAND) {
+        want_yaw = 0.0 - atan2(lure_x, 0.0 - (lure_z - board.PIERZ))
+    }
+    s.yaw = num.lerp(s.yaw, want_yaw, num.least(1.0, dt * 7.0))
+    // the rod
+    jitter_x = 0.0
+    pump = 0.0
+    if st == board.S_READY {
+        s.rod_rot = num.lerp(s.rod_rot, cast.ROD_REST + sin(t * 1.3) * 0.03, num.least(1.0, dt * 5.0))
+        s.rod_rx = num.lerp(s.rod_rx, sin(t * 1.1) * 0.02, num.least(1.0, dt * 5.0))
+    } else if st == board.S_CHARGE {
+        s.rod_rot = num.lerp(s.rod_rot, num.lerp(cast.ROD_REST, cast.ROD_BACK, r.power), num.least(1.0, dt * 14.0))
+    } else if st == board.S_CAST {
+        s.rod_rot = num.lerp(cast.ROD_BACK, cast.ROD_FWD, num.least(1.0, r.cast_t * 3.2))
+        s.rod_rx = num.lerp(0.0, -0.2, num.least(1.0, r.cast_t * 2.0))
+    } else if st == board.S_WAIT {
+        s.rod_rot = num.lerp(s.rod_rot, cast.ROD_REST + sin(t * 1.6) * 0.04 - r.bob_dip * 0.5, num.least(1.0, dt * 5.0))
+        s.rod_rx = num.lerp(s.rod_rx, 0.03, num.least(1.0, dt * 5.0))
+    } else if st == board.S_FIGHT {
+        sn = 0.0
+        if d.weed > 0.0 { sn = 1.0 }
+        sg = 0.0
+        if d.surging { sg = 1.0 }
+        dv = 0.0
+        if d.dive > 0.0 { dv = 1.0 }
+        s.rod_rot = cast.ROD_REST + d.tension * 0.0022 + sg * 0.18 + sn * 0.25 - dv * 0.55
+        s.rod_rx = 0.0 - (d.tension * 0.0055 + sg * 0.28 + sn * 0.2 + dv * 0.30)
+        if d.surging { jitter_x = sin(t * 61.0) * 0.02 }
+        if d.weed > 0.0 { jitter_x = sin(t * 47.0) * 0.05 }
+        if d.reeling {
+            pump = sin(t * 14.0) * 0.25
+            s.reel_turn = s.reel_turn - dt * 16.0
+        }
+    } else if st == board.S_LAND || st == board.S_READY {
+        s.rod_rx = num.lerp(s.rod_rx, 0.0, num.least(1.0, dt * 6.0))
+    }
+    bob = place.height(pl, 0.0, board.PIERZ) * 0.0 + sin(t * 1.7) * 0.02
+    cast.pose(cs, s.yaw, s.rod_rot, 0.0 - s.rod_rx, pump, bob, jitter_x, s.reel_turn)
+    // the bobber: in the air, then riding the swell; gone while a fish is on
+    bobber = cs.bobber as *KitModel
+    show_line = false
+    end = core.vec3(0.0, 0.0, 0.0)
+    if st == board.S_CAST {
+        end = sim.cast_arc(r)
+        parts.show(bobber, true)
+        parts.place(bobber, end, cast.rot_x(0.0 - r.cast_t * 9.0))
+        show_line = true
+    } else if st == board.S_WAIT || st == board.S_BITE {
+        dip = r.bob_dip * 0.6
+        if st == board.S_BITE { dip = r.bob_dip * 0.7 + 0.07 }
+        sea = place.height(pl, lure_x, lure_z)
+        end = core.vec3(lure_x, sea + 0.05 - dip, lure_z)
+        parts.place(bobber, end, up())
+        show_line = true
+    } else if st == board.S_FIGHT || st == board.S_LAND {
+        parts.show(bobber, false)
+        f = d.fish as *Fish
+        if st == board.S_LAND { f = board.landing_of(r).fish as *Fish }
+        if f != null {
+            sea = place.height(pl, f.x, f.z)
+            y = sea + f.y_off
+            if f.state == board.F_LANDED { y = f.y_off }
+            end = core.vec3(f.x, y, f.z)
+            show_line = true
+        }
+    } else {
+        parts.show(bobber, false)
+    }
+    hex = 0xaebecb
+    width = 0.012
+    wob = 0.0
+    sag = 0.2
+    if st == board.S_FIGHT {
+        if d.tension > 78.0 { hex = 0xff6b5e } else if d.tension > 50.0 { hex = 0xffd257 }
+        sag = num.clamp(0.9 - d.tension * 0.008, 0.05, 0.9)
+        width = 0.014 + d.tension * 0.00018
+        if d.tension > 60.0 { wob = 0.05 }
+    } else {
+        dd = num.hypot(end.x - cs.tip_x, end.z - cs.tip_z)
+        sag = num.clamp(1.6 - dd * 0.04, 0.2, 1.4)
+    }
+    cast.line(cs, end, sag, hex, width * 1.8, wob, r.t, show_line)
+}
+
+// ── The weed, the fish's light and pool ────────────────────────────────
+
+duel_frame(s: *Stage, r: *Run, dt: float) {
+    cs = s.cast as *Cast
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    d = board.duel_of(r)
+    fl = s.fish_light as *Light
+    weed = cs.weed as *KitModel
+    if r.state == board.S_FIGHT && d.fish != null {
+        f = d.fish as *Fish
+        sp = rules.species_at(d.species)
+        sea = place.height(pl, f.x, f.z)
+        if d.weed > 0.0 {
+            sh = 1.0 + sin(r.t * 16.0) * 0.10 * d.shake
+            parts.resize(weed, sh)
+            parts.place(weed, core.vec3(d.lane_x, sea - 0.05, d.lane_z), cast.rot_y(r.t * 1.4))
+        } else {
+            parts.show(weed, false)
+        }
+        // the dark pool under the fish, red in the wind-up
+        gs = num.most(1.5, sp.size * 1.7) * (1.0 + sin(r.t * 9.0) * 0.09)
+        if d.surging { gs = gs + 0.5 }
+        hex = 0x06222e
+        if d.dive > 0.0 {
+            hex = 0x0a3446
+        } else if d.warning {
+            hex = 0x7a1408
+        } else if d.surging {
+            hex = 0x4a1206
+        }
+        alpha = 0.30
+        if d.surging { alpha = alpha + 0.10 }
+        if d.reeling { alpha = alpha + 0.04 }
+        fx.soft(ef, f.x, sea + 0.05, f.z, gs * 1.7, gs * 0.9, 0.0, hex, alpha * 1.6)
+        lx = 0xa8e4ff
+        if sp.glow != 0 { lx = sp.glow }
+        if d.dive > 0.0 {
+            lx = 0x6fd8ff
+        } else if d.warning {
+            lx = 0xff5a3c
+        }
+        c = look.colour(lx)
+        fl.color = c
+        fl.position = core.vec3(f.x, sea + 0.8, f.z)
+        k = 0.8 + sp.size * 0.4
+        if d.surging { k = k * 1.3 }
+        if d.reeling { k = k * 1.1 }
+        fl.intensity = k * 1.4
+    } else {
+        parts.show(weed, false)
+        fl.intensity = 0.0
+    }
+}
+
+// ── The hazards ────────────────────────────────────────────────────────
+
+heron_frame(s: *Stage, r: *Run) {
+    hm = s.heron as *KitModel
+    h = board.heron_of(r)
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    if h.state == board.H_NONE {
+        parts.show(hm, false)
+        return
+    }
+    t = r.t
+    flap = 4.5
+    amp = 0.62
+    if h.state == board.H_DIVE {
+        flap = 15.0
+        amp = 0.9
+    } else if h.state == board.H_HOVER {
+        flap = 7.0
+    }
+    parts.turn(hm, "wingR", cast.rot_x(sin(t * flap) * amp))
+    parts.turn(hm, "wingL", cast.rot_x(0.0 - sin(t * flap) * amp))
+    pitch = 0.0
+    roll = 0.0
+    if h.state == board.H_DIVE { pitch = num.clamp(h.t / 0.75, 0.0, 1.0) * 0.7 }
+    if h.state == board.H_HOVER { roll = sin(t * 2.0) * 0.06 }
+    parts.resize(hm, 1.55)
+    parts.place(hm, core.vec3(h.x, h.y, h.z), cast.euler(0.0, h.hdg, roll + 0.0 - pitch))
+    sh = num.clamp(1.0 - (h.y - 1.0) / 10.0, 0.0, 1.0)
+    sea = place.height(pl, h.x, h.z)
+    fx.soft(ef, h.x, sea + 0.05, h.z, (1.6 + sh * 1.4) * 2.4, (1.6 + sh * 1.4) * 1.6, 0.0, 0x0b2a38, 0.35 * sh * 1.6)
+}
+
+boat_frame(s: *Stage, r: *Run) {
+    bm = s.boat as *KitModel
+    b = board.boat_of(r)
+    pl = s.pl as *Place
+    if !b.on {
+        parts.show(bm, false)
+        return
+    }
+    t = r.t
+    y = place.height(pl, b.x, b.z) + 0.02
+    parts.resize(bm, 1.9)
+    q = cast.euler(sin(t * 2.3) * 0.03, 0.0 - b.hdg, sin(t * 3.1) * 0.045)
+    parts.place(bm, core.vec3(b.x, y, b.z), q)
+}
+
+thief_frame(s: *Stage, r: *Run) {
+    tm = s.thief as *KitModel
+    em = s.thief_eyes as *KitModel
+    th = board.thief_of(r)
+    pl = s.pl as *Place
+    if !th.on {
+        parts.show(tm, false)
+        parts.show(em, false)
+        return
+    }
+    t = r.t
+    y = place.height(pl, th.x, th.z) + 0.02 + sin(t * 9.0) * 0.03
+    q = cast.rot_y(0.0 - th.hdg)
+    parts.turn(tm, "tail", cast.rot_y(sin(t * 17.0) * 0.7))
+    parts.resize(tm, 0.75)
+    parts.resize(em, 0.75)
+    parts.place(tm, core.vec3(th.x, y, th.z), q)
+    parts.place(em, core.vec3(th.x, y, th.z), q)
+}
+
+logs_frame(s: *Stage, r: *Run) {
+    pl = s.pl as *Place
+    k = 0
+    while k < MAX_LOGS {
+        m = list.get_raw(s.logs, k) as *KitModel
+        if k < list.size(r.logs) {
+            g = board.log_at(r, k)
+            t = r.t
+            y = place.height(pl, g.x, g.z) * 0.9 + 0.06
+            parts.resize(m, g.len / 3.5)
+            q = cast.euler(sin(t * 0.8 + g.ph) * 0.05, 0.0 - g.hdg, cos(t * 0.7 + g.ph) * 0.06)
+            parts.place(m, core.vec3(g.x, y, g.z), q)
+        } else {
+            parts.show(m, false)
+        }
+        k = k + 1
+    }
+}
+
+// The rising fish's dark slick and ring, and the ones that leap; the chum.
+rises_frame(s: *Stage, r: *Run) {
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    t = r.t
+    k = 0
+    while k < board.RISES {
+        rz = board.rise_at(r, k)
+        if rz.t >= 0.0 {
+            y = place.height(pl, rz.x, rz.z)
+            if rz.life <= 0.0 {
+                u = num.clamp(rz.t / 1.15, 0.0, 1.0)
+                a = sin(u * PI)
+                fx.mark(ef, rz.x, y + 0.05, rz.z, (0.5 + u * 4.6) * 0.62, up(), 0xdfeef4, 0.85 * a)
+                fx.soft(ef, rz.x, y + 0.02, rz.z, rz.slick * (0.45 + u * 0.75) * 2.0, rz.slick * (0.45 + u * 0.75) * 2.0, 0.0, 0x0b2a34, (0.34 * sin(u * PI * 0.85) + 0.06) * 1.8)
+            } else {
+                u = num.clamp(rz.t / rz.life, 0.0, 1.0)
+                fx.mark(ef, rz.x, y + 0.05, rz.z, (2.6 + u * 6.0) * 0.62, up(), 0xffffff, 0.85 * (1.0 - u) * (1.0 - u))
+                fx.soft(ef, rz.x, y + 0.02, rz.z, rz.slick * 2.0, rz.slick * 2.0, 0.0, 0x0b2a34, num.most(0.0, 0.30 * (1.0 - u * 1.4)) * 1.8)
+            }
+        }
+        k = k + 1
+    }
+    pool = s.leaps as *KitPool
+    k = 0
+    while k < board.LEAPS {
+        l = board.leaper_at(r, k)
+        if l.t >= 0.0 {
+            u = l.t / 0.95
+            h = l.h * 4.0 * u * (1.0 - u)
+            x = l.x + cos(l.hdg) * u * 1.5
+            z = l.z + sin(l.hdg) * u * 1.5
+            parts.put(pool, k, core.vec3(x, place.height(pl, l.x, l.z) + h, z), core.vec3(0.34, 0.14, 0.10), cast.euler(0.0, 0.0 - l.hdg, 0.0 - cos(u * PI) * 0.9), 0x2c3a34)
+        } else {
+            parts.drop(pool, k)
+        }
+        k = k + 1
+    }
+    // the chum's slick
+    if r.chum_t > 0.0 {
+        kk = num.clamp(r.chum_t / 15.0, 0.0, 1.0)
+        sz = 4.6 + (1.0 - kk) * 3.6
+        y = place.height(pl, r.chum_x, r.chum_z)
+        fx.soft(ef, r.chum_x, y + 0.04, r.chum_z, sz * 1.8, sz * 1.4, t * 0.22, 0x8a6a3a, (0.42 * num.least(1.0, kk * 2.4) + 0.10) * 1.7)
+    }
+}
+
+// Lightning: a jagged line from the cloud to the strike, and its flash.
+bolt_frame(s: *Stage, r: *Run) {
+    bo = board.bolt_of(r)
+    pool = s.bolt as *KitPool
+    bl = s.bolt_light as *Light
+    if bo.life <= 0.0 {
+        parts.drop_from(pool, 0)
+        bl.intensity = 0.0
+        return
+    }
+    flicker = 1.0
+    if sin(r.t * 90.0) > 0.4 { flicker = 0.4 }
+    a = bo.life / 0.20
+    px = bo.x + 3.0
+    pz = bo.z - 2.0
+    prev = core.vec3(px, 26.0, pz)
+    k = 1
+    while k < BOLT_N {
+        u = (k as float) / ((BOLT_N - 1) as float)
+        px = num.lerp(px, bo.x, 0.45) + sin((k as float) * 12.9898 + bo.x) * 1.4 * (1.0 - u)
+        pz = num.lerp(pz, bo.z, 0.45) + cos((k as float) * 7.233 + bo.z) * 1.4 * (1.0 - u)
+        p = core.vec3(px, num.lerp(26.0, 0.1, u), pz)
+        d = core.v3_sub(p, prev)
+        len = sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+        yaw = atan2(d.x, d.z)
+        pitch = 0.0 - atan2(d.y, sqrt(d.x * d.x + d.z * d.z))
+        q = core.quat_mul(cast.rot_y(yaw), cast.rot_x(pitch))
+        w = 0.28 * a * flicker
+        parts.put(pool, k - 1, core.v3_mul(core.v3_add(p, prev), 0.5), core.vec3(w, w, len * 1.05), q, 0xeaf6ff)
+        prev = p
+        k = k + 1
+    }
+    parts.drop_from(pool, BOLT_N - 1)
+    bl.position = core.vec3(bo.x, 7.0, bo.z)
+    bl.intensity = 90.0 * a * flicker * 0.3
+}
+
+// ── The cast's guide and the strike's ring ─────────────────────────────
+
+guide_frame(s: *Stage, r: *Run, cam: Vec3) {
+    pl = s.pl as *Place
+    ef = s.fx as *Fx
+    t = r.t
+    st = r.state
+    if r.mode == board.M_PLAY && st == board.S_READY {
+        g = sim.target_of(0.5625, r.aim)
+        y = place.height(pl, g.x, g.z) + 0.34
+        gs = 1.15 + sin(t * 2.4) * 0.05
+        fx.target(ef, g.x, y, g.z, 4.4 * gs, t * 0.35, 0.88)
+    } else if r.mode == board.M_PLAY && st == board.S_CHARGE {
+        g = sim.target_of(r.power, r.aim)
+        y = place.height(pl, g.x, g.z)
+        s2 = (1.05 + r.power * 0.42) * (1.0 + sin(t * 3.0) * 0.05)
+        fx.target(ef, g.x, y + 0.07, g.z, 4.4 * s2, t * 0.6, 0.85 + 0.15 * r.power)
+        hot = 0xffd79a
+        if r.power > 0.86 { hot = 0xff8f6a }
+        sr = (1.5 + sin(t * 6.0) * 0.16)
+        fx.mark(ef, g.x, y + 0.09, g.z, sr, up(), hot, 0.55)
+        // the arc of dots from the rod to the target
+        cs = s.cast as *Cast
+        dx = g.x - cs.tip_x
+        dz = g.z - cs.tip_z
+        dist = sqrt(dx * dx + dz * dz)
+        arc = num.clamp(0.3 + dist * 0.021, 0.9, 3.3)
+        i = 0
+        while i < fx.DOTS {
+            u = ((i as float) + 0.5) / (fx.DOTS as float)
+            e = sin(u * PI)
+            px = num.lerp(cs.tip_x, g.x, u)
+            pz = num.lerp(cs.tip_z, g.z, u)
+            py = num.lerp(cs.tip_y, y, u) + e * arc
+            fx.dot(ef, px, py, pz, (0.55 + 0.75 * e) * 0.09, 0xffab4a, (0.14 + 0.40 * e * (0.35 + 0.65 * num.abs(sin(u * 7.0 - t * 5.0)))) * 2.4)
+            i = i + 1
+        }
+    }
+    // the strike's window, shrinking onto the bobber and blinking red
+    if st == board.S_BITE {
+        y = place.height(pl, r.lure_x, r.lure_z) + 0.05
+        bd = num.hypot(r.lure_x - cam.x, r.lure_z - cam.z)
+        rs = num.clamp(bd * 0.05, 0.7, 2.2)
+        k = num.clamp(r.bite_t / r.bite_window, 0.0, 1.0)
+        hex = 0xffd257
+        if k > 0.66 { hex = 0xff5a3c }
+        fx.mark(ef, r.lure_x, y, r.lure_z, rs * (3.2 - 2.2 * k), up(), hex, 0.55 + 0.4 * sin(t * 16.0))
+    }
+    // the tell: a ring that faces the lens above the bobber, closing as the fish works
+    p = fish.tell(r)
+    if p >= 0.0 {
+        y = place.height(pl, r.lure_x, r.lure_z) + 1.15 + sin(t * 2.2) * 0.05
+        bd = num.hypot(r.lure_x - cam.x, r.lure_z - cam.z)
+        sc = num.clamp(bd * 0.115, 0.7, 1.5) * num.lerp(1.35, 0.52, p * 0.9)
+        hot = p > 0.80
+        hex = 0x7ff0b8
+        if hot { hex = 0xff5a3c } else if p > 0.5 { hex = 0xffd257 }
+        a = 0.45 + 0.45 * p
+        if hot { a = a * (0.55 + 0.45 * sin(t * 30.0)) }
+        to = core.v3_normalize(core.vec3(cam.x - r.lure_x, cam.y - y, cam.z - r.lure_z))
+        q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), to)
+        fx.mark(ef, r.lure_x, y, r.lure_z, sc * 0.6, q, hex, a)
+        fx.mark(ef, r.lure_x, y, r.lure_z, sc * 0.55, q, hex, a * 0.7)
+    }
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(s: *Stage, r: *Run, dt: float, cam: Vec3) {
+    ef = s.fx as *Fx
+    fx.begin_flat(ef)
+    fish_frame(s, r)
+    angler_frame(s, r, dt)
+    duel_frame(s, r, dt)
+    heron_frame(s, r)
+    boat_frame(s, r)
+    thief_frame(s, r)
+    logs_frame(s, r)
+    rises_frame(s, r)
+    bolt_frame(s, r)
+    guide_frame(s, r, cam)
+    fx.end_flat(ef)
+}
