@@ -1,0 +1,103 @@
+// golf.round: a run of holes heard from golf.sim's events, no engine.
+
+import std.spec
+import kit.juice
+import golf.holes
+import golf.sim
+import golf.sim (Sim)
+import golf.round
+import golf.round (Round)
+import golf.saves
+import golf.pilot
+
+hole(n: int) -> *Sim { return sim.new_sim(holes.get(holes.all(), n - 1)) }
+
+// Plays the hole with the pilot to the end, the round hearing every frame.
+finish(r: *Round, s: *Sim, rec: ptr, fx: *KitJuice) {
+    p = pilot.pilot(s)
+    guard = 0
+    while s.st != sim.DONE && guard < 20000 {
+        if s.st == sim.READY {
+            pilot.choose(p, s)
+            _ok = sim.shoot(s, p.angle, p.power)
+        }
+        sim.step(s, 1.0 / 60.0)
+        round.hear(r, s, rec, fx)
+        sim.events_clear(s)
+        guard = guard + 1
+    }
+}
+
+round_cases(fw: @keep ptr) {
+    spec.describe(fw, "a round") {
+        spec.it("a hole in one on hole 1 banks 1500 + 200 clean (+ shards), a streak of 1, and the cushion grows") callback {
+            r = round.start(round.ROUND, 0)
+            rec = saves.record(25)
+            fx = juice.new()
+            s = hole(1)
+            finish(r, s, rec as ptr, fx)
+            spec.assert_eq(round.score(r, 0), 1)
+            spec.assert_eq(r.streak, 1)
+            spec.assert_eq(r.pts, 1700 + s.got * 140)
+            spec.assert_eq(r.cush, 7)
+            spec.assert_eq(round.next_step(r), round.NEXT)
+            spec.assert_true(juice.heard(fx, juice.BANNER, "HOLE IN ONE") >= 1)
+            spec.assert_eq(saves.hole(rec, 0).st, 3)
+            spec.assert_eq(rec.unlocked, 2)
+        }
+        spec.it("a picked-up hole scores par + 3, spends 3, breaks the streak") callback {
+            r = round.start(round.ROUND, 0)
+            rec = saves.record(25)
+            fx = juice.new()
+            r.streak = 3
+            s = hole(1)
+            s.strokes = 4
+            _ok = sim.shoot(s, 3.14159, 0.05)
+            guard = 0
+            while s.st != sim.DONE && guard < 2000 {
+                sim.step(s, 1.0 / 60.0)
+                round.hear(r, s, rec as ptr, fx)
+                sim.events_clear(s)
+                guard = guard + 1
+            }
+            spec.assert_true(s.picked)
+            spec.assert_eq(round.score(r, 0), 5)
+            spec.assert_eq(r.cush, 3)
+            spec.assert_eq(r.streak, 0)
+        }
+        spec.it("the cushion at zero loses the round after the hole") callback {
+            r = round.start(round.ROUND, 3)
+            r.cush = 1
+            spec.assert_true(round.spend(r, 2))
+            spec.assert_eq(round.next_step(r), round.LOSE)
+        }
+        spec.it("the last hole of a round ends it; a solo hole goes to its card") callback {
+            r = round.start(round.ROUND, 24)
+            spec.assert_eq(round.next_step(r), round.WIN)
+            spec.assert_eq(round.next_step(round.start(round.SOLO, 4)), round.SOLO_DONE)
+        }
+    }
+    spec.describe(fw, "SHARD RUSH") {
+        spec.it("the clock starts at 70, runs down, and a sink banks time and points") callback {
+            r = round.start(round.RUSH, 0)
+            rec = saves.record(25)
+            fx = juice.new()
+            spec.assert_near(r.rush_t, 70.0, 0.0001)
+            spec.assert_true(!round.tick(r, 5.0, fx))
+            s = hole(1)
+            finish(r, s, rec as ptr, fx)
+            spec.assert_eq(r.rush_holes, 1)
+            spec.assert_true(r.rush_t > 70.0)
+            spec.assert_true(r.rush_score >= 600)
+            spec.assert_true(round.tick(r, 200.0, fx))
+            spec.assert_near(r.rush_t, 0.0, 0.0001)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("golf round")
+    round_cases(fw)
+    return spec.run_summary(fw)
+}

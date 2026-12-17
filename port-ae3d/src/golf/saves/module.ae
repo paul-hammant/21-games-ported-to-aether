@@ -1,0 +1,274 @@
+// golf.saves: what is kept between runs, as the original kept it in
+// localStorage: for each hole the best score, the most stars and the most
+// shards; how far the course is open; the ball in use and the liveries
+// already announced; the best round (fewest strokes), the best moon
+// points, the best SHARD RUSH score and its local top five. A small text
+// file; nothing is written on a scripted run unless GOLF_SAVE names it.
+//
+//     hole 3 2 2 3          hole, best score, stars, shards
+//     unlocked 4   gear mint   seen regolith,mint   best 98   pts 5120
+//     rush 9400   board 9400 12
+
+import std.list
+import std.string
+import std.fs
+import golf.rules
+import golf.rules (Livery)
+
+struct HoleBest {
+    played: bool
+    s: int                  // the best score (net)
+    st: int
+    sh: int
+}
+
+struct Entry {
+    score: int
+    holes: int
+}
+
+struct Record {
+    holes: ptr              // list of *HoleBest
+    unlocked: int           // holes open (at least 1)
+    gear: string
+    seen: ptr               // list of string ids already announced
+    best: int               // fewest strokes over a played round (0: none)
+    pts: int
+    rush: int
+    board: ptr              // list of *Entry, best first, at most 5
+}
+
+record(n: int) -> *Record {
+    r = heap.new(Record)
+    r.holes = list.new()
+    i = 0
+    while i < n {
+        list.add_raw(r.holes, heap.new(HoleBest) as ptr)
+        i = i + 1
+    }
+    r.unlocked = 1
+    r.gear = "regolith"
+    r.seen = list.new()
+    list.add(r.seen, "regolith")
+    r.board = list.new()
+    return r
+}
+
+count(r: *Record) -> int { return list.size(r.holes) }
+hole(r: *Record, i: int) -> *HoleBest { return list.get_raw(r.holes, i) as *HoleBest }
+
+// A sunk hole folded in (its stars from its par); the next hole opened.
+// True when the score is a new best for the hole.
+finish(r: *Record, i: int, score: int, par: int, shards: int) -> bool {
+    h = hole(r, i)
+    is_best = !h.played || score < h.s
+    if is_best { h.s = score }
+    st = rules.stars(score, par)
+    if st > h.st { h.st = st }
+    if shards > h.sh { h.sh = shards }
+    h.played = true
+    n = i + 2
+    if n > count(r) { n = count(r) }
+    if n > r.unlocked { r.unlocked = n }
+    return is_best
+}
+
+// A shard taken: the most shards for the hole kept at once.
+shard(r: *Record, i: int, shards: int) {
+    h = hole(r, i)
+    if shards > h.sh { h.sh = shards }
+}
+
+total_stars(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + hole(r, i).st
+        i = i + 1
+    }
+    return n
+}
+
+total_shards(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < count(r) {
+        n = n + hole(r, i).sh
+        i = i + 1
+    }
+    return n
+}
+
+// The livery in use, if it is still earned (else the plain ball).
+gear_in_use(r: *Record) -> *Livery {
+    i = rules.gear_index(r.gear)
+    g = rules.gear_at(i)
+    if !rules.gear_open(g, total_stars(r), total_shards(r)) { return rules.gear_at(0) }
+    return g
+}
+
+// The first livery earned and not yet announced, or "" (it is then marked seen).
+fresh_gear(r: *Record) -> string {
+    i = 0
+    while i < rules.gear_count() {
+        g = rules.gear_at(i)
+        if rules.gear_open(g, total_stars(r), total_shards(r)) && !seen(r, g.id) {
+            list.add(r.seen, g.id)
+            return g.name
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+seen(r: *Record, id: string) -> bool {
+    i = 0
+    while i < list.size(r.seen) {
+        s, _e = list.get_string(r.seen, i)
+        if s == id { return true }
+        i = i + 1
+    }
+    return false
+}
+
+gears_open(r: *Record) -> int {
+    n = 0
+    i = 0
+    while i < rules.gear_count() {
+        if rules.gear_open(rules.gear_at(i), total_stars(r), total_shards(r)) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// A finished round: true when it is a new record (fewest strokes).
+round_done(r: *Record, strokes: int, pts: int) -> bool {
+    rec = r.best == 0 || strokes < r.best
+    if rec { r.best = strokes }
+    if pts > r.pts { r.pts = pts }
+    return rec
+}
+
+// A finished rush: onto the board; true when it is a new best.
+rush_done(r: *Record, score: int, holes: int) -> bool {
+    rec = score > r.rush
+    if rec { r.rush = score }
+    e = heap.new(Entry)
+    e.score = score
+    e.holes = holes
+    list.add_raw(r.board, e as ptr)
+    // keep the five best, best first
+    k = list.size(r.board) - 1
+    while k > 0 && (list.get_raw(r.board, k - 1) as *Entry).score < score {
+        list.set(r.board, k, list.get_raw(r.board, k - 1))
+        k = k - 1
+    }
+    list.set(r.board, k, e as ptr)
+    while list.size(r.board) > 5 { list.remove(r.board, list.size(r.board) - 1) }
+    return rec
+}
+
+entry(r: *Record, i: int) -> *Entry { return list.get_raw(r.board, i) as *Entry }
+
+// Every hole cleared, with made-up bests (a debug start for the menus).
+clear_all(r: *Record, pars: ptr) {
+    i = 0
+    while i < count(r) {
+        h = hole(r, i)
+        h.played = true
+        h.s = 2
+        h.st = 2 + (i % 2)
+        h.sh = 3 - (i % 3)
+        i = i + 1
+    }
+    r.unlocked = count(r)
+}
+
+// ── The file ──────────────────────────────────────────────────────────
+
+text(r: *Record) -> string {
+    out = "unlocked ${r.unlocked}\ngear ${r.gear}\nbest ${r.best}\npts ${r.pts}\nrush ${r.rush}\n"
+    i = 0
+    while i < list.size(r.seen) {
+        s, _e = list.get_string(r.seen, i)
+        out = "${out}seen ${s}\n"
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(r.board) {
+        e = entry(r, i)
+        out = "${out}board ${e.score} ${e.holes}\n"
+        i = i + 1
+    }
+    i = 0
+    while i < count(r) {
+        h = hole(r, i)
+        if h.played || h.sh > 0 {
+            p = 0
+            if h.played { p = 1 }
+            out = "${out}hole ${i + 1} ${h.s} ${h.st} ${h.sh} ${p}\n"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+int_at(parts: ptr, k: int) -> int {
+    v, err = string.to_int(string.array_get(parts, k))
+    if err != "" { return 0 }
+    return v
+}
+
+read_text(r: *Record, data: string) {
+    lines = string.split(data, "\n")
+    k = 0
+    while k < string.array_size(lines) {
+        parts = string.split(string.array_get(lines, k), " ")
+        n = string.array_size(parts)
+        if n >= 2 {
+            key = string.array_get(parts, 0)
+            if key == "unlocked" { r.unlocked = int_at(parts, 1) }
+            else if key == "gear" { r.gear = string.array_get(parts, 1) }
+            else if key == "best" { r.best = int_at(parts, 1) }
+            else if key == "pts" { r.pts = int_at(parts, 1) }
+            else if key == "rush" { r.rush = int_at(parts, 1) }
+            else if key == "seen" {
+                id = string.array_get(parts, 1)
+                if !seen(r, id) { list.add(r.seen, id) }
+            } else if key == "board" && n == 3 {
+                e = heap.new(Entry)
+                e.score = int_at(parts, 1)
+                e.holes = int_at(parts, 2)
+                if list.size(r.board) < 5 { list.add_raw(r.board, e as ptr) }
+            } else if key == "hole" && n == 6 {
+                i = int_at(parts, 1)
+                if i >= 1 && i <= count(r) {
+                    h = hole(r, i - 1)
+                    h.s = int_at(parts, 2)
+                    h.st = int_at(parts, 3)
+                    h.sh = int_at(parts, 4)
+                    h.played = int_at(parts, 5) != 0
+                }
+            }
+        }
+        string.array_free(parts)
+        k = k + 1
+    }
+    string.array_free(lines)
+    if r.unlocked < 1 { r.unlocked = 1 }
+    if r.unlocked > count(r) { r.unlocked = count(r) }
+}
+
+load(r: *Record, path: string) -> bool {
+    if path == "" { return false }
+    data, err = fs.read(path)
+    if err != "" { return false }
+    read_text(r, data)
+    return true
+}
+
+save(r: *Record, path: string) -> bool {
+    if path == "" { return false }
+    err = fs.write(path, text(r))
+    return err == ""
+}

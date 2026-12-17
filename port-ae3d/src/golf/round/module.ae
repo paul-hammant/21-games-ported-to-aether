@@ -1,0 +1,267 @@
+// golf.round: a run of holes, pure: a ROUND of all 25 (moon points, the hot
+// streak and the cushion that loses it at zero), SHARD RUSH (a clock that
+// never stops; shards, gates and sinks buy time) or one hole played on its
+// own from the level select. The hole's own play is golf.sim's; this
+// module hears its events, keeps the card and says what to show through
+// kit.juice (the original's showMsg and floatText).
+//
+//     r = round.start(round.ROUND, 0)
+//     round.hear(r, s, rec, fx)        // each frame, after sim.step
+//     next = round.next_step(r)            // when the sim is DONE: NEXT, WIN, LOSE or SOLO
+
+import std.list
+import kit.juice
+import golf.rules
+import golf.saves
+import golf.saves (Record)
+import golf.sim
+import golf.sim (Sim, Ev)
+
+const ROUND = 0
+const RUSH = 1
+const SOLO = 2
+
+// What follows a finished hole.
+const NEXT = 0
+const WIN = 1
+const LOSE = 2
+const SOLO_DONE = 3
+const TIME_UP = 4
+
+struct Round {
+    mode: int
+    index: int              // the hole in play, 0-based
+    holes: int              // 25
+    scores: ptr             // int[25]: -1 unplayed
+    pts: int
+    streak: int
+    best_streak: int
+    cush: int
+    cush_dead: bool
+    // the hole just finished
+    last_net: int
+    last_points: int
+    last_new_best: bool
+    // SHARD RUSH
+    rush_t: float
+    rush_score: int
+    rush_got: int
+    rush_holes: int
+    rush_banked: float
+    beep: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+start(mode: int, index: int) -> *Round {
+    r = heap.new(Round)
+    r.mode = mode
+    r.index = index
+    r.holes = 25
+    r.scores = calloc(25, 4)
+    i = 0
+    while i < 25 {
+        (r.scores as int[])[i] = 0 - 1
+        i = i + 1
+    }
+    r.cush = rules.CUSH_START
+    r.rush_t = rules.RUSH_START
+    r.beep = 99
+    return r
+}
+
+score(r: *Round, i: int) -> int { return (r.scores as int[])[i] }
+
+played(r: *Round) -> int {
+    n = 0
+    i = 0
+    while i < r.holes {
+        if score(r, i) >= 0 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// Strokes and par over the holes played.
+strokes(r: *Round) -> int {
+    n = 0
+    i = 0
+    while i < r.holes {
+        if score(r, i) >= 0 { n = n + score(r, i) }
+        i = i + 1
+    }
+    return n
+}
+
+par_played(r: *Round, pars: ptr) -> int {
+    n = 0
+    i = 0
+    while i < r.holes {
+        if score(r, i) >= 0 { n = n + (pars as int[])[i] }
+        i = i + 1
+    }
+    return n
+}
+
+// Over par spends the cushion, under par pays it back; only in a ROUND.
+// True when this is what emptied it.
+spend(r: *Round, delta: int) -> bool {
+    if r.mode != ROUND { return false }
+    r.cush = rules.cushion(r.cush, delta)
+    if r.cush <= 0 && !r.cush_dead {
+        r.cush_dead = true
+        return true
+    }
+    return false
+}
+
+award(r: *Round, fx: *KitJuice, points: int, seconds: float, label: string) {
+    if r.mode != RUSH { return }
+    r.rush_score = r.rush_score + points
+    r.rush_t = r.rush_t + seconds
+    if label != "" {
+        sub = "+${points} PTS"
+        if seconds > 0.0 { sub = "${sub} - +${(seconds + 0.05) as int}S" }
+        juice.banner(fx, label, sub)
+    }
+}
+
+// This frame's events from the hole, made into the card and the words.
+hear(r: *Round, s: *Sim, rec: *Record, fx: *KitJuice) {
+    i = 0
+    while i < sim.event_count(s) {
+        e = sim.event_at(s, i)
+        i = i + 1
+        k = e.kind
+        if k == sim.EV_SHARD {
+            all = e.v > 0.5
+            saves.shard(rec, s.index, s.got)
+            n = sim.size(s.shards)
+            if all {
+                juice.banner(fx, "SHARD SWEEP  ${s.got} / ${n}", "MULLIGAN + SWEEP MEDAL")
+            } else {
+                juice.banner(fx, "MOON SHARD  ${s.got} / ${n}", "MULLIGAN BANKED - -1 STROKE ON THE GREEN")
+            }
+            if r.mode == RUSH {
+                r.rush_got = r.rush_got + 1
+                bonus = 0
+                bt = 0.0
+                if all {
+                    bonus = 400
+                    bt = 6.0
+                }
+                award(r, fx, rules.RUSH_SHARD_P + bonus, rules.RUSH_SHARD_T + bt, "")
+            }
+            juice.sound(fx, "shard", 1.0)
+        } else if k == sim.EV_GATE {
+            award(r, fx, rules.RUSH_GATE_P, 0.0, "SOLAR GATE")
+        } else if k == sim.EV_SINK {
+            sunk(r, s, rec, fx)
+        } else if k == sim.EV_PICKUP {
+            m = sim.max_strokes(s)
+            (r.scores as int[])[s.index] = m
+            r.last_net = m
+            _d = spend(r, m - s.par)
+            juice.banner(fx, "PICKED UP", "MAX ${m} STROKES - NEXT HOLE")
+            juice.sound(fx, "pickup", 1.0)
+            add_streak(r, 0 - 99)
+        } else if k == sim.EV_LOST {
+            juice.banner(fx, "ADRIFT IN SPACE", "+1 STROKE - RECOVERING TO YOUR LAST SHOT")
+        } else if k == sim.EV_RIFT {
+            juice.banner(fx, "LOST DOWN THE RIFT", "+2 STROKES - BACK TO YOUR LAST SHOT")
+        } else if k == sim.EV_LAST {
+            juice.banner(fx, "LAST PUTT", "SCORE ${sim.max_strokes(s)} OR THE HOLE IS PICKED UP")
+        } else if k == sim.EV_RIM {
+            juice.banner(fx, "RIMMED OUT", "TOO MUCH SPEED")
+        } else if k == sim.EV_STALL {
+            juice.banner(fx, "NEED MORE SPEED", "PUTT HARDER INTO THE LOOP")
+        } else if k == sim.EV_ORBIT {
+            juice.banner(fx, "LOOP!", "FULL ORBIT")
+        } else if k == sim.EV_READY {
+            if e.v < 1.1 {
+                juice.banner(fx, "SO CLOSE", "ONE MORE TAP")
+            } else if e.v < 2.4 {
+                tenths = ((e.v * 10.0 + 0.5) as int)
+                juice.banner(fx, "TWO MORE", "${tenths / 10}.${tenths % 10} M TO THE CUP")
+            }
+        }
+    }
+}
+
+add_streak(r: *Round, n: int) {
+    r.streak = r.streak + n
+    if r.streak < 0 { r.streak = 0 }
+    if r.streak > r.best_streak { r.best_streak = r.streak }
+}
+
+// The ball dropped: the score, the bests, the points and streak, the
+// cushion and (in the rush) the time it banks.
+sunk(r: *Round, s: *Sim, rec: *Record, fx: *KitJuice) {
+    net = rules.net(s.strokes, s.got)
+    (r.scores as int[])[s.index] = net
+    r.last_net = net
+    r.last_new_best = saves.finish(rec, s.index, net, s.par, s.got)
+    if r.mode == RUSH {
+        r.rush_holes = r.rush_holes + 1
+        secs = rules.rush_sink_time(s.index, s.par, net)
+        r.rush_banked = r.rush_banked + secs
+        award(r, fx, rules.rush_sink_points(s.index, s.par, net, s.got), secs, "HOLE ${s.index + 1} BANKED")
+    }
+    diff = net - s.par
+    st = rules.stars(net, s.par)
+    word = rules.result_word(s.strokes, net, s.par)
+    if st >= 2 {
+        stars_txt = "  * *"
+        if st == 3 { stars_txt = "  * * *" }
+        word = "${word}${stars_txt}"
+    }
+    sub = "ON THE MOON"
+    if net < s.strokes { sub = "SHARD MULLIGAN - ${s.strokes} PUTTS -> SCORE ${net}" }
+    if spend(r, diff) { sub = "CUSHION SPENT - THE ROUND IS OVER" }
+    juice.banner(fx, word, sub)
+    // the points and the streak
+    good = net <= s.par
+    p = rules.hole_points(net, s.par, s.got, s.falls, r.streak)
+    r.pts = r.pts + p.total
+    r.last_points = p.total
+    tone = juice.GOOD
+    if !good { tone = juice.BAD }
+    juice.popup(fx, "+${p.total}", s.cup_x, s.cup_y + 0.6, s.cup_z, tone)
+    had = r.streak
+    if good { add_streak(r, 1) } else { add_streak(r, 0 - 99) }
+    if !good && had >= 2 { juice.popup(fx, "STREAK BROKEN", s.cup_x, s.cup_y + 1.0, s.cup_z, juice.BAD) }
+    if good && r.streak >= 2 { juice.popup(fx, "STREAK x${r.streak}", s.cup_x, s.cup_y + 1.0, s.cup_z, juice.GOOD) }
+    juice.sound(fx, "sink", 1.0)
+    fresh = saves.fresh_gear(rec)
+    if fresh != "" { juice.toast(fx, "NEW BALL GEAR: ${fresh}", 2.6) }
+}
+
+// What comes after a finished hole.
+next_step(r: *Round) -> int {
+    if r.mode == SOLO { return SOLO_DONE }
+    if r.mode == RUSH {
+        if r.index < r.holes - 1 { return NEXT }
+        return WIN
+    }
+    if r.cush_dead { return LOSE }
+    if r.index < r.holes - 1 { return NEXT }
+    return WIN
+}
+
+// The rush's clock (it runs while aiming, rolling and celebrating alike).
+// True when the time runs out this frame.
+tick(r: *Round, dt: float, fx: *KitJuice) -> bool {
+    if r.mode != RUSH { return false }
+    if r.rush_t <= 0.0 { return false }
+    r.rush_t = r.rush_t - dt
+    if r.rush_t <= 0.0 {
+        r.rush_t = 0.0
+        return true
+    }
+    secs = (r.rush_t + 0.999) as int
+    if r.rush_t < 10.5 && secs != r.beep {
+        r.beep = secs
+        juice.sound(fx, "beep", 1.0)
+    }
+    return false
+}

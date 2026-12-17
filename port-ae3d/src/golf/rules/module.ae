@@ -1,0 +1,264 @@
+// golf.rules: the scoring of Moon Mini Golf, pure. Stars from par, the net
+// score after the shard mulligan, moon points with the hot streak, the
+// ranks, the cushion, SHARD RUSH's clock and points, the result's words,
+// and the seven ball liveries with their perks. Every number is the
+// original's.
+
+import std.list
+
+// The cushion: a stroke budget against par; at zero the round is lost.
+const CUSH_START = 6
+const CUSH_MAX = 12
+// The first shard taken on a hole takes a stroke off its score; only one.
+const SHARD_CREDIT = 1
+// SHARD RUSH
+const RUSH_START = 70.0
+const RUSH_SHARD_T = 9.0
+const RUSH_SHARD_P = 250
+const RUSH_SINK_P = 600
+const RUSH_GATE_P = 150
+
+// 3 stars under par, 2 at par, 1 a bogey.
+stars(strokes: int, par: int) -> int {
+    if strokes <= par - 1 { return 3 }
+    if strokes == par { return 2 }
+    if strokes == par + 1 { return 1 }
+    return 0
+}
+
+// The hole's score: strokes less the shard mulligan, never under 1.
+net(strokes: int, shards: int) -> int {
+    if strokes <= 0 { return 0 }
+    c = shards
+    if c > SHARD_CREDIT { c = SHARD_CREDIT }
+    n = strokes - c
+    if n < 1 { return 1 }
+    return n
+}
+
+// HOLE IN ONE, EAGLE, BIRDIE, PAR, BOGEY or +n.
+result_word(strokes: int, net_score: int, par: int) -> string {
+    if strokes == 1 { return "HOLE IN ONE" }
+    d = net_score - par
+    if d <= 0 - 2 { return "EAGLE" }
+    if d == 0 - 1 { return "BIRDIE" }
+    if d == 0 { return "PAR" }
+    if d == 1 { return "BOGEY" }
+    return "+${d}"
+}
+
+// The streak's multiplier: +0.25 a hole, at most x3.
+streak_mul(streak: int) -> float {
+    s = streak
+    if s > 8 { s = 8 }
+    return 1.0 + 0.25 * (s as float)
+}
+
+struct Points {
+    base: int
+    shards: int
+    clean: int
+    total: int
+}
+
+// What a finished hole is worth.
+hole_points(net_score: int, par: int, shards: int, falls: int, streak: int) -> Points {
+    d = net_score - par
+    base = 45
+    if net_score == 1 { base = 1500 }
+    else if d <= 0 - 2 { base = 900 }
+    else if d == 0 - 1 { base = 550 }
+    else if d == 0 { base = 250 }
+    else if d == 1 { base = 110 }
+    sp = shards * 140
+    cp = 0
+    if falls == 0 { cp = 200 }
+    raw = ((base + sp + cp) as float) * streak_mul(streak)
+    total = (raw + 0.5) as int
+    return Points { base: base, shards: sp, clean: cp, total: total }
+}
+
+// The round's ranks by moon points.
+rank(pts: int) -> string {
+    if pts >= 14000 { return "MOON LEGEND" }
+    if pts >= 8000 { return "LUNAR ACE" }
+    if pts >= 4000 { return "RUNNER" }
+    if pts >= 1500 { return "SURVEYOR" }
+    return "CADET"
+}
+
+// Points still needed for the next rank (0 at the top).
+next_rank_need(pts: int) -> int {
+    steps = [1500, 4000, 8000, 14000]
+    i = 0
+    while i < 4 {
+        if pts < steps[i] { return steps[i] - pts }
+        i = i + 1
+    }
+    return 0
+}
+
+next_rank(pts: int) -> string {
+    if pts < 1500 { return "SURVEYOR" }
+    if pts < 4000 { return "RUNNER" }
+    if pts < 8000 { return "LUNAR ACE" }
+    if pts < 14000 { return "MOON LEGEND" }
+    return ""
+}
+
+// The cushion after a hole `delta` strokes against par (clamped 0..12).
+cushion(cush: int, delta: int) -> int {
+    c = cush - delta
+    if c < 0 { c = 0 }
+    if c > CUSH_MAX { c = CUSH_MAX }
+    return c
+}
+
+// The round's title on the end card.
+end_title(win: bool, diff: int) -> string {
+    if !win { return "ROUND LOST" }
+    if diff <= 0 - 2 { return "LUNAR LEGEND" }
+    if diff < 0 { return "UNDER PAR" }
+    if diff == 0 { return "RIGHT ON PAR" }
+    return "ROUND COMPLETE"
+}
+
+// A single hole's title when played alone.
+solo_title(score: int, par: int) -> string {
+    d = score - par
+    if score == 1 { return "HOLE IN ONE!" }
+    if d <= 0 - 2 { return "EAGLE!" }
+    if d == 0 - 1 { return "BIRDIE!" }
+    if d == 0 { return "PAR SAVED" }
+    return "HOLE COMPLETE"
+}
+
+// ── SHARD RUSH ────────────────────────────────────────────────────────
+
+// Seconds a sunk hole banks: a ramp by the hole, and birdies buy real time.
+rush_sink_time(index: int, par: int, net_score: int) -> float {
+    base = 11.0 + (index as float) * 0.85
+    under = par + 1 - net_score
+    if under < 0 { under = 0 }
+    t = base + (under as float) * 2.5
+    return ((t * 10.0 + 0.5) as int) as float / 10.0
+}
+
+// Points a sunk hole earns in the rush.
+rush_sink_points(index: int, par: int, net_score: int, shards: int) -> int {
+    under = par + 2 - net_score
+    if under < 0 { under = 0 }
+    return RUSH_SINK_P + under * 120 + shards * 100 + index * 40
+}
+
+rush_rank(score: int) -> string {
+    if score >= 26000 { return "MOON LEGEND" }
+    if score >= 16000 { return "LUNAR ACE" }
+    if score >= 9000 { return "RUNNER" }
+    if score >= 4000 { return "SURVEYOR" }
+    return "CADET"
+}
+
+rush_next_need(score: int) -> int {
+    steps = [4000, 9000, 16000, 26000]
+    i = 0
+    while i < 4 {
+        if score < steps[i] { return steps[i] - score }
+        i = i + 1
+    }
+    return 0
+}
+
+// ── Ball gear ─────────────────────────────────────────────────────────
+
+struct Livery {
+    id: string
+    name: string
+    ball: int               // sRGB hex
+    emis: int
+    glow: int
+    hue: float              // the trail's hue
+    stars: int              // what unlocks it
+    shards: int
+    power: float            // the perks
+    grip: float
+    rest: float
+    smash: float
+    perk: string
+}
+
+livery(_ctx: ptr, id: string, name: string, ball: int, emis: int, glow: int, hue: float, stars: int, shards: int) -> ptr {
+    g = heap.new(Livery)
+    g.id = id
+    g.name = name
+    g.ball = ball
+    g.emis = emis
+    g.glow = glow
+    g.hue = hue
+    g.stars = stars
+    g.shards = shards
+    g.power = 1.0
+    g.grip = 1.0
+    g.rest = 1.0
+    g.smash = 1.0
+    g.perk = "STANDARD ROLL"
+    list.add_raw(_ctx, g as ptr)
+    return g as ptr
+}
+perks(_ctx: ptr, power: float, grip: float, rest: float, smash: float) {
+    g = _ctx as *Livery
+    g.power = power
+    g.grip = grip
+    g.rest = rest
+    g.smash = smash
+}
+perk(_ctx: ptr, words: string) { (_ctx as *Livery).perk = words }
+
+gear_table() -> ptr { return list.new() }
+
+var g_gear: ptr = null
+
+gear() -> ptr {
+    if g_gear != null { return g_gear }
+    g_gear = gear_table() {
+        livery("regolith", "REGOLITH", 0xffffff, 0x223044, 0xbfe8ff, 0.90, 0, 0) {
+            perks(1.0, 1.0, 1.0, 1.0)  perk("STANDARD ROLL")
+        }
+        livery("mint", "MINT COMET", 0xd8fff0, 0x1d6b52, 0x7ff0c4, 0.42, 3, 0) {
+            perks(1.0, 1.35, 1.0, 1.0)  perk("+35% ICE GRIP")
+        }
+        livery("gold", "GOLD FLEET", 0xffe9b8, 0x6b4a10, 0xffcf6b, 0.11, 9, 0) {
+            perks(1.06, 1.0, 1.0, 1.0)  perk("+6% PUTT POWER")
+        }
+        livery("plasma", "PLASMA", 0xffd6ec, 0x7a1b4d, 0xff6fb2, 0.92, 6, 9) {
+            perks(1.0, 1.0, 1.30, 1.0)  perk("+30% BOUNCE")
+        }
+        livery("rose", "ROSE QUARTZ", 0xffc8dd, 0x6a2440, 0xffa8cc, 0.95, 18, 0) {
+            perks(1.03, 1.25, 1.10, 1.0)  perk("ALL-ROUND")
+        }
+        livery("horizon", "EVENT HORIZON", 0x2a2440, 0x3f7fff, 0x8fd0ff, 0.62, 15, 27) {
+            perks(1.12, 1.30, 1.25, 1.0)  perk("MOON-PROOF")
+        }
+        livery("quasar", "QUASAR CORE", 0xfff3d0, 0xff9a3c, 0xffd79a, 0.09, 42, 45) {
+            perks(1.2, 1.15, 1.05, 1.9)  perk("+20% POWER - SMASHES EASIER")
+        }
+    }
+    return g_gear
+}
+
+gear_count() -> int { return list.size(gear()) }
+gear_at(i: int) -> *Livery { return list.get_raw(gear(), i) as *Livery }
+
+gear_index(id: string) -> int {
+    i = 0
+    while i < gear_count() {
+        if gear_at(i).id == id { return i }
+        i = i + 1
+    }
+    return 0
+}
+
+// Whether a livery is earned with these career totals.
+gear_open(g: *Livery, total_stars: int, total_shards: int) -> bool {
+    return total_stars >= g.stars && total_shards >= g.shards
+}

@@ -1,0 +1,140 @@
+// golf.pilot: hands for the demos and the tests. It chooses a putt by
+// trying them: every direction round the ball at a ladder of powers, each
+// played out on a copy of the hole (golf.sim's own physics, the moving
+// parts and all), the one that sinks soonest or ends nearest the cup kept,
+// then refined around the best few. What it plays is what a person could
+// play: the same putt from the same spot at the same moment.
+
+import std.list
+import golf.holes
+import golf.holes (Hole)
+import golf.sim
+import golf.sim (Sim)
+
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.141592653589793
+
+struct Pilot {
+    trial: ptr              // *Sim: a copy of the hole to try putts on
+    hole: ptr
+    angle: float            // the putt chosen
+    power: float
+    value: float            // how good it looked (lower is better; < -1000 sinks)
+    tries: int
+}
+
+pilot(s: *Sim) -> *Pilot {
+    p = heap.new(Pilot)
+    p.hole = s.hole
+    p.trial = sim.new_sim(s.hole as *Hole) as ptr
+    return p
+}
+
+// How a putt ends, as a number: sinking early is best; losing the ball is
+// worst; else the distance to the cup, with a climb to it counted double.
+judge(s: *Sim, angle: float, power: float, t: *Sim) -> float {
+    sim.copy_state(t, s)
+    _ok = sim.shoot(t, angle, power)
+    steps = 0
+    while steps < 2400 {
+        sim.step_fixed(t)
+        steps = steps + 1
+        if t.st == sim.SUNK { return 0.0 - 2000.0 + (steps as float) * 0.01 }
+        if t.st == sim.FALLING || t.st == sim.DONE { return 1000.0 }
+        if t.st == sim.READY {
+            if t.strokes > s.strokes + 1 { return 900.0 }
+            break
+        }
+    }
+    b = sim.bl(t)
+    dx = b.px - t.cup_x
+    dz = b.pz - t.cup_z
+    dy = b.py - 0.22 - t.cup_y
+    up = 0.0
+    if dy < 0.0 - 0.05 { up = (0.0 - dy) * 6.0 }
+    if dy > 0.05 { up = dy * 1.5 }
+    return sqrt(dx * dx + dz * dz) + up
+}
+
+// Chooses the putt from where the ball lies now.
+choose(p: *Pilot, s: *Sim) {
+    t = p.trial as *Sim
+    b = sim.bl(s)
+    toward = atan2(s.cup_x - b.px, s.cup_z - b.pz)
+    best_a = toward
+    best_p = 0.5
+    best_v = 1000000.0
+    tops = list.new()
+    // the coarse search: 48 directions, 12 powers
+    ai = 0
+    while ai < 48 {
+        a = toward + (ai as float) * (2.0 * PI / 48.0)
+        pi = 0
+        while pi < 12 {
+            pw = 0.08 + (pi as float) * (0.92 / 11.0)
+            v = judge(s, a, pw, t)
+            p.tries = p.tries + 1
+            if v < best_v {
+                best_v = v
+                best_a = a
+                best_p = pw
+            }
+            keep(tops, a, pw, v)
+            pi = pi + 1
+        }
+        ai = ai + 1
+    }
+    // refine round the best few
+    k = 0
+    while k < list.size(tops) && best_v > 0.0 - 1000.0 {
+        c = list.get_raw(tops, k) as *Cand
+        da = 0 - 3
+        while da <= 3 {
+            dp = 0 - 2
+            while dp <= 2 {
+                a = c.a + (da as float) * 0.022
+                pw = c.p + (dp as float) * 0.02
+                if pw > 0.06 && pw <= 1.0 {
+                    v = judge(s, a, pw, t)
+                    p.tries = p.tries + 1
+                    if v < best_v {
+                        best_v = v
+                        best_a = a
+                        best_p = pw
+                    }
+                }
+                dp = dp + 1
+            }
+            da = da + 1
+        }
+        k = k + 1
+    }
+    p.angle = best_a
+    p.power = best_p
+    p.value = best_v
+}
+
+struct Cand {
+    a: float
+    p: float
+    v: float
+}
+
+// Keeps the five best putts seen.
+keep(tops: ptr, a: float, pw: float, v: float) {
+    if list.size(tops) == 5 && (list.get_raw(tops, 4) as *Cand).v <= v { return }
+    c = heap.new(Cand)
+    c.a = a
+    c.p = pw
+    c.v = v
+    if list.size(tops) < 5 { list.add_raw(tops, c as ptr) } else { list.set(tops, 4, c as ptr) }
+    k = list.size(tops) - 1
+    while k > 0 && (list.get_raw(tops, k - 1) as *Cand).v > v {
+        list.set(tops, k, list.get_raw(tops, k - 1))
+        k = k - 1
+    }
+    list.set(tops, k, c as ptr)
+}
