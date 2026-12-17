@@ -1,0 +1,138 @@
+// lakefish.rig: the camera is a pure function of the trip's state: it cuts
+// when the fishing state changes, and each state has its own framing.
+
+import std.spec
+import kit.num
+import kit.rng
+import kit.juice
+import lakefish.rules
+import lakefish.board
+import lakefish.board (Run, Fish)
+import lakefish.sim
+import lakefish.rig
+import lakefish.rig (Rig)
+
+const DT = 0.0166667
+
+fresh() -> *Run { return sim.start_trip(0, 5, 0, juice.new()) }
+
+settle(g: *Rig, r: *Run, kind: int, seconds: float) {
+    gen = rng.seeded(1)
+    k = 0
+    while (k as float) * DT < seconds {
+        rig.update(g, r, kind, DT, 0.0, gen)
+        k = k + 1
+    }
+}
+
+the_framings(fw: @keep ptr) {
+    spec.describe(fw, "the framings") {
+        spec.it("ready: over the right shoulder, 58 degrees, looking out down the lake") callback {
+            r = fresh()
+            g = rig.rig()
+            settle(g, r, rig.PLAY, 3.0)
+            spec.assert_near(g.px, 3.05, 0.05)
+            spec.assert_near(g.py, 3.45, 0.05)
+            spec.assert_near(g.pz, 52.2, 0.05)
+            spec.assert_near(g.fov, 58.0, 0.1)
+            spec.assert_true(g.lz < 40.0)
+        }
+        spec.it("charging tilts up and widens the lens with the power") callback {
+            r = fresh()
+            g = rig.rig()
+            r.state = board.S_CHARGE
+            r.power = 1.0
+            settle(g, r, rig.PLAY, 3.0)
+            spec.assert_near(g.fov, 65.0, 0.1)
+            spec.assert_near(g.py, 3.71, 0.05)
+            spec.assert_near(g.pz, 53.8, 0.05)
+        }
+        spec.it("a change of state cuts at once and settling then eases") callback {
+            r = fresh()
+            g = rig.rig()
+            settle(g, r, rig.PLAY, 2.0)
+            gen = rng.seeded(1)
+            r.state = board.S_BITE
+            r.lure_x = 0.0
+            r.lure_z = 30.0
+            rig.update(g, r, rig.PLAY, DT, 0.0, gen)
+            spec.assert_true(g.cut, "cut on the strike")
+            spec.assert_near(g.fov, 40.0, 0.01)
+            rig.update(g, r, rig.PLAY, DT, 0.0, gen)
+            spec.assert_false(g.cut, "no cut the frame after")
+        }
+        spec.it("the wait and the strike look at the lure from the angler's shoulder") callback {
+            r = fresh()
+            g = rig.rig()
+            r.state = board.S_WAIT
+            r.lure_x = 6.0
+            r.lure_z = 30.0
+            settle(g, r, rig.PLAY, 3.0)
+            spec.assert_true(g.lz < 42.0 && g.lz > 30.0, "looks toward the lure ${g.lz}")
+            spec.assert_true(g.lx > 0.0)
+            spec.assert_true(g.fov < 50.0 && g.fov > 44.0)
+        }
+        spec.it("the duel dollies in on the fish as the line comes in") callback {
+            r = fresh()
+            g = rig.rig()
+            r.state = board.S_FIGHT
+            d = board.duel_of(r)
+            d.d0 = 10.0
+            d.dist = 10.0
+            r.lure_x = 1.7
+            r.lure_z = 36.0
+            settle(g, r, rig.PLAY, 3.0)
+            far_fov = g.fov
+            far_z = g.pz
+            d.dist = 5.0
+            r.lure_z = 41.0
+            settle(g, r, rig.PLAY, 3.0)
+            spec.assert_true(g.fov < far_fov - 3.0, "tighter lens ${g.fov} against ${far_fov}")
+            spec.assert_true(g.pz > far_z - 5.0)
+        }
+        spec.it("the weigh-in shot is low at the net at 38 degrees") callback {
+            r = fresh()
+            g = rig.rig()
+            f = board.fish_at(r, 0)
+            r.trophy = f as ptr
+            r.trophy_t = 0.5
+            settle(g, r, rig.PLAY, 3.0)
+            spec.assert_near(g.fov, 38.0, 0.1)
+            spec.assert_near(g.lx, board.NETX - 0.45, 0.1)
+            spec.assert_true(g.py > board.NETY + 1.5 && g.py < board.NETY + 2.5)
+        }
+        spec.it("the title drifts past the pier and the result looks out from the left") callback {
+            r = fresh()
+            g = rig.rig()
+            settle(g, r, rig.MENU, 2.0)
+            spec.assert_near(g.fov, 54.0, 0.1)
+            g2 = rig.rig()
+            settle(g2, r, rig.RESULT, 2.0)
+            spec.assert_true(g2.px < 0.0, "left of the pier")
+            spec.assert_near(g2.fov, 56.0, 0.1)
+        }
+        spec.it("the lens never goes under the deck") callback {
+            r = fresh()
+            g = rig.rig()
+            r.state = board.S_FIGHT
+            d = board.duel_of(r)
+            d.d0 = 10.0
+            d.dist = 5.0
+            r.lure_z = 41.0
+            gen = rng.seeded(3)
+            k = 0
+            while k < 300 {
+                rig.update(g, r, rig.PLAY, DT, 0.6, gen)
+                spec.assert_true(g.py >= 1.35 - 0.0001)
+                k = k + 1
+            }
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("lakefish rig")
+    the_framings(fw)
+    return spec.run_summary(fw)
+}

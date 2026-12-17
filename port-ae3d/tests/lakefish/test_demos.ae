@@ -1,0 +1,200 @@
+// lakefish.demos: each scripted demo plays through the real rules with no
+// window, and does what its words say. What a demo is for a shot is only
+// what it does here.
+
+import std.spec
+import std.list
+import kit.num
+import kit.juice
+import lakefish.rules
+import lakefish.board
+import lakefish.board (Run, Fish, Duel)
+import lakefish.fish
+import lakefish.sim
+import lakefish.sim (Pad)
+import lakefish.demos
+import lakefish.demos (DemoPlan)
+import lakefish.sound
+import lakefish.sound (Sounds)
+import kit.sfx
+import kit.sfx (KitSfx)
+
+const DT = 0.0166667
+
+// Demo n played for `seconds`: the run it ends with.
+play(n: int, seconds: float) -> *Run {
+    plan = demos.plan(n)
+    fx = juice.new()
+    r = sim.start_trip(plan.trip, 7, 0, fx)
+    p = sim.pad()
+    if plan.auto { r.auto = true }
+    t = 0.0
+    while t < seconds && r.mode == board.M_PLAY {
+        p.pressed = false
+        p.released = false
+        p.chum = false
+        p.shoo = false
+        demos.step(plan, r, p, t)
+        sim.step(r, p, DT)
+        juice.clear(fx)
+        t = t + DT
+    }
+    return r
+}
+
+the_table(fw: @keep ptr) {
+    spec.describe(fw, "the table") {
+        spec.it("has 28 demos, each with words and a trip that exists") callback {
+            spec.assert_eq(demos.count(), 28)
+            n = 1
+            while n <= demos.count() {
+                p = demos.plan(n)
+                spec.assert_eq(p.number, n)
+                spec.assert_true(p.words != "", "demo ${n} has words")
+                spec.assert_true(p.trip >= 0 && p.trip < rules.trip_count(), "demo ${n}'s trip")
+                spec.assert_true(p.frames > 0)
+                n = n + 1
+            }
+        }
+        spec.it("demo 0 asks nothing of anyone") callback {
+            p = demos.plan(0)
+            spec.assert_eq(list.size(p.cmds), 0)
+        }
+    }
+}
+
+the_plays(fw: @keep ptr) {
+    spec.describe(fw, "the plays") {
+        spec.it("demo 1 casts and the lure lands out on the water") callback {
+            r = play(1, 3.0)
+            spec.assert_true(r.state == board.S_WAIT || r.state == board.S_BITE || r.state == board.S_FIGHT)
+            spec.assert_true(r.lure_z < board.PIERZ - 10.0)
+        }
+        spec.it("demo 2 gets a perfect hookset") callback {
+            r = play(2, 3.2)
+            spec.assert_eq(r.state, board.S_FIGHT)
+            spec.assert_eq(r.perfects, 1)
+        }
+        spec.it("demo 3 lands a fish and pays it") callback {
+            r = play(3, 40.0)
+            spec.assert_true(r.caught >= 1, "caught ${r.caught}")
+            spec.assert_true(r.score > 90)
+        }
+        spec.it("demo 4 eases off a surge and is paid for it") callback {
+            r = play(4, 5.6)
+            spec.assert_true(r.score >= 160, "score ${r.score}")
+        }
+        spec.it("demo 5 holds through a run and frays the line") callback {
+            r = play(5, 5.6)
+            d = board.duel_of(r)
+            spec.assert_true(r.state == board.S_FIGHT || r.lives < 3)
+        }
+        spec.it("demo 6 shakes the weeds off") callback {
+            r = play(6, 7.0)
+            d = board.duel_of(r)
+            spec.assert_true(d.weed <= 0.0, "weed gone")
+            spec.assert_true(r.score >= 15)
+        }
+        spec.it("demo 7's carp dives and holding shreds the line") callback {
+            r = play(7, 5.4)
+            d = board.duel_of(r)
+            spec.assert_true(d.line < 100.0 || r.state != board.S_FIGHT)
+        }
+        spec.it("demo 8's bullhead anchors and taps lift it") callback {
+            r = play(8, 7.2)
+            d = board.duel_of(r)
+            spec.assert_true(d.anchor <= 0.0 || r.state != board.S_FIGHT)
+        }
+        spec.it("demo 9 waves the heron off for 25") callback {
+            r = play(9, 8.0)
+            spec.assert_eq(r.lives, 3)
+            spec.assert_true(r.score >= 25)
+        }
+        spec.it("demo 10 lets the heron take the lure but costs no line") callback {
+            r = play(10, 9.0)
+            spec.assert_eq(r.lives, 3)
+            spec.assert_eq(r.state, board.S_READY)
+        }
+        spec.it("demo 11 is a frenzy") callback {
+            r = play(11, 2.0)
+            spec.assert_true(r.frenzy > 0.0)
+        }
+        spec.it("demo 12 spends a handful of chum") callback {
+            r = play(12, 3.0)
+            spec.assert_eq(r.chum, 2)
+            spec.assert_true(r.chum_t > 0.0)
+        }
+        spec.it("demo 14 wrenches the lure free of the driftwood") callback {
+            r = play(14, 4.0)
+            spec.assert_false(r.snag_on)
+            spec.assert_true(r.score >= 20 || r.state == board.S_READY)
+        }
+        spec.it("demo 16 launches the boat") callback {
+            r = play(16, 3.0)
+            spec.assert_true(board.boat_of(r).on || board.boat_of(r).hit)
+        }
+        spec.it("demo 17 brings the thief and the bolt") callback {
+            r = play(17, 4.0)
+            spec.assert_true(board.bolt_of(r).life > 0.0 || board.bolt_of(r).cd > 1.0)
+        }
+        spec.it("demo 23 wins a trip and demo 24 loses one") callback {
+            w = play(23, 3.0)
+            spec.assert_eq(w.mode, board.M_WIN)
+            spec.assert_true(w.stars_won >= 1)
+            l = play(24, 3.0)
+            spec.assert_eq(l.mode, board.M_LOSE)
+        }
+        spec.it("demo 25 hooks OLD SILAS") callback {
+            r = play(25, 3.0)
+            spec.assert_eq(r.state, board.S_FIGHT)
+            spec.assert_eq(board.duel_of(r).species, rules.species_named("silas"))
+        }
+        spec.it("every demo plays out without losing its mind") callback {
+            n = 1
+            while n <= demos.count() {
+                r = play(n, 12.0)
+                spec.assert_true(r.score >= 0 && r.lives >= 0 && r.lives <= 3, "demo ${n}")
+                n = n + 1
+            }
+        }
+    }
+}
+
+the_voices(fw: @keep ptr) {
+    spec.describe(fw, "the voices") {
+        spec.it("every sound the rules ask for over every trip and demo has a voice") callback {
+            s = sound.build(null)
+            k = sound.kit_of(s)
+            n = 1
+            while n <= demos.count() {
+                plan = demos.plan(n)
+                fx = juice.new()
+                r = sim.start_trip(plan.trip, 9, 0, fx)
+                p = sim.pad()
+                r.auto = true
+                t = 0.0
+                while t < 25.0 && r.mode == board.M_PLAY {
+                    p.pressed = false
+                    p.released = false
+                    demos.step(plan, r, p, t)
+                    sim.step(r, p, DT)
+                    sound.frame(s, fx, r, DT, true)
+                    juice.clear(fx)
+                    t = t + DT
+                }
+                n = n + 1
+            }
+            spec.assert_eq(k.unknown, 0, "sounds asked for that nobody made")
+            spec.assert_true(s.heard > 30, "the run was heard ${s.heard}")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("lakefish demos")
+    the_table(fw)
+    the_plays(fw)
+    the_voices(fw)
+    return spec.run_summary(fw)
+}

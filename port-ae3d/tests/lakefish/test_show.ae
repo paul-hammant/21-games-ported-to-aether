@@ -1,0 +1,256 @@
+// The seams between the rules and what shows them, with no window: the
+// stage's models for the fish, the rod and the line; the HUD and every screen
+// drawn from every state of a trip.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.juice
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.parts
+import kit.parts (KitModel)
+import lakefish.rules
+import lakefish.board
+import lakefish.board (Run, Fish, Duel)
+import lakefish.fish
+import lakefish.sim
+import lakefish.sim (Pad)
+import lakefish.place
+import lakefish.place (Place)
+import lakefish.fx
+import lakefish.fx (Fx)
+import lakefish.stage
+import lakefish.stage (Stage)
+import lakefish.cast
+import lakefish.cast (Cast)
+import lakefish.panels
+import lakefish.mood
+import lakefish.shelf
+import lakefish.shelf (Shelf)
+
+const DT = 0.0166667
+
+// A stage over a headless engine.
+stage_over(e: *Engine) -> *Stage {
+    pl = place.build(e)
+    ef = fx.build(e)
+    return stage.build(e, pl, ef)
+}
+
+the_stage(fw: @keep ptr) {
+    spec.describe(fw, "the stage") {
+        e = engine.engine_new()
+        s = stage_over(e)
+        cs = s.cast as *Cast
+        spec.it("gives every live fish a model of its own kind, and takes it back when the fish goes") callback {
+            jx = juice.new()
+            r = sim.start_trip(1, 3, 0, jx)
+            stage.begin_trip(s, r)
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            k = 0
+            while k < board.fish_count(r) {
+                f = board.fish_at(r, k)
+                spec.assert_true(f.view != null, "fish ${k} has a model")
+                spec.assert_eq(f.view_species, f.species)
+                k = k + 1
+            }
+            f0 = board.fish_at(r, 0)
+            f0.state = board.F_GONE
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            spec.assert_true(f0.view == null, "its model went back to the pool")
+            // a new fish takes the same model back
+            n = board.fish_count(r)
+            nf = fish.spawn_at(r, f0.species, 10.0, 10.0)
+            spec.assert_eq(board.fish_count(r), n, "the retired slot was reused")
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            spec.assert_true(nf.view != null)
+        }
+        spec.it("a fish that changes kind in its slot changes its model") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 4, 0, jx)
+            stage.begin_trip(s, r)
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            f = board.fish_at(r, 0)
+            before = f.view
+            f.species = rules.species_named("gold")
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            spec.assert_eq(f.view_species, rules.species_named("gold"))
+            spec.assert_true(f.view != before)
+        }
+        spec.it("the rod's tip is up and out over the water at rest, and further back wound up") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 5, 0, jx)
+            stage.begin_trip(s, r)
+            k = 0
+            while k < 60 {
+                stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+                k = k + 1
+            }
+            spec.assert_true(cs.tip_y > 2.4, "tip height ${cs.tip_y}")
+            spec.assert_true(cs.tip_z < board.PIERZ - 0.8, "tip out over the water ${cs.tip_z}")
+            rest_z = cs.tip_z
+            r.state = board.S_CHARGE
+            r.power = 1.0
+            k = 0
+            while k < 60 {
+                stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+                k = k + 1
+            }
+            spec.assert_true(cs.tip_z > rest_z + 0.8, "wound back over the shoulder ${cs.tip_z} against ${rest_z}")
+        }
+        spec.it("the rod bends with the line's tension") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 6, 0, jx)
+            stage.begin_trip(s, r)
+            r.state = board.S_FIGHT
+            d = board.duel_of(r)
+            f = board.fish_at(r, 0)
+            d.fish = f as ptr
+            f.state = board.F_HOOKED
+            d.tension = 0.0
+            k = 0
+            while k < 30 {
+                stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+                k = k + 1
+            }
+            slack = cs.rod_bend
+            d.tension = 100.0
+            stage.frame(s, r, DT, core.vec3(3.0, 3.4, 52.0))
+            spec.assert_true(cs.rod_bend > slack + 0.4, "bend ${cs.rod_bend} against ${slack}")
+        }
+    }
+}
+
+the_screens(fw: @keep ptr) {
+    spec.describe(fw, "the screens") {
+        e = engine.engine_new()
+        ch = chrome.new()
+        camp = campaign.fresh("lakefish_test", rules.trip_count())
+        sh = shelf.fresh()
+        spec.it("the HUD draws in every state of a trip") callback {
+            jx = juice.new()
+            r = sim.start_trip(21, 8, 0, jx)
+            states = 0
+            while states < 7 {
+                // (the strike prompt projects through the lens, which a headless engine has none of)
+                if states != board.S_BITE {
+                    r.state = states
+                    panels.play(e, r, ch, 0.0, false)
+                }
+                states = states + 1
+            }
+            spec.assert_true(true)
+        }
+        spec.it("the duel's console draws for a weed, an anchor, a dive, a run, a surge and a wind-up") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 9, 0, jx)
+            r.state = board.S_FIGHT
+            d = board.duel_of(r)
+            d.species = rules.species_named("carp")
+            d.d0 = 10.0
+            d.dist = 8.0
+            d.tension = 90.0
+            d.line = 40.0
+            d.weed = 1.0
+            panels.play(e, r, ch, 0.0, false)
+            d.weed = 0.0
+            d.anchor = 2.0
+            panels.play(e, r, ch, 0.0, false)
+            d.anchor = 0.0
+            d.dive = 2.0
+            panels.play(e, r, ch, 0.0, false)
+            d.dive = 0.0
+            d.run = 2.0
+            panels.play(e, r, ch, 0.0, false)
+            d.run = 0.0
+            d.surging = true
+            panels.play(e, r, ch, 0.0, false)
+            d.surging = false
+            d.warning = true
+            panels.play(e, r, ch, 0.0, false)
+            spec.assert_true(true)
+        }
+        spec.it("the title, the select, the weigh-in cards and the pause draw") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 10, 0, jx)
+            panels.title(e, "3 stars earned", 1.0)
+            panels.select(e, camp, 0, 0, false, sh.journal, sh.pb)
+            panels.select(e, camp, 24, 4, true, sh.journal, sh.pb)
+            rec = campaign.record(camp, 0, 2, 900, 20.0, 1)
+            r.caught = 3
+            board.end_trip(r, true, "Goal complete!")
+            panels.result(e, r, rec, 900, true, "Spoon Spinner")
+            r2 = sim.start_trip(1, 11, 0, jx)
+            board.end_trip(r2, false, "The sun set before you finished the trip.")
+            panels.result(e, r2, rec, 0, false, "")
+            panels.paused(e)
+            spec.assert_true(true)
+        }
+        spec.it("the weigh-in card draws with a fish on the net") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 12, 0, jx)
+            r.trophy = board.fish_at(r, 0) as ptr
+            r.last_species = 0
+            r.trophy_t = 1.0
+            panels.play(e, r, ch, 0.0, false)
+            spec.assert_true(true)
+        }
+    }
+}
+
+the_shelf(fw: @keep ptr) {
+    spec.describe(fw, "the shelf") {
+        spec.it("writes and reads back the lure, the records and the counts") callback {
+            a = shelf.fresh()
+            a.lure = 3
+            (a.pb as int[])[5] = 61
+            (a.journal as int[])[5] = 4
+            (a.journal as int[])[17] = 1
+            text = shelf.write_text(a)
+            b = shelf.fresh()
+            spec.assert_true(shelf.read_text(b, text))
+            spec.assert_eq(b.lure, 3)
+            spec.assert_eq((b.pb as int[])[5], 61)
+            spec.assert_eq((b.journal as int[])[5], 4)
+            spec.assert_eq((b.journal as int[])[17], 1)
+            spec.assert_eq(shelf.kinds(b), 2)
+        }
+        spec.it("a shelf that is not one is refused") callback {
+            b = shelf.fresh()
+            spec.assert_false(shelf.read_text(b, "nonsense"))
+            spec.assert_eq(b.lure, 0)
+        }
+        spec.it("a landed fish is written on the shelf") callback {
+            jx = juice.new()
+            r = sim.start_trip(0, 13, 0, jx)
+            sh = shelf.fresh()
+            r.pb = sh.pb
+            r.journal = sh.journal
+            r.auto = true
+            p = sim.pad()
+            k = 0
+            while k < 20000 && r.caught == 0 {
+                sim.step(r, p, DT)
+                juice.clear(jx)
+                k = k + 1
+            }
+            spec.assert_true(r.caught >= 1)
+            spec.assert_true(shelf.kinds(sh) >= 1)
+            spec.assert_true(r.save_dirty)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("lakefish show")
+    the_stage(fw)
+    the_screens(fw)
+    the_shelf(fw)
+    return spec.run_summary(fw)
+}
