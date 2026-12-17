@@ -1,0 +1,271 @@
+// dungeon.view: the camera. A true 3/4 view (R17: 34 degrees of pitch and
+// the lens a metre closer, so it finally looks like a room), a 47-degree
+// lens; the aim point led a little toward the cursor and pulled by the
+// fight (R20/R21: the nearest live foe weighted in hardest, the pack's
+// middle and its farthest member too, widening only a little for a far
+// pack); leaned toward the portal once the room is clear; a screen-space
+// solver that keeps the knight in his box at NDC y -0.105 (R11/R20);
+// smoothed, shaken, and the field of view kicked by a dash, a hit or a
+// win. The title's slow orbit round the lit room (R12/R17). And the
+// cursor's ray down to the floor: where the knight aims.
+//
+//     v = view.view_new()
+//     view.follow(v, f, aim_x, aim_z, dt, sway)     // a frame of a fight
+//     view.orbit(v, dt)                             // the title
+//     view.apply(v, cam)
+
+import std.list
+import ae3d.core
+import dungeon.arena
+import kit.rng
+import kit.rng (KitRng)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const FOV = 47.0
+const HERO_NDC_Y = -0.105
+const HERO_NDC_X = 0.24
+const DIR_Y = 0.5728
+const DIR_Z = 0.8197
+
+struct View {
+    px: float               // the camera, where it is
+    py: float
+    pz: float
+    lx: float               // where it looks
+    ly: float
+    lz: float
+    tx: float               // the aim point it is heading for
+    tz: float
+    fx: float               // the fight's pull on the aim point
+    fz: float
+    fe: float               // the widening for a far pack
+    fq: float               // the pull-in when the room is quiet
+    dist: float
+    fov: float
+    aspect: float
+    snap: bool
+    menu_ang: float
+    shake: ptr              // *KitRng: the shake's own generator
+}
+
+view_new() -> *View {
+    v = heap.new(View)
+    v.snap = true
+    v.fov = FOV
+    v.aspect = 16.0 / 9.0
+    v.dist = 7.6
+    v.menu_ang = 0.6
+    v.shake = rng.seeded(29) as ptr
+    return v
+}
+
+// Where a point at height 0.9 over (hx, hz) lands on the screen (NDC),
+// the lens at the aim point (tx, tz) and `dist` back along the view.
+struct Ndc {
+    x: float
+    y: float
+}
+
+ndc(v: *View, tx: float, tz: float, dist: float, hx: float, hz: float) -> Ndc {
+    cx = tx
+    cy = DIR_Y * dist
+    cz = tz + DIR_Z * dist
+    // forward: to (tx, 0.9, tz)
+    fx = tx - cx
+    fy = 0.9 - cy
+    fz = tz - cz
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    // right = forward x up, up' = right x forward
+    rx = 0.0 - fz
+    rz = fx
+    rl = sqrt(rx * rx + rz * rz)
+    rx = rx / rl
+    rz = rz / rl
+    ux = 0.0 - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy
+    px = hx - cx
+    py = 0.9 - cy
+    pz = hz - cz
+    depth = px * fx + py * fy + pz * fz
+    if depth < 0.01 { depth = 0.01 }
+    th = tan(v.fov * 0.5 * 3.14159265 / 180.0)
+    sx = (px * rx + pz * rz) / depth / (th * v.aspect)
+    sy = (px * ux + py * uy + pz * uz) / depth / th
+    return Ndc { x: sx, y: sy }
+}
+
+clampf(x: float, a: float, b: float) -> float {
+    if x < a { return a }
+    if x > b { return b }
+    return x
+}
+
+// A frame of the fight's camera.
+follow(v: *View, f: *Fight, aim_x: float, aim_z: float, dt: float, sway: float) {
+    h = arena.hero_of(f)
+    lx = clampf((aim_x - h.x) * 0.09, -1.1, 1.1)
+    lz = clampf((aim_z - h.z) * 0.08, -0.9, 0.9)
+    sx = 0.0
+    sz = 0.0
+    n = 0
+    far = 0.0
+    far_x = 0.0
+    far_z = 0.0
+    near = 1000000000.0
+    near_x = 0.0
+    near_z = 0.0
+    k = 0
+    while k < arena.foe_count(f) {
+        e = arena.foe_at(f, k)
+        if !e.dead && e.spawn_t <= 0.0 {
+            sx = sx + e.x
+            sz = sz + e.z
+            n = n + 1
+            d = arena.hypot(e.x - h.x, e.z - h.z)
+            if d < near {
+                near = d
+                near_x = e.x
+                near_z = e.z
+            }
+            if d > far {
+                far = d
+                far_x = e.x
+                far_z = e.z
+            }
+        }
+        k = k + 1
+    }
+    ex = 0.0
+    if n > 0 {
+        mx0 = sx / (n as float)
+        mz0 = sz / (n as float)
+        mx = mx0 * 0.34 + far_x * 0.26 + near_x * 0.40
+        mz = mz0 * 0.34 + far_z * 0.26 + near_z * 0.40
+        ex = clampf((far - 5.6) * 0.40, 0.0, 2.4)
+        lead = 1.0
+        if near < 3.6 { lead = 1.5 }
+        kz = 0.34
+        if mz > h.z { kz = 0.58 }
+        v.fx = v.fx + (clampf((mx - h.x) * 0.40 * lead, -2.6, 2.6) - v.fx) * arena.minf(1.0, dt * 4.2)
+        v.fz = v.fz + (clampf((mz - h.z) * kz * lead, -3.4, 2.4) - v.fz) * arena.minf(1.0, dt * 4.2)
+    } else {
+        k2 = arena.maxf(0.0, 1.0 - dt * 2.0)
+        v.fx = v.fx * k2
+        v.fz = v.fz * k2
+    }
+    v.fe = v.fe + (ex - v.fe) * arena.minf(1.0, dt * 2.6)
+    if f.cleared {
+        px = f.portal_x - h.x
+        pz = f.portal_z - h.z
+        v.fx = v.fx + (clampf(px * 0.24, -3.4, 3.4) - v.fx) * arena.minf(1.0, dt * 1.7)
+        v.fz = v.fz + (clampf(pz * 0.24, -4.0, 4.0) - v.fz) * arena.minf(1.0, dt * 1.7)
+        v.fe = v.fe + (clampf((arena.hypot(px, pz) - 5.5) * 0.34, 0.0, 3.2) - v.fe) * arena.minf(1.0, dt * 1.7)
+    }
+    quiet = 0.0
+    if n == 0 { quiet = 1.0 }
+    v.fq = v.fq + (quiet - v.fq) * arena.minf(1.0, dt * 2.2)
+    dist = (7.60 - v.fq * 0.45) + arena.maxf(0.0, f.hx - 11.0) * 0.72 + arena.maxf(0.0, f.hz - 8.0) * 1.05 + v.fe
+    if f.dead { dist = dist - f.death_fall * 2.6 }
+    tx = h.x + lx * 0.5 + v.fx
+    tz = h.z + lz * 0.5 + v.fz - 0.9
+    tx = clampf(tx, 0.0 - f.hx + 2.0, f.hx - 2.0)
+    tz = clampf(tz, 0.0 - f.hz + 0.6, f.hz - 1.2)
+    // the screen-space solver: the knight kept in his box
+    it = 0
+    while it < 3 {
+        p0 = ndc(v, tx, tz, dist, h.x, h.z)
+        gx = clampf(p0.x, 0.0 - HERO_NDC_X, HERO_NDC_X) - p0.x
+        gy = clampf(HERO_NDC_Y - p0.y, -0.55, 0.55)
+        if arena.absf(gx) < 0.004 && arena.absf(gy) < 0.004 { it = 3 } else {
+            pa = ndc(v, tx + 0.5, tz, dist, h.x, h.z)
+            pb = ndc(v, tx, tz + 0.5, dist, h.x, h.z)
+            ddx = (pa.x - p0.x) / 0.5
+            ddz = (pb.y - p0.y) / 0.5
+            if arena.absf(ddx) > 0.004 { tx = tx + clampf(gx / ddx, -1.4, 1.4) }
+            if arena.absf(ddz) > 0.004 { tz = tz + clampf(gy / ddz, -1.4, 1.4) }
+            tx = clampf(tx, 0.0 - f.hx + 2.0, f.hx - 2.0)
+            tz = clampf(tz, 0.0 - f.hz + 0.2, f.hz - 0.2)
+            it = it + 1
+        }
+    }
+    tx = clampf(tx, h.x - 6.5, h.x + 6.5)
+    tz = clampf(tz, h.z - 6.5, h.z + 3.4)
+    v.tx = tx
+    v.tz = tz
+    v.dist = dist
+    cx = tx
+    cy = DIR_Y * dist
+    cz = tz + DIR_Z * dist
+    if v.snap {
+        v.px = cx
+        v.py = cy
+        v.pz = cz
+        v.lx = tx
+        v.lz = tz
+        v.snap = false
+    } else {
+        k3 = 1.0 - pow(0.0002, dt)
+        v.px = v.px + (cx - v.px) * k3
+        v.py = v.py + (cy - v.py) * k3
+        v.pz = v.pz + (cz - v.pz) * k3
+        k4 = 1.0 - pow(0.00008, dt)
+        v.lx = v.lx + (tx - v.lx) * k4
+        v.lz = v.lz + (tz - v.lz) * k4
+    }
+    v.ly = 0.9
+    want = FOV
+    if f.fov_kick > 0.0 { want = FOV + f.fov_kick * 5.0 }
+    if f.fov_kick < 0.0 { want = FOV + f.fov_kick * 4.0 }
+    v.fov = v.fov + (want - v.fov) * arena.minf(1.0, dt * 12.0)
+    if sway > 0.0 {
+        r = v.shake as *KitRng
+        v.px = v.px + rng.between(r, -1.0, 1.0) * sway
+        v.py = v.py + rng.between(r, -1.0, 1.0) * sway * 0.7
+        v.pz = v.pz + rng.between(r, -1.0, 1.0) * sway * 0.5
+    }
+}
+
+// The title: a slow orbit over the lit room, looking at the knight.
+orbit(v: *View, dt: float) {
+    v.menu_ang = v.menu_ang + dt * 0.085
+    r = 10.4
+    v.px = sin(v.menu_ang) * r
+    v.py = 6.5
+    v.pz = cos(v.menu_ang) * r
+    v.lx = 0.5
+    v.ly = 2.55
+    v.lz = 1.5
+    v.fov = 44.0
+    v.snap = true
+}
+
+apply(v: *View, cam: *Camera) {
+    core.camera_set_fov(cam, v.fov)
+    core.camera_set_position(cam, core.vec3(v.px, v.py, v.pz))
+    core.camera_look_at(cam, core.vec3(v.lx, v.ly, v.lz))
+}
+
+// Where the cursor's ray meets the floor (y = 0); the camera's view centre
+// when the ray never comes down.
+struct Ground {
+    x: float
+    z: float
+    hit: bool
+}
+
+ground(cam: *Camera, mx: float, my: float, w: int, h: int) -> Ground {
+    d = core.camera_screen_to_world(cam, mx, my, w, h)
+    p = cam.position
+    if d.y > -0.001 { return Ground { x: p.x, z: p.z - 6.0, hit: false } }
+    t = (0.0 - p.y) / d.y
+    return Ground { x: p.x + d.x * t, z: p.z + d.z * t, hit: true }
+}

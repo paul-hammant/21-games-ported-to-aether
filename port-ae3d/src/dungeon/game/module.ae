@@ -1,0 +1,141 @@
+// dungeon.game: the frame. The depth being fought (its numbers, its room),
+// the knight and the camera, joined; and what the keys, the mouse, the pad
+// or a demo asked for.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice)
+import dungeon.foes
+import dungeon.depths
+import dungeon.boons
+import dungeon.arena
+import dungeon.fight
+import dungeon.traps
+import dungeon.crypt
+import dungeon.look
+import dungeon.knight
+import dungeon.view
+import dungeon.controls
+import dungeon.paint
+
+extern calloc(count: int, size: int) -> ptr
+
+const S_TITLE = 0
+const S_SELECT = 1
+const S_PLAY = 2
+const S_WIN = 3
+const S_LOSE = 4
+const S_PAUSE = 5
+const S_ALTAR = 6
+
+struct Game {
+    engine: ptr
+    screen: int
+    level: int
+    fight: ptr              // *Fight
+    run: ptr                // *Run
+    relics: ptr             // int[] relic levels
+    oath: int
+    crypt: ptr              // *Crypt
+    look: ptr               // *Look
+    knight: ptr             // *Knight
+    view: ptr               // *View
+    time: float
+    real: float
+    scripted: bool
+    aim_x: float
+    aim_z: float
+    seed: int
+}
+
+game_new() -> *Game {
+    g = heap.new(Game)
+    g.level = core.env_int("DUNGEON_LEVEL", 1) - 1
+    if g.level < 0 { g.level = 0 }
+    g.scripted = core.env_int("AE3D_FRAMES", 0) > 0
+    g.run = boons.run_new() as ptr
+    g.relics = calloc(16, 4)
+    g.oath = core.env_int("DUNGEON_OATH", 0)
+    g.seed = 1
+    return g
+}
+
+setup(g: *Game, e: *Engine) {
+    g.engine = e as ptr
+    engine.engine_set_camera_input(e, false)
+    engine.engine_set_fixed_step(e, 1.0 / 120.0)
+    g.look = look.look(e) as ptr
+    controls.bind(engine.engine_input(e))
+}
+
+start(g: *Game, e: *Engine) {
+    paint.common()
+    g.knight = knight.knight(e) as ptr
+    g.view = view.view_new() as ptr
+    begin_depth(g, e, g.level, false)
+}
+
+// Depth n, from its first second; `keep` carries the run's boons.
+begin_depth(g: *Game, e: *Engine, n: int, keep: bool) {
+    if g.crypt != null { crypt.remove(g.crypt as *Crypt, e) }
+    if !keep { g.run = boons.run_new() as ptr }
+    g.level = n
+    f = arena.fight(n, g.run as *Run, g.relics, g.oath, n * 7919 + g.seed)
+    g.fight = f as ptr
+    traps.build(f)
+    look.depth(g.look as *Look, e, f)
+    g.crypt = crypt.build(e, f, false) as ptr
+    g.real = 0.0
+    g.screen = S_PLAY
+    (g.view as *View).snap = true
+}
+
+frame(g: *Game, e: *Engine, delta: float) {
+    f = g.fight as *Fight
+    keys = engine.engine_input(e)
+    rdt = delta
+    if rdt > 0.05 { rdt = 0.05 }
+    g.real = g.real + rdt
+    cam = engine.engine_camera(e)
+    win = engine.engine_window(e)
+    it = fight.intent_none()
+    h = arena.hero_of(f)
+    it.ax = h.x + 0.0
+    it.az = h.z - 4.0
+    if !g.scripted {
+        it.mx = input.axis(keys, "walk_x")
+        it.mz = input.axis(keys, "walk_z")
+        gr = view.ground(cam, input.mouse_x(keys), input.mouse_y(keys), platform.window_width(win), platform.window_height(win))
+        it.ax = gr.x
+        it.az = gr.z
+        it.attack = input.pressed(keys, "slash")
+        it.held = input.held(keys, "slash")
+        it.dash = input.pressed(keys, "roll")
+    }
+    g.aim_x = it.ax
+    g.aim_z = it.az
+    dt = rdt
+    if g.screen == S_PLAY { dt = fight.step(f, rdt, it) }
+    g.time = g.time + dt
+    fx = arena.fx_of(f)
+    v = g.view as *View
+    view.follow(v, f, g.aim_x, g.aim_z, rdt, juice.sway(fx))
+    juice.settle(fx, rdt)
+    view.apply(v, cam)
+    knight.frame(g.knight as *Knight, f, g.time, rdt, g.aim_x, g.aim_z, arena.anyone_in_reach(f))
+    crypt.frame(g.crypt as *Crypt, f, g.time, v.px, v.pz, rdt)
+    if core.env_int("DUNGEON_LOG", 0) != 0 && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
+        println("  t=${g.real} hero ${h.x},${h.z} cam ${v.px},${v.py},${v.pz} look ${v.lx},${v.lz} dist ${v.dist} fov ${v.fov} foes ${arena.alive_count(f)}")
+    }
+    juice.clear(fx)
+}
+
+finish(g: *Game, e: *Engine) {
+    f = g.fight as *Fight
+    if f != null && core.env_int("DUNGEON_LOG", 0) != 0 { println("dungeon: depth ${g.level + 1} score ${f.score} kills ${f.kills} hits ${f.hits}") }
+    _e = e
+}

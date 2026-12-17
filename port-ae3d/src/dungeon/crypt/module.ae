@@ -1,0 +1,864 @@
+// dungeon.crypt: a depth's room drawn and lit, from its numbers
+// (dungeon.arena: the size, the pillars) and its biome (dungeon.depths).
+// The dark slab floor with its second, non-tiled wear sheet (R19) and the
+// fade into the dark beyond; the tall far and side walls, the low near
+// parapet, the outer shell; the plinths, cornice and pilasters; the arch
+// the portal stands in, its cold doorway; the banners; the pillars that
+// fade when they stand between the lens and the knight (R11/R12); the two
+// floor braziers flanking the arch and the wall sconces, every one a real
+// lamp (R12: the fire is the key light) with its flame and its pool; the
+// corner crystals; rubble; each biome's dressing (ice spires, skull piles,
+// lava seams and obsidian teeth, glowing mushrooms, candles and sigil
+// orbs, rubble heaps); the boss's cracked dais and its broken sentinels;
+// the near framing columns; the worn mosaic in the middle; the chains.
+//
+//     c = crypt.build(e, f, menu)       // f: *Fight
+//     crypt.frame(c, f, t, cam_x, cam_z, dt)   // flames breathe, pillars fade
+//     crypt.remove(c, e)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.rng
+import kit.rng (KitRng)
+import kit.shapes
+import dungeon.depths
+import dungeon.arena
+import dungeon.props
+import dungeon.paint
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const FLOOR = 0
+const OUTER = 1
+const WEAR = 2
+const WALL = 3
+const SHELL = 4
+const STONE = 5
+const DARKSTONE = 6
+const IRON = 7
+const COAL = 8
+const FLAME_OUT = 9
+const FLAME_MID = 10
+const FLAME_CORE = 11
+const GEM = 12
+const GEMBED = 13
+const RUBBLE = 14
+const BONE = 15
+const BANNER = 16
+const TRIM = 17
+const DOOR = 18
+const INLAY = 19
+const FRAME = 20
+const SHARD = 21
+const SEAM = 22
+const CAPGLOW = 23
+const WAX = 24
+const CANDLE = 25
+const ORB = 26
+const GRASS = 27
+const OBSIDIAN = 28
+const CHAIN = 29
+const SKULL = 30
+
+struct Lamp {
+    light: ptr               // *Light
+    base: float
+    seed: float
+}
+
+struct Crypt {
+    set: ptr                 // *PartSet
+    glows: ptr               // *Model: the floor's pools of light (unlit, added)
+    glow_n: int
+    halos: ptr               // *Model: soft glows standing up (braziers, crystals)
+    pillar_models: ptr       // list of *Model: shaft, base, cap (each instanced, faded)
+    pillar_fade: ptr         // float[]: each pillar's alpha
+    pillars: int
+    lamps: ptr               // list of *Lamp
+    flames: ptr              // list of *Flame
+    dark: bool
+}
+
+struct Flame {
+    x: float
+    y: float
+    z: float
+    s: float
+    k: int                   // which of its three layers
+}
+
+struct Pool {
+    x: float
+    z: float
+    r: float
+    hex: int
+    op: float
+    y: float
+}
+
+var g_floor_biome: int = 0 - 1
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+rgb(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+mix_hex(a: int, b: int, t: float) -> int {
+    r = (((a >> 16) & 255) as float) * (1.0 - t) + (((b >> 16) & 255) as float) * t
+    g = (((a >> 8) & 255) as float) * (1.0 - t) + (((b >> 8) & 255) as float) * t
+    bl = ((a & 255) as float) * (1.0 - t) + ((b & 255) as float) * t
+    return ((r as int) << 16) | ((g as int) << 8) | (bl as int)
+}
+
+scale_hex(a: int, k: float) -> int {
+    r = (((a >> 16) & 255) as float) * k
+    g = (((a >> 8) & 255) as float) * k
+    b = ((a & 255) as float) * k
+    if r > 255.0 { r = 255.0 }
+    if g > 255.0 { g = 255.0 }
+    if b > 255.0 { b = 255.0 }
+    return ((r as int) << 16) | ((g as int) << 8) | (b as int)
+}
+
+// Unlit and added: a picture drawn at its instance colours (ae3d's glow
+// path; the material's own blend too, ENGINE_GAPS: Ghosthunt).
+glowing_model(m: *Model, bright: float) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, core.BLEND_ADD)
+    core.model_set_casts_shadow(m, false)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), core.BLEND_ADD)
+    return m
+}
+
+// The floor's pools as one instanced model.
+pools_model(e: *Engine, pools: ptr) -> *Model {
+    n = list.size(pools)
+    m = loader.quad(1.0, 1.0)
+    core.model_set_name(m, "crypt pools")
+    core.model_set_texture(m, "dungeon://glow")
+    _g = glowing_model(m, 1.0)
+    _ok = core.model_enable_instancing(m, n + 1)
+    _c = core.model_enable_instance_colors(m)
+    up = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+    k = 0
+    while k < n {
+        p = list.get_raw(pools, k) as *Pool
+        core.model_set_instance_transform(m, k, core.vec3(p.x, p.y, p.z), core.vec3(p.r * 2.0, 1.0, p.r * 2.0), up)
+        core.model_set_instance_color(m, k, lin(p.hex, 16) * p.op, lin(p.hex, 8) * p.op, lin(p.hex, 0) * p.op)
+        k = k + 1
+    }
+    core.model_set_instance_draw_count(m, n)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+pool(pools: ptr, x: float, z: float, r: float, hex: int, op: float) {
+    p = heap.new(Pool)
+    p.x = x
+    p.z = z
+    p.r = r
+    p.hex = hex
+    p.op = op
+    p.y = 0.022 + (list.size(pools) as float) * 0.0004
+    list.add_raw(pools, p as ptr)
+}
+
+lamp(e: *Engine, c: *Crypt, x: float, y: float, z: float, hex: int, strength: float, range: float, shadow: bool, seed: float) {
+    l = core.light_point(core.vec3(x, y, z), rgb(hex), strength, range)
+    core.light_set_shadows(l, shadow)
+    core.light_set_reach(l, range)
+    engine.engine_add_light(e, l)
+    lp = heap.new(Lamp)
+    lp.light = l as ptr
+    lp.base = strength
+    lp.seed = seed
+    list.add_raw(c.lamps, lp as ptr)
+}
+
+flame(c: *Crypt, x: float, y: float, z: float, s: float) {
+    k = 0
+    while k < 3 {
+        fl = heap.new(Flame)
+        fl.x = x
+        fl.y = y
+        fl.z = z
+        fl.s = s
+        fl.k = k
+        list.add_raw(c.flames, fl as ptr)
+        k = k + 1
+    }
+}
+
+// The floor's pictures for a biome, painted when the biome changes.
+paint_biome(k: int, b: *Biome) {
+    if g_floor_biome == k { return }
+    g_floor_biome = k
+    paint.stone("dungeon://floor", b.floor, 38, 4, 3, b.props != depths.PROPS_ICE, k * 7 + 3)
+    paint.stone("dungeon://wall", b.wall, 34, 5, 4, false, k * 7 + 5)
+    paint.wear("dungeon://wear", k * 13 + 1)
+}
+
+// A depth's room, drawn and lit. `menu` the title's diorama (no pillars).
+build(e: *Engine, f: *Fight, menu: bool) -> *Crypt {
+    paint.common()
+    b = f.biome as *Biome
+    paint_biome(f.idx % 6, b)
+    c = heap.new(Crypt)
+    c.lamps = list.new()
+    c.flames = list.new()
+    c.dark = f.dark
+    hx = f.hx
+    hz = f.hz
+    r = rng.seeded(f.idx * 131 + 7)
+    dark = f.dark
+    pools = list.new()
+    // R12: the floor is dark, cool stone; unlit stone is drained (R10)
+    tk = 0.62
+    vk = 0.30
+    if dark {
+        tk = 0.90
+        vk = 0.20
+    }
+    floor_col = scale_hex(mix_hex(b.tint, 0x7d7a78, tk), vk / 0.30 * 0.62)
+    wall_col = scale_hex(mix_hex(b.tint, 0x8d8578, 0.45), 0.62)
+    stone_col = scale_hex(b.stone, 0.52)
+    dark_col = scale_hex(b.dark, 0.7)
+    fire = b.fire
+    mid_fire = 0xffa630
+    if b.props == depths.PROPS_ICE { mid_fire = 0xa8ecff }
+    if b.props == depths.PROPS_VOID { mid_fire = 0xe0a0ff }
+    c.set = props.set(e, "crypt ${f.idx}") {
+        look(FLOOR, "dungeon://floor", 3.1, 0.66, 0.10)
+        look(OUTER, "dungeon://floor", 4.0, 1.0, 0.0)
+        shadowless(OUTER)
+        look(WEAR, "dungeon://wear", 0.0, 0.42, 0.16)
+        blended(WEAR, core.BLEND_ALPHA, 1.0)
+        shadowless(WEAR)
+        look(WALL, "dungeon://wall", 3.0, 0.9, 0.0)
+        look(SHELL, "dungeon://wall", 4.5, 1.0, 0.0)
+        glowing(SHELL, 0.11, 0.08, 0.06, 0.25)
+        shadowless(SHELL)
+        look(STONE, "", 0.0, 0.88, 0.04)
+        look(DARKSTONE, "", 0.0, 0.95, 0.0)
+        look(IRON, "", 0.0, 0.55, 0.75)
+        look(COAL, "", 0.0, 1.0, 0.0)
+        glowing(COAL, lin(fire, 16), lin(fire, 8), lin(fire, 0), 2.0)
+        look(FLAME_OUT, "", 0.0, 1.0, 0.0)
+        look(FLAME_MID, "", 0.0, 1.0, 0.0)
+        look(FLAME_CORE, "", 0.0, 1.0, 0.0)
+        look(GEM, "", 0.0, 0.06, 0.25)
+        glowing(GEM, lin(b.gem_glow, 16), lin(b.gem_glow, 8), lin(b.gem_glow, 0), 1.5)
+        look(GEMBED, "", 0.0, 1.0, 0.0)
+        look(RUBBLE, "", 0.0, 1.0, 0.0)
+        look(BONE, "", 0.0, 0.9, 0.0)
+        look(BANNER, "", 0.0, 0.92, 0.0)
+        two_sided(BANNER)
+        look(TRIM, "", 0.0, 0.4, 0.6)
+        look(DOOR, "dungeon://door", 0.0, 1.0, 0.0)
+        glowing(DOOR, 0.03, 0.05, 0.09, 0.6)
+        look(INLAY, "dungeon://inlay", 0.0, 1.0, 0.0)
+        blended(INLAY, core.BLEND_ALPHA, 0.34)
+        shadowless(INLAY)
+        look(FRAME, "", 0.0, 1.0, 0.0)
+        shadowless(FRAME)
+        look(SHARD, "", 0.0, 0.1, 0.3)
+        glowing(SHARD, lin(b.gem_glow, 16), lin(b.gem_glow, 8), lin(b.gem_glow, 0), 0.6)
+        look(SEAM, "dungeon://glow", 0.0, 1.0, 0.0)
+        glowing(SEAM, 1.0, 0.35, 0.06, 2.4)
+        blended(SEAM, core.BLEND_ADD, 0.85)
+        shadowless(SEAM)
+        look(CAPGLOW, "", 0.0, 0.4, 0.0)
+        glowing(CAPGLOW, 0.16, 1.0, 0.48, 0.55)
+        look(WAX, "", 0.0, 0.9, 0.0)
+        look(CANDLE, "", 0.0, 1.0, 0.0)
+        glowing(CANDLE, 0.69, 0.5, 0.88, 2.5)
+        shadowless(CANDLE)
+        look(ORB, "", 0.0, 1.0, 0.0)
+        glowing(ORB, lin(b.gem, 16), lin(b.gem, 8), lin(b.gem, 0), 1.6)
+        blended(ORB, core.BLEND_ADD, 0.5)
+        shadowless(ORB)
+        look(GRASS, "", 0.0, 1.0, 0.0)
+        two_sided(GRASS)
+        look(OBSIDIAN, "", 0.0, 0.35, 0.5)
+        look(CHAIN, "", 0.0, 0.5, 0.7)
+        look(SKULL, "", 0.0, 0.95, 0.0)
+
+        // the floor, the dark stone beyond, the wear sheet
+        quad(FLOOR, 0.0, 0.0, 0.0, hx * 2.0 + 2.0, hz * 2.0 + 2.0, 0.0, 0.0, floor_col)
+        quad(OUTER, 0.0, -0.14, 0.0, hx * 7.0, hz * 7.0, 0.0, 0.0, 0x241f1c)
+        quad(WEAR, 0.0, 0.02, 0.0, hx * 2.0 + 2.0, hz * 2.0 + 2.0, 0.0, 0.0, scale_hex(mix_hex(b.tint, 0x8a8378, 0.5), 0.5))
+        // walls: tall far and side walls, a low near parapet that never hides him
+        box(WALL, 0.0, 0.0, 0.0 - hz - 0.6, hx * 2.0 + 3.0, 4.6, 1.2, 0.0, wall_col)
+        box(WALL, 0.0, 0.0, hz + 0.6, hx * 2.0 + 3.0, 0.92, 1.2, 0.0, wall_col)
+        box(WALL, 0.0 - hx - 0.6, 0.0, 0.0, 1.2, 7.2, hz * 2.0 + 5.0, 0.0, wall_col)
+        box(WALL, hx + 0.6, 0.0, 0.0, 1.2, 7.2, hz * 2.0 + 5.0, 0.0, wall_col)
+        // the outer shell: from above you see the outside of the crypt, not a void
+        box(SHELL, 0.0, 0.0, 0.0 - hz - 2.6, hx * 2.0 + 7.0, 5.8, 3.0, 0.0, 0x4a423a)
+        box(SHELL, 0.0, 0.0, hz + 2.6, hx * 2.0 + 7.0, 0.86, 3.0, 0.0, 0x4a423a)
+        box(SHELL, 0.0 - hx - 2.6, 0.0, 0.0, 3.0, 5.8, hz * 2.0 + 7.0, 0.0, 0x4a423a)
+        box(SHELL, hx + 2.6, 0.0, 0.0, 3.0, 5.8, hz * 2.0 + 7.0, 0.0, 0x4a423a)
+        // plinths, cornice, pilasters (R7: a stop darker than the light pools)
+        box(DARKSTONE, 0.0, 0.0, 0.0 - hz + 0.15, hx * 2.0 + 3.0, 0.55, 0.5, 0.0, dark_col)
+        box(DARKSTONE, 0.0 - hx + 0.15, 0.0, 0.0, 0.5, 0.55, hz * 2.0, 0.0, dark_col)
+        box(DARKSTONE, hx - 0.15, 0.0, 0.0, 0.5, 0.55, hz * 2.0, 0.0, dark_col)
+        box(STONE, 0.0, 4.54, 0.0 - hz - 0.35, hx * 2.0 + 3.6, 0.42, 1.7, 0.0, stone_col)
+        box(STONE, 0.0 - hx - 0.6, 4.54, 0.0, 1.7, 0.42, hz * 2.0 + 1.4, 0.0, stone_col)
+        box(STONE, hx + 0.6, 4.54, 0.0, 1.7, 0.42, hz * 2.0 + 1.4, 0.0, stone_col)
+        i = -2
+        while i <= 2 {
+            px = (i as float) * hx * 0.44
+            if px > 2.4 || px < -2.4 {
+                box(STONE, px, 0.0, 0.0 - hz + 0.02, 0.9, 4.5, 0.42, 0.0, stone_col)
+                box(STONE, px, 4.28, 0.0 - hz + 0.06, 1.2, 0.34, 0.6, 0.0, stone_col)
+            }
+            i = i + 1
+        }
+        sx = -1.0
+        while sx <= 1.0 {
+            i = -1
+            while i <= 1 {
+                pz = (i as float) * hz * 0.6
+                box(STONE, sx * (hx - 0.02), 0.0, pz, 0.42, 4.5, 0.9, 0.0, stone_col)
+                box(STONE, sx * (hx - 0.06), 4.28, pz, 0.6, 0.34, 1.2, 0.0, stone_col)
+                i = i + 1
+            }
+            sx = sx + 2.0
+        }
+        // the arch the portal stands in, and its cold doorway
+        aw = 3.4
+        k = 0
+        while k < 9 {
+            a = (k as float) / 8.0 * arena.PI
+            box_tilt(STONE, cos(a) * aw * 0.5, 2.55 + sin(a) * aw * 0.5, 0.0 - hz + 0.05, 0.62, 0.62, 0.56, 0.0, 0.0, a, stone_col)
+            k = k + 1
+        }
+        box(STONE, 0.0 - aw * 0.5 - 0.1, 0.0, 0.0 - hz + 0.05, 0.55, 2.6, 0.5, 0.0, stone_col)
+        box(STONE, aw * 0.5 + 0.1, 0.0, 0.0 - hz + 0.05, 0.55, 2.6, 0.5, 0.0, stone_col)
+        quad(DOOR, 0.0, 1.95, 0.0 - hz + 0.09, aw - 0.2, 3.9, 1.5707963, 0.0, 0xffffff)
+        // banners: dyed cloth, darker, the one saturated colour in the room
+        bk = -1.0
+        while bk <= 1.0 {
+            bx = bk * hx * 0.62
+            quad(BANNER, bx, 3.0, 0.0 - hz + 0.14, 1.5, 2.5, 1.5707963, 0.0, scale_hex(b.banner, 0.62))
+            box(TRIM, bx, 4.22, 0.0 - hz + 0.16, 1.8, 0.16, 0.16, 0.0, 0xd8a53c)
+            disc_up(bx, 3.15, 0.0 - hz + 0.17, 0.34, 0xd8a53c)
+            cone_tilt(TRIM, bx, 3.15, 0.0 - hz + 0.3, 0.16, 0.5, 1.5707963, 0.0, 0.0, 0xd8a53c)
+            bk = bk + 2.0
+        }
+        // braziers: two big ones flank the arch, sconces on the walls
+        brazier(0.0 - hx * 0.55, 0.0 - hz + 1.35, 1.05, 1.35, true)
+        brazier(hx * 0.55, 0.0 - hz + 1.35, 1.05, 1.35, true)
+        k = 0
+        while k < 4 {
+            tx = ((k as float) / 3.0 - 0.5) * (hx * 1.5)
+            if tx > 2.6 || tx < -2.6 {
+                brazier(tx, 0.0 - hz + 0.5, 2.35, 0.8, false)
+            }
+            k = k + 1
+        }
+        sx = -1.0
+        while sx <= 1.0 {
+            k = 0
+            while k < 2 {
+                brazier(sx * (hx - 0.45), ((k as float) - 0.5) * (hz * 1.2), 2.35, 0.8, false)
+                k = k + 1
+            }
+            sx = sx + 2.0
+        }
+        // crystals in the corners: dark mineral with a glowing heart
+        corner(0.0 - hx + 1.6, 0.0 - hz + 1.6)
+        corner(hx - 1.6, 0.0 - hz + 1.6)
+        corner(0.0 - hx + 1.6, hz - 1.4)
+        corner(hx - 1.6, hz - 1.4)
+        // rubble and bones, out of the middle third of the arena (R7)
+        k = 0
+        while k < 14 {
+            s = rng.between(r, 0.12, 0.28)
+            rx = rng.between(r, 0.0 - hx + 1.0, hx - 1.0)
+            rz = rng.between(r, 0.0 - hz + 1.0, hz - 1.0)
+            if arena.hypot(rx, rz - (hz - 2.5)) >= 2.5 && arena.hypot(rx, rz) >= arena.minf(hx, hz) * 0.62 {
+                look_k = RUBBLE
+                col = 0x453d33
+                if rng.chance(r, 0.3) {
+                    look_k = BONE
+                    col = 0x8b836c
+                }
+                rock(look_k, rx, s * 0.42, rz, s, s * 0.62, s, rng.between(r, 0.0, 3.0), rng.between(r, 0.0, 3.0), rng.between(r, 0.0, 3.0), col)
+            }
+            k = k + 1
+        }
+        dress(b.props)
+        if f.boss_room { dais() }
+        // the near framing columns: framing, not scenery, so they take no light (R6)
+        sx = -1.0
+        while sx <= 1.0 {
+            fxp = sx * (hx + 3.4)
+            fzp = hz + 3.4
+            cyl(FRAME, fxp, 0.0, fzp, 1.05, 6.4, 0x0a0808)
+            box(FRAME, fxp, 6.2, fzp, 2.2, 0.5, 2.2, 0.0, 0x0a0808)
+            sx = sx + 2.0
+        }
+        // the worn mosaic in the middle (R7: dark rings, no glow)
+        quad(INLAY, 0.0, 0.016, 0.0, 8.4, 8.4, 0.0, 0.0, 0x0a0806)
+        // chains from the far wall, for silhouette
+        k = 0
+        while k < 3 {
+            cx = ((k as float) - 1.0) * hx * 0.55
+            ch = rng.between(r, 1.2, 2.4)
+            cyl(CHAIN, cx, 4.2 - ch, 0.0 - hz + 0.5, 0.05, ch, 0x3a3a44)
+            k = k + 1
+        }
+    }
+    // the pools of light painted on the floor (cheap, and they read)
+    // braziers
+    pool(pools, 0.0 - hx * 0.55, 0.0 - hz + 1.35, 2.7 * 1.35, fire, 0.26)
+    pool(pools, 0.0 - hx * 0.55, 0.0 - hz + 1.35, 1.15 * 1.35, 0xffd9a0, 0.20)
+    pool(pools, hx * 0.55, 0.0 - hz + 1.35, 2.7 * 1.35, fire, 0.26)
+    pool(pools, hx * 0.55, 0.0 - hz + 1.35, 1.15 * 1.35, 0xffd9a0, 0.20)
+    pool(pools, 0.0 - hx + 1.6, 0.0 - hz + 1.6, 2.2, b.gem_pool, 0.11)
+    pool(pools, hx - 1.6, 0.0 - hz + 1.6, 2.2, b.gem_pool, 0.11)
+    pool(pools, 0.0 - hx + 1.6, hz - 1.4, 2.2, b.gem_pool, 0.11)
+    pool(pools, hx - 1.6, hz - 1.4, 2.2, b.gem_pool, 0.11)
+    sx2 = -1.0
+    while sx2 <= 1.0 {
+        pool(pools, sx2 * (hx + 3.4) - sx2 * 1.6, hz + 3.4 - 1.6, 4.5, fire, 0.10)
+        sx2 = sx2 + 2.0
+    }
+    if f.boss_room {
+        pool(pools, 0.0 - (hx - 2.2), hz * 0.1, 3.2, fire, 0.14)
+        pool(pools, hx - 2.2, hz * 0.1, 3.2, fire, 0.14)
+    }
+    dress_pools(pools, b, hx, hz, r)
+    dk = 1.0
+    if dark { dk = 0.2 }
+    k2 = 0
+    while k2 < list.size(pools) {
+        p = list.get_raw(pools, k2) as *Pool
+        p.op = p.op * dk
+        k2 = k2 + 1
+    }
+    c.glows = pools_model(e, pools) as ptr
+    c.glow_n = list.size(pools)
+    // the lamps: the fire is the key (R12)
+    lk = 1.0
+    if dark { lk = 0.10 }
+    lamp(e, c, 0.0 - hx * 0.55, 1.9, 0.0 - hz + 1.35, fire, 22.0 * lk, 19.0, true, 1.3)
+    lamp(e, c, hx * 0.55, 1.9, 0.0 - hz + 1.35, fire, 21.0 * lk, 19.0, true, 2.9)
+    sconce_fire = mix_hex(fire, 0xffc07a, 0.35)
+    sk = 1.0
+    if dark { sk = 0.22 }
+    k3 = 0
+    lit = 0
+    while k3 < 4 {
+        tx = ((k3 as float) / 3.0 - 0.5) * (hx * 1.5)
+        if (tx > 2.6 || tx < -2.6) && lit < 2 {
+            lamp(e, c, tx, 2.6, 0.0 - hz + 0.9, sconce_fire, 6.5 * sk, 12.0, false, 4.1 + (k3 as float))
+            lit = lit + 1
+        }
+        k3 = k3 + 1
+    }
+    lamp(e, c, 0.0 - (hx - 0.9), 2.6, 0.0 - hz * 0.6, sconce_fire, 6.5 * sk, 12.0, false, 6.7)
+    lamp(e, c, hx - 0.9, 2.6, 0.0 - hz * 0.6, sconce_fire, 6.5 * sk, 12.0, false, 8.3)
+    lamp(e, c, 0.0 - (hx - 0.9), 2.6, hz * 0.6, sconce_fire, 5.0 * sk, 11.0, false, 9.1)
+    lamp(e, c, hx - 0.9, 2.6, hz * 0.6, sconce_fire, 5.0 * sk, 11.0, false, 10.7)
+    // the flames: three added layers each, unlit (an instanced cone)
+    build_flames(e, c, f, fire, mid_fire)
+    build_pillars(e, c, f)
+    list.free(pools)
+    return c
+}
+
+// ── In the block: the crypt's own pieces ───────────────────────────────
+
+disc_up(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) {
+    props.cyl_tilt(_ctx, TRIM, x, y, z, r, 0.04, 1.5707963, 0.0, 0.0, hex)
+}
+
+// An iron bowl of coals (on a stand, or on a wall bracket), its flames
+// drawn apart (crypt.build_flames).
+brazier(_ctx: ptr, x: float, z: float, y: float, s: float, stand: bool) {
+    props.cyl(_ctx, IRON, x, y - 0.15 * s, z, 0.30 * s, 0.30 * s, 0x2b2320)
+    props.cyl(_ctx, IRON, x, y - 0.20 * s, z, 0.18 * s, 0.10 * s, 0x2b2320)
+    if stand {
+        props.cyl(_ctx, IRON, x, 0.0, z, 0.12 * s, y - 0.15 * s, 0x2b2320)
+        props.cyl(_ctx, IRON, x, 0.0, z, 0.30 * s, 0.10, 0x2b2320)
+    } else {
+        props.box_tilt(_ctx, IRON, x, y - 0.1 * s, z - 0.22 * s, 0.12 * s, 0.12 * s, 0.5 * s, 0.0, 0.0, 0.0, 0x2b2320)
+    }
+    props.blob(_ctx, COAL, x, y + 0.08 * s, z, 0.26 * s, 0.12 * s, 0.26 * s, 0xffffff)
+}
+
+// A bed of dark rock with three or four crystals on it.
+corner(_ctx: ptr, x: float, z: float) {
+    seed = ((x * 7.0 + z * 13.0) as int)
+    props.rock(_ctx, GEMBED, x, 0.1, z, 0.55, 0.25, 0.55, 0.0, 0.3, 0.0, 0x211d1a)
+    n = 3 + ((x * x + z) as int) % 2
+    if n < 3 { n = 3 }
+    k = 0
+    while k < n {
+        a = (k as float) * 2.1 + (seed as float) * 0.3
+        s = 0.15 + 0.15 * frac((k as float) * 0.37 + x * 0.11)
+        props.gem(_ctx, GEM, x + cos(a) * 0.32, s * 1.5, z + sin(a) * 0.32, s * 2.0, s * 4.6, sin(a) * 0.3, a, cos(a) * 0.3, 0x2a3a40)
+        k = k + 1
+    }
+}
+
+frac(v: float) -> float {
+    i = v as int
+    f = v - (i as float)
+    if f < 0.0 { f = f + 1.0 }
+    return f
+}
+
+// The boss room's set piece: a cracked dais and two broken sentinels.
+dais(_ctx: ptr) {
+    props.cyl(_ctx, DARKSTONE, 0.0, 0.0, 0.0, 4.7, 0.10, 0x3a332c)
+    props.quad(_ctx, INLAY, 0.0, 0.11, 0.0, 9.0, 9.0, 0.0, 0.0, 0x3a6a70)
+    sx = -1.0
+    while sx <= 1.0 {
+        bx = sx * 10.8
+        bz = 0.95
+        props.box(_ctx, DARKSTONE, bx, 0.0, bz, 1.5, 0.5, 1.5, 0.0, 0x3a332c)
+        props.cyl_tilt(_ctx, STONE, bx, 1.45 + 0.95, bz, 0.52, 1.9, 0.0, 0.0, sx * 0.14, 0x8d8272)
+        props.ball(_ctx, STONE, bx + sx * 0.22, 2.5, bz, 0.34, 0x8d8272)
+        props.box_tilt(_ctx, STONE, bx - sx * 0.5, 1.6, bz + 0.3, 0.22, 1.2, 0.22, 0.0, 0.0, sx * 0.9, 0x8d8272)
+        sx = sx + 2.0
+    }
+}
+
+// Each biome's dressing, hugging the walls: the middle stays readable.
+dress(_ctx: ptr, props: int) {
+    // the spots (the original's 30 tries round the walls)
+    xs = list.new()
+    k = 0
+    hx = 11.0
+    hz = 8.0
+    while k < 30 {
+        a = frac((k as float) * 0.618 + 0.11)
+        bx = (a * 2.0 - 1.0) * (hx - 1.2)
+        bz = (frac((k as float) * 0.381 + 0.47) * 2.0 - 1.0) * (hz - 1.0)
+        ok = true
+        if arena.hypot(bx, bz - (hz - 2.5)) < 3.4 || arena.hypot(bx, bz + hz) < 3.6 { ok = false }
+        if arena.hypot(bx, bz) < arena.minf(hx, hz) * 0.55 { ok = false }
+        if ok {
+            _a = list.add(xs, "${bx}")
+            _b = list.add(xs, "${bz}")
+        }
+        k = k + 1
+    }
+    n = list.size(xs) / 2
+    k = 0
+    while k < n {
+        sx_s, _e1 = list.get_string(xs, k * 2)
+        sz_s, _e2 = list.get_string(xs, k * 2 + 1)
+        x, _e3 = string.to_float(sx_s)
+        z, _e4 = string.to_float(sz_s)
+        q = (k as float) * 1.7
+        match props {
+            depths.PROPS_ICE -> {
+                if k < 14 {
+                    j = 0
+                    while j < 3 {
+                        h = 0.5 + 1.2 * frac(q + (j as float) * 0.29)
+                        w = 0.12 + 0.14 * frac(q * 1.3 + (j as float) * 0.41)
+                        props.spike(_ctx, SHARD, x + sin(q + (j as float)) * 0.4, 0.0, z + cos(q + (j as float) * 2.0) * 0.4, w, h, sin(q) * 0.2, q, cos(q) * 0.2, 0x59d8ff)
+                        j = j + 1
+                    }
+                }
+            }
+            depths.PROPS_BONE -> {
+                if k < 6 {
+                    j = 0
+                    while j < 4 {
+                        rr = 0.12 + 0.10 * frac(q + (j as float) * 0.3)
+                        sx = x + sin(q + (j as float) * 1.9) * 0.5
+                        sz = z + cos(q + (j as float) * 1.3) * 0.5
+                        props.blob(_ctx, SKULL, sx, rr * 0.9, sz, rr, rr, rr * 1.15, 0x6d6353)
+                        props.box(_ctx, FRAME, sx + rr * 0.5, rr * 0.9 + rr * 0.2 - 0.015, sz + rr * 0.75, 0.05, 0.05, 0.05, 0.0, 0x141010)
+                        props.box(_ctx, FRAME, sx - rr * 0.1, rr * 0.9 + rr * 0.2 - 0.015, sz + rr * 0.8, 0.05, 0.05, 0.05, 0.0, 0x141010)
+                        j = j + 1
+                    }
+                    props.box_tilt(_ctx, SKULL, x + 0.5, 0.04, z - 0.3, 0.6, 0.06, 0.08, 0.0, q, 0.0, 0x6d6353)
+                }
+            }
+            depths.PROPS_LAVA -> {
+                if k < 7 {
+                    props.quad(_ctx, SEAM, x, 0.024, z, 0.7 + 1.2 * frac(q), 1.6 + 2.2 * frac(q * 1.7), 0.0, q, 0xffffff)
+                    j = 0
+                    while j < 3 {
+                        props.spike(_ctx, OBSIDIAN, x + sin(q + (j as float) * 2.1) * 0.8, 0.0, z + cos(q + (j as float) * 2.1) * 0.8, 0.1 + 0.12 * frac(q + (j as float) * 0.3), 0.3 + 0.6 * frac(q * 0.7 + (j as float) * 0.2), 0.0, q, 0.0, 0x1a1214)
+                        j = j + 1
+                    }
+                }
+            }
+            depths.PROPS_MOSS -> {
+                if k < 11 {
+                    if frac(q * 0.77) < 0.6 {
+                        h = 0.18 + 0.22 * frac(q)
+                        props.cyl(_ctx, WAX, x, 0.0, z, 0.05, h, 0xd8e0c0)
+                        props.blob(_ctx, CAPGLOW, x, h, z, h * 0.42, h * 0.22, h * 0.42, 0x7ad689)
+                    } else {
+                        j = 0
+                        while j < 5 {
+                            props.quad(_ctx, GRASS, x + sin(q + (j as float)) * 0.25, 0.16, z + cos(q + (j as float) * 1.7) * 0.25, 0.05, 0.25 + 0.25 * frac(q + (j as float) * 0.2), 1.5707963, q + (j as float), 0x4e7a3a)
+                            j = j + 1
+                        }
+                    }
+                }
+            }
+            depths.PROPS_VOID -> {
+                if k < 10 {
+                    h = 0.22 + 0.23 * frac(q)
+                    props.cyl(_ctx, WAX, x, 0.0, z, 0.08, h, 0x8f86a8)
+                    props.cone(_ctx, CANDLE, x, h, z, 0.06, 0.18, 0xffffff)
+                }
+                if k < 5 { props.gem(_ctx, ORB, (frac(q * 0.9) * 2.0 - 1.0) * (hx - 2.0), 2.2 + 1.4 * frac(q * 1.3), (frac(q * 1.1) * 2.0 - 1.0) * (hz - 2.0), 0.4, 0.4, q, q, q, 0xffffff) }
+            }
+            _ -> {
+                if k < 10 {
+                    j = 0
+                    while j < 3 {
+                        rr = 0.1 + 0.16 * frac(q + (j as float) * 0.37)
+                        props.rock(_ctx, RUBBLE, x + sin(q + (j as float) * 2.3) * 0.4, rr * 0.7, z + cos(q + (j as float) * 2.3) * 0.4, rr, rr, rr, q, q * 0.5, 0.0, 0x453d33)
+                        j = j + 1
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    list.free(xs)
+}
+
+// The dressing's own pools of light.
+dress_pools(pools: ptr, b: *Biome, hx: float, hz: float, r: *KitRng) {
+    k = 0
+    while k < 30 {
+        a = frac((k as float) * 0.618 + 0.11)
+        bx = (a * 2.0 - 1.0) * (11.0 - 1.2)
+        bz = (frac((k as float) * 0.381 + 0.47) * 2.0 - 1.0) * (8.0 - 1.0)
+        ok = !(arena.hypot(bx, bz - (8.0 - 2.5)) < 3.4 || arena.hypot(bx, bz + 8.0) < 3.6 || arena.hypot(bx, bz) < 8.0 * 0.55)
+        if ok {
+            match b.props {
+                depths.PROPS_ICE -> { if k < 20 { pool(pools, bx, bz, 1.9, b.gem_pool, 0.13) } }
+                depths.PROPS_LAVA -> { if k < 12 { pool(pools, bx, bz, 2.6, 0xff5a10, 0.24) } }
+                depths.PROPS_VOID -> { if k < 14 { pool(pools, bx, bz, 1.5, b.gem_pool, 0.12) } }
+                _ -> { }
+            }
+        }
+        k = k + 1
+    }
+    if b.props == depths.PROPS_BONE { pool(pools, 0.0, 0.0, 7.0, 0xffd89a, 0.07) }
+    if b.props == depths.PROPS_MOSS {
+        pool(pools, 0.0 - hx * 0.6, 0.0 - hz * 0.5, 3.0, 0x4aff8a, 0.05)
+        pool(pools, hx * 0.6, hz * 0.3, 3.0, 0x4aff8a, 0.05)
+    }
+    if b.props == depths.PROPS_VOID {
+        k = 0
+        while k < 3 {
+            pool(pools, rng.between(r, 0.0 - hx + 3.0, hx - 3.0), rng.between(r, 0.0 - hz + 3.0, hz - 3.0), 3.2, b.gem_pool, 0.08)
+            k = k + 1
+        }
+    }
+}
+
+// ── The flames and the pillars ─────────────────────────────────────────
+
+build_flames(e: *Engine, c: *Crypt, f: *Fight, fire: int, mid: int) {
+    hx = f.hx
+    hz = f.hz
+    flame(c, 0.0 - hx * 0.55, 1.05, 0.0 - hz + 1.35, 1.35)
+    flame(c, hx * 0.55, 1.05, 0.0 - hz + 1.35, 1.35)
+    k = 0
+    while k < 4 {
+        tx = ((k as float) / 3.0 - 0.5) * (hx * 1.5)
+        if tx > 2.6 || tx < -2.6 { flame(c, tx, 2.35, 0.0 - hz + 0.5, 0.8) }
+        k = k + 1
+    }
+    sx = -1.0
+    while sx <= 1.0 {
+        k = 0
+        while k < 2 {
+            flame(c, sx * (hx - 0.45), 2.35, ((k as float) - 0.5) * (hz * 1.2), 0.8)
+            k = k + 1
+        }
+        sx = sx + 2.0
+    }
+    m = shapes.cone(1.0, 1.0, 8)
+    core.model_set_name(m, "crypt flames")
+    _g = glowing_model(m, 1.4)
+    n = list.size(c.flames)
+    _ok = core.model_enable_instancing(m, n)
+    _c = core.model_enable_instance_colors(m)
+    k = 0
+    while k < n {
+        fl = list.get_raw(c.flames, k) as *Flame
+        hex = fire
+        op = 0.32
+        if fl.k == 1 {
+            hex = mid
+            op = 0.5
+        }
+        if fl.k == 2 {
+            hex = 0xfff2d0
+            op = 0.85
+        }
+        core.model_set_instance_color(m, k, lin(hex, 16) * op, lin(hex, 8) * op, lin(hex, 0) * op)
+        k = k + 1
+    }
+    engine.engine_add_model(e, m)
+    c.halos = m as ptr
+    frame_flames(c, 0.0)
+}
+
+frame_flames(c: *Crypt, t: float) {
+    m = c.halos as *Model
+    dk = 1.0
+    if c.dark { dk = 0.30 }
+    k = 0
+    while k < list.size(c.flames) {
+        fl = list.get_raw(c.flames, k) as *Flame
+        sw = 0.16
+        sh = 0.52
+        yy = 0.32
+        if fl.k == 1 {
+            sw = 0.11
+            sh = 0.36
+            yy = 0.28
+        }
+        if fl.k == 2 {
+            sw = 0.06
+            sh = 0.20
+            yy = 0.24
+        }
+        flick = 0.86 + sin(t * 13.0 + (k as float) * 2.1) * 0.17
+        h = sh * fl.s * dk * flick
+        core.model_set_instance_transform(m, k, core.vec3(fl.x, fl.y + yy * fl.s - sh * fl.s * 0.5 + h * 0.5, fl.z), core.vec3(sw * fl.s * 2.0, h, sw * fl.s * 2.0), core.quat_rotate(t * (0.6 + (k as float) * 0.13), core.vec3(0.0, 1.0, 0.0)))
+        k = k + 1
+    }
+}
+
+// Pillars: a shaft, a base and a cap each, drawn see-through so each can
+// fade on its own (an instance alpha) when it stands in the way.
+build_pillars(e: *Engine, c: *Crypt, f: *Fight) {
+    n = list.size(f.pillars)
+    c.pillars = n
+    c.pillar_models = list.new()
+    c.pillar_fade = calloc(n + 1, 4)
+    if n == 0 { return }
+    shaft = shapes.frustum(0.66, 0.8, 3.9, 12)
+    core.model_set_texture(shaft, "dungeon://column")
+    core.model_set_triplanar(shaft, 1.4)
+    base = shapes.frustum(1.0, 1.05, 0.3, 12)
+    cap = loader.cube(1.0)
+    ms = list.new()
+    list.add_raw(ms, shaft as ptr)
+    list.add_raw(ms, base as ptr)
+    list.add_raw(ms, cap as ptr)
+    k = 0
+    while k < 3 {
+        m = list.get_raw(ms, k) as *Model
+        core.model_set_name(m, "crypt pillar ${k}")
+        core.model_matte(m, 1.0, 1.0, 1.0)
+        core.model_set_pbr(m, 0.0, 0.92)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.model_set_alpha(m, 1.0)
+        _ok = core.model_enable_instancing(m, n)
+        _c = core.model_enable_instance_colors(m)
+        j = 0
+        while j < n {
+            p = list.get_raw(f.pillars, j) as *Pillar
+            up = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+            if k == 0 {
+                core.model_set_instance_transform(m, j, core.vec3(p.x, 1.95, p.z), core.vec3(1.0, 1.0, 1.0), up)
+                core.model_set_instance_color(m, j, lin(0x8a8070, 16), lin(0x8a8070, 8), lin(0x8a8070, 0))
+            } else if k == 1 {
+                core.model_set_instance_transform(m, j, core.vec3(p.x, 0.15, p.z), core.vec3(1.0, 1.0, 1.0), up)
+                core.model_set_instance_color(m, j, lin(0x2e2921, 16), lin(0x2e2921, 8), lin(0x2e2921, 0))
+            } else {
+                core.model_set_instance_transform(m, j, core.vec3(p.x, 4.05, p.z), core.vec3(1.85, 0.42, 1.85), up)
+                core.model_set_instance_color(m, j, lin(0x2e2921, 16), lin(0x2e2921, 8), lin(0x2e2921, 0))
+            }
+            (c.pillar_fade as float[])[j] = 1.0
+            j = j + 1
+        }
+        engine.engine_add_model(e, m)
+        list.add_raw(c.pillar_models, m as ptr)
+        k = k + 1
+    }
+    list.free(ms)
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// R11/R12: a pillar on the line from the lens to the knight, or in the near
+// wedge of the lens, fades out fast and comes back slowly.
+fade_pillars(c: *Crypt, f: *Fight, cam_x: float, cam_z: float, dt: float) {
+    if c.pillars == 0 { return }
+    h = arena.hero_of(f)
+    vx = h.x - cam_x
+    vz = h.z - cam_z
+    vl2 = vx * vx + vz * vz
+    if vl2 < 0.0001 { vl2 = 1.0 }
+    k = 0
+    while k < c.pillars {
+        p = list.get_raw(f.pillars, k) as *Pillar
+        px = p.x - cam_x
+        pz = p.z - cam_z
+        t = (px * vx + pz * vz) / vl2
+        occluding = false
+        if t > 0.02 && t < 1.25 && arena.hypot(px - vx * t, pz - vz * t) < p.r + 0.1 + 1.6 { occluding = true }
+        if px * px + pz * pz < 74.0 { occluding = true }
+        want = 1.0
+        if occluding { want = 0.0 }
+        o = (c.pillar_fade as float[])[k]
+        rate = arena.minf(1.0, dt * 7.0)
+        if want < o { rate = arena.minf(1.0, dt * 11.0) }
+        o = o + (want - o) * rate
+        (c.pillar_fade as float[])[k] = o
+        a = o
+        if a < 0.03 { a = 0.0 }
+        j = 0
+        while j < list.size(c.pillar_models) {
+            _r = core.model_set_instance_alpha(list.get_raw(c.pillar_models, j) as *Model, k, a)
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+// A frame: the lamps and flames breathe, the pillars fade.
+frame(c: *Crypt, f: *Fight, t: float, cam_x: float, cam_z: float, dt: float) {
+    k = 0
+    while k < list.size(c.lamps) {
+        lp = list.get_raw(c.lamps, k) as *Lamp
+        l = lp.light as *Light
+        l.intensity = lp.base * (1.0 + sin(t * (9.0 + lp.seed) + lp.seed * 3.0) * 0.12 + sin(t * 23.0 + lp.seed) * 0.05)
+        k = k + 1
+    }
+    frame_flames(c, t)
+    fade_pillars(c, f, cam_x, cam_z, dt)
+}
+
+remove(c: *Crypt, e: *Engine) {
+    props.remove(c.set as *PartSet, e)
+    engine.engine_remove_model(e, c.glows as *Model)
+    engine.engine_remove_model(e, c.halos as *Model)
+    k = 0
+    while k < list.size(c.pillar_models) {
+        engine.engine_remove_model(e, list.get_raw(c.pillar_models, k) as *Model)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.lamps) {
+        lp = list.get_raw(c.lamps, k) as *Lamp
+        engine.engine_remove_light(e, lp.light as *Light)
+        k = k + 1
+    }
+}

@@ -1,0 +1,164 @@
+// dungeon.look: the crypt's light outside its lamps (R12's rewrite: the
+// fire is the key; the cool light is a weak rim from above and behind; the
+// bounce is barely there), the fog into the biome's dark, bloom held back
+// for the flames and the sparks (R9), the exposure, and the colour grade
+// (R7/R12: an S-curve that owns its blacks, a near-neutral slate in the
+// shadows, a warm lift in the highlights) as one of ae3d's own grade
+// tables made from numbers. An unlit depth (R8/R10/R12): moonlight is
+// grey-blue, the fog close and neutral, the lamps nearly out.
+//
+//     lk = look.look(e)
+//     look.depth(lk, e, f)          // a depth's biome and darkness
+//     look.frame(lk, e, kick)       // bloom kicks after a big hit
+
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.grade
+import ae3d.grade (Grade)
+import dungeon.depths
+import dungeon.arena
+
+extern pow(x: float, y: float) -> float
+
+struct Look {
+    key: ptr                // *Light: moonlight through warm dust, from above
+    fill: ptr               // *Light: the cool rim from the far side
+    rim: ptr                // *Light: the cyan kiss on top
+    grade: int
+    exposure: float
+    bloom_at: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+rgb(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+smooth(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+clamp1(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+// The original's grade pass as a table: c/(c+0.86)*1.86, saturation 1.16,
+// cool shadows, warm highlights, a 1.26 power. Its vignette, grain and
+// hurt pulse are dungeon.chrome's.
+crypt_grade() -> *Grade {
+    size = 32
+    g = grade.neutral(size)
+    if g == null { return null }
+    n = size * size * size
+    i = 0
+    while i < n {
+        at = i * 4
+        r = (mem.get_byte(g.texels, at) as float) / 255.0
+        gg = (mem.get_byte(g.texels, at + 1) as float) / 255.0
+        b = (mem.get_byte(g.texels, at + 2) as float) / 255.0
+        // the S-curve, gentler: the engine's tone curve has run already
+        r = r / (r + 0.86) * 1.86
+        gg = gg / (gg + 0.86) * 1.86
+        b = b / (b + 0.86) * 1.86
+        l = 0.2126 * r + 0.7152 * gg + 0.0722 * b
+        r = l + (r - l) * 1.16
+        gg = l + (gg - l) * 1.16
+        b = l + (b - l) * 1.16
+        cool = smooth(0.26, 0.0, l) * 0.22
+        r = r * (1.0 - cool + cool * 0.90)
+        gg = gg * (1.0 - cool + cool * 0.96)
+        b = b * (1.0 - cool + cool * 1.04)
+        warm = smooth(0.34, 1.05, l) * 0.62
+        r = r * (1.0 - warm + warm * 1.24)
+        gg = gg * (1.0 - warm + warm * 1.03)
+        b = b * (1.0 - warm + warm * 0.76)
+        r = pow(clamp1(r), 1.26) * 1.10
+        gg = pow(clamp1(gg), 1.26) * 1.10
+        b = pow(clamp1(b), 1.26) * 1.10
+        mem.set_uint8(g.texels, at, byte_of(r))
+        mem.set_uint8(g.texels, at + 1, byte_of(gg))
+        mem.set_uint8(g.texels, at + 2, byte_of(b))
+        i = i + 1
+    }
+    return g
+}
+
+byte_of(v: float) -> int {
+    k = (clamp1(v) * 255.0 + 0.5) as int
+    if k > 255 { k = 255 }
+    return k
+}
+
+look(e: *Engine) -> *Look {
+    lk = heap.new(Look)
+    key = core.light_directional(core.vec3(9.0, 20.0, 5.0), core.vec3(1.0, 0.85, 0.7), 0.5)
+    engine.engine_set_light(e, key)
+    fill = core.light_directional(core.vec3(0.0 - 9.0, 6.0, 0.0 - 10.0), rgb(0x8fa0c8), 0.05)
+    engine.engine_add_light(e, fill)
+    rim = core.light_directional(core.vec3(4.0, 7.0, 0.0 - 12.0), rgb(0x9fd8ff), 0.09)
+    engine.engine_add_light(e, rim)
+    lk.key = key as ptr
+    lk.fill = fill as ptr
+    lk.rim = rim as ptr
+    lk.exposure = core.env_float("DUNGEON_EXPOSURE", 0.0)
+    lk.bloom_at = core.env_float("DUNGEON_BLOOM_AT", 1.3)
+    engine.engine_set_exposure(e, lk.exposure)
+    engine.engine_set_post(e, true, true, lk.bloom_at, 0.34)
+    engine.engine_set_ssao(e, core.env_int("DUNGEON_SSAO", 1) != 0, 0.6, 1.2)
+    engine.engine_set_lamp_shadow_limit(e, core.env_int("DUNGEON_LAMP_SHADOWS", 3))
+    engine.engine_set_shadow_distance(e, 45.0)
+    if core.env_int("DUNGEON_GRADE", 1) != 0 {
+        lk.grade = engine.engine_add_grade(e, crypt_grade())
+        engine.engine_set_grade(e, lk.grade, 0, 0.0)
+    }
+    return lk
+}
+
+// A depth's air: the biome's fog and background, the key's colour (its
+// sky lerped toward warm dust), and an unlit depth's cold.
+depth(lk: *Look, e: *Engine, f: *Fight) {
+    b = f.biome as *Biome
+    key = lk.key as *Light
+    fill = lk.fill as *Light
+    rim = lk.rim as *Light
+    fog = b.fog
+    bg = b.bg
+    near = 24.0
+    far = 50.0
+    key.color = core.v3_lerp(rgb(b.sky), rgb(0xffd2a4), 0.55)
+    key.intensity = core.env_float("DUNGEON_KEY", 0.55)
+    if b.props == depths.PROPS_LAVA { key.intensity = key.intensity * 1.2 }
+    fill.intensity = 0.05
+    rim.intensity = 0.13
+    engine.engine_set_ground_bounce(e, 0.06, 0.045, 0.035)
+    if f.dark {
+        key.color = rgb(0x8a90a0)
+        key.intensity = 0.22
+        fill.intensity = 0.10
+        rim.intensity = 0.12
+        fog = 0x0c0b10
+        near = 13.0
+        far = 36.0
+        engine.engine_set_ground_bounce(e, 0.02, 0.02, 0.025)
+    } else {
+        fog = 0x140f0e
+    }
+    c = rgb(bg)
+    engine.engine_set_clear_color(e, c.x, c.y, c.z)
+    engine.engine_set_fog(e, core.fog_distance(near, far, rgb(fog), 1.0))
+}
+
+// The title's diorama is lit brighter (R5/R6: the crypt that sells the
+// game must be seen).
+menu(lk: *Look, e: *Engine) {
+    key = lk.key as *Light
+    key.intensity = 0.9
+}
+
+frame(lk: *Look, e: *Engine, kick: float) {
+    engine.engine_set_post(e, true, true, lk.bloom_at, 0.34 + kick * 0.3)
+}

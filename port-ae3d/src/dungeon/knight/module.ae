@@ -1,0 +1,324 @@
+// dungeon.knight: the hero drawn (R10/R12/R17: built against the play
+// camera's silhouette test: warm dark steel below gilded trim, hard angular
+// pauldrons with gold edges front and rear, a dark oxblood cape behind him
+// with a gilded hem, a full-length tabard, a bascinet with a visor slit and
+// cyan glints and a forward crest, a scabbard on his back, a small shield
+// on the off arm), his run cycle, the sword arm's alternating slashes, the
+// dash's dive (R21), the fall; his own lights (the warm key over the
+// shoulder, the cold rim behind, R7/R12) and the torch thrown ahead of him
+// (R6), which carries a shadow; the gilded ring and the warm spill under
+// him (R12/R21); the faint reach arc that brightens when a swing would
+// connect (R11) and the reticle on the floor that turns amber (R16).
+//
+//     k = knight.knight(e)
+//     knight.frame(k, f, t, dt, aim_x, aim_z, in_reach)
+//     knight.menu_pose(k, x, z, yaw, t)
+
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import dungeon.arena
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const SCALE = 1.3
+
+struct Knight {
+    model: ptr              // *KitModel
+    torch: ptr              // *Light: thrown ahead, shadowed
+    glow: ptr               // *Light: the warm key over his shoulder
+    rim: ptr                // *Light: the cold rim behind
+    ring: ptr               // *Model: the gilded ring under him (unlit)
+    spill: ptr              // *Model: his warm pool (unlit)
+    arc: ptr                // *Model: the slash's reach on the floor (unlit)
+    dot: ptr                // *Model: the reticle (unlit)
+    reach_k: float          // the reticle's amber, eased
+    dark: bool
+    sx: float               // the body's squash, eased
+    sy: float
+    sz: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+glowing(m: *Model, bright: float) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, core.BLEND_ADD)
+    core.model_set_casts_shadow(m, false)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), core.BLEND_ADD)
+    return m
+}
+
+flat(e: *Engine, m: *Model, texture: string, bright: float) -> ptr {
+    core.model_set_texture(m, texture)
+    _g = glowing(m, bright)
+    _ok = core.model_enable_instancing(m, 1)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(e, m)
+    return m as ptr
+}
+
+// The slash's reach as a flat sector: a fan of triangles, half angle `half`,
+// radius 1 (scaled to the reach).
+fan(half: float) -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    up = core.vec3(0.0, 1.0, 0.0)
+    n = 24
+    o = core.mesh_push_vertex(mesh, core.vec3(0.0, 0.0, 0.0), 0.5, 0.5, up)
+    k = 0
+    while k <= n {
+        a = 0.0 - half + 2.0 * half * (k as float) / (n as float)
+        _v = core.mesh_push_vertex(mesh, core.vec3(sin(a), 0.0, cos(a)), 0.5 + sin(a) * 0.5, 0.5 + cos(a) * 0.5, up)
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        core.mesh_push_triangle(mesh, o, o + k + 1, o + k + 2)
+        k = k + 1
+    }
+    return shapes.finish(m)
+}
+
+knight(e: *Engine) -> *Knight {
+    k = heap.new(Knight)
+    steel = 0x7b7f8b
+    dark = 0x3c3e48
+    gold = 0xf2c25a
+    cloth = 0x84182a
+    cloth_dark = 0x390a12
+    leather = 0x35241a
+    m = parts.model(e, "Knight") {
+        // legs and boots (they swing with the run)
+        group("leg_l", -0.16, 0.45, 0.0) {
+            cyl(0.0, -0.15, 0.0, 0.105, 0.42, dark)
+            box(0.0, -0.38, 0.04, 0.19, 0.10, 0.29, leather)
+        }
+        group("leg_r", 0.16, 0.45, 0.0) {
+            cyl(0.0, -0.15, 0.0, 0.105, 0.42, dark)
+            box(0.0, -0.38, 0.04, 0.19, 0.10, 0.29, leather)
+        }
+        // the tasset skirt: a waist between the legs and the torso
+        shape(shapes.frustum(0.30, 0.40, 0.30, 10), 0.0, 0.60, 0.0, 1.0, 1.0, 1.0, dark)
+        // torso: narrow waist, chest plate, gilded belt
+        shape(shapes.frustum(0.255, 0.30, 0.52, 12), 0.0, 0.94, 0.0, 1.0, 1.0, 1.0, steel)
+        cyl(0.0, 0.70, 0.0, 0.285, 0.075, gold)
+        box(0.0, 0.70, 0.29, 0.10, 0.10, 0.05, gold)
+        // the tabard: a heraldic stripe the whole length of the torso
+        box(0.0, 0.82, 0.225, 0.34, 0.66, 0.05, cloth)
+        box(0.0, 0.50, 0.225, 0.34, 0.055, 0.055, gold)
+        box(0.0, 0.48, -0.21, 0.30, 0.42, 0.045, cloth_dark)
+        box_turned(0.0, 1.00, 0.255, 0.20, 0.045, 0.05, gold, 0.0, 0.0, 0.62)
+        box_turned(0.0, 1.00, 0.255, 0.20, 0.045, 0.05, gold, 0.0, 0.0, -0.62)
+        // the gorget, and the pauldrons: two bright wedges, an arrow-head
+        shape(shapes.frustum(0.235, 0.30, 0.16, 10), 0.0, 1.19, 0.0, 1.0, 1.0, 0.86, dark)
+        cyl(0.0, 1.255, 0.0, 0.255, 0.045, gold)
+        box_turned(-0.40, 1.235, -0.01, 0.30, 0.10, 0.36, steel, -0.05, 0.0, 0.34)
+        box_turned(0.40, 1.235, -0.01, 0.30, 0.10, 0.36, steel, -0.05, 0.0, -0.34)
+        box_turned(-0.40, 1.285, 0.175, 0.30, 0.032, 0.045, gold, -0.05, 0.0, 0.34)
+        box_turned(0.40, 1.285, 0.175, 0.30, 0.032, 0.045, gold, -0.05, 0.0, -0.34)
+        box_turned(-0.50, 1.135, -0.01, 0.24, 0.085, 0.30, dark, 0.0, 0.0, 0.46)
+        box_turned(0.50, 1.135, -0.01, 0.24, 0.085, 0.30, dark, 0.0, 0.0, -0.46)
+        box_turned(-0.50, 1.185, -0.155, 0.25, 0.028, 0.042, gold, 0.0, 0.0, 0.46)
+        box_turned(0.50, 1.185, -0.155, 0.25, 0.028, 0.042, gold, 0.0, 0.0, -0.46)
+        cone_turned(-0.60, 1.30, -0.02, 0.055, 0.22, gold, 0.12, 0.0, 1.0)
+        cone_turned(0.60, 1.30, -0.02, 0.055, 0.22, gold, 0.12, 0.0, -1.0)
+        // the cape: dark oxblood, wide and long, behind him, a gilded hem
+        group("cape", 0.0, 1.24, -0.24) {
+            box_turned(0.0, -0.58, -0.06, 0.78, 1.30, 0.05, cloth_dark, 0.10, 0.0, 0.0)
+            box_turned(0.0, -0.50, -0.02, 0.62, 1.10, 0.04, 0x6e1220, 0.08, 0.0, 0.0)
+            box_turned(0.0, -1.22, -0.13, 0.80, 0.05, 0.07, gold, 0.10, 0.0, 0.0)
+        }
+        cyl(0.0, 1.235, -0.03, 0.16, 0.06, gold)
+        // the scabbard slung hip to shoulder (R17)
+        box_turned(0.10, 0.86, -0.32, 0.135, 0.86, 0.075, leather, 0.30, 0.0, 0.52)
+        box_turned(0.33, 0.48, -0.44, 0.115, 0.16, 0.065, gold, 0.30, 0.0, 0.52)
+        box_turned(-0.11, 1.21, -0.21, 0.155, 0.10, 0.085, gold, 0.30, 0.0, 0.52)
+        // the back plate: a spine and a heraldic mark
+        box(0.0, 0.96, -0.275, 0.075, 0.50, 0.06, dark)
+        box_turned(0.0, 1.02, -0.285, 0.22, 0.05, 0.05, gold, 0.0, 0.0, 0.55)
+        box_turned(0.0, 1.02, -0.285, 0.22, 0.05, 0.05, gold, 0.0, 0.0, -0.55)
+        // the helm: a bascinet, brow ridge, visor slit, two cyan glints, crest
+        ball(0.0, 1.35, 0.0, 0.185, dark)
+        box(0.0, 1.40, 0.055, 0.30, 0.055, 0.20, steel)
+        box(0.0, 1.335, 0.155, 0.26, 0.07, 0.09, 0x08060c)
+        ball(-0.062, 1.34, 0.19, 0.03, 0xa8ecff)
+        ball(0.062, 1.34, 0.19, 0.03, 0xa8ecff)
+        cyl(0.0, 1.475, 0.0, 0.19, 0.04, gold)
+        box_turned(0.0, 1.545, 0.02, 0.055, 0.20, 0.34, 0x9c1c2e, 0.42, 0.0, 0.0)
+        cone_turned(-0.155, 1.44, 0.02, 0.032, 0.15, gold, -0.25, 0.0, 0.55)
+        cone_turned(0.155, 1.44, 0.02, 0.032, 0.15, gold, -0.25, 0.0, -0.55)
+        // the shield on the off arm: dark steel rimmed in gold, no boss
+        cyl_turned(-0.44, 0.92, 0.16, 0.24, 0.055, dark, 1.5707963, 0.0, 0.0)
+        box(-0.44, 0.92, 0.20, 0.045, 0.26, 0.04, gold)
+        box(-0.44, 0.92, 0.20, 0.26, 0.045, 0.04, gold)
+        // the sword arm: a pauldron-hung arm and the blade
+        group("arm", 0.44, 1.06, 0.0) {
+            cyl(0.0, -0.18, 0.0, 0.07, 0.36, steel)
+            box(0.0, -0.38, 0.02, 0.10, 0.10, 0.12, dark)
+            box(0.0, -0.40, 0.18, 0.05, 0.05, 0.26, gold)
+            box(0.0, -0.40, 0.95, 0.05, 0.035, 1.32, 0xc9d2dc)
+            box(0.0, -0.40, 0.36, 0.30, 0.04, 0.05, gold)
+        }
+    }
+    k.model = m as ptr
+    parts.resize(m, SCALE)
+    torch = core.light_point(core.vec3(0.0, 3.1, 1.4), core.vec3(1.0, 0.36, 0.07), 6.0, 14.0)
+    core.light_set_shadows(torch, true)
+    core.light_set_reach(torch, 14.0)
+    engine.engine_add_light(e, torch)
+    k.torch = torch as ptr
+    glow = core.light_point(core.vec3(0.0, 3.0, 0.0), core.vec3(1.0, 0.58, 0.28), 1.6, 7.0)
+    core.light_set_shadows(glow, false)
+    core.light_set_reach(glow, 7.0)
+    engine.engine_add_light(e, glow)
+    k.glow = glow as ptr
+    rim = core.light_point(core.vec3(0.0, 2.0, 0.0), core.vec3(0.24, 0.58, 1.0), 1.2, 5.5)
+    core.light_set_shadows(rim, false)
+    core.light_set_reach(rim, 5.5)
+    engine.engine_add_light(e, rim)
+    k.rim = rim as ptr
+    k.ring = flat(e, loader.quad(1.0, 1.0), "dungeon://rune", 1.0)
+    k.spill = flat(e, loader.quad(1.0, 1.0), "dungeon://glow", 1.0)
+    k.arc = flat(e, fan(arena.HALF_ARC), "dungeon://glow", 1.0)
+    k.dot = flat(e, loader.quad(1.0, 1.0), "dungeon://ring", 1.0)
+    k.sx = SCALE
+    k.sy = SCALE
+    k.sz = SCALE
+    return k
+}
+
+upq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+put_flat(m: ptr, x: float, y: float, z: float, size: float, yaw: float, hex: int, op: float) {
+    mm = m as *Model
+    core.model_set_instance_transform(mm, 0, core.vec3(x, y, z), core.vec3(size, 1.0, size), upq(yaw))
+    core.model_set_instance_color(mm, 0, lin(hex, 16) * op, lin(hex, 8) * op, lin(hex, 0) * op)
+}
+
+// The knight placed for the frame: his pose from the fight's numbers.
+frame(k: *Knight, f: *Fight, t: float, dt: float, aim_x: float, aim_z: float, in_reach: bool) {
+    h = arena.hero_of(f)
+    m = k.model as *KitModel
+    k.dark = f.dark
+    // the run cycle's squash and stretch, the dash's dive along its line
+    wx = SCALE
+    wy = SCALE
+    wz = SCALE
+    if h.dash_t > 0.0 {
+        wx = 1.10
+        wy = 1.10
+        wz = 1.72
+    } else {
+        bob = sin(h.run_t) * 0.02
+        if h.moving { bob = sin(h.run_t) * 0.05 }
+        wx = SCALE * (1.0 - bob * 0.5)
+        wy = SCALE * (1.0 + bob)
+        wz = wx
+    }
+    rate = arena.minf(1.0, dt * 14.0)
+    if h.dash_t > 0.0 { rate = arena.minf(1.0, dt * 22.0) }
+    k.sx = k.sx + (wx - k.sx) * rate
+    k.sy = k.sy + (wy - k.sy) * rate
+    k.sz = k.sz + (wz - k.sz) * rate
+    parts.resize(m, k.sy)
+    legs = 0.0
+    if h.moving && h.dash_t <= 0.0 { legs = sin(h.run_t) * 0.55 }
+    parts.turn(m, "leg_l", core.quat_rotate(legs, core.vec3(1.0, 0.0, 0.0)))
+    parts.turn(m, "leg_r", core.quat_rotate(0.0 - legs, core.vec3(1.0, 0.0, 0.0)))
+    sw = 0.16 + sin(h.run_t * 0.9) * 0.10
+    if h.moving { sw = 0.58 + sin(h.run_t * 0.9) * 0.10 }
+    parts.turn(m, "cape", core.quat_mul(core.quat_rotate(sin(h.run_t * 0.8) * 0.10, core.vec3(0.0, 0.0, 1.0)), core.quat_rotate(sw, core.vec3(1.0, 0.0, 0.0))))
+    // the sword arm: an alternating sweep through the slash
+    az = -0.5
+    ax = 0.35
+    if h.swing < 1.0 {
+        s = h.swing
+        az = -0.5 - h.swing_dir * sin(s * arena.PI) * 1.9 + s * 0.3
+        ax = 0.35 - s * 1.1
+    }
+    arm = core.quat_mul(core.quat_rotate(az + 0.5, core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(ax - 0.35, core.vec3(1.0, 0.0, 0.0)))
+    parts.turn(m, "arm", arm)
+    yaw = h.yaw
+    if h.dash_t > 0.0 { yaw = h.dash_yaw }
+    roll = 0.0
+    if h.moving && h.dash_t <= 0.0 { roll = sin(h.run_t) * 0.05 }
+    lift = 0.0
+    if f.dead {
+        roll = f.death_fall * 1.35
+        lift = 0.0 - f.death_fall * 0.42
+        parts.turn(m, "arm", core.quat_rotate(-1.6, core.vec3(0.0, 0.0, 1.0)))
+    }
+    q = core.quat_mul(upq(yaw), core.quat_rotate(roll, core.vec3(0.0, 0.0, 1.0)))
+    parts.place(m, core.vec3(h.x, lift, h.z), q)
+    // his lights
+    torch = k.torch as *Light
+    torch.position = core.vec3(h.x, 3.1, h.z + 1.4)
+    ti = 6.5 + sin(t * 20.0) * 0.6
+    if f.dark { ti = 11.0 + sin(t * 20.0) * 0.6 }
+    torch.intensity = ti * core.env_float("DUNGEON_TORCH", 1.0)
+    glow = k.glow as *Light
+    glow.position = core.v3_add(core.vec3(h.x, 0.0, h.z), core.quat_apply(upq(yaw), core.vec3(1.6 * SCALE, 3.2 * SCALE, 1.6 * SCALE)))
+    rim = k.rim as *Light
+    rim.position = core.v3_add(core.vec3(h.x, 0.0, h.z), core.quat_apply(upq(yaw), core.vec3(-1.0 * SCALE, 2.0 * SCALE, -2.2 * SCALE)))
+    // the ring and the spill under him
+    ring_op = 0.15 + 0.03 * sin(t * 4.0)
+    if h.inv > 0.0 { ring_op = 0.14 + 0.16 * arena.absf(sin(t * 20.0)) }
+    put_flat(k.ring, h.x, 0.04, h.z, 1.9, t * 0.5, 0xffcf7a, ring_op)
+    sp = (0.34 + 0.07 * sin(t * 6.0)) * 0.6
+    if f.dark { sp = sp * 0.62 }
+    put_flat(k.spill, h.x, 0.026, h.z, 8.6, 0.0, 0xff9a44, sp)
+    // the reach arc and the reticle
+    reach = arena.REACH * f.mods.reach
+    ready = h.atk_cd <= 0.02 && !f.dead && !f.won
+    arc_op = 0.0
+    if ready {
+        arc_op = 0.075
+        if in_reach { arc_op = 0.20 + 0.05 * sin(t * 12.0) }
+    }
+    am = k.arc as *Model
+    core.model_set_instance_transform(am, 0, core.vec3(h.x, 0.05, h.z), core.vec3(reach * f.mods.arc / f.mods.arc, 1.0, reach), upq(h.yaw))
+    core.model_set_instance_color(am, 0, 0.9 * arc_op, 0.85 * arc_op, 0.7 * arc_op)
+    want = 0.0
+    if in_reach { want = 1.0 }
+    k.reach_k = k.reach_k + (want - k.reach_k) * arena.minf(1.0, dt * 16.0)
+    kk = k.reach_k
+    dot_op = (0.78 + 0.22 * kk)
+    if h.atk_cd > 0.0 { dot_op = dot_op * 0.62 }
+    if f.dead || f.won { dot_op = 0.0 }
+    size = 0.9 * (1.0 + 0.16 * kk)
+    dm = k.dot as *Model
+    core.model_set_instance_transform(dm, 0, core.vec3(aim_x, 0.045, aim_z), core.vec3(size, 1.0, size), upq(t * (0.5 + 1.6 * kk)))
+    core.model_set_instance_color(dm, 0, (0.80 + 0.20 * kk) * dot_op, (0.94 - 0.16 * kk) * dot_op, (1.0 - 0.66 * kk) * dot_op)
+}
+
+// The title's pose: standing in the diorama, resting the sword at his side.
+menu_pose(k: *Knight, x: float, z: float, yaw: float, t: float) {
+    m = k.model as *KitModel
+    parts.resize(m, 2.0)
+    parts.turn(m, "leg_l", upq(0.0))
+    parts.turn(m, "leg_r", upq(0.0))
+    parts.turn(m, "cape", core.quat_rotate(0.16, core.vec3(1.0, 0.0, 0.0)))
+    parts.turn(m, "arm", core.quat_rotate(-0.12 + sin(t * 1.4) * 0.05, core.vec3(1.0, 0.0, 0.0)))
+    parts.place(m, core.vec3(x, sin(t * 1.8) * 0.035, z), upq(yaw))
+    torch = k.torch as *Light
+    torch.position = core.vec3(x - 1.2, 3.6, z + 2.2)
+    torch.intensity = 7.0 + sin(t * 20.0) * 0.6
+    put_flat(k.ring, x, 0.04, z, 1.9 * 1.5, t * 0.5, 0xffcf7a, 0.20)
+    put_flat(k.spill, x, 0.026, z, 8.6, 0.0, 0xff9a44, 0.22)
+    put_flat(k.arc, x, -5.0, z, 0.01, 0.0, 0, 0.0)
+    put_flat(k.dot, x, -5.0, z, 0.01, 0.0, 0, 0.0)
+}
+
+// Hidden (a screen up with no fight behind it).
+hide_aim(k: *Knight) {
+    put_flat(k.arc, 0.0, -5.0, 0.0, 0.01, 0.0, 0, 0.0)
+    put_flat(k.dot, 0.0, -5.0, 0.0, 0.01, 0.0, 0, 0.0)
+}

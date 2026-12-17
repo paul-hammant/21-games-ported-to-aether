@@ -1,0 +1,653 @@
+// dungeon.paint: the crypt's pictures, painted in Aether and registered
+// with ae3d.picture under "dungeon://..." names (the original drew them on
+// 2D canvases: stoneTex, glowTex, runeTex, inlayTex, doorTex, grateTex,
+// lavaTex, acidTex, the wear sheet, the grime). A stone picture is a tile
+// a texture repeats (triplanar, metres a tile); the rest are drawn whole.
+//
+//     paint.stone("dungeon://floor0", 0x685f53, 38, 4, 3, true, 7)
+//     paint.glow("dungeon://glow")
+//
+// Rows are stored bottom first, as picture.register_rgba wants (which only
+// matters for the door's gradient: its top is the picture's last row).
+
+import ae3d.picture
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+
+struct Canvas {
+    w: int
+    h: int
+    px: ptr               // RGBA bytes
+}
+
+canvas(w: int, h: int) -> *Canvas {
+    c = heap.new(Canvas)
+    c.w = w
+    c.h = h
+    c.px = calloc(w * h, 4)
+    return c
+}
+
+// Registered under `name` and freed.
+done(c: *Canvas, name: string) {
+    _r = picture.register_rgba(name, c.px, c.w, c.h)
+    free(c.px)
+    heap.free(c)
+}
+
+to_byte(v: float) -> int {
+    i = (v * 255.0 + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+r_of(hex: int) -> float { return ((hex >> 16) & 255) as float / 255.0 }
+g_of(hex: int) -> float { return ((hex >> 8) & 255) as float / 255.0 }
+b_of(hex: int) -> float { return (hex & 255) as float / 255.0 }
+
+clamp1(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+put(c: *Canvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    o = (y * c.w + x) * 4
+    p = c.px as byte[]
+    p[o] = to_byte(r)
+    p[o + 1] = to_byte(g)
+    p[o + 2] = to_byte(b)
+    p[o + 3] = to_byte(a)
+}
+
+// The byte at (x, y), channel ch, as 0..1 (wrapping).
+get(c: *Canvas, x: int, y: int, ch: int) -> float {
+    xx = ((x % c.w) + c.w) % c.w
+    yy = ((y % c.h) + c.h) % c.h
+    return ((c.px as byte[])[(yy * c.w + xx) * 4 + ch] as float) / 255.0
+}
+
+// Mixed over what is there by `a` (wrapping, so a tile's seams match).
+blend(c: *Canvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    xx = ((x % c.w) + c.w) % c.w
+    yy = ((y % c.h) + c.h) % c.h
+    o = (yy * c.w + xx) * 4
+    p = c.px as byte[]
+    k = clamp1(a)
+    p[o] = to_byte((p[o] as float) / 255.0 * (1.0 - k) + r * k)
+    p[o + 1] = to_byte((p[o + 1] as float) / 255.0 * (1.0 - k) + g * k)
+    p[o + 2] = to_byte((p[o + 2] as float) / 255.0 * (1.0 - k) + b * k)
+}
+
+// Painted over with alpha: colour and coverage both laid on (for the
+// pictures seen through: the wear sheet, the inlay, the acid).
+over(c: *Canvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    o = (y * c.w + x) * 4
+    p = c.px as byte[]
+    k = clamp1(a)
+    da = (p[o + 3] as float) / 255.0
+    oa = k + da * (1.0 - k)
+    if oa <= 0.0001 { return }
+    p[o] = to_byte(((p[o] as float) / 255.0 * da * (1.0 - k) + r * k) / oa)
+    p[o + 1] = to_byte(((p[o + 1] as float) / 255.0 * da * (1.0 - k) + g * k) / oa)
+    p[o + 2] = to_byte(((p[o + 2] as float) / 255.0 * da * (1.0 - k) + b * k) / oa)
+    p[o + 3] = to_byte(oa)
+}
+
+fill(c: *Canvas, r: float, g: float, b: float, a: float) {
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            put(c, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A hash of two whole numbers and a seed: 0 .. 1.
+hash(x: int, y: int, seed: int) -> float {
+    m = 0xFFFFFFFF as uint64
+    h = (((x as uint64) * 374761393) + ((y as uint64) * 668265263) + ((seed as uint64) * 2246822519)) & m
+    h = ((h ^ (h >> 13)) * 1274126177) & m
+    h = h ^ (h >> 16)
+    return ((h & 0xffffff) as float) / 16777216.0
+}
+
+// Value noise on a grid `cell` texels across, wrapping every `wrap` cells.
+noise(x: float, y: float, cell: float, wrap: int, seed: int) -> float {
+    fx = x / cell
+    fy = y / cell
+    ix = floor(fx) as int
+    iy = floor(fy) as int
+    tx = fx - (ix as float)
+    ty = fy - (iy as float)
+    tx = tx * tx * (3.0 - 2.0 * tx)
+    ty = ty * ty * (3.0 - 2.0 * ty)
+    a = hash(((ix % wrap) + wrap) % wrap, ((iy % wrap) + wrap) % wrap, seed)
+    b = hash((((ix + 1) % wrap) + wrap) % wrap, ((iy % wrap) + wrap) % wrap, seed)
+    cc = hash(((ix % wrap) + wrap) % wrap, (((iy + 1) % wrap) + wrap) % wrap, seed)
+    d = hash((((ix + 1) % wrap) + wrap) % wrap, (((iy + 1) % wrap) + wrap) % wrap, seed)
+    return (a * (1.0 - tx) + b * tx) * (1.0 - ty) + (cc * (1.0 - tx) + d * tx) * ty
+}
+
+// A soft disc of colour laid over (radius r, strength at the middle a).
+soft_disc(c: *Canvas, cx: float, cy: float, r: float, red: float, g: float, b: float, a: float, wrap: bool) {
+    y = (cy - r) as int
+    while y <= (cy + r) as int {
+        x = (cx - r) as int
+        while x <= (cx + r) as int {
+            dx = (x as float) - cx
+            dy = (y as float) - cy
+            d = sqrt(dx * dx + dy * dy) / r
+            if d < 1.0 {
+                k = (1.0 - d) * a
+                if wrap { blend(c, x, y, red, g, b, k) } else { over(c, x, y, red, g, b, k) }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A line of dabs from (x0, y0) to (x1, y1), w wide.
+stroke(c: *Canvas, x0: float, y0: float, x1: float, y1: float, w: float, r: float, g: float, b: float, a: float, wrap: bool) {
+    dx = x1 - x0
+    dy = y1 - y0
+    len = sqrt(dx * dx + dy * dy)
+    n = (len / maxf(1.0, w * 0.4)) as int + 1
+    k = 0
+    while k <= n {
+        t = (k as float) / (n as float)
+        soft_disc(c, x0 + dx * t, y0 + dy * t, w * 0.5 + 0.5, r, g, b, a * 0.35, wrap)
+        k = k + 1
+    }
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// ── Stone ──────────────────────────────────────────────────────────────
+
+// Slabs: `rows` by `cols` on the tile (every other row offset half a slab),
+// each its own value within `variance` (0-255 steps) of `base`, hard dark
+// grout, chips at the corners, speckle and noise, damp near the grout, and
+// with `moss` a green bloom in some seams.
+stone(name: string, base: int, variance: int, rows: int, cols: int, moss: bool, seed: int) {
+    s = 256
+    c = canvas(s, s)
+    rh = s / rows
+    cw = s / cols
+    br = r_of(base)
+    bg = g_of(base)
+    bb = b_of(base)
+    y = 0
+    while y < s {
+        row = y / rh
+        off = 0
+        if row % 2 == 1 { off = cw / 2 }
+        x = 0
+        while x < s {
+            xx = (x + off) % s
+            col = xx / cw
+            v = (hash(col, row, seed) - 0.5) * (variance as float) / 255.0 * 2.0
+            n1 = noise(x as float, y as float, 24.0, s / 24 + 1, seed + 3) - 0.5
+            n2 = noise(x as float, y as float, 6.0, s / 6 + 1, seed + 9) - 0.5
+            sp = hash(x, y, seed + 17)
+            k = 1.0 + v + n1 * 0.22 + n2 * 0.12
+            if sp > 0.985 { k = k * 1.25 }
+            if sp < 0.02 { k = k * 0.7 }
+            // grout: the slab's edges
+            ex = xx - col * cw
+            ey = y - row * rh
+            edge = min_int(min_int(ex, cw - 1 - ex), min_int(ey, rh - 1 - ey))
+            if edge < 2 {
+                put(c, x, y, 0.047, 0.04, 0.035, 1.0)
+            } else {
+                if edge < 6 { k = k * (0.78 + 0.04 * (edge as float)) }
+                put(c, x, y, clamp1(br * k), clamp1(bg * k), clamp1(bb * k), 1.0)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    // chips and cracks
+    k = 0
+    while k < 18 {
+        cx = hash(k, 1, seed) * (s as float)
+        cy = hash(k, 2, seed) * (s as float)
+        a = hash(k, 3, seed) * 6.283
+        len = 8.0 + hash(k, 4, seed) * 26.0
+        stroke(c, cx, cy, cx + cos(a) * len, cy + sin(a) * len, 1.6, 0.03, 0.025, 0.02, 0.8, true)
+        k = k + 1
+    }
+    if moss {
+        k = 0
+        while k < 10 {
+            cx = hash(k, 5, seed) * (s as float)
+            cy = ((hash(k, 6, seed) * (rows as float)) as int * rh) as float
+            soft_disc(c, cx, cy, 10.0 + hash(k, 7, seed) * 12.0, 0.22, 0.30, 0.14, 0.55, true)
+            k = k + 1
+        }
+    }
+    done(c, name)
+}
+
+min_int(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+// ── Glows and rings ────────────────────────────────────────────────────
+
+// A soft white disc, premultiplied (white x alpha), for every additive pool,
+// halo and spill (the original's glowTex).
+glow(name: string) {
+    s = 128
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - h) / h
+            dy = ((y as float) + 0.5 - h) / h
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if d < 1.0 {
+                a = (1.0 - d) * (1.0 - d)
+                a = a * (0.75 + 0.25 * (1.0 - d))
+            }
+            put(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// A thin annulus between `inner` and `outer` (shares of the half width),
+// soft at both edges, premultiplied: the trap's heat tell, a spawn tell.
+annulus(name: string, inner: float, outer: float) {
+    s = 128
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    mid = (inner + outer) * 0.5
+    half = (outer - inner) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - h) / h
+            dy = ((y as float) + 0.5 - h) / h
+            d = sqrt(dx * dx + dy * dy)
+            t = 1.0 - absf(d - mid) / half
+            a = 0.0
+            if t > 0.0 { a = t * t * (3.0 - 2.0 * t) }
+            if d < mid { a = maxf(a, 0.08 * d / mid) }
+            put(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+// The hero's gilded ring: an outer band, an inner band, eight ticks (runeTex).
+rune(name: string) {
+    s = 256
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - h) / h
+            dy = ((y as float) + 0.5 - h) / h
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if absf(d - 0.92) < 0.035 { a = 0.95 }
+            if absf(d - 0.74) < 0.018 { a = 0.7 }
+            ang = atan2_f(dy, dx)
+            tick = absf(sin(ang * 4.0))
+            if d > 0.76 && d < 0.9 && tick < 0.06 { a = 0.85 }
+            put(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+extern atan2(y: float, x: float) -> float
+atan2_f(y: float, x: float) -> float { return atan2(y, x) }
+
+// The worn mosaic in the middle of the floor and on the boss's dais (inlayTex):
+// dark rings and a star of spokes, alpha only where it is drawn.
+inlay(name: string) {
+    s = 512
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - h) / h
+            dy = ((y as float) + 0.5 - h) / h
+            d = sqrt(dx * dx + dy * dy)
+            ang = atan2_f(dy, dx)
+            a = 0.0
+            if absf(d - 0.95) < 0.02 || absf(d - 0.86) < 0.012 || absf(d - 0.52) < 0.016 || absf(d - 0.30) < 0.01 { a = 0.9 }
+            spoke = absf(sin(ang * 6.0))
+            if d > 0.30 && d < 0.86 && spoke < 0.04 { a = 0.75 }
+            petal = absf(sin(ang * 3.0 + d * 4.0))
+            if d > 0.52 && d < 0.84 && petal < 0.05 { a = 0.5 }
+            wear = noise(x as float, y as float, 18.0, 64, 41)
+            a = a * (0.55 + 0.45 * wear)
+            put(c, x, y, 1.0, 1.0, 1.0, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// The doorway behind the portal's arch: black at the top, a cold draught at
+// the bottom (doorTex). Row 0 is the picture's bottom.
+door(name: string) {
+    s = 128
+    c = canvas(s, s)
+    y = 0
+    while y < s {
+        t = (y as float) / (s as float)      // 0 bottom, 1 top
+        k = (1.0 - t) * (1.0 - t)
+        x = 0
+        while x < s {
+            n = noise(x as float, y as float, 10.0, 13, 5)
+            put(c, x, y, 0.02 + 0.06 * k + 0.01 * n, 0.03 + 0.09 * k + 0.01 * n, 0.05 + 0.14 * k + 0.015 * n, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// The floor's second, non-tiled sheet (R19): great damp blotches, five
+// trodden wear paths, drag scars and radiating cracks, alpha only where
+// drawn, for the whole room once.
+wear(name: string, seed: int) {
+    s = 512
+    c = canvas(s, s)
+    sf = s as float
+    k = 0
+    while k < 26 {
+        x = hash(k, 11, seed) * sf
+        y = hash(k, 12, seed) * sf
+        r = 38.0 + hash(k, 13, seed) * 82.0
+        if hash(k, 14, seed) < 0.72 {
+            soft_disc(c, x, y, r, 0.04, 0.03, 0.027, 0.30, false)
+        } else {
+            soft_disc(c, x, y, r, 0.84, 0.78, 0.67, 0.16, false)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 5 {
+        x0 = hash(k, 21, seed) * sf
+        y0 = hash(k, 22, seed) * sf
+        x1 = hash(k, 23, seed) * sf
+        y1 = hash(k, 24, seed) * sf
+        mx = (x0 + x1) * 0.5 + (hash(k, 25, seed) - 0.5) * 180.0
+        my = (y0 + y1) * 0.5 + (hash(k, 26, seed) - 0.5) * 180.0
+        w = 26.0 + hash(k, 27, seed) * 26.0
+        q = 0
+        while q < 16 {
+            t0 = (q as float) / 16.0
+            t1 = ((q + 1) as float) / 16.0
+            ax = (1.0 - t0) * (1.0 - t0) * x0 + 2.0 * (1.0 - t0) * t0 * mx + t0 * t0 * x1
+            ay = (1.0 - t0) * (1.0 - t0) * y0 + 2.0 * (1.0 - t0) * t0 * my + t0 * t0 * y1
+            bx = (1.0 - t1) * (1.0 - t1) * x0 + 2.0 * (1.0 - t1) * t1 * mx + t1 * t1 * x1
+            by = (1.0 - t1) * (1.0 - t1) * y0 + 2.0 * (1.0 - t1) * t1 * my + t1 * t1 * y1
+            stroke(c, ax, ay, bx, by, w, 0.78, 0.73, 0.63, 0.13, false)
+            q = q + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 7 {
+        x = hash(k, 31, seed) * sf
+        y = hash(k, 32, seed) * sf
+        stroke(c, x, y, x + (hash(k, 33, seed) - 0.5) * 300.0, y + (hash(k, 34, seed) - 0.5) * 300.0, 2.0 + hash(k, 35, seed) * 4.0, 0.03, 0.024, 0.02, 0.5, false)
+        k = k + 1
+    }
+    k = 0
+    while k < 12 {
+        x = hash(k, 41, seed) * sf
+        y = hash(k, 42, seed) * sf
+        a = hash(k, 43, seed) * 6.3
+        q = 0
+        while q < 6 {
+            a = a + (hash(k * 7 + q, 44, seed) - 0.5) * 1.4
+            l = 12.0 + hash(k * 7 + q, 45, seed) * 28.0
+            nx = x + cos(a) * l
+            ny = y + sin(a) * l
+            stroke(c, x, y, nx, ny, 1.5, 0.024, 0.02, 0.016, 0.8, false)
+            x = nx
+            y = ny
+            q = q + 1
+        }
+        k = k + 1
+    }
+    done(c, name)
+}
+
+// A trap's iron grate (grateTex): dark plate, slotted bars, cross ties.
+grate(name: string) {
+    s = 128
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - h) / h
+            dy = ((y as float) + 0.5 - h) / h
+            d = sqrt(dx * dx + dy * dy)
+            r = 0.05
+            g = 0.044
+            b = 0.07
+            a = 0.0
+            if d < 0.98 { a = 1.0 }
+            bar = absf(((dx + 1.0) / 0.26) - floor((dx + 1.0) / 0.26 + 0.5))
+            if bar < 0.17 {
+                r = 0.29
+                g = 0.26
+                b = 0.22
+            }
+            tie = absf(((dy + 1.0) / 0.52) - floor((dy + 1.0) / 0.52 + 0.5))
+            if tie < 0.04 {
+                r = 0.16
+                g = 0.14
+                b = 0.12
+            }
+            put(c, x, y, r, g, b, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// Magma under a cracked crust (lavaTex): molten veins, dark plates, a hot
+// middle.
+lava(name: string) {
+    s = 256
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    fill(c, 0.23, 0.055, 0.016, 1.0)
+    k = 0
+    while k < 26 {
+        a = hash(k, 1, 77) * 6.28
+        r0 = hash(k, 2, 77) * h * 0.9
+        x = h + cos(a) * r0
+        y = h + sin(a) * r0
+        q = 0
+        while q < 4 {
+            aa = a + (hash(k, q + 3, 77) - 0.5) * 1.4
+            rr = r0 + (s as float) * 0.09 * ((q + 1) as float)
+            nx = h + cos(aa) * rr
+            ny = h + sin(aa) * rr
+            stroke(c, x, y, nx, ny, 3.0 + hash(k, 9, 77) * 8.0, 1.0, 0.47 + hash(k, 8, 77) * 0.35, 0.16, 0.9, false)
+            x = nx
+            y = ny
+            q = q + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 16 {
+        a = hash(k, 21, 77) * 6.28
+        r = hash(k, 22, 77) * h * 0.85
+        soft_disc(c, h + cos(a) * r, h + sin(a) * r, h * (0.10 + hash(k, 23, 77) * 0.18), 0.09, 0.04, 0.03, 0.9, false)
+        k = k + 1
+    }
+    soft_disc(c, h, h, h, 1.0, 0.75, 0.35, 0.45, false)
+    done(c, name)
+}
+
+// A pool of acid (acidTex): a lobed green stain, brighter at the heart,
+// bubbles, premultiplied for an additive-free alpha blend.
+acid(name: string) {
+    s = 256
+    c = canvas(s, s)
+    h = (s as float) * 0.5
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = (x as float) + 0.5 - h
+            dy = (y as float) + 0.5 - h
+            d = sqrt(dx * dx + dy * dy)
+            a0 = atan2_f(dy, dx)
+            edge = h * (0.82 + sin(a0 * 5.1) * 0.09 + cos(a0 * 3.3) * 0.07)
+            t = d / edge
+            if t < 1.0 {
+                a = 0.92 - 0.5 * t
+                if t > 0.78 { a = a * (1.0 - t) / 0.22 }
+                put(c, x, y, 0.75 - 0.45 * t, 1.0 - 0.45 * t, 0.35 - 0.25 * t, a)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    k = 0
+    while k < 16 {
+        a = hash(k, 1, 31) * 6.283
+        r = hash(k, 2, 31) * h * 0.7
+        soft_disc(c, h + cos(a) * r, h + sin(a) * r, h * (0.03 + hash(k, 3, 31) * 0.05), 0.91, 1.0, 0.6, 0.6, false)
+        k = k + 1
+    }
+    done(c, name)
+}
+
+// A lane's streak (railTex, spearBedTex): bright along its middle, fading
+// to its ends and its sides, premultiplied.
+lane(name: string) {
+    s = 128
+    c = canvas(s, s)
+    y = 0
+    while y < s {
+        ty = (y as float) / (s as float)
+        along = 1.0
+        if ty < 0.12 { along = ty / 0.12 }
+        if ty > 0.88 { along = (1.0 - ty) / 0.12 }
+        x = 0
+        while x < s {
+            tx = absf((x as float) / (s as float) - 0.5) * 2.0
+            a = 0.0
+            if tx < 0.32 { a = 0.85 * (1.0 - tx / 0.32 * 0.4) }
+            if tx < 0.06 { a = 1.0 }
+            a = a * along
+            put(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    done(c, name)
+}
+
+// The grime (R19): white with soft blotches of damp and dust, speckle and
+// runnels, multiplied into every foe's colour.
+grime(name: string) {
+    s = 128
+    c = canvas(s, s)
+    fill(c, 1.0, 1.0, 1.0, 1.0)
+    k = 0
+    while k < 46 {
+        x = hash(k, 1, 91) * 128.0
+        y = hash(k, 2, 91) * 128.0
+        r = 6.0 + hash(k, 3, 91) * 30.0
+        if hash(k, 4, 91) < 0.62 {
+            soft_disc(c, x, y, r, 0.2, 0.17, 0.15, 0.26, true)
+        } else {
+            soft_disc(c, x, y, r, 1.0, 0.97, 0.91, 0.2, true)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 900 {
+        x = (hash(k, 5, 91) * 128.0) as int
+        y = (hash(k, 6, 91) * 128.0) as int
+        blend(c, x, y, 0.0, 0.0, 0.0, hash(k, 7, 91) * 0.2)
+        k = k + 1
+    }
+    k = 0
+    while k < 40 {
+        x = hash(k, 8, 91) * 128.0
+        y = hash(k, 9, 91) * 128.0
+        l = 10.0 + hash(k, 10, 91) * 40.0
+        q = 0
+        while q < (l as int) {
+            blend(c, x as int, (y as int) + q, 0.08, 0.06, 0.05, 0.16 * (1.0 - (q as float) / l))
+            q = q + 1
+        }
+        k = k + 1
+    }
+    done(c, name)
+}
+
+// The pictures every depth shares, painted once.
+var g_common: bool = false
+
+common() {
+    if g_common { return }
+    g_common = true
+    glow("dungeon://glow")
+    annulus("dungeon://tell", 0.62, 0.86)
+    annulus("dungeon://ring", 0.82, 0.98)
+    rune("dungeon://rune")
+    inlay("dungeon://inlay")
+    door("dungeon://door")
+    grate("dungeon://grate")
+    lava("dungeon://lava")
+    acid("dungeon://acid")
+    lane("dungeon://lane")
+    grime("dungeon://grime")
+    stone("dungeon://column", 0x3e3932, 26, 3, 1, false, 5)
+}
