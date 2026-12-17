@@ -1,0 +1,1309 @@
+// rapids.sim: one run down a river, stepped by hand. The raft's motion (the
+// current, the strokes and the chain they build, the hop, the spin in the
+// air), every hazard's rule (rocks, logs, drifters, whirlpools that capsize
+// you, kickers, geysers on a breath, cross-currents, spikes, the narrows,
+// salmon, the rockslide, strainers, eddies, drops), the pick-ups, the clock,
+// the hull, the score and its chain, and how a run ends. No window: what
+// happened goes to kit.juice, to be played, drawn and sounded by the view.
+
+import std.list
+import std.string
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import rapids.rules
+import rapids.rules (River)
+import rapids.course
+import rapids.course (Course, Piece)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+
+const READY = 0
+const PLAY = 1
+const WON = 2
+const LOST = 3
+
+const PI = 3.14159265358979
+
+// A hop reaches 1.37 m: a strainer is cleared above 1.0 m over 3 m of river
+// (the original asked for 1.62 over 3.6, which no hop reaches).
+const DAM_CLEAR = 1.0
+const DAM_ZONE = 1.5
+
+// a lesson told once a run
+const T_SPIN = 1
+const T_NARROWS = 2
+const T_SALMON = 4
+const T_JAM = 8
+const T_EDDY = 16
+const T_DROP = 32
+const T_GEYSER = 64
+const T_MULT = 128
+
+struct Pad {
+    left: bool                 // a stroke this step
+    right: bool
+    hop: bool
+    hold_left: bool            // held down: strokes repeat
+    hold_right: bool
+}
+
+pad() -> *Pad { return heap.new(Pad) }
+
+struct Pop {
+    text: string
+    at: float
+    tone: int
+}
+
+struct Run {
+    river: ptr
+    course: ptr
+    juice: ptr
+    gen: ptr
+    seed: int
+    attract: bool              // the title's drift: nothing scores, nothing hurts
+    state: int
+    t: float
+    elapsed: float
+    time_left: float
+    hull: int
+    score: int
+    gates: int
+    hits: int
+    combo: int
+    best_combo: int
+    chain: int                 // clean things since the last mistake
+    mult: int
+    gate_run: int
+    time_bank: float
+    air: int
+    inv: float
+    ready: float
+    kick: float
+    max_z: float
+    why: string
+    hot_won: bool
+    taught: int
+    last_tick: int
+    pops: ptr
+    pop_wait: float
+    cross_t: float
+    in_lane: bool
+    scraping: bool
+    // the raft
+    x: float
+    z: float
+    y: float
+    vy: float
+    vx: float
+    spd: float
+    boost: float
+    yaw: float
+    lean: float
+    stroke_t: float
+    stroke_side: int
+    last_side: int
+    last_stroke: float
+    scrape: float
+    whirl_t: float
+    flip: int
+    mash: int
+    mash_max: int
+    mash_t: float
+    flip_t: float
+    air_t: float
+    launched: bool
+    roll: float
+    squash: float
+    spin: float
+    spin_v: float
+    spin_dir: int
+    hold_l: float
+    hold_r: float
+    slide_gap: float           // metres the nearest rockslide is behind, or 999
+    clock: float               // frames stepped
+    pilot_at: float            // when a pilot last stroked
+}
+
+// ── Making a run ───────────────────────────────────────────────────────
+
+start(r: *River, seed: int, fx: *KitJuice, attract: bool) -> *Run {
+    run = heap.new(Run)
+    c = course.build(r, seed)
+    run.river = r as ptr
+    run.course = c as ptr
+    run.juice = fx as ptr
+    run.seed = seed
+    run.gen = rng.seeded(seed * 13 + 7) as ptr
+    run.attract = attract
+    run.pops = list.new()
+    again(run)
+    return run
+}
+
+// The run begun again on the same course.
+again(run: *Run) {
+    r = rules.river_at(0)
+    r = run.river as *River
+    c = run.course as *Course
+    course.reset(c)
+    run.state = PLAY
+    run.t = 0.0
+    run.elapsed = 0.0
+    run.time_left = r.time
+    run.hull = rules.MAX_HULL
+    run.score = 0
+    run.gates = 0
+    run.hits = 0
+    run.combo = 0
+    run.best_combo = 0
+    run.chain = 0
+    run.mult = 1
+    run.gate_run = 0
+    run.time_bank = 0.0
+    run.air = 0
+    run.inv = 0.0
+    run.kick = 0.0
+    run.max_z = 6.0
+    run.why = ""
+    run.hot_won = false
+    run.taught = 0
+    run.last_tick = 99
+    list.clear(run.pops)
+    run.pop_wait = 0.0
+    run.cross_t = 0.0
+    run.in_lane = false
+    run.scraping = false
+    run.ready = 0.5
+    if run.attract { run.ready = 0.0 }
+    run.slide_gap = 999.0
+    run.clock = 0.0
+    run.pilot_at = 0.0 - 9.0
+    place_raft(run, 6.0)
+}
+
+// The raft set in the water at `z`, already at speed with a little boost.
+place_raft(run: *Run, z: float) {
+    c = run.course as *Course
+    r = run.river as *River
+    run.x = course.river_x(c, z)
+    run.z = z
+    run.y = 0.0
+    run.vy = 0.0
+    run.vx = 0.0
+    run.spd = r.flow * 1.05
+    run.boost = 1.1
+    run.stroke_t = 0.0
+    run.last_side = 0
+    run.last_stroke = 0.0 - 9.0
+    run.lean = 0.0
+    run.whirl_t = 0.0
+    run.yaw = course.heading(c, z)
+    run.flip = 0
+    run.mash = 0
+    run.mash_t = 0.0
+    run.flip_t = 0.0
+    run.air_t = 0.0
+    run.launched = false
+    run.roll = 0.0
+    run.squash = 0.0
+    run.spin = 0.0
+    run.spin_v = 0.0
+    run.spin_dir = 0
+}
+
+fx_of(run: *Run) -> *KitJuice { return run.juice as *KitJuice }
+gen_of(run: *Run) -> *KitRng { return run.gen as *KitRng }
+river_of(run: *Run) -> *River { return run.river as *River }
+course_of(run: *Run) -> *Course { return run.course as *Course }
+
+playing(run: *Run) -> bool { return run.state == PLAY && !run.attract }
+
+// ── What happened: floats, calls, bursts ───────────────────────────────
+
+say(run: *Run, text: string, x: float, y: float, z: float, tone: int) {
+    juice.popup(fx_of(run), text, x, y, z, tone)
+}
+
+// A loud call-out, queued behind the one showing, stale ones dropped.
+call(run: *Run, text: string, tone: int) {
+    p = heap.new(Pop)
+    p.text = text
+    p.at = run.t
+    p.tone = tone
+    list.add_raw(run.pops, p as ptr)
+    while list.size(run.pops) > 3 { list.remove(run.pops, 0) }
+}
+
+flush_calls(run: *Run, dt: float) {
+    run.pop_wait = run.pop_wait - dt
+    while list.size(run.pops) > 0 && run.t - (list.get_raw(run.pops, 0) as *Pop).at > 1.4 { list.remove(run.pops, 0) }
+    if run.pop_wait <= 0.0 && list.size(run.pops) > 0 {
+        p = list.get_raw(run.pops, 0) as *Pop
+        juice.banner(fx_of(run), p.text, "")
+        list.remove(run.pops, 0)
+        run.pop_wait = 0.82
+    }
+}
+
+burst(run: *Run, name: string, x: float, y: float, z: float, n: int) {
+    juice.burst(fx_of(run), name, x, y, z, n as float)
+}
+
+ring(run: *Run, name: string, x: float, z: float, widest: float) {
+    juice.burst(fx_of(run), name, x, 0.0, z, widest)
+}
+
+hear(run: *Run, name: string, amount: float) { juice.sound(fx_of(run), name, amount) }
+
+shake(run: *Run, v: float) { juice.shake(fx_of(run), v) }
+
+kick_to(run: *Run, v: float) { run.kick = num.most(run.kick, v) }
+
+teach(run: *Run, flag: int, words: string) {
+    if (run.taught & flag) != 0 { return }
+    run.taught = run.taught | flag
+    if playing(run) {
+        call(run, words, juice.GOOD)
+        hear(run, "tick", 0.0)
+    }
+}
+
+// ── Score, chain, hull ─────────────────────────────────────────────────
+
+add_score(run: *Run, n: int) -> int {
+    v = num.round((n as float) * (run.mult as float))
+    run.score = run.score + v
+    return v
+}
+
+bump_run(run: *Run, n: int) {
+    if run.attract { return }
+    run.chain = run.chain + n
+    if run.chain < 0 { run.chain = 0 }
+    m = rules.multiplier(run.chain)
+    if m != run.mult {
+        run.mult = m
+        if m > 1 && (run.taught & T_MULT) == 0 {
+            run.taught = run.taught | T_MULT
+            call(run, "CHAIN x${m}!", juice.GOOD)
+            hear(run, "tick", 0.0)
+        }
+    }
+}
+
+reset_chain(run: *Run) {
+    run.chain = 0
+    run.mult = 1
+}
+
+hurt(run: *Run, why: string) {
+    if run.inv > 0.0 || run.attract || run.state != PLAY { return }
+    run.hull = run.hull - 1
+    run.hits = run.hits + 1
+    run.inv = 1.5
+    shake(run, 0.9)
+    juice.hit_stop(fx_of(run), 0.11)
+    juice.flash(fx_of(run))
+    run.combo = 0
+    reset_chain(run)
+    run.kick = 1.6
+    run.boost = 0.0
+    run.spd = run.spd * 0.55
+    run.vx = run.vx * -0.4
+    burst(run, "splash", run.x, 0.7, run.z, 26)
+    burst(run, "chip", run.x, 0.5, run.z, 14)
+    ring(run, "ring_red", run.x, run.z, 4.0)
+    word = "CRUNCH!"
+    if string.contains(why, "rock") == 1 { word = "ROCK!" }
+    if string.contains(why, "log") == 1 { word = "LOG!" }
+    say(run, word, run.x, 2.4, run.z, juice.BAD)
+    hear(run, "hit", 0.0)
+    if run.hull <= 0 { lose(run, why) }
+}
+
+// ── Strokes, hops, capsize ─────────────────────────────────────────────
+
+stroke(run: *Run, side: int) {
+    now = run.t
+    if run.flip > 0 {
+        if side != run.last_side {
+            run.last_side = side
+            run.mash = run.mash + 1
+            run.stroke_t = 0.001
+            run.stroke_side = side
+            hear(run, "paddle", 1.0)
+            burst(run, "spray", run.x + (side as float) * 1.4, 0.5, run.z, 8)
+            if run.mash >= run.mash_max { recover(run) }
+        }
+        return
+    }
+    alt = side != run.last_side && now - run.last_stroke < 0.85
+    run.last_side = side
+    run.last_stroke = now
+    run.stroke_t = 0.001
+    run.stroke_side = side
+    if run.ready > 0.0 {
+        run.ready = 0.0001
+        run.boost = num.most(run.boost, 1.6)
+    }
+    sf = side as float
+    if alt { run.vx = run.vx + sf * 3.6 } else { run.vx = run.vx + sf * 2.1 }
+    run.vx = num.clamp(run.vx, -6.5, 6.5)
+    if alt { run.boost = num.least(5.2, run.boost + 1.5) } else { run.boost = num.least(5.2, run.boost + 0.45) }
+    if run.y > 0.35 && run.flip <= 0 && !run.attract {
+        if run.spin_dir == 0 { run.spin_dir = side }
+        push = 2.2
+        if alt { push = 6.4 }
+        run.spin_v = num.clamp(run.spin_v + (run.spin_dir as float) * push, -14.0, 14.0)
+        burst(run, "spray", run.x - sf * 1.5, 0.6 + run.y, run.z, 5)
+    }
+    if alt {
+        run.combo = run.combo + 1
+        run.best_combo = num.most_int(run.best_combo, run.combo)
+        if run.combo >= 3 && !run.attract && run.combo % 5 == 0 {
+            say(run, "STROKE x${run.combo}", run.x, 2.6, run.z + 9.0, juice.GOOD)
+        }
+    } else if !run.attract {
+        run.combo = 0
+    }
+    if alt { hear(run, "paddle", 1.0) } else { hear(run, "paddle", 0.3) }
+    ca = cos(run.yaw)
+    sa = sin(run.yaw)
+    bx = run.x + ca * sf * 1.62
+    bz = run.z - sa * sf * 1.62
+    if alt {
+        burst(run, "spray", bx, 0.16, bz + 0.5, 13)
+        burst(run, "foam", bx, 0.55, bz + 1.0, 6)
+        ring(run, "ring_white", bx, bz, 2.5)
+        kick_to(run, 0.5)
+        run.squash = 1.0
+        shake(run, 0.10)
+        if rng.chance(gen_of(run), 0.5) { hear(run, "splash", 0.3) }
+    } else {
+        burst(run, "spray", bx, 0.16, bz + 0.5, 6)
+        burst(run, "foam", bx, 0.55, bz + 1.0, 2)
+        ring(run, "ring_white", bx, bz, 1.5)
+    }
+}
+
+capsize(run: *Run) {
+    if run.flip > 0 || run.attract { return }
+    run.flip = 1
+    run.mash = 0
+    run.mash_max = 6
+    run.mash_t = 3.2
+    shake(run, 0.8)
+    juice.hit_stop(fx_of(run), 0.12)
+    burst(run, "splash", run.x, 0.6, run.z, 34)
+    ring(run, "ring_cyan", run.x, run.z, 6.0)
+    call(run, "CAPSIZE!", juice.BAD)
+    hear(run, "whirl", 0.0)
+    hear(run, "hit", 0.0)
+    run.combo = 0
+}
+
+recover(run: *Run) {
+    run.flip = 0
+    run.mash = 0
+    run.vy = 4.2
+    run.boost = num.most(run.boost, 1.8)
+    run.whirl_t = 0.0
+    burst(run, "splash", run.x, 0.5, run.z, 26)
+    ring(run, "ring_white", run.x, run.z, 4.5)
+    hear(run, "splash", 0.5)
+    hear(run, "boost", 0.0)
+    say(run, "RIGHTED! +80", run.x, 2.8, run.z, juice.GOOD)
+    _v = add_score(run, 80)
+    shake(run, 0.3)
+    bump_run(run, 1)
+}
+
+hop(run: *Run) {
+    if run.y > 0.05 || run.flip > 0 || run.state != PLAY { return }
+    run.vy = 6.4
+    run.air_t = 0.001
+    hear(run, "hop", 0.0)
+    burst(run, "spray", run.x, 0.2, run.z, 10)
+    ring(run, "ring_white", run.x, run.z, 2.2)
+}
+
+// ── Gates ──────────────────────────────────────────────────────────────
+
+pass_gate(run: *Run, g: *Piece) {
+    r = river_of(run)
+    g.passed = true
+    run.gates = run.gates + 1
+    run.gate_run = run.gate_run + 1
+    off = num.abs(run.x - g.x)
+    perfect = off < 1.25
+    base = 150
+    if perfect { base = 240 }
+    pts = add_score(run, base)
+    add = rules.gate_time(r)
+    if !run.attract && run.state == PLAY {
+        run.time_left = num.least(run.time_left + add, rules.clock_cap(r))
+        run.time_bank = run.time_bank + add
+    }
+    hear(run, "gate", 0.0)
+    if perfect {
+        hear(run, "tick", 0.0)
+        ring(run, "ring_gold", g.x, g.z, 4.6)
+        burst(run, "gold", g.x, 1.6, g.z, 34)
+        say(run, "PERFECT +${pts}", g.x, 3.4, g.z, juice.GOOD)
+        if playing(run) { call(run, "PERFECT!", juice.GOOD) }
+        burst(run, "foam", g.x, 0.6, g.z, 18)
+        kick_to(run, 1.1)
+        bump_run(run, 2)
+        shake(run, 0.26)
+    } else {
+        ring(run, "ring_green", g.x, g.z, 3.4)
+        burst(run, "green", g.x, 1.6, g.z, 20)
+        say(run, "GATE +${pts}  +${num.round(add)}s", g.x, 3.4, g.z, juice.GOOD)
+        bump_run(run, 1)
+        shake(run, 0.14)
+    }
+}
+
+miss_gate(run: *Run, g: *Piece) {
+    g.passed = true
+    g.hit = true
+    run.gate_run = 0
+    run.chain = 0
+    run.mult = 1
+    hear(run, "tick", 0.0)
+    say(run, "MISSED", g.x, 3.0, g.z, juice.BAD)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// One step of `dt` seconds (at most about 1/30) with the player's pad.
+step(run: *Run, pd: *Pad, dt: float) {
+    r = river_of(run)
+    c = course_of(run)
+    fx = fx_of(run)
+    run.clock = run.clock + 1.0
+    run.t = run.t + dt
+    d = dt
+    if run.state == PLAY {
+        run.time_left = run.time_left - dt
+        run.elapsed = run.elapsed + dt
+        if run.z > run.max_z { run.max_z = run.z }
+        if run.time_left <= 10.0 && (run.time_left as int) != run.last_tick {
+            run.last_tick = run.time_left as int
+            if run.time_left > 0.0 { hear(run, "tick", 0.0) }
+        }
+        if run.time_left <= 0.0 && !run.attract {
+            run.time_left = 0.0
+            lose(run, "Out of time!")
+        }
+        if r.hot && run.score >= r.target && !run.hot_won && !run.attract {
+            run.hot_won = true
+            call(run, "TARGET SMASHED!", juice.GOOD)
+            win(run)
+        }
+    }
+    if run.inv > 0.0 { run.inv = run.inv - dt }
+    flush_calls(run, dt)
+
+    // strokes, and the repeat of a held key
+    if run.state == PLAY {
+        if pd.left { stroke(run, -1) }
+        if pd.right { stroke(run, 1) }
+        if pd.hop { hop(run) }
+        if pd.hold_left {
+            run.hold_l = run.hold_l + dt
+            if run.hold_l > 0.3 && run.t - run.last_stroke > 0.26 {
+                run.hold_l = 0.0
+                stroke(run, -1)
+            }
+        } else { run.hold_l = 0.0 }
+        if pd.hold_right {
+            run.hold_r = run.hold_r + dt
+            if run.hold_r > 0.3 && run.t - run.last_stroke > 0.26 {
+                run.hold_r = 0.0
+                stroke(run, 1)
+            }
+        } else { run.hold_r = 0.0 }
+        if run.attract && run.t - run.last_stroke > 0.4 {
+            side = 1
+            if rng.chance(gen_of(run), 0.5) { side = -1 }
+            stroke(run, side)
+        }
+    }
+
+    // forward motion
+    mul = 1.0
+    if run.state == PLAY && run.ready > 0.0 {
+        run.ready = run.ready - dt
+        mul = 0.72
+        if run.ready <= 0.0 {
+            if !run.attract { call(run, "GO!", juice.GOOD) }
+            hear(run, "boost", 0.0)
+            run.boost = num.most(run.boost, 2.4)
+            shake(run, 0.18)
+        }
+    }
+    if run.state != PLAY { mul = 0.22 }
+    gmul = 1.0
+    if r.gauntlet { gmul = num.least(1.42, 1.0 + run.z * 0.00022) }
+    aim = r.flow * gmul * mul
+    if run.attract { aim = aim * 0.8 }
+    run.boost = run.boost * exp(0.0 - d * 0.58)
+    if run.boost < 0.55 { run.boost = run.boost + (0.55 - run.boost) * num.least(1.0, d * 1.2) }
+    run.spd = run.spd + ((aim + run.boost) - run.spd) * num.least(1.0, d * 1.6)
+    run.z = run.z + run.spd * d
+    // lateral: the current pulls back toward the line
+    cxd = course.river_x(c, run.z) - run.x
+    if run.flip <= 0 { run.vx = run.vx + num.sign(cxd) * num.least(1.0, num.abs(cxd) / 6.0) * 2.8 * d }
+    run.vx = run.vx * exp(0.0 - d * 1.7)
+    run.x = run.x + run.vx * d
+    // vertical
+    if run.flip > 0 && !run.attract { run.vx = run.vx * exp(0.0 - d * 4.0) }
+    run.vy = run.vy - 15.0 * d
+    run.y = run.y + run.vy * d
+    if run.air_t > 0.0 { run.air_t = run.air_t + d }
+    if run.y > 0.2 {
+        run.spin = run.spin + run.spin_v * d
+        run.spin_v = run.spin_v * exp(0.0 - d * 1.5)
+    }
+    if run.y <= 0.0 { land(run) }
+
+    banks(run, d)
+    pieces(run, pd, d, dt)
+    // the finish
+    if !run.attract && run.state == PLAY && run.z >= (r.len as float) { win(run) }
+    if run.attract && run.z > (r.len as float) - 70.0 {
+        run.z = 15.0
+        course.reset(c)
+    }
+    // the raft's own pose
+    ang = course.heading(c, run.z)
+    run.yaw = run.yaw + (ang - run.yaw) * num.least(1.0, d * 6.0)
+    run.squash = run.squash * exp(0.0 - d * 9.0)
+    if run.stroke_t > 0.0 {
+        run.stroke_t = run.stroke_t + d
+        if run.stroke_t > 0.42 { run.stroke_t = 0.0 }
+    }
+    run.kick = run.kick * exp(0.0 - dt * 7.0)
+    juice.settle(fx, dt)
+}
+
+// The hull comes down on the water: a landing, graded.
+land(run: *Run) {
+    if run.vy < -3.0 {
+        burst(run, "splash", run.x, 0.15, run.z, 12)
+        ring(run, "ring_white", run.x, run.z, 2.4)
+        hear(run, "splash", 0.5)
+    }
+    if run.air_t > 0.45 && playing(run) {
+        bon = add_score(run, num.round(40.0 + run.air_t * 140.0))
+        bump_run(run, 1)
+        turns = num.abs(run.spin) / (2.0 * PI)
+        n = num.round(turns)
+        clean = num.abs(turns - (n as float)) < 0.30
+        if n >= 1 && clean && run.air_t > 0.55 {
+            pts = bon + add_score(run, 160 * n * n)
+            nm = "BACKSPIN"
+            if run.spin > 0.0 { nm = "FRONTSPIN" }
+            if n == 2 { nm = "DOUBLE ${nm}" }
+            if n > 2 { nm = "TRIPLE ${nm}" }
+            call(run, "${nm}! +${pts}", juice.GOOD)
+            say(run, nm, run.x, 3.2, run.z + 2.0, juice.GOOD)
+            burst(run, "gold", run.x, 0.4, run.z, 30)
+            ring(run, "ring_gold", run.x, run.z, 5.0)
+            k = 0
+            while k < n {
+                ring(run, "ring_cyan", run.x, run.z, 3.0 + (k as float) * 1.4)
+                k = k + 1
+            }
+            shake(run, 0.3 + (n as float) * 0.1)
+            kick_to(run, 1.0)
+            hear(run, "boost", 0.0)
+            hear(run, "gate", 0.0)
+            bump_run(run, 2)
+        } else if turns > 0.18 {
+            run.boost = run.boost * 0.35
+            shake(run, 0.34)
+            say(run, "SLOPPY LANDING", run.x, 2.6, run.z, juice.BAD)
+            hear(run, "hit", 0.0)
+            burst(run, "splash", run.x, 0.3, run.z, 18)
+        } else {
+            if (run.taught & T_SPIN) == 0 && run.air_t > 0.5 {
+                run.taught = run.taught | T_SPIN
+                toast(run, "TAP A / D IN THE AIR TO SPIN!")
+            }
+            if run.air_t > 0.7 {
+                call(run, "BIG AIR +${bon}", juice.GOOD)
+            } else {
+                say(run, "AIR +${bon}", run.x, 2.4, run.z, juice.GOOD)
+            }
+        }
+        burst(run, "splash", run.x, 0.3, run.z, 22)
+        ring(run, "ring_white", run.x, run.z, 3.6)
+        shake(run, 0.22)
+        hear(run, "splash", 0.5)
+    }
+    run.y = 0.0
+    run.vy = 0.0
+    run.air_t = 0.0
+    run.launched = false
+    run.spin_v = 0.0
+    run.spin = 0.0
+    run.spin_dir = 0
+}
+
+toast(run: *Run, words: string) {
+    juice.toast(fx_of(run), words, 2.2)
+}
+
+// The banks are a spring, not a wall.
+banks(run: *Run, d: float) {
+    c = course_of(run)
+    cx = course.river_x(c, run.z)
+    off = run.x - cx
+    lim = c.hw - 1.45
+    run.scraping = false
+    if num.abs(off) > lim {
+        sg = num.sign(off)
+        run.x = cx + sg * lim
+        if run.vx * sg > 0.0 { run.vx = 0.0 - run.vx * 0.42 }
+        run.vx = run.vx - sg * 7.5 * num.least(1.0, d * 22.0)
+        run.boost = run.boost * 0.62
+        run.spd = run.spd * 0.965
+        run.scrape = run.scrape + d
+        run.scraping = true
+        if run.scrape > 0.12 {
+            run.scrape = 0.0
+            burst(run, "chip", run.x + sg * 1.2, 0.3, run.z, 6)
+            if rng.chance(gen_of(run), 0.5) { hear(run, "paddle", 0.0) }
+            shake(run, 0.12)
+        }
+    }
+    run.lean = run.lean * exp(0.0 - d * 2.2)
+    if run.flip > 0 {
+        run.roll = run.roll + (1.08 - run.roll) * num.least(1.0, d * 9.0)
+        run.mash_t = run.mash_t - d
+        if run.mash_t <= 0.0 {
+            run.flip = 0
+            run.inv = 0.0
+            if run.attract { run.roll = 0.0 } else { hurt(run, "The whirlpool turned you over!") }
+        }
+    } else if run.roll > 0.001 {
+        run.roll = run.roll + (0.0 - run.roll) * num.least(1.0, d * 7.0)
+    }
+}
+
+// Every piece near the raft, by kind.
+pieces(run: *Run, pd: *Pad, d: float, dt: float) {
+    c = course_of(run)
+    r = river_of(run)
+    run.in_lane = false
+    cross_push = 0.0
+    run.slide_gap = 999.0
+    n = course.piece_count(c)
+    i = 0
+    while i < n {
+        p = course.piece_at(c, i)
+        dz = p.z - run.z
+        if dz > 140.0 && p.kind != course.SLIDE { i = n }
+        if i < n {
+            k = p.kind
+            if k == course.GATE { gate_rule(run, p) }
+            else if k == course.ROCK { rock_rule(run, p, dz) }
+            else if k == course.LOG { log_rule(run, p, dz) }
+            else if k == course.DRIFT { drift_rule(run, p, dz, d) }
+            else if k == course.WHIRL { whirl_rule(run, p, dz, d) }
+            else if k == course.RAMP { ramp_rule(run, p, dz) }
+            else if k == course.STAR { star_rule(run, p, dz) }
+            else if k == course.CRATE { crate_rule(run, p, dz) }
+            else if k == course.BOOST { boost_rule(run, p, dz) }
+            else if k == course.LANE { lane_rule(run, p, d) }
+            else if k == course.CROSS { cross_push = cross_push + cross_rule(run, p, dz) }
+            else if k == course.GEM { gem_rule(run, p, dz) }
+            else if k == course.SPIKE { spike_rule(run, p, dz) }
+            else if k == course.NARROWS { narrows_rule(run, p, dz, d) }
+            else if k == course.SALMON { salmon_rule(run, p, dz, d) }
+            else if k == course.SLIDE { slide_rule(run, p, d, dt) }
+            else if k == course.DAM { dam_rule(run, p, dz) }
+            else if k == course.EDDY { eddy_rule(run, p, dz, d, dt) }
+            else if k == course.DROP { drop_rule(run, p, dz) }
+            else if k == course.SPOUT { spout_rule(run, p, dz, d, dt) }
+        }
+        i = i + 1
+    }
+    if cross_push != 0.0 {
+        run.vx = run.vx + cross_push * d
+        run.cross_t = run.cross_t + dt
+        if run.cross_t > 0.55 {
+            run.cross_t = 0.0
+            hear(run, "whirl", 0.0)
+        }
+        run.lean = run.lean - cross_push * 0.035
+    }
+}
+
+gate_rule(run: *Run, g: *Piece) {
+    if g.passed || run.z <= g.z { return }
+    if run.attract {
+        g.passed = true
+        return
+    }
+    if num.abs(run.x - g.x) < 3.3 { pass_gate(run, g) } else { miss_gate(run, g) }
+}
+
+rock_rule(run: *Run, p: *Piece, dz: float) {
+    if dz < -0.2 && dz > -2.0 && !p.seen {
+        p.seen = true
+        dxx = num.abs(p.x - run.x)
+        if dxx < p.r + 3.6 && run.y < 1.0 && playing(run) {
+            _v = add_score(run, 25)
+            bump_run(run, 1)
+            say(run, "CLOSE! +25", run.x, 2.2, run.z + 1.0, juice.GOOD)
+            hear(run, "paddle", 1.0)
+            burst(run, "foam", (p.x + run.x) * 0.5, 0.5, run.z, 8)
+        }
+    }
+    if dz > 4.0 || dz < -4.0 { return }
+    dx = p.x - run.x
+    rr = p.r + 1.3
+    if dx * dx + dz * dz < rr * rr && run.y < 1.15 {
+        dd = num.most(0.4, sqrt(dx * dx + dz * dz))
+        run.x = run.x - dx / dd * 1.4
+        hurt(run, "You smashed into a rock!")
+    }
+}
+
+log_rule(run: *Run, p: *Piece, dz: float) {
+    if dz > 3.0 || dz < -3.0 { return }
+    dx = num.abs(run.x - p.x)
+    if dx < p.len * 0.5 + 1.0 {
+        if run.y > 0.75 {
+            if !p.hit {
+                p.hit = true
+                run.air = run.air + 1
+                hear(run, "splash", 0.5)
+                bump_run(run, 1)
+                say(run, "AIR +${add_score(run, 60)}", run.x, 2.2, run.z, juice.GOOD)
+                burst(run, "foam", run.x, 0.9, run.z, 10)
+            }
+        } else if run.y < 0.6 {
+            hurt(run, "A log flipped the raft!")
+        }
+    }
+}
+
+drift_rule(run: *Run, p: *Piece, dz: float, d: float) {
+    if dz > 60.0 || dz < -12.0 { return }
+    p.ph = p.ph + d * p.sp
+    p.x = p.cx + sin(p.ph) * p.amp
+    if dz > 3.0 || dz < -3.0 { return }
+    dx = num.abs(run.x - p.x)
+    if dx < p.len * 0.5 + 1.0 {
+        if run.y > 0.75 {
+            if !p.hit {
+                p.hit = true
+                run.air = run.air + 1
+                hear(run, "splash", 0.5)
+                bump_run(run, 1)
+                say(run, "AIR +${add_score(run, 70)}", run.x, 2.2, run.z, juice.GOOD)
+                burst(run, "foam", run.x, 0.9, run.z, 10)
+            }
+        } else if run.y < 0.6 {
+            hurt(run, "A drifting log swept you under!")
+        }
+    }
+}
+
+whirl_rule(run: *Run, p: *Piece, dz: float, d: float) {
+    p.t = p.t + d * 2.4
+    if dz > 34.0 || dz < -16.0 { return }
+    dx = p.x - run.x
+    dist = sqrt(dx * dx + dz * dz)
+    if dist < 5.4 {
+        k = 1.0 - dist / 5.4
+        if dist < 3.0 && run.flip <= 0 && playing(run) {
+            run.flip_t = run.flip_t + d * k
+            if run.flip_t > 1.35 {
+                run.flip_t = 0.0
+                capsize(run)
+            }
+        }
+        dd = num.most(0.4, dist)
+        run.vx = run.vx + (dx / dd) * k * 10.0 * d
+        run.boost = run.boost * exp(0.0 - d * 1.4 * k)
+        run.lean = run.lean + k * d * 2.4
+        run.whirl_t = run.whirl_t + d
+        if run.whirl_t > 0.9 {
+            run.whirl_t = 0.0
+            hear(run, "whirl", 0.0)
+        }
+    }
+}
+
+ramp_rule(run: *Run, p: *Piece, dz: float) {
+    if !p.used && dz < 0.6 && dz > -2.4 && num.abs(run.x - p.x) < 2.9 && run.y < 0.5 {
+        p.used = true
+        pow = 6.9 + run.spd * 0.22 + run.boost * 0.25
+        run.vy = pow
+        run.air_t = 0.001
+        run.launched = true
+        hear(run, "hop", 0.0)
+        hear(run, "splash", 0.5)
+        burst(run, "splash", run.x, 0.35, run.z + 1.6, 26)
+        burst(run, "foam", p.x, 0.5, p.z + 2.2, 18)
+        ring(run, "ring_white", run.x, run.z + 1.0, 4.0)
+        shake(run, 0.28)
+        say(run, "LAUNCH!", run.x, 2.2, run.z + 1.0, juice.GOOD)
+    }
+}
+
+star_rule(run: *Run, p: *Piece, dz: float) {
+    if p.used || dz > 26.0 || dz < -3.0 { return }
+    if num.abs(dz) < 2.2 && num.abs(run.x - p.x) < 2.4 && num.abs(run.y + 1.1 - p.y) < 2.2 {
+        p.used = true
+        if !run.attract {
+            run.combo = run.combo + 1
+            run.best_combo = num.most_int(run.best_combo, run.combo)
+        }
+        bump_run(run, 2)
+        v = num.round(120.0 * (run.mult as float))
+        run.score = run.score + v
+        say(run, "+${v}", p.x, p.y, p.z, juice.GOOD)
+        hear(run, "gate", 0.0)
+        burst(run, "gold", p.x, p.y, p.z, 16)
+        ring(run, "ring_gold", p.x, p.z, 2.6)
+    }
+}
+
+crate_rule(run: *Run, p: *Piece, dz: float) {
+    if p.used || dz > 40.0 || dz < -3.0 { return }
+    if num.abs(dz) < 2.0 && num.abs(run.x - p.x) < 2.2 && run.y < 1.6 {
+        p.used = true
+        hear(run, "boost", 0.0)
+        ring(run, "ring_gold", p.x, p.z, 4.0)
+        burst(run, "gold", p.x, 0.9, p.z, 20)
+        if run.hull < rules.MAX_HULL && !run.attract {
+            run.hull = run.hull + 1
+            say(run, "HULL REPAIRED", p.x, 2.2, p.z, juice.GOOD)
+        } else {
+            say(run, "SUPPLY +${add_score(run, 250)}", p.x, 2.2, p.z, juice.GOOD)
+        }
+        bump_run(run, 1)
+        run.boost = num.least(5.2, run.boost + 1.6)
+    }
+}
+
+boost_rule(run: *Run, p: *Piece, dz: float) {
+    if p.used { return }
+    if num.abs(dz) < 3.0 && num.abs(run.x - p.x) < 2.6 {
+        p.used = true
+        run.boost = 5.6
+        run.spd = run.spd + 2.4
+        hear(run, "boost", 0.0)
+        say(run, "CURRENT +${add_score(run, 40)}", run.x, 2.4, run.z + 2.0, juice.GOOD)
+        bump_run(run, 1)
+        burst(run, "foam", run.x, 0.4, run.z, 18)
+        ring(run, "ring_cyan", run.x, run.z, 5.0)
+        shake(run, 0.2)
+    }
+}
+
+lane_rule(run: *Run, p: *Piece, d: float) {
+    if run.z > p.z && run.z < p.z1 && num.abs(run.x - p.x) < 2.6 {
+        run.in_lane = true
+        run.boost = num.least(5.6, run.boost + 2.6 * d)
+        if p.t == 0.0 || run.t - p.t > 1.2 {
+            p.t = run.t + 0.001
+            _v = add_score(run, 30)
+            bump_run(run, 1)
+            say(run, "SLIPSTREAM", run.x, 2.3, run.z + 2.0, juice.GOOD)
+            hear(run, "boost", 0.0)
+            ring(run, "ring_green", run.x, run.z, 4.0)
+            shake(run, 0.16)
+        }
+    }
+}
+
+cross_rule(run: *Run, p: *Piece, dz: float) -> float {
+    if dz > 6.5 || dz < -6.5 || run.y >= 0.9 { return 0.0 }
+    return p.dir * (1.0 - num.abs(dz) / 6.5) * 11.5
+}
+
+gem_rule(run: *Run, p: *Piece, dz: float) {
+    if p.used || dz > 44.0 || dz < -3.0 { return }
+    if num.abs(dz) < 2.2 && num.abs(run.x - p.x) < 2.3 && run.y < 2.2 {
+        p.used = true
+        r = river_of(run)
+        hear(run, "gate", 0.0)
+        hear(run, "tick", 0.0)
+        ring(run, "ring_cyan", p.x, p.z, 4.2)
+        burst(run, "cyan", p.x, 1.4, p.z, 22)
+        run.time_left = num.least(run.time_left + 5.0, rules.gem_cap(r))
+        say(run, "+5s  GEM +${add_score(run, 80)}", p.x, 2.2, p.z, juice.GOOD)
+        if playing(run) { call(run, "+5 SECONDS", juice.GOOD) }
+        kick_to(run, 0.7)
+        bump_run(run, 1)
+    }
+}
+
+spike_rule(run: *Run, p: *Piece, dz: float) {
+    if dz > 4.0 || dz < -4.0 { return }
+    dx = p.x - run.x
+    rr = p.r + 1.2
+    if dx * dx + dz * dz < rr * rr && run.y < 1.1 {
+        dd = num.most(0.4, sqrt(dx * dx + dz * dz))
+        run.x = run.x - dx / dd * 1.5
+        hurt(run, "A spike reef tore the raft open!")
+    }
+}
+
+narrows_rule(run: *Run, p: *Piece, dz: float, d: float) {
+    if dz > 60.0 || dz < -6.0 { return }
+    if dz < 52.0 { teach(run, T_NARROWS, "THE NARROWS - THREAD THE GAP") }
+    if num.abs(dz) < 16.0 && run.y < 1.2 {
+        off = run.x - p.x
+        want = num.most(0.0, num.abs(off) - (p.gap * 0.5 - 0.6))
+        if want > 0.0 { run.vx = run.vx - num.sign(off) * want * 0.9 * d * 6.0 }
+    }
+    if !p.passed && dz <= 0.4 {
+        p.passed = true
+        if run.attract { return }
+        if num.abs(run.x - p.x) < p.gap * 0.5 - 0.75 {
+            pts = add_score(run, 220)
+            bump_run(run, 2)
+            hear(run, "gate", 0.0)
+            kick_to(run, 0.8)
+            ring(run, "ring_green", p.x, p.z, 4.6)
+            burst(run, "green", run.x, 1.0, run.z, 20)
+            say(run, "THREADED +${pts}", run.x, 2.6, run.z, juice.GOOD)
+            call(run, "THREADED THE NARROWS!", juice.GOOD)
+            run.boost = num.least(5.6, run.boost + 1.2)
+        } else {
+            s2 = num.sign(run.x - p.x)
+            if s2 == 0.0 { s2 = 1.0 }
+            run.x = p.x + s2 * (p.gap * 0.5 - 0.9)
+            run.vx = 0.0 - s2 * 4.0
+            hurt(run, "The narrows slammed you into the wall!")
+        }
+    }
+}
+
+salmon_rule(run: *Run, p: *Piece, dz: float, d: float) {
+    if dz > 56.0 || dz < -8.0 { return }
+    if dz < 44.0 { teach(run, T_SALMON, "SALMON JUMPING - KEEP OUT OF THE AIR") }
+    p.ph = p.ph + d * p.sp
+    u = p.ph - (p.ph as int) as float
+    air = sin(PI * u)
+    px = p.cx + p.dir * (0.0 - 1.0 + 2.0 * u) * p.span * 0.5
+    py = air * 2.55 - 0.35
+    p.x = px
+    p.y = py
+    p.t2 = air
+    is_air = air > 0.25
+    if is_air != p.on {
+        p.on = is_air
+        if dz < 44.0 && dz > -6.0 {
+            ring(run, "ring_white", px, p.z, 2.4)
+            burst(run, "foam", px, 0.2, p.z, 10)
+        }
+    }
+    if num.abs(dz) < 2.1 && py < 1.5 && num.abs(run.x - px) < 1.5 && run.flip <= 0 && playing(run) && run.t - p.t > 1.5 {
+        p.t = run.t
+        p.hit = true
+        hear(run, "hit", 0.0)
+        hear(run, "splash", 0.5)
+        shake(run, 0.5)
+        kick_to(run, 0.7)
+        run.boost = 0.0
+        run.combo = 0
+        run.chain = num.most_int(0, run.chain - 2)
+        run.mult = rules.multiplier(run.chain)
+        run.time_left = num.most(0.5, run.time_left - 2.0)
+        burst(run, "chip", px, 0.9, p.z, 22)
+        ring(run, "ring_red", px, p.z, 4.0)
+        say(run, "SALMON!  -2s", run.x, 2.4, run.z, juice.BAD)
+        juice.flash(fx_of(run))
+    }
+}
+
+slide_rule(run: *Run, p: *Piece, d: float, dt: float) {
+    c = course_of(run)
+    r = river_of(run)
+    if !p.active {
+        if !p.done && !p.seen && run.z > p.z - 4.0 {
+            p.seen = true
+            p.active = true
+            p.t = 0.0
+            p.zp = run.z - 27.0
+            p.x = course.river_x(c, p.zp)
+            p.y = 0.0
+            if playing(run) {
+                call(run, "ROCKSLIDE!", juice.BAD)
+                hear(run, "whirl", 0.0)
+                hear(run, "hit", 0.0)
+                shake(run, 0.55)
+                say(run, "BEHIND YOU!", run.x, 2.8, run.z - 6.0, juice.BAD)
+            }
+        }
+        return
+    }
+    p.t = p.t + d
+    gap = run.z - p.zp
+    boost_ph = num.most(0.0, 1.0 - p.t / 7.5)
+    p.zp = p.zp + (r.flow * 0.9 + 4.6 * boost_ph + run.spd * 0.10) * d
+    p.x = p.x + (course.river_x(c, p.zp) - p.x) * num.least(1.0, d * 3.0)
+    p.y = p.y + d * (3.2 + boost_ph * 3.0)
+    if gap < run.slide_gap { run.slide_gap = gap }
+    near = num.most(0.0, 1.0 - num.most(0.0, gap) / 22.0)
+    if near > 0.15 && playing(run) { shake(run, near * 0.30) }
+    dx = p.x - run.x
+    dzz = p.zp - run.z
+    rr = p.r + 1.5
+    if dx * dx + dzz * dzz < rr * rr && run.y < p.r * 0.9 && !p.hit {
+        p.hit = true
+        run.x = run.x - num.sign(dx) * 1.8
+        hurt(run, "A boulder came down the canyon!")
+        burst(run, "chip", p.x, 1.0, p.zp, 30)
+    }
+    if !p.hit && gap > 30.0 {
+        p.hit = true
+        p.active = false
+        p.done = true
+        if playing(run) {
+            pts = add_score(run, 300)
+            bump_run(run, 2)
+            say(run, "OUTRAN IT +${pts}", run.x, 2.8, run.z, juice.GOOD)
+            call(run, "OUTRAN THE ROCKSLIDE!", juice.GOOD)
+            hear(run, "boost", 0.0)
+            kick_to(run, 0.6)
+        }
+    }
+    if p.t > 16.0 {
+        p.active = false
+        p.done = true
+    }
+}
+
+dam_rule(run: *Run, p: *Piece, dz: float) {
+    if dz > 64.0 || dz < -7.0 { return }
+    if dz < 52.0 { teach(run, T_JAM, "LOG JAM - HOP IT!") }
+    if !p.hit && !p.passed && num.abs(dz) < DAM_ZONE && run.y < DAM_CLEAR {
+        p.hit = true
+        run.boost = 0.0
+        hurt(run, "You speared straight into the log jam!")
+        burst(run, "chip", run.x, 1.0, run.z, 24)
+    }
+    if !p.passed && dz <= 0.2 {
+        p.passed = true
+        if !p.hit && playing(run) {
+            pts = add_score(run, 190)
+            bump_run(run, 2)
+            hear(run, "boost", 0.0)
+            kick_to(run, 0.7)
+            run.boost = num.least(5.6, run.boost + 0.9)
+            ring(run, "ring_gold", run.x, run.z, 4.6)
+            burst(run, "gold", run.x, 1.2, run.z, 26)
+            say(run, "CLEARED THE JAM +${pts}", run.x, 2.7, run.z, juice.GOOD)
+            call(run, "CLEARED IT!", juice.GOOD)
+        }
+    }
+}
+
+eddy_rule(run: *Run, p: *Piece, dz: float, d: float, dt: float) {
+    if dz > 70.0 || dz < -16.0 { return }
+    dx = p.x - run.x
+    d2 = dx * dx + dz * dz
+    rr = p.r
+    if d2 < rr * rr && run.y < 1.3 {
+        dd = num.most(0.8, sqrt(d2))
+        k = 1.0 - dd / rr
+        if !p.on {
+            p.on = true
+            p.t = 0.0
+            teach(run, T_EDDY, "EDDY! PADDLE OUT OF THE SPIN")
+            hear(run, "whirl", 0.0)
+        }
+        p.t = p.t + dt
+        run.vx = run.vx + ((0.0 - dz / dd) * 11.5 + dx / dd * 6.0) * k * d
+        sg = num.sign(dx)
+        if sg == 0.0 { sg = 1.0 }
+        run.vx = run.vx + sg * 3.2 * k * d
+        run.boost = num.most(0.0, run.boost - k * 2.0 * d)
+        run.spd = num.most(4.5, run.spd - k * 4.2 * d)
+        run.lean = run.lean + sg * k * 0.5 * d
+        shake(run, k * 0.18)
+    } else if p.on && d2 > (rr + 2.6) * (rr + 2.6) {
+        p.on = false
+        if !p.hit && p.t > 0.5 && playing(run) {
+            p.hit = true
+            pts = add_score(run, 160)
+            bump_run(run, 2)
+            hear(run, "gate", 0.0)
+            say(run, "SPUN FREE +${pts}", run.x, 2.5, run.z, juice.GOOD)
+            ring(run, "ring_cyan", run.x, run.z, 4.2)
+        }
+    }
+}
+
+drop_rule(run: *Run, p: *Piece, dz: float) {
+    if dz > 64.0 || dz < -10.0 { return }
+    if dz < 56.0 { teach(run, T_DROP, "THE DROP - STEER STRAIGHT") }
+    if !p.used && dz < 0.6 && dz > -3.0 && num.abs(run.x - p.x) < 3.6 && run.y < 1.4 {
+        p.used = true
+        run.vy = 9.4 + run.spd * 0.24 + run.boost * 0.22
+        run.air_t = 0.001
+        run.launched = true
+        hear(run, "hop", 0.0)
+        hear(run, "splash", 0.5)
+        hear(run, "boost", 0.0)
+        burst(run, "splash", run.x, 0.5, run.z + 2.0, 26)
+        ring(run, "ring_white", run.x, run.z + 1.0, 6.0)
+        shake(run, 0.5)
+        kick_to(run, 1.0)
+        pts = add_score(run, 320)
+        bump_run(run, 2)
+        say(run, "THE DROP! +${pts}", run.x, 3.0, run.z + 1.0, juice.GOOD)
+        call(run, "SEND IT!", juice.GOOD)
+    }
+}
+
+// A geyser's breath: where it is in its cycle, 0 to 1.
+spout_blast(ph: float) -> float {
+    if ph < 0.74 { return 0.0 }
+    return num.least(1.0, num.least((ph - 0.74) / 0.085, (1.0 - ph) / 0.11))
+}
+
+spout_swell(ph: float) -> float {
+    if ph > 0.55 && ph < 0.74 { return (ph - 0.55) / 0.19 }
+    return 0.0
+}
+
+spout_rule(run: *Run, p: *Piece, dz: float, d: float, dt: float) {
+    if dz < -16.0 || dz > 90.0 { return }
+    p.ph = p.ph + dt / p.per
+    p.ph = p.ph - (p.ph as int) as float
+    e = spout_blast(p.ph)
+    p.t = e
+    p.t2 = spout_swell(p.ph)
+    p.on = e > 0.30
+    if dz > 10.0 && dz < 40.0 && playing(run) { teach(run, T_GEYSER, "GEYSER AHEAD - HIT THE BEAT") }
+    if p.on && !p.prev && dz < 52.0 && dz > -8.0 {
+        hear(run, "geyser", num.most(0.12, 1.0 - num.abs(dz) / 52.0))
+        shake(run, 0.16 * num.most(0.0, 1.0 - num.abs(dz) / 52.0))
+    }
+    // clip the rim and it bites
+    if p.on && e > 0.35 && playing(run) && num.abs(dz) < 2.6 {
+        adx = num.abs(run.x - p.x)
+        if adx > p.r * 0.95 && adx < p.r * 2.5 && (p.zp == 0.0 || run.t - p.zp > 0.6) {
+            p.zp = run.t
+            sg = num.sign(run.x - p.x)
+            if sg == 0.0 { sg = 1.0 }
+            run.vx = run.vx + sg * 5.2
+            run.boost = num.most(0.2, run.boost * 0.55)
+            shake(run, 0.34)
+            kick_to(run, 0.5)
+            burst(run, "foam", p.x + sg * p.r, 0.7, p.z, 16)
+            ring(run, "ring_cyan", p.x + sg * p.r * 1.2, p.z, 2.6)
+            say(run, "SCALDED RIM", run.x, 2.6, run.z, juice.BAD)
+            hear(run, "rim", 0.0)
+        }
+    }
+    p.prev = p.on
+    if p.on && e > 0.4 && !p.hit && dz < 2.4 && dz > -2.8 && num.abs(run.x - p.x) < p.r + 0.9 && run.y < 2.6 && playing(run) {
+        p.hit = true
+        run.vy = 10.2 + run.spd * 0.10 + run.boost * 0.12
+        run.air_t = 0.001
+        run.launched = true
+        pts = add_score(run, 150)
+        bump_run(run, 2)
+        call(run, "SPOUT! +${pts}", juice.GOOD)
+        say(run, "GEYSER", p.x, 3.4, p.z, juice.GOOD)
+        burst(run, "splash", p.x, 1.0, p.z, 42)
+        ring(run, "ring_cyan", p.x, p.z, 6.0)
+        ring(run, "ring_white", p.x, p.z, 3.4)
+        shake(run, 0.42)
+        kick_to(run, 1.0)
+        juice.flash(fx_of(run))
+        hear(run, "boost", 0.0)
+        hear(run, "splash", 0.5)
+        hear(run, "geyser", 1.0)
+    }
+}
+
+// ── How a run ends ─────────────────────────────────────────────────────
+
+win(run: *Run) {
+    if run.state != PLAY { return }
+    run.state = WON
+    r = river_of(run)
+    hear(run, "win", 0.0)
+    shake(run, 0.5)
+    k = 0
+    while k < 7 {
+        burst(run, "confetti", run.x + (rng.unit(gen_of(run)) - 0.5) * 10.0, 1.0 + rng.unit(gen_of(run)) * 4.0, run.z + 4.0 + rng.unit(gen_of(run)) * 10.0, 22)
+        k = k + 1
+    }
+    ring(run, "ring_gold", run.x, run.z, 7.0)
+    run.why = "FINISH!"
+    if r.hot { run.why = "TARGET SMASHED!" }
+}
+
+lose(run: *Run, why: string) {
+    if run.state != PLAY { return }
+    run.state = LOST
+    run.why = why
+    hear(run, "fail", 0.0)
+    shake(run, 0.9)
+    kick_to(run, 1.4)
+    burst(run, "splash", run.x, 0.6, run.z, 30)
+}
+
+// What the finished or failed run is worth, and its stars.
+total(run: *Run) -> int {
+    return rules.end_score(run.score, run.time_left, run.hull)
+}
+
+stars(run: *Run) -> int {
+    r = river_of(run)
+    if r.hot { return rules.hot_stars(run.score) }
+    if r.gauntlet { return rules.gauntlet_stars(run.max_z) }
+    return rules.river_stars(r, run.gates, run.hits)
+}
+
+// How far along the river, 0 to 1.
+progress(run: *Run) -> float {
+    r = river_of(run)
+    return num.clamp(run.z / (r.len as float), 0.0, 1.0)
+}
+
+// The geysers ridden.
+geysers_ridden(run: *Run) -> int {
+    c = course_of(run)
+    n = 0
+    i = 0
+    while i < course.piece_count(c) {
+        p = course.piece_at(c, i)
+        if p.kind == course.SPOUT && p.hit { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The next gate not yet passed, or null.
+next_gate(run: *Run) -> *Piece {
+    c = course_of(run)
+    i = 0
+    while i < course.piece_count(c) {
+        p = course.piece_at(c, i)
+        if p.kind == course.GATE && !p.passed && p.z > run.z { return p }
+        i = i + 1
+    }
+    return null
+}

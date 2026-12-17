@@ -1,0 +1,148 @@
+// rapids.pilot: a player made of rules, for the demos and the tests. It looks
+// ahead down the river and picks a line (a gate's middle, a narrows' gap, a
+// kicker's face, a geyser on its beat; round a rock, a spike, a whirlpool, an
+// eddy), strokes in the alternating rhythm that builds boost (leaning one
+// side for a moment when it has to move over), hops a log, a drifter or a
+// jam, and mashes when it has capsized. It returns a Pad, as the keys would.
+
+import std.list
+import kit.num
+import rapids.rules
+import rapids.course
+import rapids.course (Course, Piece)
+import rapids.sim
+import rapids.sim (Run, Pad)
+
+extern sin(x: float) -> float
+
+// What a pilot is told to attempt, so a demo can ask it for a part of a run.
+struct Plan {
+    skill: float               // 1.0 clean line; less wanders and mistimes
+    hops: bool
+    seek_air: bool             // take the kickers and the geysers
+}
+
+plan() -> *Plan {
+    p = heap.new(Plan)
+    p.skill = 1.0
+    p.hops = true
+    p.seek_air = true
+    return p
+}
+
+// How far a piece is from the raft's line if it keeps going straight to x.
+clear_of(x: float, p: *Piece, room: float) -> bool {
+    d = x - p.x
+    if d < 0.0 { d = 0.0 - d }
+    return d >= room
+}
+
+// The line to take: an x across the river.
+line(run: *Run, pl: *Plan) -> float {
+    c = sim.course_of(run)
+    hw = c.hw
+    base = course.river_x(c, run.z + 22.0)
+    want = base
+    ng = sim.next_gate(run)
+    if ng != null && ng.z - run.z < 70.0 { want = ng.x }
+    n = course.piece_count(c)
+    i = 0
+    while i < n {
+        p = course.piece_at(c, i)
+        dz = p.z - run.z
+        if dz > 55.0 { i = n }
+        if i < n && dz > -2.0 {
+            k = p.kind
+            if k == course.NARROWS && dz < 50.0 { want = p.x }
+            if pl.seek_air && k == course.RAMP && !p.used && dz < 45.0 && dz > 4.0 { want = p.x }
+            if pl.seek_air && k == course.DROP && !p.used && dz < 45.0 && dz > 4.0 { want = p.x }
+            if k == course.GEM && !p.used && dz < 40.0 && dz > 4.0 && num.abs(p.x - want) < 5.0 { want = p.x }
+            if k == course.CRATE && !p.used && dz < 40.0 && dz > 4.0 && num.abs(p.x - want) < 4.0 && run.hull < 3 { want = p.x }
+            if k == course.BOOST && !p.used && dz < 36.0 && dz > 4.0 && num.abs(p.x - want) < 6.0 { want = p.x }
+            if pl.seek_air && k == course.SPOUT && dz > 3.0 && dz < 60.0 {
+                eta = dz / num.most(6.0, run.spd)
+                ph = p.ph + eta / p.per
+                ph = ph - (ph as int) as float
+                if sim.spout_blast(ph) > 0.5 { want = p.x } else if num.abs(want - p.x) < p.r + 3.2 {
+                    want = p.x + num.sign(want - p.x + 0.01) * (p.r + 3.4)
+                }
+            }
+        }
+        i = i + 1
+    }
+    // keep clear of what hurts
+    pass = 0
+    while pass < 2 {
+        i = 0
+        while i < n {
+            p = course.piece_at(c, i)
+            dz = p.z - run.z
+            if dz > 42.0 { i = n }
+            if i < n && dz > -1.0 {
+                k = p.kind
+                room = 0.0
+                if k == course.ROCK { room = p.r + 2.9 }
+                if k == course.SPIKE { room = p.r + 2.6 }
+                if k == course.WHIRL { room = 6.0 }
+                if k == course.EDDY { room = p.r + 2.0 }
+                if k == course.DRIFT { room = 0.0 }
+                if room > 0.0 && !clear_of(want, p, room) {
+                    side = num.sign(want - p.x)
+                    if side == 0.0 { side = num.sign(c.hw - p.x) }
+                    want = p.x + side * room
+                }
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    lim = hw - 2.4
+    cx = course.river_x(c, run.z)
+    return num.clamp(want, cx - lim, cx + lim)
+}
+
+// Whether to hop now.
+should_hop(run: *Run, pl: *Plan) -> bool {
+    if !pl.hops || run.y > 0.05 || run.flip > 0 { return false }
+    c = sim.course_of(run)
+    n = course.piece_count(c)
+    spd = num.most(8.0, run.spd)
+    i = 0
+    while i < n {
+        p = course.piece_at(c, i)
+        dz = p.z - run.z
+        if dz > 16.0 { return false }
+        if dz > 0.0 && !p.hit {
+            if p.kind == course.DAM && !p.passed && dz < spd * 0.427 && dz > spd * 0.427 - 0.9 { return true }
+            if p.kind == course.LOG && num.abs(run.x - p.x) < p.len * 0.5 + 1.2 && dz < spd * 0.425 && dz > spd * 0.425 - 0.9 { return true }
+            if p.kind == course.DRIFT && num.abs(run.x - p.x) < p.len * 0.5 + 1.4 && dz < spd * 0.425 && dz > spd * 0.425 - 0.9 { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The pad for this step.
+drive(run: *Run, pl: *Plan, pd: *Pad) {
+    pd.left = false
+    pd.right = false
+    pd.hop = false
+    pd.hold_left = false
+    pd.hold_right = false
+    if run.state != sim.PLAY { return }
+    gap = 0.34
+    if run.flip > 0 { gap = 0.11 }
+    if should_hop(run, pl) { pd.hop = true }
+    if run.t - run.pilot_at < gap { return }
+    want = line(run, pl)
+    err = want - run.x
+    // a lean: two strokes the same side when far off line; else alternate
+    side = 1
+    if run.last_side == 1 { side = -1 }
+    if num.abs(err) > 0.9 {
+        if err > 0.0 { side = 1 } else { side = -1 }
+    }
+    // in the air: keep the rhythm going to spin
+    run.pilot_at = run.t
+    if side < 0 { pd.left = true } else { pd.right = true }
+}

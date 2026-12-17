@@ -1,0 +1,457 @@
+// rapids.course: the river laid out. Its centreline (two sines, as the
+// original had them), and every set piece placed down it from a seed: gates
+// first, then the rest, each re-rolled until it is clear of the big ones (a
+// log jam, a drop, a geyser, the narrows, an eddy, a rockslide's start keep
+// 34 m of river to themselves). Pure: the same river and seed make the same
+// course, and the view and the rules both read this one list.
+
+import std.list
+import kit.rng
+import kit.rng (KitRng)
+import rapids.rules
+import rapids.rules (River)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const GATE = 0
+const ROCK = 1
+const LOG = 2
+const DRIFT = 3
+const RAMP = 4
+const STAR = 5
+const CRATE = 6
+const WHIRL = 7
+const BOOST = 8
+const LANE = 9
+const CROSS = 10
+const GEM = 11
+const SPIKE = 12
+const NARROWS = 13
+const SALMON = 14
+const SLIDE = 15
+const DAM = 16
+const EDDY = 17
+const DROP = 18
+const SPOUT = 19
+const KINDS = 20
+
+// How far the big pieces keep from each other, metres of river.
+const ROOM = 34.0
+
+// One thing in the river. A piece uses the fields its kind needs.
+struct Piece {
+    kind: int
+    x: float
+    z: float
+    y: float
+    r: float                   // radius (rock, spike, eddy, spout, slide)
+    len: float                 // length across (log, drifter), width (jam)
+    gap: float                 // the narrows' opening
+    z1: float                  // a lane's far end
+    dir: float                 // a side: -1 or 1
+    span: float                // a salmon's reach across
+    ph: float                  // a phase or breath, 0 to 1 or radians
+    per: float                 // a breath's period
+    sp: float                  // a speed
+    amp: float                 // a drifter's sweep
+    cx: float                  // the centre a sweep is about
+    used: bool
+    hit: bool
+    passed: bool
+    seen: bool
+    active: bool
+    done: bool
+    on: bool
+    prev: bool
+    t: float
+    t2: float
+    zp: float                  // a rockslide's own place
+    id: int
+}
+
+struct Course {
+    river: ptr                 // *River
+    items: ptr                 // list of *Piece, by z
+    seed: int
+    len: float
+    hw: float
+    b1: float
+    b2: float
+    counts: ptr                // int[KINDS]
+}
+
+// ── The centreline ─────────────────────────────────────────────────────
+
+river_x(c: *Course, z: float) -> float {
+    return c.b1 * sin(z * 0.0175) + c.b2 * sin(z * 0.0069 + 2.1)
+}
+
+river_d(c: *Course, z: float) -> float {
+    return c.b1 * 0.0175 * cos(z * 0.0175) + c.b2 * 0.0069 * cos(z * 0.0069 + 2.1)
+}
+
+heading(c: *Course, z: float) -> float { return atan(river_d(c, z)) }
+
+// ── Counting and reading ───────────────────────────────────────────────
+
+count_of(c: *Course, kind: int) -> int {
+    k = c.counts as int[]
+    return k[kind]
+}
+
+piece_count(c: *Course) -> int { return list.size(c.items) }
+piece_at(c: *Course, i: int) -> *Piece { return list.get_raw(c.items, i) as *Piece }
+
+// The nth piece of a kind (in z order), or null.
+nth(c: *Course, kind: int, n: int) -> *Piece {
+    seen = 0
+    i = 0
+    while i < list.size(c.items) {
+        p = piece_at(c, i)
+        if p.kind == kind {
+            if seen == n { return p }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    return null
+}
+
+river_of(c: *Course) -> *River { return c.river as *River }
+
+// ── Placing ────────────────────────────────────────────────────────────
+
+fresh(c: *Course, kind: int, x: float, z: float) -> *Piece {
+    p = heap.new(Piece)
+    p.kind = kind
+    p.x = x
+    p.z = z
+    p.id = list.size(c.items)
+    list.add_raw(c.items, p as ptr)
+    k = c.counts as int[]
+    k[kind] = k[kind] + 1
+    return p
+}
+
+is_big(kind: int) -> bool {
+    return kind == DAM || kind == NARROWS || kind == DROP || kind == SPOUT || kind == EDDY || kind == SLIDE
+}
+
+// Whether z is at least `room` from every piece of the listed big kinds.
+room_at(c: *Course, z: float, a: int, b: int, room: float) -> bool {
+    i = 0
+    while i < list.size(c.items) {
+        p = piece_at(c, i)
+        if p.kind == a || p.kind == b {
+            d = p.z - z
+            if d < 0.0 { d = 0.0 - d }
+            if d < room { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// A z for a big piece: the first of 24 tries that is clear of the others.
+roomy_z(c: *Course, g: *KitRng, lo: float, hi: float, kind: int, other: int, room: float) -> float {
+    z = rng.between(g, lo, hi)
+    tries = 0
+    while tries < 24 && !room_at(c, z, kind, other, room) {
+        z = rng.between(g, lo, hi)
+        tries = tries + 1
+    }
+    return z
+}
+
+near_gate(c: *Course, x: float, z: float) -> bool {
+    i = 0
+    while i < list.size(c.items) {
+        p = piece_at(c, i)
+        if p.kind == GATE {
+            dz = p.z - z
+            dx = p.x - x
+            if dz < 0.0 { dz = 0.0 - dz }
+            if dx < 0.0 { dx = 0.0 - dx }
+            if dz < 14.0 && dx < 5.0 { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The course for a river and a seed.
+build(r: *River, seed: int) -> *Course {
+    c = heap.new(Course)
+    c.river = r as ptr
+    c.items = list.new()
+    c.seed = seed
+    c.len = r.len as float
+    c.hw = r.hw
+    c.b1 = r.b1
+    c.b2 = r.b2
+    c.counts = calloc(KINDS, 4)
+    g = rng.seeded(seed * 7919 + r.id * 101 + r.len)
+    len = c.len
+    hw = r.hw
+    // gates: the first lands about five seconds in
+    i = 0
+    while i < r.gates {
+        z = 56.0 + (i as float) * ((len - 108.0) / (r.gates as float))
+        x = river_x(c, z) + rng.between(g, 0.0 - hw * 0.45, hw * 0.45)
+        _p = fresh(c, GATE, x, z)
+        i = i + 1
+    }
+    i = 0
+    while i < r.rocks {
+        lo = 62.0
+        if i < 3 { lo = 30.0 }
+        z = rng.between(g, lo, len - 40.0)
+        x = river_x(c, z) + rng.between(g, 0.0 - hw + 1.6, hw - 1.6)
+        s = rng.between(g, 0.85, 1.55)
+        if !near_gate(c, x, z) {
+            p = fresh(c, ROCK, x, z)
+            p.r = s * 0.95
+            p.sp = s
+            p.ph = rng.between(g, 0.0, 6.28)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < r.logs {
+        z = rng.between(g, 70.0, len - 50.0)
+        ln = rng.between(g, 0.85, 1.0) * 2.0 * hw * 0.62
+        x = river_x(c, z) + rng.between(g, -1.0, 1.0) * (hw - ln * 0.5 - 2.0)
+        p = fresh(c, LOG, x, z)
+        p.len = ln
+        p.ph = rng.between(g, -0.22, 0.22)
+        i = i + 1
+    }
+    i = 0
+    while i < r.drifters {
+        z = rng.between(g, 90.0, len - 60.0)
+        cx = river_x(c, z)
+        ln = rng.between(g, 0.55, 0.8) * 2.0 * hw * 0.5
+        p = fresh(c, DRIFT, cx + rng.between(g, 0.0 - hw * 0.35, hw * 0.35), z)
+        p.len = ln
+        p.cx = cx
+        p.amp = hw - ln * 0.5 - 1.2
+        if p.amp < 1.5 { p.amp = 1.5 }
+        p.sp = rng.between(g, 0.5, 0.95)
+        if rng.chance(g, 0.5) { p.sp = 0.0 - p.sp }
+        p.ph = rng.between(g, 0.0, 6.28)
+        i = i + 1
+    }
+    i = 0
+    while i < r.kickers {
+        z = rng.between(g, 110.0, len - 90.0)
+        x = river_x(c, z) + rng.between(g, 0.0 - hw * 0.5, hw * 0.5)
+        p = fresh(c, RAMP, x, z)
+        p.dir = heading(c, z)
+        k = 0
+        while k < 3 {
+            st = fresh(c, STAR, x + sin(p.dir) * ((k + 1) as float) * 1.6 + cos(p.dir) * ((k - 1) as float) * 1.4, z + 7.0 + (k as float) * 4.2)
+            st.y = 2.5 + (k as float) * 0.75
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < r.crates {
+        z = rng.between(g, 100.0, len - 70.0)
+        p = fresh(c, CRATE, river_x(c, z) + rng.between(g, 0.0 - hw * 0.7, hw * 0.7), z)
+        p.ph = rng.between(g, 0.0, 6.28)
+        i = i + 1
+    }
+    i = 0
+    while i < r.whirls {
+        z = rng.between(g, 120.0, len - 60.0)
+        p = fresh(c, WHIRL, river_x(c, z) + rng.between(g, 0.0 - hw * 0.5, hw * 0.5), z)
+        p.ph = rng.between(g, 0.0, 6.0)
+        i = i + 1
+    }
+    nb = r.gates
+    if nb < 3 { nb = 3 }
+    i = 0
+    while i < nb {
+        z = rng.between(g, 80.0, len - 60.0)
+        if i == 0 { z = 30.0 + rng.between(g, 0.0, 8.0) }
+        _p = fresh(c, BOOST, river_x(c, z) + rng.between(g, 0.0 - hw * 0.45, hw * 0.45), z)
+        i = i + 1
+    }
+    nl = rules.lane_count(r)
+    i = 0
+    while i < nl {
+        z = rng.between(g, 120.0, len - 70.0)
+        if i == 0 { z = 72.0 + rng.between(g, 0.0, 10.0) }
+        ln = 26.0 + rng.between(g, 0.0, 14.0)
+        p = fresh(c, LANE, river_x(c, z) + rng.between(g, 0.0 - hw * 0.55, hw * 0.55), z - ln * 0.5)
+        p.z1 = z + ln * 0.5
+        i = i + 1
+    }
+    i = 0
+    while i < r.cross {
+        z = rng.between(g, 130.0, len - 80.0)
+        p = fresh(c, CROSS, river_x(c, z) + rng.between(g, -1.5, 1.5), z)
+        p.dir = 1.0
+        if rng.chance(g, 0.5) { p.dir = -1.0 }
+        p.ph = rng.between(g, 0.0, 6.28)
+        i = i + 1
+    }
+    ng = rules.gem_count(r)
+    i = 0
+    while i < ng {
+        z = rng.between(g, 90.0, len - 60.0)
+        p = fresh(c, GEM, river_x(c, z) + rng.between(g, 0.0 - hw * 0.62, hw * 0.62), z)
+        p.ph = rng.between(g, 0.0, 6.28)
+        i = i + 1
+    }
+    i = 0
+    while i < r.spikes {
+        z = rng.between(g, 150.0, len - 60.0)
+        x = river_x(c, z) + rng.between(g, 0.0 - hw + 2.4, hw - 2.4)
+        if !near_gate(c, x, z) {
+            p = fresh(c, SPIKE, x, z)
+            p.r = 1.5
+            p.ph = rng.between(g, 0.0, 6.28)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < r.narrows {
+        z = roomy_z(c, g, 170.0, len - 70.0, NARROWS, DAM, ROOM)
+        p = fresh(c, NARROWS, river_x(c, z) + rng.between(g, -1.0, 1.0), z)
+        p.gap = rng.between(g, 4.0, 5.4)
+        p.ph = rng.between(g, -0.10, 0.10)
+        i = i + 1
+    }
+    i = 0
+    while i < r.salmon {
+        z = rng.between(g, 120.0, len - 60.0)
+        p = fresh(c, SALMON, river_x(c, z), z)
+        p.span = hw * 2.0 - 3.0
+        p.cx = p.x
+        p.ph = rng.between(g, 0.0, 1.0)
+        p.sp = rng.between(g, 0.30, 0.46)
+        p.dir = 1.0
+        if rng.chance(g, 0.5) { p.dir = -1.0 }
+        i = i + 1
+    }
+    i = 0
+    while i < r.slides {
+        z = rng.between(g, 200.0, len - 140.0)
+        p = fresh(c, SLIDE, 0.0, z)
+        p.r = rng.between(g, 2.1, 2.7)
+        i = i + 1
+    }
+    i = 0
+    while i < r.dams {
+        z = roomy_z(c, g, 160.0, len - 80.0, DAM, NARROWS, ROOM)
+        p = fresh(c, DAM, river_x(c, z), z)
+        p.len = hw * 2.0
+        i = i + 1
+    }
+    i = 0
+    while i < r.eddies {
+        z = roomy_z(c, g, 130.0, len - 70.0, EDDY, DAM, ROOM)
+        side = 1.0
+        if rng.chance(g, 0.5) { side = -1.0 }
+        p = fresh(c, EDDY, river_x(c, z) + side * rng.between(g, hw * 0.16, hw * 0.34), z)
+        p.r = rng.between(g, 3.0, 3.9)
+        p.dir = side
+        i = i + 1
+    }
+    i = 0
+    while i < r.drops {
+        z = roomy_z(c, g, 180.0, len - 100.0, DROP, SALMON, 30.0)
+        x = river_x(c, z) + rng.between(g, 0.0 - hw * 0.34, hw * 0.34)
+        _p = fresh(c, DROP, x, z)
+        k = 0
+        while k < 3 {
+            st = fresh(c, STAR, x + ((k - 1) as float) * 1.2, z + 9.0 + (k as float) * 4.0)
+            st.y = 3.0 + (k as float) * 0.8
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < r.spouts {
+        z = roomy_z(c, g, 200.0, len - 90.0, SPOUT, SPOUT, 58.0)
+        p = fresh(c, SPOUT, river_x(c, z) + rng.between(g, 0.0 - hw * 0.40, hw * 0.40), z)
+        p.r = 1.9
+        p.ph = rng.between(g, 0.0, 1.0)
+        p.per = rng.between(g, 3.2, 4.4)
+        i = i + 1
+    }
+    sort_by_z(c)
+    return c
+}
+
+// Insertion sort of the items by z (a lane by its near end).
+sort_by_z(c: *Course) {
+    n = list.size(c.items)
+    i = 1
+    while i < n {
+        j = i
+        while j > 0 {
+            a = piece_at(c, j - 1)
+            b = piece_at(c, j)
+            if a.z > b.z {
+                list.set(c.items, j - 1, b as ptr)
+                list.set(c.items, j, a as ptr)
+            }
+            j = j - 1
+            if j > 0 && piece_at(c, j - 1).z <= piece_at(c, j).z { j = 0 }
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        piece_at(c, i).id = i
+        i = i + 1
+    }
+}
+
+// Every piece made ready for a run: nothing taken, nothing hit.
+reset(c: *Course) {
+    i = 0
+    while i < list.size(c.items) {
+        p = piece_at(c, i)
+        p.used = false
+        p.hit = false
+        p.passed = false
+        p.seen = false
+        p.active = false
+        p.done = false
+        p.on = false
+        p.prev = false
+        p.t = 0.0
+        p.t2 = 0.0
+        i = i + 1
+    }
+}
+
+kind_name(k: int) -> string {
+    if k == GATE { return "gate" }
+    if k == ROCK { return "rock" }
+    if k == LOG { return "log" }
+    if k == DRIFT { return "drifter" }
+    if k == RAMP { return "kicker" }
+    if k == STAR { return "star" }
+    if k == CRATE { return "crate" }
+    if k == WHIRL { return "whirlpool" }
+    if k == BOOST { return "current" }
+    if k == LANE { return "lane" }
+    if k == CROSS { return "cross-current" }
+    if k == GEM { return "gem" }
+    if k == SPIKE { return "spike" }
+    if k == NARROWS { return "narrows" }
+    if k == SALMON { return "salmon" }
+    if k == SLIDE { return "rockslide" }
+    if k == DAM { return "strainer" }
+    if k == EDDY { return "eddy" }
+    if k == DROP { return "drop" }
+    return "geyser"
+}
