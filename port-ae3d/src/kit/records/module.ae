@@ -1,0 +1,137 @@
+// kit.records: bests where LOWER is better: a track's fastest time, a
+// hole's fewest strokes. kit.campaign keeps its scores as the highest and
+// its format is fixed, so these live beside it in `<game>.records`, a slot a
+// level (or a track, or a hole); 0 slots played means no best yet.
+//
+//     r = records.open("hayrun", 12)          // loaded if the file is there
+//     w = records.record(r, 3, 41.27)          // a run finished in 41.27 s
+//     if w.new_best { ... w.beat_by seconds faster than the old best ... }
+//     records.save(r)
+//
+// Kept to a thousandth (a time in milliseconds), so what is read back is
+// what was written.
+
+import std.fs
+import std.string
+
+extern calloc(count: int, size: int) -> ptr
+
+struct KitRecords {
+    game: string
+    path: string
+    slots: int
+    ms: ptr                 // int[slots]: the best in thousandths, 0 = none yet
+}
+
+// What recording a run changed.
+struct KitBest {
+    new_best: bool          // the first run of a slot, or faster than its best
+    first: bool             // the first run of the slot
+    beat_by: float          // by how much it beat the old best (0 the first time)
+    best: float             // the slot's best now
+}
+
+fresh(game: string, slots: int) -> *KitRecords {
+    r = heap.new(KitRecords)
+    r.game = game
+    r.path = "${game}.records"
+    r.slots = slots
+    r.ms = calloc(slots, 4)
+    return r
+}
+
+open(game: string, slots: int) -> *KitRecords {
+    r = fresh(game, slots)
+    text, err = fs.read(r.path)
+    if err == "" { read(r, text) }
+    return r
+}
+
+thousandths(v: float) -> int {
+    if v < 0.0 { return 0 }
+    return (v * 1000.0 + 0.5) as int
+}
+
+// Whether the slot has a best at all.
+played(r: *KitRecords, i: int) -> bool {
+    if i < 0 || i >= r.slots { return false }
+    return (r.ms as int[])[i] > 0
+}
+
+// The slot's best, 0 when none.
+best(r: *KitRecords, i: int) -> float {
+    if i < 0 || i >= r.slots { return 0.0 }
+    return ((r.ms as int[])[i] as float) / 1000.0
+}
+
+// A run folded in: kept if it is the first or lower than the best.
+record(r: *KitRecords, i: int, value: float) -> KitBest {
+    w = KitBest { new_best: false, first: false, beat_by: 0.0, best: 0.0 }
+    if i < 0 || i >= r.slots { return w }
+    t = thousandths(value)
+    if t <= 0 { return w }
+    arr = r.ms as int[]
+    was = arr[i]
+    if was == 0 {
+        arr[i] = t
+        w.new_best = true
+        w.first = true
+    } else if t < was {
+        arr[i] = t
+        w.new_best = true
+        w.beat_by = ((was - t) as float) / 1000.0
+    }
+    w.best = best(r, i)
+    return w
+}
+
+// How many slots have a best.
+count(r: *KitRecords) -> int {
+    n = 0
+    i = 0
+    while i < r.slots {
+        if played(r, i) { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// The bests as text: a line of what it is, then a line a slot.
+write(r: *KitRecords) -> string {
+    out = "${r.game} 1 ${r.slots}\n"
+    i = 0
+    while i < r.slots {
+        out = "${out}${(r.ms as int[])[i]}\n"
+        i = i + 1
+    }
+    return out
+}
+
+// Bests taken from text written by write(); another game's text, or a
+// stray line, is left out, never trusted.
+read(r: *KitRecords, text: string) -> bool {
+    lines = string.split(text, "\n")
+    n = string.array_size(lines)
+    ok = false
+    if n >= 1 {
+        head = string.split(string.array_get(lines, 0), " ")
+        ok = string.array_size(head) >= 3 && string.array_get(head, 0) == r.game
+        string.array_free(head)
+    }
+    if ok {
+        i = 0
+        while i < r.slots && i + 1 < n {
+            v, err = string.to_int(string.array_get(lines, i + 1))
+            if err == "" && v > 0 { (r.ms as int[])[i] = v }
+            i = i + 1
+        }
+    }
+    string.array_free(lines)
+    return ok
+}
+
+// Written to the game's file. False if it could not be.
+save(r: *KitRecords) -> bool {
+    err = fs.write(r.path, write(r))
+    return err == ""
+}
