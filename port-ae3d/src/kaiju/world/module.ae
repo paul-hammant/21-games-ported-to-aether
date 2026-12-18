@@ -1,0 +1,2525 @@
+// kaiju.world: a rampage as numbers, with no window. The city (its blocks,
+// parks and trees, laid from the city's seed as the original lays them),
+// the monster's body and meters, the army and the street life as plain
+// records, and everything that changes them from more than one place:
+// a block hurt and brought down, a unit killed, money paid under the combo,
+// the rampage meter and KAIJU FURY, the bonus goals, the monster hurt, the
+// army's alert and its waves. kaiju.brute moves the monster, kaiju.army
+// the army, kaiju.streets the traffic and the crowd, kaiju.rampage runs the
+// frame; kaiju.blasts and the drawing modules read what is said here.
+//
+// What the rules say happened goes two ways: kit.juice for words, sounds,
+// shakes and hit-stops; `blasts` (a list of *Blast) for the light and dirt
+// of it, rings, scorches, rubble, debris, dust, sparks, read and cleared by
+// the frame.
+
+import std.list
+import std.string
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import kaiju.cities
+import kaiju.cities (City, Goal, Mutator, Difficulty)
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern floor(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.14159265358979
+const TAU = 6.28318530717959
+
+// the city's grid (the original's PITCH, HALF, CITY)
+const PITCH = 30.0
+const HALF = 4
+const CITY = 135.0
+const LANES = 10
+
+// R26 TRAMPLE RUSH
+const DASH_COST = 32.0
+const DASH_SPD = 48.0
+const DASH_T = 0.42
+const FURY_T = 11.0
+const BEAMDROP = 17.0
+const CAR_N = 44
+const CIV_N = 170
+const MARKS = 18
+
+// what a blast is
+const B_RING = 1            // a shockwave ring: x, z, a radius, b speed, hex
+const B_SCORCH = 2          // a scorch decal: x, z, a radius
+const B_RUBBLE = 3          // a rubble mound: x, z, a width, b depth, hex
+const B_DEBRIS = 4          // flying chunks: x, y, z, n, hex, a speed, b lift
+const B_DUST = 5            // a dust burst: x, y, z, n, a speed, hex its colour
+const B_SPARK = 6           // a spark burst: x, y, z, n, hex
+const B_GROUND = 7          // dust thrown out on a circle: x, z, a r0, b speed, n, hex
+const B_SHOCK = 8           // a screen-space shock: a its scale
+const B_FLASH = 9           // a white flash: a its strength
+const B_STEAM = 10          // the beam's steam: x, y, z, n
+const B_TREE = 11           // a park tree snapped: x, z
+
+// the army's units
+const U_TANK = 1
+const U_HELI = 2
+const U_SILO = 3
+const U_DRONE = 4
+const U_BLIMP = 5
+const U_WORM = 6
+const U_HAULER = 7
+const U_MECH = 8
+
+// a shell's kind
+const SH_SHELL = 0
+const SH_BOMB = 1
+const SH_BALLISTIC = 2
+const SH_BOLT = 3
+const SH_CLUSTER = 4
+const SH_BOMBLET = 5
+
+// a tank's mind
+const TK_DRIVE = 0
+const TK_AIM = 1
+const TK_COOL = 2
+
+// a jet's run
+const JET_WAIT = 0
+const JET_IN = 1
+const JET_BOMB = 2
+const JET_OUT = 3
+
+// a worm's state
+const W_BURROW = 0
+const W_REAR = 1
+const W_SLAM = 2
+const W_SINK = 3
+const W_DEAD = 4
+
+struct Blast {
+    kind: int
+    x: float
+    y: float
+    z: float
+    a: float
+    b: float
+    n: int
+    hex: int
+}
+
+struct Block {
+    i: int
+    x: float
+    z: float
+    w: float
+    d: float
+    h: float
+    r: float                // its own random share: windows, roof, awning
+    hp: float
+    max_hp: float
+    alive: bool
+    ant: bool               // an antenna
+    wob: float
+    flash: float
+    sh: float               // its height share (1 standing, 0.085 a stump)
+    lens: float             // how far the lens has sunk it (1 standing)
+    sink: bool
+    anim: float             // collapse left (1 to 0)
+    rise: float             // endless: rising back (1 to 0)
+    tilt_x: float
+    tilt_z: float
+    tx: float
+    tz: float
+    rot_y: float
+    col: int
+    jit: float
+}
+
+struct Tree {
+    x: float
+    z: float
+    alive: bool
+}
+
+struct Park {
+    x: float
+    z: float
+}
+
+struct Brute {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    yaw: float
+    grounded: bool
+    air_time: float
+    hold_t: float
+    slamming: bool
+    intro: bool             // R26 drop-in: the landing is a stomp, not a slam
+    hp: float
+    dead: bool
+    inv: float              // seconds of i-frames (R21)
+    stam: float
+    dash_t: float
+    dash_cd: float
+    dash_x: float
+    dash_z: float
+    trail_t: float
+    squash: float
+    crouch: float
+    jaw: float
+    walk: float
+    lean: float
+    step_t: float
+    roar_punch: float
+    speed: float            // this frame's ground speed
+    moving: bool
+    trampling: bool
+}
+
+struct Breath {
+    on: bool
+    latch: bool
+    charge: float
+    roar_cd: float
+    side: float
+    slope: float
+    len: float
+    hits: int
+    hit_dist: float
+    hit_t: float
+    imp_t: float
+    gate: float
+    ix: float               // where the jet lands
+    iy: float
+    iz: float
+}
+
+struct Objective {
+    kind: string
+    n: int
+    prog: int
+    done: bool
+}
+
+struct Mark {
+    on: bool
+    t: float
+    t0: float
+    x: float
+    z: float
+    r: float
+    hex: int
+    fixed: bool             // held by a unit (its life is 1e9)
+    scale: float            // drawn radius now
+    alpha: float
+}
+
+struct Tank {
+    x: float
+    z: float
+    yaw: float
+    tur: float
+    cool: float
+    aim: float
+    mode: int
+    hp: float
+    max_hp: float
+    dead: bool
+    wob: float
+    lx: float               // where the laser lands
+    lz: float
+    mark: ptr               // *Mark
+}
+
+struct Heli {
+    x: float
+    y: float
+    z: float
+    yaw: float
+    roll: float
+    pitch: float
+    ang: float
+    r: float
+    ty: float
+    cool: float
+    hp: float
+    max_hp: float
+    dead: bool
+    spin: float
+    dead_t: float
+    vy: float
+    wob: float
+    crashed: bool
+    rotor: float
+    gone: bool
+}
+
+struct Jet {
+    state: int
+    cool: float
+    x: float
+    y: float
+    z: float
+    yaw: float
+    ang: float
+    has_ang: bool
+    lap: float
+    drops: int
+    drop_t: float
+    yaw_out: float
+}
+
+struct Silo {
+    x: float
+    z: float
+    hp: float
+    max_hp: float
+    dead: bool
+    cool: float
+    wob: float
+    hatch: float
+    dish: float
+    mark: ptr
+}
+
+struct Mech {
+    x: float
+    z: float
+    yaw: float
+    hp: float
+    max_hp: float
+    dead: bool
+    dead_t: float
+    cool: float
+    walk: float
+    stomp: float
+    stomp_pose: float
+    wob: float
+    speed: float
+    phase2: bool
+    sink: float
+    tilt: float
+    gone: bool
+}
+
+struct Drone {
+    x: float
+    y: float
+    z: float
+    ang: float
+    r: float
+    hp: float
+    max_hp: float
+    cool: float
+    burst: int
+    burst_t: float
+    charge: float
+    dead: bool
+    dead_t: float
+    vy: float
+    spin: float
+    wob: float
+    ph: float
+    flash: float
+    crashed: bool
+    gone: bool
+}
+
+struct Blimp {
+    x: float
+    y: float
+    z: float
+    ang: float
+    r: float
+    yaw: float
+    roll: float
+    pitch: float
+    hp: float
+    max_hp: float
+    dead: bool
+    dead_t: float
+    vy: float
+    spin: float
+    cool: float
+    punch_cd: float
+    wob: float
+    crashed: bool
+    gone: bool
+}
+
+struct Worm {
+    x: float
+    z: float
+    yaw: float
+    rise: float
+    st: int
+    t: float
+    hp: float
+    max_hp: float
+    boss: bool
+    sc: float
+    dead: bool
+    dead_t: float
+    wob: float
+    cool: float
+    dust_t: float
+    spit: float
+    spd: float
+    tall: float             // the original's H
+    seg_gap: float
+    ph: float
+    hit: bool
+    gone: bool
+    mark: ptr
+}
+
+struct Hauler {
+    x: float
+    z: float
+    yaw: float
+    hp: float
+    max_hp: float
+    dead: bool
+    dead_t: float
+    cool: float
+    drone_cool: float
+    salvo: int
+    salvo_t: float
+    wob: float
+    flash: float
+    spd: float
+    axis: int               // 0 not chosen, 1 along x (an 'h' street), 2 along z
+    rack: float
+    sink: float
+    tip: float
+    mark: ptr
+}
+
+struct Shell {
+    kind: int
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    g: float
+    life: float
+    trail: float
+    mark: ptr
+    gone: bool
+}
+
+struct Missile {
+    x: float
+    y: float
+    z: float
+    dx: float
+    dy: float
+    dz: float
+    spd: float
+    life: float
+    trail: float
+    gone: bool
+}
+
+struct Barrage {
+    x: float
+    z: float
+    r: float
+    t: float
+    t0: float
+    n: int
+    cd: int
+    zone: int
+}
+
+struct Fire {
+    x: float
+    z: float
+    t: float
+    smoke_t: float
+}
+
+struct Car {
+    i: int
+    horiz: bool
+    dir: float
+    lane: float
+    pos: float
+    spd: float
+    base: float
+    dead: bool
+    t: float
+    spin: float
+    hex: int
+}
+
+struct Civ {
+    i: int
+    horiz: bool
+    lane: float
+    pos: float
+    dir: float
+    spd: float
+    base: float
+    scared: bool
+    yaw: float
+    ph: float
+    down: float
+    counted: bool
+    spin: float
+    turn_t: float
+    shirt: int
+    skin: int
+    bob: float
+    tilt: float
+    roll: float
+}
+
+// The wave plan: three waves of a city's army.
+struct Wave {
+    tanks: int
+    helis: int
+    jets: int
+    silos: int
+    drones: int
+    blimps: int
+    worms: int
+    carriers: int
+}
+
+struct Run {
+    lv: int
+    city: ptr               // *City
+    endless: bool
+    diff: int
+    dtm: float              // the difficulty's clock, hits and rage
+    ddmg: float
+    drage: float
+    rng: ptr                // *KitRng
+    fx: ptr                 // *KitJuice
+    blasts: ptr             // list of *Blast, this frame's
+    // the city
+    blocks: ptr             // list of *Block
+    parks: ptr              // list of *Park
+    trees: ptr              // list of *Tree
+    lanes: ptr              // float[LANES]: the road lines
+    // the monster
+    p: ptr                  // *Brute
+    br: ptr                 // *Breath
+    // the run
+    clock: float
+    elapsed: float
+    time_left: float
+    time_full: float
+    destroyed: int
+    total: int
+    target: int
+    target_done: bool
+    money: int
+    combo: int
+    combo_t: float
+    best_combo: int
+    alert: int
+    kills: int
+    cars: int
+    rage: float
+    fury_t: float
+    fury_n: int
+    fury_ring_t: float
+    slowmo: float
+    fire_gate: float
+    fire_gap: float
+    no_dmg_t: float
+    pop_gate: float
+    crack_t: float
+    grind_t: float
+    beat_t: float
+    won: bool
+    lost: bool
+    end_t: float            // seconds since the run ended
+    objectives: ptr         // list of *Objective
+    obj_done: int
+    pay: float              // R19 mutator mods
+    ehp: float
+    edmg: float
+    extra: int
+    mut: ptr                // *Mutator or null
+    wave: int
+    waves: ptr              // list of *Wave
+    wave_at1: float
+    wave_at2: float
+    mech_at: float          // seconds to the boss (L.mech): -1 none
+    titan_at: float
+    worms_at: float         // a mutator's worms
+    worms_n: int
+    barrage_t: float
+    barrage_every: float
+    // the army
+    tanks: ptr
+    helis: ptr
+    jets: ptr
+    silos: ptr
+    drones: ptr
+    blimps: ptr
+    worms: ptr
+    haulers: ptr
+    mech: ptr               // *Mech or null
+    shells: ptr
+    missiles: ptr
+    marks: ptr              // list of MARKS *Mark
+    mark_rr: int
+    barrages: ptr
+    zones_used: int         // three barrage zones, a bit each
+    fires: ptr
+    drone_gate: float
+    // the streets
+    cars_l: ptr             // list of *Car
+    civs: ptr               // list of *Civ
+    civ_count: int
+    panicked: int
+    scream_t: float
+    civ_pop_t: float
+    // endless (R14)
+    end_wave: int
+    rebuilds: int
+    end_next: float
+    // the lens, for the rules that care where it is
+    cam_x: float
+    cam_z: float
+    cam_yaw: float
+    // the last thing hurt by name, for the HUD's boss bar
+    boss_kind: int
+    events: int             // blasts ever said, for a suite
+}
+
+// ── Small things ───────────────────────────────────────────────────────
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+absf(v: float) -> float {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+hypot(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+wrap(a: float) -> float {
+    d = a
+    while d > PI { d = d - TAU }
+    while d < 0.0 - PI { d = d + TAU }
+    return d
+}
+
+lerp_angle(a: float, b: float, t: float) -> float {
+    k = t
+    if k > 1.0 { k = 1.0 }
+    return a + wrap(b - a) * k
+}
+
+rnd(w: *Run, a: float, b: float) -> float { return rng.between(w.rng as *KitRng, a, b) }
+
+chance(w: *Run, p: float) -> bool { return rng.unit(w.rng as *KitRng) < p }
+
+fx(w: *Run) -> *KitJuice { return w.fx as *KitJuice }
+
+brute(w: *Run) -> *Brute { return w.p as *Brute }
+
+breath(w: *Run) -> *Breath { return w.br as *Breath }
+
+city(w: *Run) -> *City { return w.city as *City }
+
+lane(w: *Run, k: int) -> float { return (w.lanes as float[])[k] }
+
+block(w: *Run, k: int) -> *Block { return list.get_raw(w.blocks, k) as *Block }
+
+say(w: *Run, kind: int, x: float, y: float, z: float, a: float, b: float, n: int, hex: int) {
+    bl = heap.new(Blast)
+    bl.kind = kind
+    bl.x = x
+    bl.y = y
+    bl.z = z
+    bl.a = a
+    bl.b = b
+    bl.n = n
+    bl.hex = hex
+    list.add_raw(w.blasts, bl as ptr)
+    w.events = w.events + 1
+}
+
+ring(w: *Run, x: float, z: float, r: float, hex: int, spd: float) { say(w, B_RING, x, 0.3, z, r, spd, 0, hex) }
+scorch(w: *Run, x: float, z: float, r: float) { say(w, B_SCORCH, x, 0.0, z, r, 0.0, 0, 0) }
+rubble(w: *Run, x: float, z: float, wd: float, dp: float, hex: int) { say(w, B_RUBBLE, x, 0.0, z, wd, dp, 0, hex) }
+debris(w: *Run, x: float, y: float, z: float, n: int, hex: int, spd: float, up: float) { say(w, B_DEBRIS, x, y, z, spd, up, n, hex) }
+dust(w: *Run, x: float, y: float, z: float, n: int, spd: float, hex: int) { say(w, B_DUST, x, y, z, spd, 0.0, n, hex) }
+sparks(w: *Run, x: float, y: float, z: float, n: int, hex: int) { say(w, B_SPARK, x, y, z, 0.0, 0.0, n, hex) }
+ground_ring(w: *Run, x: float, z: float, r0: float, spd: float, n: int, hex: int) { say(w, B_GROUND, x, 0.0, z, r0, spd, n, hex) }
+shock(w: *Run, scale: float) { say(w, B_SHOCK, 0.0, 0.0, 0.0, scale, 0.0, 0, 0) }
+flash(w: *Run, a: float) { say(w, B_FLASH, 0.0, 0.0, 0.0, a, 0.0, 0, 0) }
+
+blast_count(w: *Run) -> int { return list.size(w.blasts) }
+blast_at(w: *Run, k: int) -> *Blast { return list.get_raw(w.blasts, k) as *Blast }
+
+// How many of this frame's blasts are of a kind.
+blasts_of(w: *Run, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.blasts) {
+        if blast_at(w, k).kind == kind { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+clear_blasts(w: *Run) {
+    k = 0
+    while k < list.size(w.blasts) {
+        heap.free(list.get_raw(w.blasts, k) as *Blast)
+        k = k + 1
+    }
+    list.clear(w.blasts)
+}
+
+sound(w: *Run, name: string, amount: float) { juice.sound(fx(w), name, amount) }
+shake(w: *Run, a: float) { juice.shake(fx(w), juice_amount(fx(w), a)) }
+// The original adds shake (capped at 2.4); kit.juice keeps the larger.
+juice_amount(j: *KitJuice, a: float) -> float {
+    v = j.shake + a * 0.5
+    if v > 2.4 { v = 2.4 }
+    return v
+}
+hit_stop(w: *Run, t: float) { juice.hit_stop(fx(w), t) }
+tell(w: *Run, text: string) { juice.toast(fx(w), text, 1.4) }
+popup(w: *Run, text: string, x: float, y: float, z: float, big: bool) {
+    tone = juice.PLAIN
+    if big { tone = juice.GOOD }
+    juice.popup(fx(w), text, x, y, z, tone)
+}
+
+// ── A new run ──────────────────────────────────────────────────────────
+
+lists_new(w: *Run) {
+    w.blasts = list.new()
+    w.blocks = list.new()
+    w.parks = list.new()
+    w.trees = list.new()
+    w.objectives = list.new()
+    w.waves = list.new()
+    w.tanks = list.new()
+    w.helis = list.new()
+    w.jets = list.new()
+    w.silos = list.new()
+    w.drones = list.new()
+    w.blimps = list.new()
+    w.worms = list.new()
+    w.haulers = list.new()
+    w.shells = list.new()
+    w.missiles = list.new()
+    w.marks = list.new()
+    w.barrages = list.new()
+    w.fires = list.new()
+    w.cars_l = list.new()
+    w.civs = list.new()
+    k = 0
+    while k < MARKS {
+        list.add_raw(w.marks, heap.new(Mark) as ptr)
+        k = k + 1
+    }
+}
+
+// A run of city `lv` (0-based) at difficulty `diff` (0 casual, 1, 2
+// nightmare), its generator seeded with `seed`. The city is laid, the monster
+// put 15 m over the plaza falling (R26's drop-in), the first wave in.
+run_new(lv: int, diff: int, seed: int) -> *Run {
+    w = heap.new(Run)
+    lists_new(w)
+    w.rng = rng.seeded(seed) as ptr
+    w.fx = juice.new() as ptr
+    w.p = heap.new(Brute) as ptr
+    w.br = heap.new(Breath) as ptr
+    w.lanes = calloc(LANES, 8)
+    k = 0
+    while k < LANES {
+        (w.lanes as float[])[k] = ((k - 5) as float + 0.5) * PITCH
+        k = k + 1
+    }
+    w.diff = diff
+    d = cities.difficulty(diff)
+    w.dtm = d.tm
+    w.ddmg = d.dmg
+    w.drage = d.rage
+    begin(w, lv)
+    return w
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// City lv from its first second (startLevel).
+begin(w: *Run, lv: int) {
+    clear_army(w)
+    w.lv = lv
+    c = cities.at(lv)
+    w.city = c as ptr
+    lay_city(w, lv)
+    w.total = list.size(w.blocks)
+    w.destroyed = 0
+    tgt = (w.total as float) * c.target
+    w.target = ceil_int(tgt)
+    if w.target < 4 { w.target = 4 }
+    w.time_full = c.time * w.dtm
+    w.time_left = w.time_full
+    w.money = 0
+    w.won = false
+    w.lost = false
+    w.end_t = 0.0
+    w.no_dmg_t = 0.0
+    w.combo = 0
+    w.combo_t = 0.0
+    w.best_combo = 0
+    w.rage = 0.0
+    w.fury_t = 0.0
+    w.fury_n = 0
+    w.wave = 0
+    w.elapsed = 0.0
+    w.target_done = false
+    w.alert = 0
+    w.kills = 0
+    w.cars = 0
+    w.slowmo = 0.0
+    w.fire_gate = 2.0
+    w.fire_gap = maxf(1.15, 2.7 - (lv as float) * 0.22)
+    w.endless = false
+    w.wave_at1 = c.time * w.dtm * 0.45
+    w.wave_at2 = c.time * w.dtm * 0.76
+    plan_waves(w, c)
+    p = brute(w)
+    p.x = 0.0
+    p.z = 0.0
+    p.vx = 0.0
+    p.vz = 0.0
+    p.hp = 100.0
+    p.dead = false
+    p.yaw = PI * 0.25
+    p.inv = 4.0             // R21: four seconds of spawn shield
+    p.slamming = false
+    p.squash = 0.0
+    p.walk = 0.0
+    p.lean = 0.0
+    p.crouch = 0.0
+    p.jaw = 0.0
+    // R26 DROP-IN: the monster falls 15 m into the plaza
+    p.y = 15.0
+    p.vy = 0.0 - 26.0
+    p.grounded = false
+    p.air_time = 0.0
+    p.hold_t = 0.0
+    p.intro = true
+    p.stam = 100.0
+    p.dash_t = 0.0
+    p.dash_cd = 0.0
+    b = breath(w)
+    b.on = false
+    b.charge = 34.0         // R19: you start with a third of a tank
+    b.roar_cd = 0.0
+    b.side = 1.45
+    b.slope = 0.0 - BEAMDROP / 78.0
+    objectives_new(w, c)
+    spawn_cars(w)
+    spawn_civilians(w, c)
+    spawn_wave(w, 0)
+    // R19 MUTATOR
+    w.pay = 1.0
+    w.ehp = 1.0
+    w.edmg = 1.0
+    w.extra = 0
+    w.mut = null
+    w.barrage_every = c.barrage
+    w.barrage_t = 1.0e9
+    if c.barrage > 0.0 { w.barrage_t = maxf(9.0, c.barrage * 0.55) }
+    w.worms_at = -1.0
+    if c.mut != "" {
+        m = cities.mutator_of(c.mut)
+        if m != null {
+            w.mut = m as ptr
+            apply_mut(w, m)
+            w.time_left = w.time_left * m.time
+            if m.barrage > 0.0 {
+                w.barrage_t = minf(w.barrage_t, m.barrage)
+                w.barrage_every = m.barrage
+            }
+            if m.worms > 0 {
+                w.worms_at = 6.0
+                w.worms_n = m.worms
+            }
+        }
+    }
+    scale_army_hp(w)
+    if w.extra > 0 { spawn_helis(w, w.extra) }
+    w.mech_at = -1.0
+    if c.mech > 0 { w.mech_at = 9.0 }
+    w.titan_at = -1.0
+    if c.titan > 0 { w.titan_at = 14.0 }
+    w.drone_gate = 6.5
+    tell(w, upper(c.name))
+}
+
+upper(s: string) -> string { return string.to_upper(s) }
+
+ceil_int(v: float) -> int {
+    f = floor(v)
+    if f < v { return (f as int) + 1 }
+    return f as int
+}
+
+clear_army(w: *Run) {
+    list.clear(w.tanks)
+    list.clear(w.helis)
+    list.clear(w.jets)
+    list.clear(w.silos)
+    list.clear(w.drones)
+    list.clear(w.blimps)
+    list.clear(w.worms)
+    list.clear(w.haulers)
+    list.clear(w.shells)
+    list.clear(w.missiles)
+    list.clear(w.barrages)
+    list.clear(w.fires)
+    list.clear(w.objectives)
+    w.zones_used = 0
+    w.mech = null
+    k = 0
+    while k < MARKS {
+        (list.get_raw(w.marks, k) as *Mark).on = false
+        k = k + 1
+    }
+}
+
+apply_mut(w: *Run, m: *Mutator) {
+    w.pay = w.pay * m.pay
+    w.ehp = w.ehp * m.ehp
+    w.edmg = w.edmg * m.edmg
+    w.extra = w.extra + m.extra
+}
+
+reset_mods(w: *Run) {
+    w.pay = 1.0
+    w.ehp = 1.0
+    w.edmg = 1.0
+    w.extra = 0
+}
+
+// One touch point: every live unit takes the armour roll.
+scale_army_hp(w: *Run) {
+    s = w.ehp
+    if s == 1.0 { return }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead {
+            t.hp = t.hp * s
+            t.max_hp = t.max_hp * s
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        if !h.dead {
+            h.hp = h.hp * s
+            h.max_hp = h.max_hp * s
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.silos) {
+        o = list.get_raw(w.silos, k) as *Silo
+        if !o.dead {
+            o.hp = o.hp * s
+            o.max_hp = o.max_hp * s
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.drones) {
+        d = list.get_raw(w.drones, k) as *Drone
+        if !d.dead {
+            d.hp = d.hp * s
+            d.max_hp = d.max_hp * s
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blimps) {
+        b = list.get_raw(w.blimps, k) as *Blimp
+        if !b.dead {
+            b.hp = b.hp * s
+            b.max_hp = b.max_hp * s
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.haulers) {
+        c = list.get_raw(w.haulers, k) as *Hauler
+        if !c.dead {
+            c.hp = c.hp * s
+            c.max_hp = c.max_hp * s
+        }
+        k = k + 1
+    }
+    if w.mech != null {
+        m = w.mech as *Mech
+        if !m.dead {
+            m.hp = m.hp * s
+            m.max_hp = m.max_hp * s
+        }
+    }
+}
+
+// ── The city (buildCity) ───────────────────────────────────────────────
+
+// The original's own Park-Miller generator, seeded by the level, so a city
+// is laid as the original lays it.
+struct Lcg {
+    s: long
+}
+
+lcg(l: *Lcg) -> float {
+    l.s = (l.s * 16807) % 2147483647
+    return (l.s as float) / 2147483647.0
+}
+
+add_block(w: *Run, x: float, z: float, wd: float, dp: float, h: float, r: float, ant: bool) {
+    b = heap.new(Block)
+    b.i = list.size(w.blocks)
+    b.x = x
+    b.z = z
+    b.w = wd
+    b.d = dp
+    b.h = h
+    b.r = r
+    b.ant = ant
+    list.add_raw(w.blocks, b as ptr)
+}
+
+lay_city(w: *Run, lv: int) {
+    list.clear(w.blocks)
+    list.clear(w.parks)
+    list.clear(w.trees)
+    l = heap.new(Lcg)
+    l.s = (4243 + ((lv + 1) * 7919) % 99991) as long
+    sky = cities.at(lv).sky
+    ix = 0 - HALF
+    while ix <= HALF {
+        iz = 0 - HALF
+        while iz <= HALF {
+            bx = (ix as float) * PITCH
+            bz = (iz as float) * PITCH
+            dc = hypot(bx, bz)
+            if dc >= 14.0 {
+                if lcg(l) < 0.14 && dc > 24.0 {
+                    pk = heap.new(Park)
+                    pk.x = bx
+                    pk.z = bz
+                    list.add_raw(w.parks, pk as ptr)
+                } else {
+                    n = 3
+                    if lcg(l) < 0.42 {
+                        n = 1
+                    } else if lcg(l) < 0.72 {
+                        n = 2
+                    }
+                    k = 0
+                    while k < n {
+                        wd = 7.5 + lcg(l) * 6.0
+                        dp = 7.5 + lcg(l) * 6.0
+                        lim = maxf(0.0, (24.0 - maxf(wd, dp)) / 2.0)
+                        ox = bx + (lcg(l) - 0.5) * 2.0 * lim
+                        oz = bz + (lcg(l) - 0.5) * 2.0 * lim
+                        if hypot(ox, oz) >= 19.0 {
+                            // a BOWL, not a spike: low round the plaza, the skyline behind
+                            hmax = 19.0 + 31.0 * clampf((dc - 26.0) / 58.0, 0.0, 1.0)
+                            h = 9.0 + pow(lcg(l), 1.3) * hmax
+                            r = lcg(l)
+                            ant = false
+                            if h > 26.0 { ant = lcg(l) < 0.6 }
+                            add_block(w, ox, oz, wd, dp, h, r, ant)
+                        }
+                        k = k + 1
+                    }
+                }
+            }
+            iz = iz + 1
+        }
+        ix = ix + 1
+    }
+    // framing towers, far enough out that the opening shot is a wide street view
+    k = 0
+    while k < 4 {
+        a = PI / 4.0 + (k as float) * PI / 2.0
+        add_block(w, cos(a) * 31.0, sin(a) * 31.0, 8.5, 8.5, 13.0 + (k as float) * 4.0, lcg(l), k > 1)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blocks) {
+        b = block(w, k)
+        b.max_hp = 44.0 + b.h * 2.6
+        b.hp = b.max_hp
+        b.alive = true
+        b.sh = 1.0
+        b.lens = 1.0
+        b.col = palette_colour(sky, l)
+        b.jit = 0.90 + fmod1(b.r * 31.7) * 0.20
+        b.rot_y = (b.r - 0.5) * 0.22
+        k = k + 1
+    }
+    // trees in the parks (five a park, the parks away from the plaza)
+    k = 0
+    while k < list.size(w.parks) {
+        pk = list.get_raw(w.parks, k) as *Park
+        if hypot(pk.x, pk.z) > 26.0 {
+            j = 0
+            while j < 5 {
+                t = heap.new(Tree)
+                t.x = pk.x + rnd(w, -8.0, 8.0)
+                t.z = pk.z + rnd(w, -8.0, 8.0)
+                t.alive = true
+                list.add_raw(w.trees, t as ptr)
+                j = j + 1
+            }
+        }
+        k = k + 1
+    }
+    heap.free(l)
+}
+
+fmod1(v: float) -> float { return v - floor(v) }
+
+// R17/R22: a curated palette per sky, a family of neutrals and a share of
+// accents. HSL as the original gives it, turned to a hex.
+palette_colour(sky: int, l: *Lcg) -> int {
+    acc = false
+    h = 0.0
+    s = 0.0
+    li = 0.0
+    sat = 1.0
+    if sky == 0 {
+        sat = 1.06
+        acc = lcg(l) < 0.32
+        if acc {
+            k = (lcg(l) * 5.0) as int
+            h = pick5(k, 4.0, 48.0, 174.0, 216.0, 330.0)
+            s = pick5(k, 0.82, 0.90, 0.72, 0.80, 0.52)
+            li = pick5(k, 0.56, 0.58, 0.44, 0.50, 0.60)
+        } else {
+            k = (lcg(l) * 8.0) as int
+            h = pick8(k, 36.0, 18.0, 44.0, 196.0, 8.0, 86.0, 172.0, 214.0)
+            s = pick8(k, 0.52, 0.58, 0.62, 0.34, 0.52, 0.30, 0.34, 0.34)
+            li = pick8(k, 0.70, 0.62, 0.72, 0.64, 0.56, 0.62, 0.60, 0.62)
+        }
+    } else if sky == 1 {
+        sat = 1.1
+        acc = lcg(l) < 0.30
+        if acc {
+            k = (lcg(l) * 4.0) as int
+            h = pick5(k, 10.0, 40.0, 190.0, 330.0, 330.0)
+            s = pick5(k, 0.84, 0.86, 0.70, 0.66, 0.66)
+            li = pick5(k, 0.58, 0.58, 0.50, 0.56, 0.56)
+        } else {
+            k = (lcg(l) * 8.0) as int
+            h = pick8(k, 28.0, 18.0, 340.0, 266.0, 20.0, 300.0, 36.0, 220.0)
+            s = pick8(k, 0.48, 0.44, 0.34, 0.32, 0.58, 0.28, 0.60, 0.36)
+            li = pick8(k, 0.58, 0.46, 0.44, 0.46, 0.66, 0.40, 0.68, 0.40)
+        }
+    } else {
+        sat = 0.95
+        acc = lcg(l) < 0.22
+        if acc {
+            k = (lcg(l) * 4.0) as int
+            h = pick5(k, 188.0, 318.0, 44.0, 160.0, 160.0)
+            s = pick5(k, 0.75, 0.66, 0.78, 0.60, 0.60)
+            li = pick5(k, 0.50, 0.54, 0.56, 0.46, 0.46)
+        } else {
+            k = (lcg(l) * 8.0) as int
+            h = pick8(k, 222.0, 214.0, 240.0, 206.0, 228.0, 200.0, 216.0, 232.0)
+            s = pick8(k, 0.24, 0.20, 0.16, 0.22, 0.14, 0.18, 0.26, 0.18)
+            li = pick8(k, 0.42, 0.34, 0.38, 0.46, 0.30, 0.50, 0.38, 0.44)
+        }
+    }
+    return hsl(h / 360.0, minf(1.0, s * sat), li)
+}
+
+pick5(k: int, a: float, b: float, c: float, d: float, e: float) -> float {
+    match k {
+        0 -> { return a }
+        1 -> { return b }
+        2 -> { return c }
+        3 -> { return d }
+        _ -> { return e }
+    }
+}
+
+pick8(k: int, a: float, b: float, c: float, d: float, e: float, f: float, g: float, h: float) -> float {
+    match k {
+        0 -> { return a }
+        1 -> { return b }
+        2 -> { return c }
+        3 -> { return d }
+        4 -> { return e }
+        5 -> { return f }
+        6 -> { return g }
+        _ -> { return h }
+    }
+}
+
+hue(p: float, q: float, t0: float) -> float {
+    t = t0
+    if t < 0.0 { t = t + 1.0 }
+    if t > 1.0 { t = t - 1.0 }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    return p
+}
+
+// An HSL colour (each 0..1) as 0xRRGGBB, as THREE.Color.setHSL does.
+hsl(h: float, s: float, l: float) -> int {
+    q = 0.0
+    if l <= 0.5 { q = l * (1.0 + s) } else { q = l + s - l * s }
+    p = 2.0 * l - q
+    r = hue(p, q, h + 1.0 / 3.0)
+    g = hue(p, q, h)
+    b = hue(p, q, h - 1.0 / 3.0)
+    return (byte_of(r) << 16) | (byte_of(g) << 8) | byte_of(b)
+}
+
+byte_of(v: float) -> int {
+    k = floor(clampf(v, 0.0, 1.0) * 255.0 + 0.5) as int
+    return k
+}
+
+// ── Money, combo, rage, fury ───────────────────────────────────────────
+
+// "$1,250": a sum of money as the HUD shows it.
+cash(v: int) -> string { return "\$${v}" }
+
+combo_mul(w: *Run) -> float { return 1.0 + minf(0.8, ((w.combo - 1) as float) * 0.1) }
+
+add_money(w: *Run, v: float, x: float, y: float, z: float, label: string, big: bool) -> int {
+    val = floor(v * combo_mul(w) * w.pay + 0.5) as int
+    w.money = w.money + val
+    if big || w.pop_gate <= 0.0 {
+        words = "+\$${val}"
+        if label != "" { words = "${label} +\$${val}" }
+        popup(w, words, x, y, z, big)
+    }
+    if !big { w.pop_gate = 0.10 }
+    return val
+}
+
+bump_combo(w: *Run) {
+    w.combo = w.combo + 1
+    w.combo_t = 3.2
+    if w.combo > w.best_combo { w.best_combo = w.combo }
+    progress(w, "chain", w.combo)
+    if w.combo >= 2 { sound(w, "chain", w.combo as float) }
+}
+
+add_rage(w: *Run, v: float) {
+    p = brute(w)
+    if w.fury_t > 0.0 || w.won || p.dead { return }
+    before = w.rage
+    w.rage = minf(100.0, w.rage + v * w.drage * (1.0 + minf(0.5, (w.combo as float) * 0.035)))
+    if before < 100.0 && w.rage >= 100.0 {
+        sound(w, "ragefull", 1.0)
+        flash(w, 0.12)
+        shake(w, 0.3)
+        ring(w, p.x, p.z, 34.0, 0xffb04a, 1.6)
+        ground_ring(w, p.x, p.z, 4.0, 1.5, 26, 0xe69e47)
+    }
+}
+
+// E: KAIJU FURY, once the meter is full (R9-R25).
+start_fury(w: *Run) -> bool {
+    p = brute(w)
+    if w.fury_t > 0.0 || w.won || p.dead || w.lost { return false }
+    if w.rage < 100.0 {
+        // R21: E at 20% used to do nothing at all
+        tell(w, "RAMPAGE ${floor(w.rage + 0.5) as int}% - KEEP SMASHING")
+        sound(w, "beep", 1.0)
+        return false
+    }
+    w.fury_t = FURY_T
+    w.rage = 0.0
+    w.fury_n = w.fury_n + 1
+    w.slowmo = maxf(w.slowmo, 0.55)
+    sound(w, "fury", 1.0)
+    flash(w, 0.46)
+    shake(w, 1.6)
+    hit_stop(w, 0.12)
+    shock(w, 1.35)
+    ring(w, p.x, p.z, 28.0, 0xffd24a, 1.5)
+    ring(w, p.x, p.z, 17.0, 0xffffff, 2.8)
+    ground_ring(w, p.x, p.z, 6.0, 16.0, 40, 0xf2b861)
+    sparks(w, p.x, 2.5, p.z, 26, 0xff9c38)
+    juice.banner(fx(w), "KAIJU FURY!", "everything breaks")
+    p.jaw = 1.0
+    return true
+}
+
+end_fury(w: *Run) {
+    w.fury_t = 0.0
+}
+
+// ── Bonus goals ────────────────────────────────────────────────────────
+
+objectives_new(w: *Run, c: *City) {
+    list.clear(w.objectives)
+    w.obj_done = 0
+    k = 0
+    while k < cities.goal_count(c) {
+        g = cities.goal_at(c, k)
+        o = heap.new(Objective)
+        o.kind = g.kind
+        o.n = g.n
+        list.add_raw(w.objectives, o as ptr)
+        k = k + 1
+    }
+}
+
+objective_at(w: *Run, k: int) -> *Objective { return list.get_raw(w.objectives, k) as *Objective }
+
+goals_done(w: *Run) -> bool {
+    k = 0
+    while k < list.size(w.objectives) {
+        if !objective_at(w, k).done { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// A goal moved on: a chain to its best, the rest counted up.
+progress(w: *Run, kind: string, v: int) {
+    p = brute(w)
+    k = 0
+    while k < list.size(w.objectives) {
+        o = objective_at(w, k)
+        if o.kind == kind && !o.done {
+            nv = o.prog + v
+            if kind == "chain" {
+                nv = o.prog
+                if v > nv { nv = v }
+            }
+            if nv > o.prog {
+                o.prog = nv
+                if nv >= o.n {
+                    o.done = true
+                    w.obj_done = w.obj_done + 1
+                    add_money(w, 350.0 + (o.n as float) * 120.0, p.x, p.y + 20.0, p.z, "GOAL", true)
+                    b = breath(w)
+                    b.charge = minf(100.0, b.charge + 28.0)
+                    tell(w, "OBJECTIVE COMPLETE!")
+                    sound(w, "star", 2.0)
+                    flash(w, 0.13)
+                    shake(w, 0.22)
+                    ring(w, p.x, p.z, 18.0, 0x9fffcf, 2.2)
+                    sparks(w, p.x, p.y + 12.0, p.z, 10, 0x9fffcf)
+                }
+            }
+        }
+        k = k + 1
+    }
+    // R15: the last goal can win the level; R16: never in endless
+    if !w.endless && w.target_done && !w.won && !w.lost && goals_done(w) { win(w, "ALL OBJECTIVES CLEARED!") }
+}
+
+win(w: *Run, words: string) {
+    if w.won || w.lost { return }
+    w.won = true
+    w.end_t = 0.0
+    tell(w, words)
+    flash(w, 0.3)
+    sound(w, "star", 2.0)
+}
+
+lose(w: *Run, words: string) {
+    if w.won || w.lost { return }
+    w.lost = true
+    w.end_t = 0.0
+    brute(w).dead = true
+    tell(w, words)
+    sound(w, "lose", 1.0)
+}
+
+// ── The monster hurt ───────────────────────────────────────────────────
+
+// R21 FAIRNESS: every hit buys 0.75 s of i-frames, the first 4 s are a
+// shield, and the side it came from is told (a hit's direction; NaN none).
+hurt(w: *Run, d: float, from_x: float, from_z: float, has_from: bool) {
+    p = brute(w)
+    if p.dead || w.won || w.lost { return }
+    if p.inv > 0.0 { return }
+    p.inv = 0.75
+    if has_from { say(w, B_SHOCK, from_x, 1.0, from_z, 0.0, 1.0, 0, 0xff3322) }
+    k = 1.0
+    if w.fury_t > 0.0 { k = 0.4 }
+    p.hp = p.hp - d * w.ddmg * w.edmg * k
+    w.no_dmg_t = 0.0
+    w.combo = 0
+    sound(w, "hurt", 1.0)
+    shake(w, 0.7)
+    hit_stop(w, 0.06)
+    flash(w, 0.25)
+    dust(w, p.x, 7.0, p.z, 12, 7.0, 0xb84242)
+    sparks(w, p.x, p.y + 8.0, p.z, 10, 0xff5533)
+    if p.hp <= 0.0 {
+        p.hp = 0.0
+        sound(w, "roar", 1.0)
+        lose(w, "KAIJU DOWN!")
+    }
+}
+
+// ── Blocks ─────────────────────────────────────────────────────────────
+
+damage_block(w: *Run, b: *Block, dmg: float) {
+    if !b.alive { return }
+    b.hp = b.hp - dmg
+    b.wob = maxf(b.wob, 0.9)
+    b.flash = 1.0
+    if w.crack_t <= 0.0 {
+        sound(w, "crack", 1.0)
+        w.crack_t = 0.09
+    }
+    if b.hp <= 0.0 { collapse(w, b) }
+}
+
+collapse(w: *Run, b: *Block) {
+    b.alive = false
+    w.destroyed = w.destroyed + 1
+    b.anim = 1.0
+    add_rage(w, 4.6)
+    b.tx = rnd(w, -0.42, 0.42)
+    b.tz = rnd(w, -0.42, 0.42)
+    add_money(w, b.h * 5.0, b.x, b.h * 0.6 + 4.0, b.z, "", false)
+    bump_combo(w)
+    debris(w, b.x, b.h * 0.35, b.z, 14, b.col, 13.0, 20.0)
+    dust(w, b.x, 2.0, b.z, 24, 10.0, 0xa89c8c)
+    sparks(w, b.x, b.h * 0.3, b.z, 8, 0xffcc77)
+    ring(w, b.x, b.z, 12.0, 0xffdd88, 2.2)
+    // R24: a full-height dust column, a ring of grit, a slab avalanche
+    hh = clampf(b.h, 14.0, 56.0)
+    k = 0
+    while k < 9 {
+        f = (k as float) / 9.0
+        dust(w, b.x + rnd(w, 0.0 - b.w / 2.0, b.w / 2.0), 2.0 + f * hh, b.z + rnd(w, 0.0 - b.d / 2.0, b.d / 2.0), 5, 5.0 + f * 13.0, 0xb3a694)
+        k = k + 1
+    }
+    debris(w, b.x, 1.5, b.z, 16, 0x8b8577, 10.0, 7.0)
+    ground_ring(w, b.x, b.z, 3.0, 1.1 * (b.w + 9.0) / 4.0, (b.h * 0.7) as int, 0x9e9480)
+    scorch(w, b.x, b.z, maxf(b.w, b.d) / 2.0 + 1.0)
+    rubble(w, b.x, b.z, b.w, b.d, b.col)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 4.5 + minf(6.0, b.h * 0.09))
+    sound(w, "crash", 1.0)
+    shake(w, 0.55)
+    hit_stop(w, 0.05)
+    add_fire(w, b.x, b.z, rnd(w, 5.0, 9.0))
+    if w.destroyed >= w.target && !w.target_done {
+        w.target_done = true
+        if goals_done(w) {
+            win(w, "CITY FLATTENED!")
+        } else {
+            p = brute(w)
+            tell(w, "TARGET FLATTENED - NOW CLEAR THE GOALS")
+            sound(w, "star", 1.0)
+            flash(w, 0.24)
+            ring(w, p.x, p.z, 26.0, 0x9fe8ff, 1.8)
+            add_rage(w, 12.0)
+        }
+    } else {
+        check_alert(w)
+    }
+}
+
+add_fire(w: *Run, x: float, z: float, t: float) {
+    f = heap.new(Fire)
+    f.x = x
+    f.z = z
+    f.t = t
+    list.add_raw(w.fires, f as ptr)
+    if list.size(w.fires) > 14 {
+        heap.free(list.get_raw(w.fires, 0) as *Fire)
+        list.remove(w.fires, 0)
+    }
+}
+
+// The army escalates as the city falls (18% and 45%).
+check_alert(w: *Run) {
+    f = (w.destroyed as float) / maxf(1.0, w.total as float)
+    want = 0
+    if f > 0.45 {
+        want = 2
+    } else if f > 0.18 {
+        want = 1
+    }
+    if want <= w.alert { return }
+    w.alert = want
+    tell(w, "ARMY ESCALATING!")
+    juice.banner(fx(w), "ALERT LEVEL ${want}", "the army escalates")
+    sound(w, "alarm", 1.0)
+    c = city(w)
+    if want == 1 {
+        spawn_tanks(w, 1)
+        if c.silos < 2 && w.lv >= 2 {
+            spawn_silos(w, 1)
+            tell(w, "SILO ROLLING OUT!")
+        }
+    } else {
+        spawn_jets(w, 1)
+        spawn_drones(w, 2)
+        if w.lv >= 4 && w.mech == null && c.mech == 0 { spawn_mech(w) }
+    }
+}
+
+// Park trees are props too: snapped off, leaves thrown (knockTrees).
+knock_trees(w: *Run, x: float, z: float, r: float) {
+    if r <= 0.0 { return }
+    n = 0
+    k = 0
+    while k < list.size(w.trees) {
+        t = list.get_raw(w.trees, k) as *Tree
+        if t.alive {
+            dx = t.x - x
+            dz = t.z - z
+            if dx * dx + dz * dz <= r * r {
+                t.alive = false
+                n = n + 1
+                say(w, B_TREE, t.x, 0.0, t.z, 0.0, 0.0, 0, 0)
+                dust(w, t.x, 1.6, t.z, 5, 4.0, 0x669e52)
+                debris(w, t.x, 3.4, t.z, 2, 0x3f9e4d, 7.0, 1.0)
+            }
+        }
+        k = k + 1
+    }
+    if n > 0 {
+        add_money(w, 45.0 * (n as float), x, 5.0, z, "", false)
+        bump_combo(w)
+        sound(w, "grind", 1.0)
+    }
+}
+
+trees_standing(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.trees) {
+        if (list.get_raw(w.trees, k) as *Tree).alive { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+blocks_standing(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.blocks) {
+        if block(w, k).alive { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// ── Marks on the street (addMark) ──────────────────────────────────────
+
+add_mark(w: *Run, x: float, z: float, r: float, hex: int, life: float) -> *Mark {
+    m = null as *Mark
+    k = 0
+    while k < MARKS && m == null {
+        c = list.get_raw(w.marks, k) as *Mark
+        if !c.on { m = c }
+        k = k + 1
+    }
+    if m == null {
+        // all taken: the oldest of the passing ones goes
+        k = 0
+        while k < MARKS && m == null {
+            c = list.get_raw(w.marks, (w.mark_rr + k) % MARKS) as *Mark
+            if !c.fixed { m = c }
+            k = k + 1
+        }
+        w.mark_rr = w.mark_rr + 1
+    }
+    if m == null { m = list.get_raw(w.marks, 0) as *Mark }
+    m.on = true
+    m.t = life
+    m.t0 = life
+    m.x = x
+    m.z = z
+    m.r = r
+    m.hex = hex
+    m.fixed = life > 1000.0
+    m.scale = r
+    m.alpha = 0.5
+    return m
+}
+
+kill_mark(m: ptr) {
+    if m == null { return }
+    mk = m as *Mark
+    mk.on = false
+    mk.fixed = false
+}
+
+move_mark(m: ptr, x: float, z: float) {
+    if m == null { return }
+    mk = m as *Mark
+    if !mk.on { return }
+    mk.x = x
+    mk.z = z
+}
+
+mark_at(w: *Run, k: int) -> *Mark { return list.get_raw(w.marks, k) as *Mark }
+
+// ── The army arriving ──────────────────────────────────────────────────
+
+wave_new(t: int, h: int, j: int, s: int, d: int, b: int, wo: int) -> *Wave {
+    v = heap.new(Wave)
+    v.tanks = t
+    v.helis = h
+    v.jets = j
+    v.silos = s
+    v.drones = d
+    v.blimps = b
+    v.worms = wo
+    return v
+}
+
+split_a(n: int) -> int { return ceil_int((n as float) * 0.5) }
+split_b(n: int) -> int { return ceil_int((n as float) * 0.3) }
+split_c(n: int) -> int {
+    r = n - split_a(n) - split_b(n)
+    if r < 0 { r = 0 }
+    return r
+}
+
+// The three waves (buildWavePlan): half, then 30%, then the rest of each
+// kind; the haulers are not wave fodder (one first, a third city's later).
+plan_waves(w: *Run, c: *City) {
+    list.clear(w.waves)
+    v0 = wave_new(split_a(c.tanks), split_a(c.helis), split_a(c.jets), split_a(c.silos), split_a(c.drones), split_a(c.blimps), split_a(c.worms))
+    v1 = wave_new(split_b(c.tanks), split_b(c.helis), split_b(c.jets), split_b(c.silos), split_b(c.drones), split_b(c.blimps), split_b(c.worms))
+    v2 = wave_new(split_c(c.tanks), split_c(c.helis), split_c(c.jets), split_c(c.silos), split_c(c.drones), split_c(c.blimps), split_c(c.worms))
+    if wave_size(v0) > 0 { list.add_raw(w.waves, v0 as ptr) }
+    if wave_size(v1) > 0 { list.add_raw(w.waves, v1 as ptr) }
+    if wave_size(v2) > 0 { list.add_raw(w.waves, v2 as ptr) }
+    if c.carriers > 0 {
+        if list.size(w.waves) == 0 { list.add_raw(w.waves, wave_new(0, 0, 0, 0, 0, 0, 0) as ptr) }
+        (list.get_raw(w.waves, 0) as *Wave).carriers = 1
+        if c.carriers > 2 {
+            k = 1
+            if k > list.size(w.waves) - 1 { k = list.size(w.waves) - 1 }
+            wv = list.get_raw(w.waves, k) as *Wave
+            wv.carriers = wv.carriers + 1
+        }
+    }
+}
+
+wave_size(v: *Wave) -> int { return v.tanks + v.helis + v.jets + v.silos + v.drones + v.blimps + v.worms }
+
+wave_count(w: *Run) -> int { return list.size(w.waves) }
+
+spawn_wave(w: *Run, k: int) {
+    if k < 0 || k >= list.size(w.waves) { return }
+    v = list.get_raw(w.waves, k) as *Wave
+    w.wave = k + 1
+    spawn_tanks(w, v.tanks)
+    spawn_helis(w, v.helis)
+    spawn_jets(w, v.jets)
+    spawn_silos(w, v.silos)
+    spawn_drones(w, v.drones)
+    if v.blimps > 0 { spawn_blimps(w, v.blimps) }
+    if v.worms > 0 { spawn_worms(w, v.worms, false) }
+    if v.carriers > 0 { spawn_haulers(w, v.carriers) }
+    if k > 0 {
+        tell(w, "WAVE ${k + 1} - REINFORCEMENTS INBOUND")
+        juice.banner(fx(w), "REINFORCEMENT WAVE ${w.wave}/${list.size(w.waves)}", "the army sends more")
+        sound(w, "wave", 1.0)
+        flash(w, 0.1)
+        shake(w, 0.2)
+    }
+}
+
+hp_mul(w: *Run) -> float { return city(w).hp_mul }
+
+// A road's end at least `min_d` from the monster (roadSpawnEdge).
+struct Spot {
+    x: float
+    z: float
+}
+
+road_edge(w: *Run, min_d: float) -> Spot {
+    p = brute(w)
+    t = 0
+    while t < 24 {
+        horiz = chance(w, 0.5)
+        ln = lane(w, rng.below(w.rng as *KitRng, LANES))
+        side = CITY - 10.0
+        if chance(w, 0.5) { side = 0.0 - side }
+        x = ln
+        z = side
+        if horiz {
+            x = side
+            z = ln
+        }
+        if hypot(x - p.x, z - p.z) > min_d { return Spot { x: x, z: z } }
+        t = t + 1
+    }
+    return Spot { x: 0.0 - CITY + 10.0, z: 0.0 - CITY + 10.0 }
+}
+
+spawn_tanks(w: *Run, n: int) {
+    k = 0
+    while k < n {
+        sp = road_edge(w, 62.0)
+        t = heap.new(Tank)
+        t.x = sp.x
+        t.z = sp.z
+        t.cool = rnd(w, 0.5, 2.0)
+        t.mode = TK_DRIVE
+        t.hp = 100.0 * hp_mul(w)
+        t.max_hp = t.hp
+        t.mark = add_mark(w, sp.x, sp.z, 4.0, 0xff3333, 1.0e9) as ptr
+        list.add_raw(w.tanks, t as ptr)
+        k = k + 1
+    }
+}
+
+spawn_helis(w: *Run, n: int) {
+    p = brute(w)
+    k = 0
+    while k < n {
+        h = heap.new(Heli)
+        h.x = p.x + rnd(w, -40.0, 40.0)
+        h.y = 22.0
+        h.z = p.z + rnd(w, -40.0, 40.0)
+        h.cool = rnd(w, 2.5, 5.0)
+        h.ang = rnd(w, 0.0, 6.0)
+        h.r = rnd(w, 30.0, 38.0)
+        h.ty = 19.0
+        h.hp = 70.0 * hp_mul(w)
+        h.max_hp = h.hp
+        list.add_raw(w.helis, h as ptr)
+        k = k + 1
+    }
+}
+
+spawn_jets(w: *Run, n: int) {
+    k = 0
+    while k < n {
+        j = heap.new(Jet)
+        j.cool = rnd(w, 4.0, 9.0)
+        j.state = JET_WAIT
+        j.y = 24.0
+        list.add_raw(w.jets, j as ptr)
+        k = k + 1
+    }
+}
+
+// Silos stand clear of the blocks, 48 m out or more.
+spawn_silos(w: *Run, n: int) {
+    k = 0
+    while k < n {
+        x = 0.0
+        z = 0.0
+        tries = 0
+        clear = false
+        while tries < 24 && !clear {
+            a = rnd(w, 0.0, 6.28)
+            r = rnd(w, 48.0, CITY - 16.0)
+            x = cos(a) * r
+            z = sin(a) * r
+            tries = tries + 1
+            clear = !block_near(w, x, z, 7.0)
+        }
+        s = heap.new(Silo)
+        s.x = x
+        s.z = z
+        s.hp = 240.0
+        s.max_hp = 240.0
+        s.cool = rnd(w, 3.0, 7.0)
+        s.hatch = 12.0
+        s.mark = add_mark(w, x, z, 8.0, 0xff8833, 1.0e9) as ptr
+        list.add_raw(w.silos, s as ptr)
+        k = k + 1
+    }
+}
+
+block_near(w: *Run, x: float, z: float, pad: float) -> bool {
+    k = 0
+    while k < list.size(w.blocks) {
+        b = block(w, k)
+        if b.alive && absf(b.x - x) < b.w / 2.0 + pad && absf(b.z - z) < b.d / 2.0 + pad { return true }
+        k = k + 1
+    }
+    return false
+}
+
+spawn_mech(w: *Run) {
+    p = brute(w)
+    m = heap.new(Mech)
+    m.x = clampf(p.x + 70.0, 0.0 - CITY + 10.0, CITY - 10.0)
+    m.z = clampf(p.z + 70.0, 0.0 - CITY + 10.0, CITY - 10.0)
+    m.hp = 1600.0
+    m.max_hp = 1600.0
+    m.cool = 3.0
+    m.speed = 8.0
+    w.mech = m as ptr
+    w.boss_kind = U_MECH
+    tell(w, "MECHA-GORILLA INBOUND!")
+    juice.banner(fx(w), "MECHA-GORILLA MK.II", "boss inbound")
+    sound(w, "alarm", 1.0)
+    shake(w, 0.5)
+}
+
+// Drones launch from well out, so a level never opens with five on your head.
+spawn_drones(w: *Run, n: int) {
+    p = brute(w)
+    k = 0
+    while k < n {
+        a = rnd(w, 0.0, 6.28)
+        rr = rnd(w, 66.0, 110.0)
+        d = heap.new(Drone)
+        d.x = p.x + cos(a) * rr
+        d.z = p.z + sin(a) * rr
+        d.y = rnd(w, 15.0, 22.0)
+        d.ang = a
+        d.r = rnd(w, 24.0, 34.0)
+        d.hp = 150.0 * hp_mul(w)
+        d.max_hp = d.hp
+        d.cool = rnd(w, 7.0, 11.0)
+        d.ph = rnd(w, 0.0, 6.0)
+        list.add_raw(w.drones, d as ptr)
+        k = k + 1
+    }
+}
+
+spawn_blimps(w: *Run, n: int) {
+    p = brute(w)
+    k = 0
+    while k < n {
+        a = rnd(w, 0.0, 6.28)
+        rr = rnd(w, 70.0, 105.0)
+        b = heap.new(Blimp)
+        b.x = p.x + cos(a) * rr
+        b.z = p.z + sin(a) * rr
+        b.y = 24.0
+        b.ang = a
+        b.r = rnd(w, 34.0, 48.0)
+        b.yaw = a + PI / 2.0
+        b.hp = 430.0 * hp_mul(w)
+        b.max_hp = b.hp
+        b.cool = rnd(w, 3.0, 7.0)
+        list.add_raw(w.blimps, b as ptr)
+        k = k + 1
+    }
+}
+
+spawn_worms(w: *Run, n: int, boss: bool) {
+    p = brute(w)
+    k = 0
+    while k < n {
+        a = rnd(w, 0.0, 6.28)
+        r = 52.0
+        if !boss { r = rnd(w, 40.0, 86.0) }
+        o = heap.new(Worm)
+        o.x = clampf(p.x + cos(a) * r, 0.0 - CITY + 12.0, CITY - 12.0)
+        o.z = clampf(p.z + sin(a) * r, 0.0 - CITY + 12.0, CITY - 12.0)
+        o.yaw = rnd(w, 0.0, 6.28)
+        o.st = W_BURROW
+        o.boss = boss
+        o.sc = 6.2
+        if !boss { o.sc = rnd(w, 3.2, 3.7) }
+        o.hp = 230.0 * hp_mul(w)
+        if boss { o.hp = 1500.0 * hp_mul(w) }
+        o.max_hp = o.hp
+        o.cool = rnd(w, 1.5, 4.0)
+        o.spd = 14.0
+        if !boss { o.spd = rnd(w, 17.0, 23.0) }
+        o.tall = 30.0
+        o.seg_gap = 4.8
+        if boss {
+            o.tall = 58.0
+            o.seg_gap = 9.5
+        }
+        o.ph = rnd(w, 0.0, 6.28)
+        hx = 0xff8833
+        mr = 9.0
+        if boss {
+            hx = 0xff5ad0
+            mr = 15.0
+        }
+        o.mark = add_mark(w, o.x, o.z, mr, hx, 1.0e9) as ptr
+        list.add_raw(w.worms, o as ptr)
+        if boss {
+            tell(w, "SUBTERRA TITAN IS COMING!")
+            juice.banner(fx(w), "SUBTERRA TITAN", "boss under the streets")
+            sound(w, "alarm", 1.0)
+            shake(w, 0.5)
+            w.boss_kind = U_WORM
+        }
+        k = k + 1
+    }
+}
+
+spawn_haulers(w: *Run, n: int) {
+    k = 0
+    while k < n {
+        sp = road_edge(w, 96.0)
+        c = heap.new(Hauler)
+        c.x = sp.x
+        c.z = sp.z
+        c.hp = 1250.0 * hp_mul(w) * w.ehp
+        c.max_hp = c.hp
+        c.cool = rnd(w, 3.0, 6.0)
+        c.drone_cool = rnd(w, 8.0, 12.0)
+        c.mark = add_mark(w, sp.x, sp.z, 13.0, 0xff7733, 1.0e9) as ptr
+        list.add_raw(w.haulers, c as ptr)
+        k = k + 1
+    }
+}
+
+// ── The army hurt ──────────────────────────────────────────────────────
+
+kill_tank(w: *Run, t: *Tank) {
+    if t.dead { return }
+    t.dead = true
+    add_rage(w, 9.0)
+    debris(w, t.x, 2.0, t.z, 14, 0x62734a, 12.0, 18.0)
+    sparks(w, t.x, 3.0, t.z, 20, 0xffbb33)
+    dust(w, t.x, 1.0, t.z, 24, 11.0, 0x8c8073)
+    ring(w, t.x, t.z, 9.0, 0xffaa44, 2.4)
+    rubble(w, t.x, t.z, 5.0, 5.0, 0x62734a)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 11.0)
+    add_money(w, 600.0, t.x, 6.0, t.z, "", true)
+    popup(w, "TANK DOWN!", t.x, 10.0, t.z, true)
+    sound(w, "boom", 1.0)
+    shake(w, 0.6)
+    hit_stop(w, 0.07)
+    flash(w, 0.14)
+    kill_mark(t.mark)
+    w.kills = w.kills + 1
+    progress(w, "tank", 1)
+    bump_combo(w)
+}
+
+hurt_tank(w: *Run, t: *Tank, d: float) {
+    if t.dead { return }
+    t.hp = t.hp - d
+    t.wob = 1.0
+    if t.hp <= 0.0 { kill_tank(w, t) }
+}
+
+kill_heli(w: *Run, h: *Heli) {
+    if h.dead { return }
+    add_rage(w, 11.0)
+    h.dead = true
+    h.spin = 1.0
+    h.vy = 0.0
+    debris(w, h.x, h.y, h.z, 16, 0x46566e, 14.0, 10.0)
+    sparks(w, h.x, h.y, h.z, 26, 0xffbb44)
+    dust(w, h.x, h.y, h.z, 26, 12.0, 0x80756b)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 9.0)
+    add_money(w, 500.0, h.x, h.y, h.z, "", true)
+    popup(w, "SHOT DOWN!", h.x, h.y + 4.0, h.z, true)
+    sound(w, "boom", 1.0)
+    shake(w, 0.5)
+    hit_stop(w, 0.06)
+    flash(w, 0.12)
+    w.kills = w.kills + 1
+    progress(w, "heli", 1)
+    bump_combo(w)
+}
+
+hurt_heli(w: *Run, h: *Heli, d: float) {
+    if h.dead { return }
+    h.hp = h.hp - d
+    if h.hp <= 0.0 { kill_heli(w, h) }
+}
+
+kill_silo(w: *Run, s: *Silo) {
+    if s.dead { return }
+    s.dead = true
+    add_rage(w, 13.0)
+    sparks(w, s.x, 7.0, s.z, 26, 0xffcc55)
+    dust(w, s.x, 3.0, s.z, 30, 13.0, 0x998f80)
+    ring(w, s.x, s.z, 16.0, 0xffaa44, 2.0)
+    scorch(w, s.x, s.z, 7.0)
+    rubble(w, s.x, s.z, 9.0, 9.0, 0x77808f)
+    add_money(w, 850.0, s.x, 10.0, s.z, "", true)
+    popup(w, "SILO DESTROYED!", s.x, 14.0, s.z, true)
+    sound(w, "crash", 1.0)
+    sound(w, "boom", 1.0)
+    shake(w, 0.7)
+    hit_stop(w, 0.07)
+    flash(w, 0.16)
+    kill_mark(s.mark)
+    w.kills = w.kills + 1
+    progress(w, "silo", 1)
+    bump_combo(w)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 16.0)
+}
+
+hurt_silo(w: *Run, s: *Silo, d: float) {
+    if s.dead { return }
+    s.hp = s.hp - d
+    if s.hp <= 0.0 { kill_silo(w, s) }
+}
+
+hurt_mech(w: *Run, d: float) {
+    if w.mech == null { return }
+    m = w.mech as *Mech
+    if m.dead { return }
+    m.hp = m.hp - d
+    m.wob = 1.0
+    w.boss_kind = U_MECH
+    // R8: PHASE 2 at half health: faster, twin shells, a drone escort
+    if !m.phase2 && m.hp <= m.max_hp * 0.5 {
+        m.phase2 = true
+        m.speed = 15.0
+        m.stomp = 1.2
+        tell(w, "MECH OVERDRIVE!")
+        juice.banner(fx(w), "OVERDRIVE", "the mech's core runs red")
+        flash(w, 0.3)
+        shake(w, 0.9)
+        sound(w, "alarm", 1.0)
+        ring(w, m.x, m.z, 26.0, 0xff6a4a, 2.0)
+        spawn_drones(w, 2)
+        popup(w, "ESCORT INCOMING", m.x, 24.0, m.z, true)
+    }
+    if m.hp <= 0.0 { kill_mech(w) }
+}
+
+kill_mech(w: *Run) {
+    m = w.mech as *Mech
+    if m.dead { return }
+    m.dead = true
+    m.dead_t = 2.4
+    add_rage(w, 45.0)
+    sound(w, "crash", 1.0)
+    sound(w, "boom", 1.0)
+    shake(w, 1.4)
+    hit_stop(w, 0.16)
+    flash(w, 0.4)
+    k = 0
+    while k < 5 {
+        x = m.x + rnd(w, -6.0, 6.0)
+        z = m.z + rnd(w, -6.0, 6.0)
+        y = rnd(w, 8.0, 20.0)
+        sparks(w, x, y, z, 22, 0xffbb44)
+        dust(w, x, y * 0.5, z, 26, 14.0, 0x80756b)
+        ring(w, x, z, 14.0, 0xffcc66, 2.2)
+        k = k + 1
+    }
+    add_money(w, 3000.0, m.x, 18.0, m.z, "MECH", true)
+    popup(w, "MECH DOWN!", m.x, 24.0, m.z, true)
+    w.slowmo = 1.1
+    scorch(w, m.x, m.z, 9.0)
+    rubble(w, m.x, m.z, 10.0, 10.0, 0x3f4a5c)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 45.0)
+    w.kills = w.kills + 1
+    progress(w, "mech", 1)
+    bump_combo(w)
+    tell(w, "MECH DESTROYED!")
+}
+
+kill_drone(w: *Run, d: *Drone) {
+    if d.dead { return }
+    add_rage(w, 8.0)
+    d.dead = true
+    d.dead_t = 2.4
+    d.vy = 2.0
+    debris(w, d.x, d.y, d.z, 12, 0x39414f, 13.0, 10.0)
+    sparks(w, d.x, d.y, d.z, 26, 0x88e8ff)
+    ring(w, d.x, d.z, 8.0, 0x9ff0ff, 2.6)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 7.0)
+    add_money(w, 380.0, d.x, d.y, d.z, "", true)
+    popup(w, "DRONE DOWN!", d.x, d.y + 3.0, d.z, true)
+    sound(w, "boom", 1.0)
+    shake(w, 0.4)
+    hit_stop(w, 0.05)
+    w.kills = w.kills + 1
+    progress(w, "drone", 1)
+    bump_combo(w)
+}
+
+hurt_drone(w: *Run, d: *Drone, dmg: float) {
+    if d.dead { return }
+    d.hp = d.hp - dmg
+    if d.hp <= 0.0 { kill_drone(w, d) }
+}
+
+kill_blimp(w: *Run, b: *Blimp) {
+    if b.dead { return }
+    b.dead = true
+    b.dead_t = 3.2
+    b.vy = 1.5
+    add_rage(w, 22.0)
+    debris(w, b.x, b.y, b.z, 26, 0xc8352e, 16.0, 12.0)
+    sparks(w, b.x, b.y, b.z, 40, 0xffbb44)
+    sound(w, "boom", 1.0)
+    sound(w, "crash", 1.0)
+    shake(w, 0.9)
+    hit_stop(w, 0.09)
+    flash(w, 0.22)
+    popup(w, "BLIMP DOWN!", b.x, b.y + 6.0, b.z, true)
+    add_money(w, 1200.0, b.x, b.y, b.z, "", true)
+    w.kills = w.kills + 1
+    progress(w, "blimp", 1)
+    bump_combo(w)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 18.0)
+}
+
+hurt_blimp(w: *Run, b: *Blimp, d: float) {
+    if b.dead { return }
+    b.hp = b.hp - d
+    if b.hp <= 0.0 { kill_blimp(w, b) }
+}
+
+kill_worm(w: *Run, o: *Worm) {
+    if o.dead { return }
+    o.dead = true
+    o.dead_t = 2.2
+    o.st = W_DEAD
+    o.rise = 1.0
+    kill_mark(o.mark)
+    if o.boss { add_rage(w, 42.0) } else { add_rage(w, 11.0) }
+    y = o.tall * 0.6
+    col = 0x8a6a4a
+    if o.boss { col = 0x6d4a86 }
+    n = 14
+    if o.boss { n = 26 }
+    debris(w, o.x, y, o.z, n, col, 15.0, 16.0)
+    sparks(w, o.x, y, o.z, 30, 0xffbb44)
+    dust(w, o.x, 2.0, o.z, 34, 15.0, 0x7a6b57)
+    rr = 16.0
+    if o.boss { rr = 34.0 }
+    ring(w, o.x, o.z, rr, 0xffaa55, 2.0)
+    sc = 6.0
+    rb = 7.0
+    if o.boss {
+        sc = 11.0
+        rb = 12.0
+    }
+    scorch(w, o.x, o.z, sc)
+    rubble(w, o.x, o.z, rb, rb, 0x6b543c)
+    if o.boss {
+        add_money(w, 3200.0, o.x, y + 6.0, o.z, "TITAN", true)
+        popup(w, "TITAN SLAIN!", o.x, y + 8.0, o.z, true)
+        w.slowmo = 1.0
+        shake(w, 1.3)
+    } else {
+        add_money(w, 650.0, o.x, y + 6.0, o.z, "WORM", true)
+        popup(w, "WORM SLAIN!", o.x, y + 8.0, o.z, true)
+        shake(w, 0.55)
+    }
+    sound(w, "boom", 1.0)
+    sound(w, "crash", 1.0)
+    hit_stop(w, 0.09)
+    flash(w, 0.18)
+    br = breath(w)
+    if o.boss { br.charge = minf(100.0, br.charge + 45.0) } else { br.charge = minf(100.0, br.charge + 14.0) }
+    w.kills = w.kills + 1
+    progress(w, "worm", 1)
+    bump_combo(w)
+}
+
+hurt_worm(w: *Run, o: *Worm, d: float) {
+    if o.dead { return }
+    o.hp = o.hp - d
+    o.wob = 1.0
+    if o.boss { w.boss_kind = U_WORM }
+    if o.hp <= 0.0 { kill_worm(w, o) }
+}
+
+kill_hauler(w: *Run, c: *Hauler) {
+    if c.dead { return }
+    add_rage(w, 26.0)
+    c.dead = true
+    c.dead_t = 3.4
+    debris(w, c.x, 6.0, c.z, 34, 0x4b5340, 20.0, 16.0)
+    sparks(w, c.x, 7.0, c.z, 60, 0xffaa44)
+    dust(w, c.x, 4.0, c.z, 40, 20.0, 0x8c8070)
+    ring(w, c.x, c.z, 30.0, 0xffb060, 1.1)
+    ground_ring(w, c.x, c.z, 4.0, 26.0, 14, 0xffa050)
+    add_fire(w, c.x, c.z, 9.0)
+    scorch(w, c.x, c.z, 16.0)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 30.0)
+    add_money(w, 2600.0, c.x, 10.0, c.z, "HAULER DOWN", true)
+    popup(w, "HAULER DESTROYED!", c.x, 16.0, c.z, true)
+    sound(w, "boom", 1.0)
+    sound(w, "star", 1.0)
+    shake(w, 1.5)
+    hit_stop(w, 0.14)
+    flash(w, 0.34)
+    w.kills = w.kills + 1
+    progress(w, "carrier", 1)
+    bump_combo(w)
+    kill_mark(c.mark)
+}
+
+hurt_hauler(w: *Run, c: *Hauler, d: float) {
+    if c.dead { return }
+    c.hp = c.hp - d
+    c.flash = 1.0
+    if c.hp <= 0.0 { kill_hauler(w, c) }
+}
+
+// ── Counting ───────────────────────────────────────────────────────────
+
+alive_tanks(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.tanks) {
+        if !(list.get_raw(w.tanks, k) as *Tank).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_helis(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.helis) {
+        if !(list.get_raw(w.helis, k) as *Heli).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_drones(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.drones) {
+        if !(list.get_raw(w.drones, k) as *Drone).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_silos(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.silos) {
+        if !(list.get_raw(w.silos, k) as *Silo).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_worms(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.worms) {
+        if !(list.get_raw(w.worms, k) as *Worm).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_blimps(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.blimps) {
+        if !(list.get_raw(w.blimps, k) as *Blimp).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+alive_haulers(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.haulers) {
+        if !(list.get_raw(w.haulers, k) as *Hauler).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+mech_alive(w: *Run) -> bool {
+    if w.mech == null { return false }
+    return !(w.mech as *Mech).dead
+}
+
+// ── The street life ────────────────────────────────────────────────────
+
+reset_car(w: *Run, c: *Car, anywhere: bool) {
+    c.horiz = chance(w, 0.5)
+    c.dir = 1.0
+    if chance(w, 0.5) { c.dir = -1.0 }
+    c.lane = lane(w, rng.below(w.rng as *KitRng, LANES)) + c.dir * 2.6
+    if anywhere {
+        c.pos = rnd(w, 0.0 - CITY, CITY)
+    } else if c.dir > 0.0 {
+        c.pos = 0.0 - CITY + 4.0
+    } else {
+        c.pos = CITY - 4.0
+    }
+    c.spd = rnd(w, 8.0, 14.0)
+    c.base = c.spd
+    c.dead = false
+    c.t = 0.0
+    c.spin = rnd(w, -1.0, 1.0)
+}
+
+car_x(c: *Car) -> float {
+    if c.horiz { return c.pos }
+    return c.lane
+}
+
+car_z(c: *Car) -> float {
+    if c.horiz { return c.lane }
+    return c.pos
+}
+
+car_colour(k: int) -> int {
+    match k {
+        0 -> { return 0xe84a4a }
+        1 -> { return 0x4a7de8 }
+        2 -> { return 0xf2c94c }
+        3 -> { return 0xf5f5f5 }
+        4 -> { return 0x55b559 }
+        5 -> { return 0x9b59b6 }
+        6 -> { return 0x34495e }
+        _ -> { return 0xff8a3d }
+    }
+}
+
+spawn_cars(w: *Run) {
+    list.clear(w.cars_l)
+    k = 0
+    while k < CAR_N {
+        c = heap.new(Car)
+        c.i = k
+        reset_car(w, c, true)
+        c.hex = car_colour(rng.below(w.rng as *KitRng, 8))
+        list.add_raw(w.cars_l, c as ptr)
+        k = k + 1
+    }
+}
+
+car_at(w: *Run, k: int) -> *Car { return list.get_raw(w.cars_l, k) as *Car }
+
+squash_car(w: *Run, c: *Car) {
+    if c.dead { return }
+    c.dead = true
+    c.t = rnd(w, 9.0, 14.0)
+    add_rage(w, 2.2)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 1.2)
+    sound(w, "honk", 1.0)
+    add_money(w, 40.0, car_x(c), 3.0, car_z(c), "", false)
+    debris(w, car_x(c), 1.0, car_z(c), 4, 0xdddddd, 7.0, 4.0)
+    shake(w, 0.08)
+    w.cars = w.cars + 1
+    progress(w, "car", 1)
+}
+
+reset_civ(w: *Run, c: *Civ, anywhere: bool) {
+    c.horiz = chance(w, 0.5)
+    sgn = 1.0
+    if chance(w, 0.5) { sgn = -1.0 }
+    c.lane = lane(w, rng.below(w.rng as *KitRng, LANES)) + sgn * rnd(w, 4.8, 7.4)
+    if anywhere {
+        c.pos = rnd(w, 0.0 - CITY + 6.0, CITY - 6.0)
+    } else if chance(w, 0.5) {
+        c.pos = 0.0 - CITY + 6.0
+    } else {
+        c.pos = CITY - 6.0
+    }
+    c.dir = 1.0
+    if chance(w, 0.5) { c.dir = -1.0 }
+    c.spd = rnd(w, 2.0, 3.4)
+    c.base = c.spd
+    c.scared = false
+    c.yaw = 0.0
+    c.ph = rnd(w, 0.0, 6.28)
+    c.down = 0.0
+    c.counted = false
+    c.spin = 0.0
+    c.turn_t = 0.0
+}
+
+civ_x(c: *Civ) -> float {
+    if c.horiz { return c.pos }
+    return c.lane
+}
+
+civ_z(c: *Civ) -> float {
+    if c.horiz { return c.lane }
+    return c.pos
+}
+
+spawn_civilians(w: *Run, c: *City) {
+    list.clear(w.civs)
+    w.panicked = 0
+    n = floor(110.0 + (c.crowd - 1.0) * 150.0 + 0.5) as int
+    if n < 60 { n = 60 }
+    if n > CIV_N { n = CIV_N }
+    w.civ_count = n
+    k = 0
+    while k < n {
+        v = heap.new(Civ)
+        v.i = k
+        reset_civ(w, v, true)
+        v.shirt = rng.below(w.rng as *KitRng, 10)
+        v.skin = rng.below(w.rng as *KitRng, 4)
+        list.add_raw(w.civs, v as ptr)
+        k = k + 1
+    }
+}
+
+civ_at(w: *Run, k: int) -> *Civ { return list.get_raw(w.civs, k) as *Civ }
+
+// ── Endless (R14) ──────────────────────────────────────────────────────
+
+// ENDLESS RAMPAGE: city 1, no clock and no target; waves every 30 s down
+// to 16, the city rebuilt when half of it is down. Dies when the monster does.
+begin_endless(w: *Run) {
+    begin(w, 0)
+    w.endless = true
+    w.won = false
+    w.target_done = true
+    w.end_wave = 0
+    w.rebuilds = 0
+    w.end_next = cities.endless_interval(0)
+    list.clear(w.waves)
+    w.target = 1000000000
+    w.destroyed = 0
+    list.clear(w.objectives)
+    w.obj_done = 0
+    w.time_left = 2.6       // the first wave after the drop-in
+    w.barrage_t = 1.0e9
+    tell(w, "ENDLESS RAMPAGE - SURVIVE THE WAVES")
+}
+
+endless_wave(w: *Run) {
+    w.end_wave = w.end_wave + 1
+    n = w.end_wave
+    w.end_next = cities.endless_interval(n)
+    w.time_left = w.end_next
+    t = mini(6, 1 + n / 2)
+    h = mini(4, n / 2)
+    j = 0
+    if n >= 2 { j = mini(3, n / 3 + 1) }
+    s = 0
+    if n >= 3 { s = mini(3, n / 4) }
+    d = 0
+    if n >= 4 { d = mini(6, n - 2) }
+    b = 0
+    if n >= 5 { b = mini(2, 1 + (n - 5) / 4) }
+    w.wave = n
+    spawn_tanks(w, t)
+    spawn_helis(w, h)
+    spawn_jets(w, j)
+    spawn_silos(w, s)
+    spawn_drones(w, d)
+    if b > 0 { spawn_blimps(w, b) }
+    if n >= 7 && n % 3 == 1 && w.mech == null { spawn_mech(w) }
+    if n >= 3 && n % 3 == 0 { w.barrage_t = minf(w.barrage_t, 3.0) }
+    if n >= 2 && n % 2 == 0 { spawn_worms(w, mini(3, 1 + n / 2), false) }
+    w.fire_gap = maxf(0.55, 1.5 - (n as float) * 0.06)
+    // R19 MUTATOR director: every third wave the rules change
+    if n >= 2 && n % 3 == 2 {
+        reset_mods(w)
+        m = cities.mutator_at(rng.below(w.rng as *KitRng, cities.mutator_count()))
+        apply_mut(w, m)
+        w.mut = m as ptr
+        if m.barrage > 0.0 {
+            w.barrage_t = minf(w.barrage_t, m.barrage)
+            w.barrage_every = m.barrage
+        }
+        juice.banner(fx(w), "MUTATOR: ${m.name}", m.words)
+        sound(w, "alarm", 1.0)
+        flash(w, 0.16)
+        shake(w, 0.4)
+        if m.worms > 0 { spawn_worms(w, m.worms, false) }
+    }
+    scale_army_hp(w)
+    if w.extra > 0 {
+        spawn_helis(w, w.extra)
+        spawn_drones(w, w.extra)
+    }
+    p = brute(w)
+    add_money(w, 400.0 + (n as float) * 260.0, p.x, p.y + 22.0, p.z, "WAVE ${n}", true)
+    br = breath(w)
+    br.charge = minf(100.0, br.charge + 45.0)
+    if n % 2 == 1 { p.hp = minf(100.0, p.hp + 14.0) } else { p.hp = minf(100.0, p.hp + 22.0) }
+    tell(w, "WAVE ${n} - THE ARMY GETS ANGRIER")
+    juice.banner(fx(w), "ENDLESS WAVE ${n}", "threat ${1 + n}")
+    sound(w, "wave", 1.0)
+    flash(w, 0.1)
+    shake(w, 0.25)
+}
+
+mini(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+
+// The city rebuilds itself: rubble swept, towers rising, a big payout.
+rebuild_city(w: *Run) {
+    w.rebuilds = w.rebuilds + 1
+    list.clear(w.fires)
+    k = 0
+    while k < list.size(w.blocks) {
+        b = block(w, k)
+        b.hp = b.max_hp
+        b.anim = 0.0
+        b.tilt_x = 0.0
+        b.tilt_z = 0.0
+        b.rise = 1.0
+        if !b.alive {
+            b.alive = true
+            dust(w, b.x, 1.0, b.z, 6, 9.0, 0xb3ab99)
+        }
+        k = k + 1
+    }
+    w.destroyed = 0
+    p = brute(w)
+    add_money(w, 2600.0 + (w.rebuilds as float) * 900.0, p.x, p.y + 26.0, p.z, "CITY REBUILT", true)
+    juice.banner(fx(w), "THE CITY REBUILDS ITSELF!", "level it again")
+    say(w, B_RUBBLE, 0.0, -1.0, 0.0, 0.0, 0.0, 0, 0)     // y -1: all rubble swept
+    sound(w, "star", 2.0)
+    flash(w, 0.34)
+    shake(w, 0.9)
+    ring(w, p.x, p.z, 60.0, 0x9fe8ff, 1.1)
+    ring(w, p.x, p.z, 34.0, 0xffffff, 2.2)
+}

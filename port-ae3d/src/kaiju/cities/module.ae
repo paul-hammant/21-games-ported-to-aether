@@ -1,0 +1,463 @@
+// kaiju.cities: the tables of Kaiju! Toy City Rampage. The 22 cities of the
+// campaign (each a city to flatten a share of before its clock runs out, an
+// army that arrives in three waves, its bonus goals, a sky and sometimes a
+// mutator), the six mutators, the four monster skins, the three
+// difficulties, the ranks and the endless medals. Numbers are the
+// original's LEVELS, MUTS, SKINS, DIFFS, RANKS and MEDALS, with R24's pace
+// pass (targets about doubled, clocks stretched) applied as the original
+// applies it, once, when the table is built.
+//
+//     city("Steel Patrol", 0.22, 95, SUNNY, 1.0) {
+//         tanks(2)
+//         goal("tank", 2)
+//         blurb("Tanks on the streets")
+//     }
+
+import std.list
+
+extern floor(x: float) -> float
+
+const SUNNY = 0
+const DUSK = 1
+const NIGHT = 2
+
+const CITIES = 22
+const ENDLESS_NEED = 4
+
+struct Goal {
+    kind: string            // "car" "tank" "heli" "silo" "drone" "mech" "chain" "panic" "blimp" "worm" "carrier"
+    n: int
+}
+
+struct City {
+    idx: int
+    name: string
+    blurb: string
+    target: float           // the share of the city to flatten (after the pace pass)
+    time: float             // seconds on the clock (after the pace pass)
+    raw_target: float       // as written, before R24
+    raw_time: float
+    sky: int                // SUNNY, DUSK, NIGHT
+    hp_mul: float           // the army's armour
+    tanks: int
+    jets: int
+    helis: int
+    silos: int
+    drones: int
+    blimps: int
+    worms: int
+    carriers: int
+    mech: int               // the Mecha-Gorilla walks in nine seconds after the drop
+    titan: int              // the Subterra Titan surfaces after fourteen
+    barrage: float          // seconds between off-map barrages; 0 none
+    crowd: float            // the crowd's size (1 = 110 citizens)
+    mut: string             // a mutator's key, or ""
+    goals: ptr              // list of *Goal
+}
+
+struct Mutator {
+    key: string
+    name: string
+    words: string
+    time: float             // the clock's share (1 = unchanged)
+    pay: float
+    ehp: float
+    edmg: float
+    extra: int              // extra gunships
+    worms: int              // worms surfacing at once
+    barrage: float          // a barrage at least this often
+}
+
+struct Skin {
+    name: string
+    body: int
+    spike: int
+    belly: int
+    eye: int
+    need: int               // total stars to unlock
+}
+
+struct Difficulty {
+    name: string
+    tm: float               // the clock's share
+    dmg: float              // what the army's hits do
+    rage: float             // how fast the rampage meter fills
+}
+
+var g_cities: ptr = null
+var g_muts: ptr = null
+var g_skins: ptr = null
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// JavaScript's Math.round: halves up.
+round_js(v: float) -> float { return floor(v + 0.5) }
+
+// ── The city block ─────────────────────────────────────────────────────
+
+table_new() -> ptr { return list.new() }
+
+city(_ctx: @into ptr, name: string, target: float, time: float, sky: int, hp_mul: float) -> ptr {
+    c = heap.new(City)
+    c.idx = list.size(_ctx)
+    c.name = name
+    c.blurb = ""
+    c.raw_target = target
+    c.raw_time = time
+    c.sky = sky
+    c.hp_mul = hp_mul
+    c.crowd = 1.0
+    c.mut = ""
+    c.goals = list.new()
+    // R24 PACE PASS: a city is a CITY, and the last third of the bar is the tense part
+    m = clampf(2.05 + (c.idx as float) * 0.020, 2.05, 2.50)
+    c.target = clampf(round_js(target * m * 1000.0) / 1000.0, 0.10, 0.62)
+    stretch = 1.0 + (m - 1.0) * 0.30
+    if stretch > 1.24 { stretch = 1.24 }
+    t = round_js(time * stretch)
+    if t > 170.0 { t = 170.0 }
+    c.time = t
+    list.add_raw(_ctx, c as ptr)
+    return c as ptr
+}
+
+blurb(_ctx: ptr, words: string) { (_ctx as *City).blurb = words }
+tanks(_ctx: ptr, n: int) { (_ctx as *City).tanks = n }
+jets(_ctx: ptr, n: int) { (_ctx as *City).jets = n }
+helis(_ctx: ptr, n: int) { (_ctx as *City).helis = n }
+silos(_ctx: ptr, n: int) { (_ctx as *City).silos = n }
+drones(_ctx: ptr, n: int) { (_ctx as *City).drones = n }
+blimps(_ctx: ptr, n: int) { (_ctx as *City).blimps = n }
+worms(_ctx: ptr, n: int) { (_ctx as *City).worms = n }
+carriers(_ctx: ptr, n: int) { (_ctx as *City).carriers = n }
+mech(_ctx: ptr) { (_ctx as *City).mech = 1 }
+titan(_ctx: ptr) { (_ctx as *City).titan = 1 }
+barrage(_ctx: ptr, seconds: float) { (_ctx as *City).barrage = seconds }
+crowd(_ctx: ptr, share: float) { (_ctx as *City).crowd = share }
+mutator(_ctx: ptr, key: string) { (_ctx as *City).mut = key }
+
+goal(_ctx: ptr, kind: string, n: int) {
+    g = heap.new(Goal)
+    g.kind = kind
+    g.n = n
+    list.add_raw((_ctx as *City).goals, g as ptr)
+}
+
+// Every unit of a city's army, in the order a wave plan reads them.
+army(_ctx: ptr, t: int, j: int, h: int, s: int) {
+    c = _ctx as *City
+    c.tanks = t
+    c.jets = j
+    c.helis = h
+    c.silos = s
+}
+
+campaign_book() -> ptr { return table_new() }
+
+// ── The campaign ───────────────────────────────────────────────────────
+
+build() -> ptr {
+    t = campaign_book() {
+        city("Sunny Sprout Park", 0.19, 95.0, SUNNY, 1.0) { blurb("Learn to stomp") goal("car", 8) }
+        city("Steel Patrol", 0.22, 95.0, SUNNY, 1.0) { army(2, 0, 0, 0) blurb("Tanks on the streets") goal("tank", 2) }
+        city("Air Support", 0.23, 100.0, SUNNY, 1.1) {
+            army(2, 1, 1, 0)  mutator("swarm")
+            blurb("Dive-bombers + gunships")  goal("heli", 1)  goal("car", 12)
+        }
+        city("Missile Valley", 0.26, 105.0, SUNNY, 1.2) {
+            army(2, 1, 1, 1)
+            blurb("Artillery silos - hunt them")  goal("silo", 1)  goal("tank", 2)
+        }
+        city("Full Lockdown", 0.30, 105.0, DUSK, 1.45) {
+            army(3, 1, 2, 1)  mutator("iron")
+            blurb("Dusk raid, heavy air")  goal("silo", 1)  goal("chain", 8)
+        }
+        city("Mega Metro", 0.33, 115.0, DUSK, 1.7) {
+            army(3, 2, 2, 2)
+            blurb("Two silos, whole skyline")  goal("silo", 2)  goal("heli", 2)
+        }
+        city("Neon Night", 0.34, 110.0, NIGHT, 1.8) {
+            army(3, 2, 3, 2)  mutator("blitz")
+            blurb("Night city, lit windows")  goal("heli", 3)  goal("silo", 1)
+        }
+        city("Iron Rain", 0.35, 115.0, NIGHT, 1.9) {
+            army(2, 3, 3, 3)
+            blurb("Endless bombardment")  goal("silo", 3)  goal("tank", 3)
+        }
+        city("Mech Showdown", 0.34, 135.0, DUSK, 1.6) {
+            army(2, 1, 1, 1)  mech()
+            blurb("BOSS: Mecha-Gorilla")  goal("mech", 1)  goal("silo", 1)
+        }
+        city("Airspace Denial", 0.22, 100.0, SUNNY, 1.5) {
+            army(1, 2, 5, 0)  mutator("swarm")
+            blurb("Clear the sky")  goal("heli", 5)  goal("tank", 1)
+        }
+        city("Silo Sweep", 0.29, 120.0, NIGHT, 2.0) {
+            army(3, 2, 2, 4)
+            blurb("Every launcher, every shot")  goal("silo", 4)  goal("chain", 10)
+        }
+        // R8: two cities built around the hunter drones
+        city("Drone Storm", 0.29, 110.0, NIGHT, 1.7) {
+            army(2, 1, 1, 1)  drones(5)  mutator("storm")
+            blurb("Swarm of hunter drones")  goal("drone", 4)  goal("chain", 10)
+        }
+        city("Final Rampage", 0.24, 145.0, DUSK, 1.8) {
+            army(2, 1, 1, 2)  drones(2)  mech()
+            blurb("BOSS + drone escort")  goal("mech", 1)  goal("drone", 2)
+        }
+        // R13: the crowd, the blimp and the barrage get their stage
+        city("Panic Boulevard", 0.20, 100.0, SUNNY, 1.25) {
+            army(1, 0, 1, 0)  crowd(1.6)  mutator("jack")
+            blurb("A packed market day")  goal("panic", 45)  goal("car", 10)
+        }
+        city("Blimp Hunt", 0.26, 115.0, DUSK, 1.7) {
+            army(2, 1, 1, 1)  drones(2)  blimps(2)  barrage(22.0)
+            blurb("War blimps + barrage")  goal("blimp", 1)  goal("drone", 2)
+        }
+        city("Blackout Finale", 0.34, 155.0, NIGHT, 2.1) {
+            army(3, 2, 2, 2)  drones(3)  blimps(1)  mech()  barrage(17.0)  crowd(1.3)  mutator("iron")
+            blurb("EVERYTHING AT ONCE")  goal("mech", 1)  goal("blimp", 1)  goal("panic", 40)
+        }
+        // R18: the Subterra worm nest
+        city("Worm Hollow", 0.24, 115.0, SUNNY, 1.5) {
+            army(2, 0, 1, 0)  drones(1)  worms(4)  mutator("nest")
+            blurb("Something is under the streets")  goal("worm", 3)  goal("car", 12)
+        }
+        city("Sink City", 0.28, 125.0, DUSK, 1.85) {
+            army(3, 1, 2, 2)  drones(2)  worms(5)  barrage(20.0)  mutator("storm")
+            blurb("Barrage + burrowers")  goal("worm", 4)  goal("silo", 2)
+        }
+        city("Titanfall", 0.30, 170.0, NIGHT, 2.1) {
+            army(3, 2, 2, 2)  drones(3)  worms(4)  barrage(18.0)  crowd(1.2)  titan()  mutator("jack")
+            blurb("BOSS: SUBTERRA TITAN")  goal("worm", 3)  goal("chain", 12)
+        }
+        // R23: the War Hauler land dreadnought
+        city("Hard Landing", 0.24, 115.0, SUNNY, 1.45) {
+            army(2, 0, 1, 0)  drones(2)  carriers(1)
+            blurb("Something bigger than a tank")  goal("carrier", 1)  goal("car", 14)
+        }
+        city("Convoy Route", 0.29, 130.0, DUSK, 1.8) {
+            army(3, 1, 2, 1)  drones(2)  carriers(2)  mutator("iron")
+            blurb("Two haulers, armoured")  goal("carrier", 2)  goal("silo", 1)
+        }
+        city("Iron Tide", 0.31, 165.0, NIGHT, 2.0) {
+            army(3, 2, 2, 2)  drones(3)  carriers(3)  mech()  barrage(19.0)  crowd(1.2)
+            blurb("BOSS CONVOY + MECH")  goal("carrier", 3)  goal("mech", 1)
+        }
+    }
+    return t
+}
+
+table() -> ptr {
+    if g_cities == null { g_cities = build() }
+    return g_cities
+}
+
+count() -> int { return list.size(table()) }
+
+// City i (0-based), held to the table.
+at(i: int) -> *City {
+    t = table()
+    k = i
+    if k < 0 { k = 0 }
+    if k >= list.size(t) { k = list.size(t) - 1 }
+    return list.get_raw(t, k) as *City
+}
+
+goal_count(c: *City) -> int { return list.size(c.goals) }
+goal_at(c: *City, k: int) -> *Goal { return list.get_raw(c.goals, k) as *Goal }
+
+// ── Mutators (R19) ─────────────────────────────────────────────────────
+
+mutators_new() -> ptr { return list.new() }
+
+twist(_ctx: @into ptr, key: string, name: string, words: string) -> ptr {
+    m = heap.new(Mutator)
+    m.key = key
+    m.name = name
+    m.words = words
+    m.time = 1.0
+    m.pay = 1.0
+    m.ehp = 1.0
+    m.edmg = 1.0
+    list.add_raw(_ctx, m as ptr)
+    return m as ptr
+}
+
+clock(_ctx: ptr, share: float) { (_ctx as *Mutator).time = share }
+pays(_ctx: ptr, k: float) { (_ctx as *Mutator).pay = k }
+armour(_ctx: ptr, k: float) { (_ctx as *Mutator).ehp = k }
+hits(_ctx: ptr, k: float) { (_ctx as *Mutator).edmg = k }
+gunships(_ctx: ptr, n: int) { (_ctx as *Mutator).extra = n }
+burrowers(_ctx: ptr, n: int) { (_ctx as *Mutator).worms = n }
+shells_every(_ctx: ptr, seconds: float) { (_ctx as *Mutator).barrage = seconds }
+
+mutators() -> ptr {
+    if g_muts != null { return g_muts }
+    t = mutators_new() {
+        twist("blitz", "BLITZ", "30% less time - everything pays double") { clock(0.70) pays(2.0) }
+        twist("iron", "IRON ARMY", "Armoured units, heavy hits, heavy pay") { armour(1.75) hits(1.35) pays(1.7) }
+        twist("swarm", "SKY SWARM", "Three extra gunships - softer armour") { gunships(3) armour(0.8) pays(1.25) }
+        twist("jack", "JACKPOT", "Every wreck pays double") { pays(2.2) }
+        twist("nest", "THE NEST STIRS", "Worms surface straight away") { burrowers(3) pays(1.2) }
+        twist("storm", "BARRAGE STORM", "Off-map shells will not stop") { shells_every(8.0) pays(1.35) }
+    }
+    g_muts = t
+    return t
+}
+
+mutator_count() -> int { return list.size(mutators()) }
+mutator_at(k: int) -> *Mutator { return list.get_raw(mutators(), k) as *Mutator }
+
+// A mutator by key, or null.
+mutator_of(key: string) -> *Mutator {
+    t = mutators()
+    k = 0
+    while k < list.size(t) {
+        m = list.get_raw(t, k) as *Mutator
+        if m.key == key { return m }
+        k = k + 1
+    }
+    return null
+}
+
+// ── Skins ──────────────────────────────────────────────────────────────
+
+skins_new() -> ptr { return list.new() }
+
+skin(_ctx: ptr, name: string, body: int, spike: int, belly: int, eye: int, need: int) {
+    s = heap.new(Skin)
+    s.name = name
+    s.body = body
+    s.spike = spike
+    s.belly = belly
+    s.eye = eye
+    s.need = need
+    list.add_raw(_ctx, s as ptr)
+}
+
+skins() -> ptr {
+    if g_skins != null { return g_skins }
+    // R22: a hot coral crest is the classic toy-kaiju accent; it reads on all three skies
+    t = skins_new() {
+        skin("Sprout", 0x5fc247, 0xff5a2e, 0xe8f5b4, 0xffe14a, 0)
+        skin("Grapezilla", 0xa566ea, 0x2ee6c8, 0xecd8ff, 0x7dfcff, 3)
+        skin("Mangomon", 0xff8c3a, 0x1f4bcc, 0xffe8bd, 0x9dfcff, 8)
+        skin("Frostbyte", 0x63c8e8, 0xff4f8f, 0xe8fbff, 0xff6bd6, 14)
+    }
+    g_skins = t
+    return t
+}
+
+skin_count() -> int { return list.size(skins()) }
+
+skin_at(k: int) -> *Skin {
+    t = skins()
+    i = k
+    if i < 0 || i >= list.size(t) { i = 0 }
+    return list.get_raw(t, i) as *Skin
+}
+
+// ── Difficulty, ranks, medals ──────────────────────────────────────────
+
+difficulty(k: int) -> Difficulty {
+    match k {
+        0 -> { return Difficulty { name: "CASUAL", tm: 1.3, dmg: 0.6, rage: 1.3 } }
+        2 -> { return Difficulty { name: "NIGHTMARE", tm: 0.8, dmg: 1.45, rage: 0.8 } }
+        _ -> { return Difficulty { name: "KAIJU", tm: 1.0, dmg: 1.0, rage: 1.0 } }
+    }
+}
+
+// R20: a rank title advances every few stars.
+rank(stars: int) -> string {
+    if stars >= 54 { return "GOD OF THE RUINS" }
+    if stars >= 40 { return "RUIN INCARNATE" }
+    if stars >= 28 { return "SKYLINE SCOURGE" }
+    if stars >= 18 { return "CITY EATER" }
+    if stars >= 10 { return "STREET CRUSHER" }
+    if stars >= 4 { return "BLOCK BULLY" }
+    return "HATCHLING"
+}
+
+// Stars to the next rank, or 0 at the top.
+to_next_rank(stars: int) -> int {
+    steps = [4, 10, 18, 28, 40, 54]
+    k = 0
+    while k < 6 {
+        if stars < steps[k] { return steps[k] - stars }
+        k = k + 1
+    }
+    return 0
+}
+
+// The endless medal for a wave reached, or "".
+medal(wave: int) -> string {
+    if wave >= 24 { return "PLATINUM" }
+    if wave >= 18 { return "GOLD" }
+    if wave >= 12 { return "SILVER" }
+    if wave >= 6 { return "BRONZE" }
+    return ""
+}
+
+// R24 stars: one for the win; a second for every goal (or a healthy
+// goal-free clear; half of one for a healthy, unhurried one); a third only
+// for a fast, bold run: most of the clock left, an 18-chain and some hide.
+stars(goals: int, goals_done: int, hp: float, left_share: float, best_chain: int) -> int {
+    st = 1.0
+    if (goals > 0 && goals_done >= goals) || (goals == 0 && hp > 70.0) {
+        st = st + 1.0
+    } else if hp > 85.0 && left_share > 0.12 {
+        st = st + 0.5
+    }
+    if left_share > 0.30 && best_chain >= 18 && hp > 60.0 { st = st + 1.0 }
+    n = round_js(st) as int
+    if n < 1 { n = 1 }
+    if n > 3 { n = 3 }
+    return n
+}
+
+// What a goal is called: the HUD's line and the select card's short name.
+goal_words(kind: string) -> string {
+    match kind {
+        "silo" -> { return "WRECK THE ARTILLERY SILOS" }
+        "drone" -> { return "SHOOT DOWN THE HUNTER DRONES" }
+        "tank" -> { return "DESTROY THE TANKS" }
+        "heli" -> { return "SHOOT DOWN THE GUNSHIPS" }
+        "mech" -> { return "BRING DOWN THE WAR MECH" }
+        "car" -> { return "FLATTEN TRAFFIC" }
+        "chain" -> { return "BUILD A DESTRUCTION CHAIN" }
+        "panic" -> { return "SCATTER THE CIVILIANS" }
+        "blimp" -> { return "BRING DOWN THE WAR BLIMPS" }
+        "worm" -> { return "KILL THE WORMS UNDER THE CITY" }
+        "carrier" -> { return "DESTROY THE WAR HAULERS" }
+        _ -> { return "OBJECTIVE" }
+    }
+}
+
+goal_short(kind: string) -> string {
+    match kind {
+        "silo" -> { return "SILO" }
+        "drone" -> { return "DRONE" }
+        "tank" -> { return "TANK" }
+        "heli" -> { return "HELI" }
+        "mech" -> { return "MECH" }
+        "car" -> { return "CARS" }
+        "chain" -> { return "CHAIN" }
+        "panic" -> { return "CROWD" }
+        "blimp" -> { return "BLIMP" }
+        "worm" -> { return "WORM" }
+        "carrier" -> { return "HAULER" }
+        _ -> { return "?" }
+    }
+}
+
+// R14 endless: the seconds to the next wave.
+endless_interval(wave: int) -> float {
+    t = 30.0 - (wave as float) * 1.1
+    if t < 16.0 { t = 16.0 }
+    return t
+}
