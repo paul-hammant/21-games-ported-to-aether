@@ -176,3 +176,24 @@ import alias would settle it.
 - A `const` that holds an array literal wants brackets on its name
   (`const LOOK_MAP[] = [...]`); the error says so, but the plain form reads
   as the natural one for a table of colours.
+
+## Kaiju: small things met
+
+- **`int` is 32 bits.** The original's city generator is Park-Miller,
+  `s = (s * 16807) % 2147483647`, which JavaScript computes in doubles; in
+  Aether with `s: int` the product overflowed silently and the city came out
+  different (a suite holding it to the original's own layout, run in node,
+  caught it). `s: long` fixed it. A port of any JavaScript generator wants
+  `long` (or a warning on an `int` product that can pass 2^31).
+- `message` and `hide` are reserved (functions renamed `tell`, a local
+  `sunk`), as are `none` (a function `none()` returning a turn: "the value
+  called here is not a function: it has type optional"), `spawn` (a struct
+  field), `byte` and `panic` (a struct field); each said clearly except
+  `none()`, whose message does not say the name is the literal.
+- A helper that returns the builder's `_ctx` cast to its plan
+  (`plan_of(_ctx: ptr) -> *Plan { return _ctx as *Plan }`) is refused
+  (E0902, as Iron Horse found); the setters cast inline.
+- One variable a name per function (gap 3) bites hardest in long frame
+  functions that loop over several kinds of unit: `c` for a car, a civilian
+  and a hauler in one function is three errors; the port names them `cr`,
+  `cv`, `hl`.

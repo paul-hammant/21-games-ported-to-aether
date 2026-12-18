@@ -286,3 +286,36 @@ its shadow, and is the port's answer to the original's "x-ray" plate girder
 (the girder is between the lens and the hook in nearly every frame). The
 translucent boxes of one instanced mesh do not sort against each other, which
 reads as a glassy lattice, not as a fault, for this one part.
+
+## Kaiju: what was met
+
+- **An emissive map does not follow `model_set_triplanar`.** A block's
+  facade mapped from the world (`core.model_set_triplanar(m, 3.4)`, so
+  every block's windows were the same world size, the original's
+  per-instance uv patch) took its lit windows from the mesh's own uvs
+  (`core.model_set_emissive_map`): each side of a block drew one giant lit
+  window over its triplanar facade (seen in a night shot of the
+  build before commit 1576c90, shots/kaiju/p5-army before the change). Not reduced
+  to a small program. The port draws the facade as 24 instanced meshes,
+  each a grid of bays by floors baked in its uvs, and gives a block the
+  nearest grid (`kaiju.skyline.grid_of`): albedo and emissive share the uvs.
+- **`camera_set_fov` read as the vertical angle here.** With 60 passed, a
+  25 m monster on a 45 m arm filled half the frame's height, as three.js's
+  vertical 60 does; turning 60 into its horizontal equivalent at 16:9
+  (91.5, after Ember Winds' note above) shrank the monster to a quarter of
+  the frame. Both shots are of the same frame of the same demo. Which of
+  the two notes holds (or whether it depends on the aspect) wants a small
+  program; the port passes three.js's numbers as they are.
+- **No cross-renderer silhouette outline.** R22's inverted-hull outline
+  round the whole monster has no equivalent that draws the same on both
+  renderers (`model_set_outline` is Vulkan-only); the port leaves it out.
+- **`ae3d.breakoff` is a crash's parts on a rigidbody** (a bumper hanging
+  on its bolts), not rubble: a collapsing tower's slabs have nothing to
+  break off from. Debris in the port is its own ballistic chunks and
+  rubble an instanced mound per collapse, as the original's were; there is
+  no "a few hundred short-lived tumbling boxes" in the engine between
+  particles and physics bodies.
+- **Small HUD digits:** at 13 pt a "4" in hudvg `text` drew with its stem
+  missing ("4%" read "1%", shots/kaiju/demo6 at commit a816ef9), and
+  a "1" in a menu label at the same size ("$18461" read "$ 8461"). The
+  port's small text is 14.5 pt and the card's lines taller.
