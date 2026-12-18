@@ -33,6 +33,8 @@ import surf.game
 import surf.game (Ride, Barrel)
 
 extern sqrt(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern atan(x: float) -> float
 extern sin(x: float) -> float
 
 // The original's sun: low and warm over the beach, a little ahead.
@@ -54,7 +56,12 @@ struct Stage {
     grade_warm: int
     spray_t: float
     mist_t: float
+    wake: ptr                // float[WAKE]: the rider's place on the face, newest first
+    wake_t: float
 }
+
+const WAKE = 34
+const WAKE_STEP = 0.04
 
 stage(e: *Engine, board: int, suit: int) -> *Stage {
     st = heap.new(Stage)
@@ -66,6 +73,7 @@ stage(e: *Engine, board: int, suit: int) -> *Stage {
     st.cast = cast.cast(f) as ptr
     st.rider = rider.rider(board, suit) as ptr
     st.sparks = sparks_new(e) as ptr
+    st.wake = calloc(WAKE, 8)
     if e != null {
         st.grade_day = engine.engine_add_grade(e, grade.toned(32, core.vec3(1.05, 1.0, 0.93), 1.24, 1.15))
         st.grade_warm = engine.engine_add_grade(e, grade.toned(32, core.vec3(1.10, 1.0, 0.86), 1.22, 1.15))
@@ -233,6 +241,7 @@ frame(st: *Stage, r: *Ride, real: float, clock: float, cam_x: float, cam_y: floa
     shore.draw(st.shore as *Shore, f, r.scroll, cam_z)
     cast.draw(st.cast as *Cast, f, r, cam_x, cam_y, cam_z)
     rider.draw(st.rider as *Rider, f, r, real)
+    wake(st, f, r, real)
     figs.finish(f)
     spray(st, r, real)
 }
@@ -260,5 +269,41 @@ spray(st: *Stage, r: *Ride, real: float) {
         if r.tube { _c = sparks.throw(s, "mist", px - 2.0, r.y + 2.5, 2.0, 4) }
         if r.fever_t > 0.0 || r.zone_t > 0.0 || r.pearl_t > 0.0 { _d = sparks.throw(s, "fever", px, py + 0.5, 0.0, 2) }
         if r.tangle > 0.0 { _e = sparks.throw(s, "kelp", px, py + 0.3, -0.4, 1) }
+    }
+}
+
+// The wake: a trail of foam on the face behind the board, where the rider
+// was each 25th of a second for the last second and a third, streaming back
+// at the ride's speed and fading (the original's trail ribbon).
+wake(st: *Stage, f: *Figs, r: *Ride, real: float) {
+    w = st.wake as float[]
+    on = !r.air && r.wipe <= 0.0 && r.mode != game.OVER
+    st.wake_t = st.wake_t + real
+    while st.wake_t >= WAKE_STEP {
+        st.wake_t = st.wake_t - WAKE_STEP
+        k = WAKE - 1
+        while k > 0 {
+            w[k] = w[k - 1]
+            k = k - 1
+        }
+        w[0] = r.fp
+        if !on { w[0] = -1.0 }
+    }
+    k = 1
+    while k < WAKE {
+        fp = w[k]
+        if fp >= 0.0 {
+            z = 0.0 - r.spd * WAKE_STEP * (k as float) - 0.6
+            h = game.wave_h(r, z)
+            x = swell.face_x(fp)
+            y = swell.face_y(fp, h) + 0.32
+            tilt = 0.0 - num.least(1.45, atan(swell.slope(fp, h)))
+            fade = 1.0 - (k as float) / (WAKE as float)
+            wd = (0.8 + num.abs(r.fpv) * 0.6) * (1.0 + (k as float) * 0.05)
+            q = core.quat_rotate(tilt, core.vec3(0.0, 0.0, 1.0))
+            c = 0.30 * fade * fade
+            figs.put(f, figs.DISC, figs.ADD, core.vec3(x, y, z), core.vec3(wd, 1.0, r.spd * WAKE_STEP * 3.4), q, c, c * 1.04, c * 1.06)
+        }
+        k = k + 1
     }
 }

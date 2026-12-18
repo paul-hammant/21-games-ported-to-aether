@@ -66,7 +66,20 @@ device's sums to `surf.swell`'s.
 7. Sound: done (`surf.sound`: every effect the rules say, the surf's bed, the pentatonic
    pluck and kick, hot with a shaker, ducked in the tube). Hidden runs are headless; not
    listened to.
-8. Demos, coverage, polish: 37 demos; see below.
+8. Demos, coverage, polish: 37 demos (`./demo.sh surf n`), shot on both renderers in
+   `shots/surf/demoN-*`; the two renderers draw the same picture in every shot looked at.
+   Frame rate in a hidden run of Turtle Cove under the pilot (1280x720, Apple M6, other
+   agents building at the same time): Vulkan about 95, OpenGL about 30 (the hooked water's
+   fragment shader; the OpenGL lit hooks are the slow path ENGINE_GAPS has had since
+   Amberwick). The shader was cut by half for this (an arithmetic hash for the sine one, two
+   octaves of noise for three, the face, back-of-wave and open-sea terms only where they
+   show). `coverage.sh` not run.
+
+Demos worth a look: 3 (a 360 off the lip), 5 (a barrel), 6 (the close-out), 9 (gates),
+12 (Moonlight Reef, a 180 in the air), 14 (the hunter), 15 (a kicker's 360, paid double),
+17 (sky hoops along the jump, the beach over the lip in a lull), 18 (a waterspout passed),
+22 (FEVER), 25 (a wipeout), 27 (the menu), 28 and 29 (results), 30 (pause), 31 (Score
+Attack).
 
 ## Suites (tests/surf), `./run_tests.sh surf`
 
@@ -103,8 +116,10 @@ lens's clamp) were each answered with a new case and killed.
   shift by beach beyond the three grades, the heat edge is a flat warm wash.
 - The wind streaks in the air (the gale's chip and the banners carry it), the birds, the
   instanced 3D clouds (the engine's clouds are not turned on; the sky is painted).
-- The wake trail ribbon behind the board, the contact shadow under it, the rock's pulsing
-  collar, the shell's ripple ring animation, the spout's orbiting droplet cloud is 24 balls.
+- The contact shadow under the board, the rock's pulsing collar, the shell's ripple ring
+  animation; the spout's orbiting droplet cloud is 24 balls; the wake is a trail of added
+  foam discs on the face (the engine's ribbons follow a thing over still ground; here the
+  world streams past a rider who stays at z = 0).
 - Confetti flies as a burst at the rider, not in front of the lens.
 - Touch controls (dropped by the plan).
 
