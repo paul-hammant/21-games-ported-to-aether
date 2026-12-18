@@ -27,7 +27,8 @@ city rebuilds itself).
 Keys (as the original): W A S D or the arrows lumber, Shift rushes, Space
 leaps and slams, F breathes (held), the right button latches the breath,
 Q roars, E is fury, P or Escape pauses, R goes again, Enter plays (the next
-city from the title; next or retry on the card), M mutes. A gamepad: left
+city from the title; next or retry on the card), 1-9 pick a city on the
+select screen, M mutes. A gamepad: left
 stick, A leap, B rush, X breath, Y roar, Start pause (bound, never tried).
 
 ## Debug starts (kaiju.debug)
