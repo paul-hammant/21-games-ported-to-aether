@@ -343,3 +343,33 @@ reads as a glassy lattice, not as a fault, for this one part.
 - **A hidden run's weather:** `weather_set(RAIN)` draws its streaks and the
   fog the port sets afterwards holds; rain under a palette's own fog looks
   right (`shots/firehawk/demo5`).
+
+## Surf Rush: the wave as a lit hook
+
+- **Vulkan's cluster cut takes a lit-hooked model by its unhooked mesh.** The
+  ocean is a strip laid flat (local x is the place across the wave's section,
+  local z the row) and shaped entirely by a vertex hook. As one model of 172,800
+  triangles it is over `vulkan.CUT_TRIANGLES` (8,192), so the cluster cut built
+  its graph from the flat strip, found a plane, and drew it with a few big
+  triangles: on Vulkan the wave came out in straight-edged panels with no swell
+  down the line, on OpenGL (no cut) it was right. `AE3D_CLUSTERS=off` fixes it,
+  which is how it was found. `vulkan.clusterable` excludes skinned, crowd,
+  grass and own-GLSL models but not hooked ones, whose drawn shape the cut
+  cannot know.
+  - **Smallest program:** a 120 x 120 grid laid flat at y = 0 and a vertex hook
+    that sets `position.y = sin(position.x) * 3.0`; on Vulkan the ripples are
+    gone and the grid draws as a handful of flat triangles.
+  - **Workaround (src/surf/ocean):** the ocean laid in 23 chunks of 40 rows
+    (7,680 triangles each), which the cut leaves alone; each chunk's bounds are
+    widened with two loose vertices to where the hook puts the water.
+  - **In ae3d:** `clusterable` false for a model with lit hooks (or a switch to
+    keep a model out of the cut).
+- **Nothing is drawn over everything on both renderers.** The original drew the
+  pockets' hoops of light with the depth test off so they read through the
+  wave; `core.model_set_xray` is Vulkan-only and there is no depth-test switch
+  on a model. The port lifts the hoops 3 m clear of the water.
+- **The sun's side, again (Powder's).** The port turns the engine's key light
+  to the original's sun after `engine_set_time_of_day` (writing
+  `engine_light(e).direction`), which works for the light and the shadows, and
+  paints its own sky with the sun where the light is, since the procedural sky
+  draws the hour's sun.
