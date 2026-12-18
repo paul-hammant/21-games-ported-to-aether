@@ -1,0 +1,392 @@
+// The seams between Magnet's rules and what shows and sounds them, with no
+// window: every sound and burst the rules ask for exists, the camera's rigs,
+// the demos' table, the HUD's words, the pieces' solids, the light of every
+// look, and the stage and the pile of rigid bodies built on a headless
+// engine and followed by one frame.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.physics
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import magnet.levels
+import magnet.scrap
+import magnet.yard
+import magnet.run
+import magnet.run (Run, Item, Controls)
+import magnet.sim
+import magnet.sim (Auto)
+import magnet.crane
+import magnet.sound
+import magnet.dust
+import magnet.view
+import magnet.view (View)
+import magnet.demos
+import magnet.demos (DemoPlan)
+import magnet.panels
+import magnet.pile
+import magnet.pile (Pile, Part)
+import magnet.stage
+import magnet.stage (Stage)
+import magnet.fleet
+import magnet.dusk
+import magnet.dusk (Dusk)
+
+const DT = 0.016666667
+
+sounds(fw: @keep ptr) {
+    spec.describe(fw, "sounds and particles") {
+        s = sound.build(null)
+        k = sound.kit_of(s)
+        bits = dust.build(null)
+        spec.it("every sound and burst the rules ask for, over eight shifts' play, exists") callback {
+            n = 0
+            asked = 0
+            while n < 8 {
+                index = 0
+                match n {
+                    1 -> { index = 8 }
+                    2 -> { index = 9 }
+                    3 -> { index = 12 }
+                    4 -> { index = 16 }
+                    5 -> { index = 17 }
+                    6 -> { index = 20 }
+                    7 -> { index = 22 }
+                    _ -> { index = 0 }
+                }
+                r = sim.open(index, 1)
+                a = sim.auto_new()
+                a.on = true
+                sim.begin(r)
+                t = 0.0
+                while r.state != run.OVER && t < 120.0 {
+                    sim.step(r, sim.auto_drive(a, r, DT), DT)
+                    fx = run.fx_of(r)
+                    asked = asked + juice.count(fx)
+                    sfx.hear(k, fx)
+                    sparks.hear(bits, fx)
+                    juice.settle(fx, DT)
+                    juice.clear(fx)
+                    t = t + DT
+                }
+                n = n + 1
+            }
+            spec.assert_true(asked > 300)
+            spec.assert_eq(k.unknown, 0)
+            spec.assert_eq(bits.unknown, 0)
+            spec.assert_true(sfx.played(k, "grab") > 10)
+            spec.assert_true(sfx.played(k, "hoist") > 10)
+            spec.assert_true(sparks.thrown(bits, "gold") > 0)
+        }
+        spec.it("and the ones only a mishap asks for exist too") callback {
+            i = 0
+            while i < 14 {
+                spec.assert_true(sfx.find(k, pick(i)) != null)
+                i = i + 1
+            }
+            spec.assert_true(sparks.find(bits, "fire") != null)
+            spec.assert_true(sparks.find(bits, "glass") != null)
+            spec.assert_true(sparks.find(bits, "smoke") != null)
+            spec.assert_true(sparks.find(bits, "cyan") != null)
+            spec.assert_true(sparks.find(bits, "confetti") != null)
+        }
+    }
+}
+
+pick(i: int) -> string {
+    match i {
+        0 -> { return "crack" }
+        1 -> { return "shatter" }
+        2 -> { return "bump" }
+        3 -> { return "slam" }
+        4 -> { return "horn" }
+        5 -> { return "horn2" }
+        6 -> { return "bad" }
+        7 -> { return "good" }
+        8 -> { return "lose" }
+        9 -> { return "win" }
+        10 -> { return "tick" }
+        11 -> { return "chain" }
+        12 -> { return "drop" }
+        _ -> { return "deliver" }
+    }
+}
+
+camera(fw: @keep ptr) {
+    spec.describe(fw, "the camera") {
+        spec.it("the title is a low three-quarter from the sun side") callback {
+            r = sim.open(0, 1)
+            v = view.new()
+            view.step(v, r, 0.5)
+            t = 0
+            while t < 120 {
+                view.step(v, r, DT)
+                t = t + 1
+            }
+            spec.assert_true(v.px > 25.0 && v.pz > 24.0)
+            spec.assert_true(v.py > 8.0 && v.py < 11.0)
+        }
+        spec.it("the working lens hangs behind and above the hook, south-west of it") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            v = view.new()
+            view.restart(v)
+            t = 0
+            while t < 180 {
+                view.step(v, r, DT)
+                t = t + 1
+            }
+            spec.assert_true(v.px < r.mx)
+            spec.assert_true(v.pz > r.mz)
+            spec.assert_true(v.py >= 5.2)
+            d = num.hypot(num.hypot(v.px - r.mx, v.py - r.my), v.pz - r.mz)
+            spec.assert_true(d > 12.0 && d < 30.0)
+        }
+        spec.it("the lens pulls back wider when the hook is stowed and still") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            v = view.new()
+            t = 0
+            while t < 240 {
+                view.step(v, r, DT)
+                t = t + 1
+            }
+            wide = v.dist
+            r.mode = run.DOWN
+            r.len = 11.0
+            t = 0
+            while t < 240 {
+                view.step(v, r, DT)
+                t = t + 1
+            }
+            spec.assert_true(wide > v.dist + 2.0)
+        }
+        spec.it("a held load swings the lens toward the bay") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            sim.add_item(r, scrap.DRUM, 0.0, 0.55, 0.0)
+            r.held = run.item_count(r) - 1
+            run.item_at(r, r.held).st = run.HELD
+            r.bx = 14.0
+            r.mx = 14.0
+            v = view.new()
+            view.restart(v)
+            t = 0
+            while t < 240 {
+                view.step(v, r, DT)
+                t = t + 1
+            }
+            spec.assert_true(v.fx > 14.0)
+        }
+        spec.it("the report shot rides with the truck as it drives off") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            r.state = run.OVER
+            v = view.new()
+            r.truck_x = 0.0
+            view.step(v, r, DT)
+            x0 = v.px
+            r.truck_x = 10.0
+            view.step(v, r, DT)
+            spec.assert_true(v.px > x0 + 8.0)
+        }
+    }
+}
+
+screens(fw: @keep ptr) {
+    spec.describe(fw, "the HUD's words") {
+        spec.it("the prompt says what SPACE does now") callback {
+            r = sim.open(0, 1)
+            sim.begin(r)
+            spec.assert_str_eq(panels.prompt(r), "SPACE - DROP THE MAGNET   (WASD drives the gantry)")
+            r.mode = run.DOWN
+            spec.assert_true(panels.prompt(r) != "")
+            sim.add_item(r, scrap.DRUM, 0.0, 0.55, 0.0)
+            r.held = run.item_count(r) - 1
+            run.item_at(r, r.held).st = run.HELD
+            r.mx = yard.TRUCK_X
+            r.mz = 0.0
+            r.my = 6.0
+            spec.assert_true(panels.prompt(r) != "SPACE over the glowing bay - let go")
+            r.mx = -8.0
+            spec.assert_str_eq(panels.prompt(r), "SPACE over the glowing bay - let go")
+            r.burn_t = 2.0
+            spec.assert_true(panels.prompt(r) != "")
+        }
+        spec.it("the paints unlock with medals") callback {
+            spec.assert_eq(panels.skin_need(0), 0)
+            spec.assert_eq(panels.skin_need(4), 39)
+            spec.assert_str_eq(panels.skin_name(1), "FOREMAN GOLD")
+            spec.assert_true(panels.skin_hex(0) != panels.skin_hex(3))
+        }
+        spec.it("the demos' table says what each wants") callback {
+            n = 1
+            while n <= demos.count() {
+                p = demos.plan(n)
+                spec.assert_true(p.words != "")
+                spec.assert_true(p.needs != "")
+                spec.assert_true(p.frames >= 240)
+                n = n + 1
+            }
+            spec.assert_true(demos.sideways(demos.plan(3), 1.0) > 0.5)
+            spec.assert_true(demos.sideways(demos.plan(3), 4.0) < 0.5)
+            spec.assert_true(demos.presses(demos.plan(1), 0.3, 0.03))
+            spec.assert_true(!demos.presses(demos.plan(1), 1.0, 0.03))
+        }
+    }
+}
+
+pieces(fw: @keep ptr) {
+    spec.describe(fw, "the pieces' solids") {
+        spec.it("every kind has parts, within the slots a piece owns") callback {
+            tbl = list.new()
+            k = 0
+            while k < scrap.KINDS {
+                l = pile.kind_parts(k)
+                spec.assert_true(list.size(l) >= 1)
+                spec.assert_true(list.size(l) <= pile.PER_ITEM)
+                counts = counts_of(l)
+                s = 0
+                while s < pile.SHAPES {
+                    spec.assert_true(counts[s] <= pile.PER_ITEM)
+                    s = s + 1
+                }
+                k = k + 1
+            }
+        }
+        spec.it("a tint of 1 keeps the colour, and lighter parts stay under white") callback {
+            spec.assert_eq(pile.tint(0x8a6a4a, 1.0, 0, false), 0x8a6a4a)
+            spec.assert_eq(pile.tint(0xf0f0f0, 2.0, 0, false), 0xffffff)
+            spec.assert_true(pile.tint(0x8a6a4a, 0.5, 0, false) < 0x8a6a4a)
+        }
+    }
+}
+
+counts_of(l: ptr) -> int[] {
+    c = calloc_ints(pile.SHAPES)
+    i = 0
+    while i < list.size(l) {
+        p = list.get_raw(l, i) as *Part
+        c[p.shape] = c[p.shape] + 1
+        i = i + 1
+    }
+    return c
+}
+
+extern calloc(count: int, size: int) -> ptr
+calloc_ints(n: int) -> int[] { return calloc(n, 4) as int[] }
+
+engine_level(fw: @keep ptr) {
+    spec.describe(fw, "the stage and the pile on a headless engine") {
+        e = engine.engine_new()
+        _p = physics.attach(e)
+        st = stage.build(e)
+        pl = pile.build(e)
+        fl = fleet.build(e)
+        dk = dusk.build(e)
+        spec.it("the nine lamps are made") callback {
+            spec.assert_eq(dusk.LAMPS, 9)
+            k = 0
+            while k < dusk.LAMPS {
+                spec.assert_true(dusk.lamp(dk, k) != null)
+                k = k + 1
+            }
+        }
+        spec.it("every look has an hour, a haze and a name for the night") callback {
+            i = 0
+            while i < 8 {
+                spec.assert_true(dusk.hour_of(i) > 5.0 && dusk.hour_of(i) < 24.0)
+                spec.assert_true(dusk.fog_hex(i) != 0)
+                i = i + 1
+            }
+            spec.assert_true(dusk.is_night(7))
+            spec.assert_true(!dusk.is_night(0))
+            dusk.apply(dk, e, 7)
+            spec.assert_true(dk.night)
+            spec.assert_true(dusk.lamp(dk, dusk.L_FLOOD_A).intensity > 5.0)
+            dusk.apply(dk, e, 0)
+            spec.assert_true(dusk.lamp(dk, dusk.L_FLOOD_A).intensity < 5.0)
+        }
+        spec.it("the pieces of a shift get a rigid body each, and the containers stand") callback {
+            r = sim.open(9, 1)
+            r.bodies = true
+            pile.stand_boxes(pl, r)
+            spec.assert_eq(list.size(pl.statics), run.box_count(r))
+            pile.frame(pl, r, DT)
+            spec.assert_eq(list.size(pl.objects), run.item_count(r))
+            ph = physics.of(e)
+            spec.assert_true(physics.rigidbody_count(ph) >= run.item_count(r) + run.box_count(r) + 5)
+            live = pl.live as int[]
+            spec.assert_eq(live[0], 1)
+        }
+        spec.it("a piece taken by the magnet is a kinematic body at the hook, and let go it is dynamic") callback {
+            r = sim.open(0, 1)
+            r.bodies = true
+            sim.begin(r)
+            pile.frame(pl, r, DT)
+            it = run.item_at(r, 0)
+            it.st = run.HELD
+            r.held = 0
+            it.x = 3.0
+            it.y = 5.0
+            it.z = 2.0
+            pile.frame(pl, r, DT)
+            rb = physics.rigidbody_of(list.get_raw(pl.objects, 0) as *GameObject)
+            spec.assert_eq(physics.rigidbody_kind(rb), physics.KINEMATIC)
+            it.st = run.FALL
+            it.vy = -1.0
+            it.kicked = true
+            pile.frame(pl, r, DT)
+            spec.assert_eq(physics.rigidbody_kind(rb), physics.DYNAMIC)
+        }
+        spec.it("a piece in a bay is taken out of the world") callback {
+            r = sim.open(0, 1)
+            r.bodies = true
+            sim.begin(r)
+            pile.frame(pl, r, DT)
+            run.item_at(r, 1).st = run.GONE
+            pile.frame(pl, r, DT)
+            live = pl.live as int[]
+            spec.assert_eq(live[1], 0)
+            rb = physics.rigidbody_of(list.get_raw(pl.objects, 1) as *GameObject)
+            spec.assert_eq(physics.rigidbody_kind(rb), physics.KINEMATIC)
+        }
+        spec.it("the stage and the fleet follow a run's frame") callback {
+            r = sim.open(25, 1)
+            r.bodies = true
+            sim.begin(r)
+            sim.step(r, heap.new(Controls), DT)
+            stage.frame(st, r, 1.0)
+            fleet.frame(fl, r, 1.0)
+            dusk.frame(dk, r, 1.0)
+            pile.frame(pl, r, DT)
+            g = st.gantry as *KitModel
+            tp = parts.point(g, "trolley", 0.0, 0.0, 0.0)
+            spec.assert_true(num.abs(tp.x - r.bx) < 0.01)
+            spec.assert_true(num.abs(tp.y - yard.TROLLEY_Y) < 0.01)
+            mp = parts.point(g, "magnet", 0.0, 0.0, 0.0)
+            spec.assert_true(num.abs(mp.y - r.my) < 0.01)
+        }
+        engine.engine_free(e)
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("magnet show")
+    sounds(fw)
+    camera(fw)
+    screens(fw)
+    pieces(fw)
+    engine_level(fw)
+    return spec.run_summary(fw)
+}
