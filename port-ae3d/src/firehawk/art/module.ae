@@ -1,0 +1,476 @@
+// firehawk.art: every picture the city is drawn with, painted in code (the
+// original's canvas textures): four facades and their lit windows (one grid
+// each, shared by the wall and its glow, so a lit window is a window), the
+// street tile with its kerbs and markings, the lot paving, the roof
+// membrane, the scorched lot, rubble, the soft disc and the ring every glow
+// and marker is made of, and the drifting smoke's puff.
+//
+//     core.model_set_texture(m, art.facade(2))
+//     core.model_set_emissive_map(m, art.windows(2))
+//
+// Pictures are bottom row first: y = 0 is the street.
+
+import ae3d.picture
+import kit.paint
+import kit.paint (KitCanvas)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const FW = 192
+const FH = 384
+const COLS = 6
+const ROWS = 13
+
+var g_made: bool = false
+
+// A hash of two whole numbers, 0..1.
+hash(a: int, b: int) -> float {
+    s = (a * 374761393 + b * 668265263 + 1442695) & 2147483647
+    s = ((s ^ (s >> 13)) * 1274126177) & 2147483647
+    return ((s >> 7) & 65535) as float / 65536.0
+}
+
+chan(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// A canvas w by h, transparent black.
+canvas(w: int, h: int) -> *KitCanvas { return paint.draft(w, h) }
+
+set(c: *KitCanvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    px = c.px as float[]
+    o = (y * c.w + x) * 4
+    px[o] = r
+    px[o + 1] = g
+    px[o + 2] = b
+    px[o + 3] = a
+}
+
+// Over what is there by `a` (its alpha raised to at least a).
+over(c: *KitCanvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    px = c.px as float[]
+    o = (y * c.w + x) * 4
+    px[o] = px[o] + (r - px[o]) * a
+    px[o + 1] = px[o + 1] + (g - px[o + 1]) * a
+    px[o + 2] = px[o + 2] + (b - px[o + 2]) * a
+    if px[o + 3] < a { px[o + 3] = a }
+}
+
+rect(c: *KitCanvas, x0: int, y0: int, x1: int, y1: int, hex: int, a: float) {
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            over(c, x, y, chan(hex, 16), chan(hex, 8), chan(hex, 0), a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fill(c: *KitCanvas, hex: int) {
+    y = 0
+    while y < c.h {
+        x = 0
+        while x < c.w {
+            set(c, x, y, chan(hex, 16), chan(hex, 8), chan(hex, 0), 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+grain(c: *KitCanvas, n: int, size: int, strength: float, seed: int) {
+    k = 0
+    while k < n {
+        x = (hash(seed, k * 3) * (c.w as float)) as int
+        y = (hash(seed, k * 3 + 1) * (c.h as float)) as int
+        a = hash(seed, k * 3 + 2) * strength
+        yy = 0
+        while yy < size {
+            xx = 0
+            while xx < size {
+                over(c, x + xx, y + yy, 0.0, 0.0, 0.0, a)
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+        k = k + 1
+    }
+}
+
+done(c: *KitCanvas, name: string) -> string {
+    paint.register(c, name)
+    paint.discard(c)
+    return name
+}
+
+// ── Facades ────────────────────────────────────────────────────────────
+
+facade_name(i: int) -> string { return "firehawk://facade${i}" }
+windows_name(i: int) -> string { return "firehawk://windows${i}" }
+
+lit_share(i: int) -> float {
+    match i {
+        0 -> { return 0.16 }
+        1 -> { return 0.24 }
+        2 -> { return 0.11 }
+        _ -> { return 0.20 }
+    }
+}
+
+base_tone(i: int) -> int {
+    match i {
+        0 -> { return 0xaca6a8 }
+        1 -> { return 0xb89485 }
+        2 -> { return 0xcabfb2 }
+        _ -> { return 0x8d99a8 }
+    }
+}
+
+// Is window (col, row) of facade i lit? Warm or cool?
+lit(i: int, col: int, row: int) -> bool { return hash(i * 97 + 11, col * 31 + row) < lit_share(i) }
+warm(i: int, col: int, row: int) -> bool { return hash(i * 53 + 7, col * 17 + row) < 0.86 }
+
+paint_facade(i: int) {
+    c = canvas(FW, FH)
+    tone = base_tone(i)
+    tr = chan(tone, 16)
+    tg = chan(tone, 8)
+    tb = chan(tone, 0)
+    // sunlit top, shaded base
+    y = 0
+    while y < FH {
+        v = (y as float) / (FH as float)
+        k = 1.0
+        if v < 0.45 { k = 1.0 - 0.26 * (0.45 - v) / 0.45 }
+        x = 0
+        while x < FW {
+            set(c, x, y, tr * k, tg * k, tb * k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    grain(c, 2600, 2, 0.055, 100 + i)
+    cw = FW / COLS
+    chh = FH / ROWS
+    // pilasters
+    k = 0
+    while k < COLS {
+        rect(c, k * cw, 0, k * cw + 3, FH, 0x000000, 0.055)
+        k = k + 1
+    }
+    row = 0
+    while row < ROWS {
+        col = 0
+        while col < COLS {
+            x0 = col * cw
+            // the cell's top in the original is its row from the roof; here the
+            // street is y = 0, so a cell's floor slab is below its window
+            y0 = row * chh
+            rect(c, x0, y0 + chh * 11 / 100, x0 + cw, y0 + chh * 20 / 100, 0x000000, 0.16)
+            wx = x0 + cw * 20 / 100
+            wy = y0 + chh * 27 / 100
+            ww = cw * 60 / 100
+            wh = chh * 56 / 100
+            if lit(i, col, row) {
+                rect(c, wx, wy, wx + ww, wy + wh, 0x7d5f38, 1.0)
+            } else {
+                h = (y0 as float) / (FH as float)
+                g = ((40.0 + 58.0 * h) as int) * 65536 + ((50.0 + 52.0 * h) as int) * 256 + ((72.0 + 40.0 * h) as int)
+                rect(c, wx, wy, wx + ww, wy + wh, g, 1.0)
+                rect(c, wx, wy + wh * 70 / 100, wx + ww, wy + wh, 0xffc496, 0.22)
+            }
+            rect(c, wx, wy, wx + ww, wy + 2, 0x000000, 0.30)
+            rect(c, wx - 1, wy - 1, wx, wy + wh + 1, 0x000000, 0.35)
+            rect(c, wx + ww, wy - 1, wx + ww + 1, wy + wh + 1, 0x000000, 0.35)
+            col = col + 1
+        }
+        row = row + 1
+    }
+    _n = done(c, facade_name(i))
+    // the glow: only the lit windows, warm or cool
+    w = canvas(FW, FH)
+    fill(w, 0x000000)
+    row = 0
+    while row < ROWS {
+        col = 0
+        while col < COLS {
+            if lit(i, col, row) {
+                x0 = col * cw
+                y0 = row * chh
+                wx = x0 + cw * 20 / 100
+                wy = y0 + chh * 27 / 100
+                ww = cw * 60 / 100
+                wh = chh * 56 / 100
+                if warm(i, col, row) {
+                    rect(w, wx, wy, wx + ww, wy + wh, 0xffb254, 1.0)
+                    rect(w, wx, wy + wh * 70 / 100, wx + ww, wy + wh, 0xfff0c8, 0.55)
+                } else {
+                    rect(w, wx, wy, wx + ww, wy + wh, 0x9fd0ff, 1.0)
+                    rect(w, wx, wy + wh * 70 / 100, wx + ww, wy + wh, 0xdcf0ff, 0.5)
+                }
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    _m = done(w, windows_name(i))
+}
+
+// ── The ground ─────────────────────────────────────────────────────────
+
+// The street tile: one block's worth (27 m) of tarmac with the lot's edge,
+// kerbs, the centre line and the crossing's zebra.
+paint_road() {
+    n = 256
+    c = canvas(n, n)
+    fill(c, 0x4a4a4e)
+    grain(c, 5000, 2, 0.10, 3)
+    k = 0
+    while k < 260 {
+        x = (hash(4, k) * 256.0) as int
+        y = (hash(5, k) * 256.0) as int
+        rect(c, x, y, x + 6, y + 4, 0x2c2c30, 0.25)
+        k = k + 1
+    }
+    // a tile runs from one street's middle to the next: the lot in the middle
+    // (18 m of 27), streets on the edges
+    px = 256.0 / 27.0
+    road = (4.5 * px) as int
+    rect(c, road, road, n - road, n - road, 0x5a5856, 1.0)
+    grain(c, 1400, 2, 0.08, 9)
+    // kerbs
+    rect(c, road - 3, road - 3, n - road + 3, road, 0x8a8680, 1.0)
+    rect(c, road - 3, n - road, n - road + 3, n - road + 3, 0x8a8680, 1.0)
+    rect(c, road - 3, road, road, n - road, 0x8a8680, 1.0)
+    rect(c, n - road, road, n - road + 3, n - road, 0x8a8680, 1.0)
+    // dashed centre lines along the tile's edges
+    k = 0
+    while k < 8 {
+        a = road + 4 + k * 22
+        rect(c, a, 0, a + 10, 2, 0xd8c890, 0.8)
+        rect(c, a, n - 2, a + 10, n, 0xd8c890, 0.8)
+        rect(c, 0, a, 2, a + 10, 0xd8c890, 0.8)
+        rect(c, n - 2, a, n, a + 10, 0xd8c890, 0.8)
+        k = k + 1
+    }
+    // zebra at the corner crossings
+    k = 0
+    while k < 5 {
+        b = 4 + k * 7
+        rect(c, b, road - 12, b + 4, road - 4, 0xd0d0d0, 0.6)
+        rect(c, road - 12, b, road - 4, b + 4, 0xd0d0d0, 0.6)
+        k = k + 1
+    }
+    _n = done(c, "firehawk://road")
+}
+
+paint_pave() {
+    c = canvas(128, 128)
+    fill(c, 0xb8b4ae)
+    grain(c, 1800, 2, 0.12, 21)
+    k = 0
+    while k < 8 {
+        rect(c, 0, k * 16, 128, k * 16 + 1, 0x000000, 0.18)
+        rect(c, k * 16, 0, k * 16 + 1, 128, 0x000000, 0.18)
+        k = k + 1
+    }
+    k = 0
+    while k < 30 {
+        x = (hash(22, k) * 128.0) as int
+        y = (hash(23, k) * 128.0) as int
+        rect(c, x, y, x + 14, y + 9, 0x000000, 0.06)
+        k = k + 1
+    }
+    _n = done(c, "firehawk://pave")
+}
+
+paint_roof() {
+    c = canvas(128, 128)
+    fill(c, 0xc8c8cc)
+    grain(c, 3600, 2, 0.16, 31)
+    k = 0
+    while k < 6 {
+        rect(c, 0, k * 22, 128, k * 22 + 1, 0x000000, 0.10)
+        k = k + 1
+    }
+    k = 0
+    while k < 24 {
+        x = (hash(32, k) * 128.0) as int
+        y = (hash(33, k) * 128.0) as int
+        rect(c, x, y, x + 20, y + 12, 0x000000, 0.05)
+        k = k + 1
+    }
+    _n = done(c, "firehawk://roof")
+}
+
+paint_char() {
+    c = canvas(64, 64)
+    fill(c, 0x5a4c42)
+    grain(c, 160, 3, 0.6, 41)
+    _n = done(c, "firehawk://char")
+}
+
+paint_rubble() {
+    c = canvas(64, 64)
+    fill(c, 0x8e857a)
+    k = 0
+    while k < 90 {
+        v = hash(51, k)
+        x = (hash(52, k) * 64.0) as int
+        y = (hash(53, k) * 64.0) as int
+        g = ((40.0 + v * 60.0) as int) * 65536 + ((34.0 + v * 54.0) as int) * 256 + ((30.0 + v * 46.0) as int)
+        rect(c, x, y, x + 2 + (hash(54, k) * 7.0) as int, y + 2 + (hash(55, k) * 5.0) as int, g, 0.25 + hash(56, k) * 0.5)
+        k = k + 1
+    }
+    k = 0
+    while k < 40 {
+        x = (hash(57, k) * 64.0) as int
+        y = (hash(58, k) * 64.0) as int
+        rect(c, x, y, x + 2, y + 4 + (hash(59, k) * 10.0) as int, 0x14100e, 0.2 + hash(60, k) * 0.45)
+        k = k + 1
+    }
+    _n = done(c, "firehawk://rubble")
+}
+
+paint_grass() {
+    c = canvas(64, 64)
+    fill(c, 0x3f5a34)
+    grain(c, 900, 2, 0.25, 61)
+    _n = done(c, "firehawk://grass")
+}
+
+// ── Glows and marks ────────────────────────────────────────────────────
+
+// A white disc falling soft to nothing at the rim (premultiplied: a glow).
+paint_soft() {
+    n = 64
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if d < 1.0 { a = pow(1.0 - d, 1.7) }
+            set(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _n = done(c, "firehawk://soft")
+}
+
+// A bright ring with a faint inside: shockwaves, markers, the reticle.
+paint_ring() {
+    n = 128
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if d < 1.0 {
+                if d > 0.86 { a = (1.0 - d) / 0.14 } else if d > 0.66 { a = 0.15 + 0.85 * (d - 0.66) / 0.2 } else if d > 0.3 { a = 0.15 * (d - 0.3) / 0.36 }
+            }
+            set(c, x, y, a, a, a, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _n = done(c, "firehawk://ring")
+}
+
+// A scorch: a dark burn falling off to nothing, flecked.
+paint_scorch() {
+    n = 128
+    c = canvas(n, n)
+    y = 0
+    while y < n {
+        x = 0
+        while x < n {
+            dx = ((x as float) + 0.5) / (n as float) * 2.0 - 1.0
+            dy = ((y as float) + 0.5) / (n as float) * 2.0 - 1.0
+            d = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if d < 1.0 {
+                a = 0.98
+                if d > 0.45 { a = 0.9 - (d - 0.45) / 0.33 * 0.45 }
+                if d > 0.78 { a = 0.45 * (1.0 - (d - 0.78) / 0.22) }
+            }
+            set(c, x, y, 0.08, 0.06, 0.05, a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _n = done(c, "firehawk://scorch")
+}
+
+// The smoke bank's puff: clustered soft blobs, white (the colour is the model's).
+paint_puff() {
+    n = 128
+    c = canvas(n, n)
+    k = 0
+    while k < 26 {
+        a = hash(71, k) * 6.2832
+        r = hash(72, k) * 0.30
+        cx = 0.5 + cos(a) * r
+        cy = 0.5 + sin(a) * r
+        rad = 0.10 + hash(73, k) * 0.20
+        peak = 0.16 + hash(74, k) * 0.16
+        y = 0
+        while y < n {
+            x = 0
+            while x < n {
+                dx = ((x as float) + 0.5) / (n as float) - cx
+                dy = ((y as float) + 0.5) / (n as float) - cy
+                d = sqrt(dx * dx + dy * dy) / rad
+                if d < 1.0 {
+                    px = c.px as float[]
+                    o = (y * n + x) * 4
+                    v = px[o + 3] + peak * (1.0 - d)
+                    if v > 1.0 { v = 1.0 }
+                    px[o] = 1.0
+                    px[o + 1] = 1.0
+                    px[o + 2] = 1.0
+                    px[o + 3] = v
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        k = k + 1
+    }
+    _n = done(c, "firehawk://puff")
+}
+
+// Every picture made, once a run.
+make_all() {
+    if g_made { return }
+    g_made = true
+    k = 0
+    while k < 4 {
+        paint_facade(k)
+        k = k + 1
+    }
+    paint_road()
+    paint_pave()
+    paint_roof()
+    paint_char()
+    paint_rubble()
+    paint_grass()
+    paint_soft()
+    paint_ring()
+    paint_scorch()
+    paint_puff()
+}

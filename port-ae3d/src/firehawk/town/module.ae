@@ -1,0 +1,702 @@
+// firehawk.town: a mission's city drawn (firehawk.city's numbers): the
+// streets and the far ground, the lots with their kerbs, the parks, every
+// tower with its facade and lit windows (one model each, so it can burn,
+// glow through its windows and come down), the roofs and everything on
+// them, street lamps and their pools of light, parked and moving traffic,
+// the suburbs ringing the play area, the outskirts, a skyline ring and
+// hills on the horizon. Rubble where a tower fell.
+//
+//     t = town.town_new(e)
+//     town.build(t, s.city, palette)      // a mission's city, the last one gone
+//     town.frame(t, s, dt)                // towers falling and glowing, traffic
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import firehawk.missions
+import firehawk.missions (Palette)
+import firehawk.city
+import firehawk.city (City, Bldg, Block, Clutter)
+import firehawk.art
+import firehawk.stamp
+import firehawk.stamp (Stamp)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire)
+import firehawk.blazes
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const CELL = 27.0
+const BLOCK = 17.0
+const EXT = 6
+const PI = 3.14159265358979323846
+const TRAFFIC = 96
+const PARKED = 120
+
+struct Car {
+    axis: int               // 0 along z, 1 along x
+    fixed: float            // the lane's line across
+    dir: float
+    pos: float
+    span: float
+    spd: float
+    hex: int
+}
+
+struct Town {
+    e: ptr
+    statics: ptr            // list of *Model: what goes with the city
+    towers: ptr             // *Model per building, in the city's order
+    n: int
+    burned_seen: int        // towers burned when the roofs were last laid
+    night: float
+    roofs: ptr              // *Stamp: roofs, setback roofs (the roof picture)
+    plain: ptr              // *Stamp: lips, decks, lines, AC units, kerb bands
+    lots: ptr               // *Stamp: block lots (the paving)
+    rounds: ptr             // *Stamp: tanks, ring bases, trunks, poles
+    cones: ptr              // *Stamp: crowns (four-sided), spires, tree tops
+    bulbs: ptr              // *Stamp: aircraft lights on the tall ones, lamp heads
+    pools: ptr              // *Stamp: the lamps' light on the tarmac (added)
+    bodies: ptr             // *Stamp: cars, parked and moving
+    cabs: ptr
+    rubble: ptr             // *Stamp: broken slabs where a tower fell
+    scars: ptr              // *Stamp: scorched lots
+    cars: ptr               // list of *Car: the moving traffic
+    parked: int             // the first moving car's instance
+    half: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+upq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+stamp_of(p: @keep ptr) -> *Stamp { return p as *Stamp }
+
+town_new(e: *Engine) -> *Town {
+    t = heap.new(Town)
+    t.e = e as ptr
+    t.statics = list.new()
+    t.cars = list.new()
+    art.make_all()
+    t.roofs = stamp.stamp(e, stamp.lit(stamp.textured(loader.cube(1.0), "firehawk://roof"), 0.93, 0.04), 1200, "roofs") as ptr
+    core.model_set_triplanar(stamp.model(stamp_of(t.roofs)), 3.0)
+    t.plain = stamp.stamp(e, stamp.lit(loader.cube(1.0), 0.9, 0.1), 2400, "roof bits") as ptr
+    t.lots = stamp.stamp(e, stamp.lit(stamp.textured(loader.cube(1.0), "firehawk://pave"), 0.97, 0.0), 160, "lots") as ptr
+    core.model_set_triplanar(stamp.model(stamp_of(t.lots)), 4.5)
+    t.rounds = stamp.stamp(e, stamp.lit(shapes.frustum(0.5, 0.5, 1.0, 12), 0.7, 0.2), 1200, "rounds") as ptr
+    t.cones = stamp.stamp(e, stamp.lit(shapes.cone(0.5, 1.0, 4), 0.9, 0.05), 400, "crowns") as ptr
+    t.bulbs = stamp.stamp(e, stamp.glowing(loader.sphere(0.5, 8, 6), 1.6, core.BLEND_OPAQUE), 600, "bulbs") as ptr
+    t.pools = stamp.stamp(e, stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://soft"), 1.0, core.BLEND_ADD), 300, "lamp pools") as ptr
+    body = shapes.rounded_box(1.9, 0.82, 4.3, 0.30, 2)
+    t.bodies = stamp.stamp(e, stamp.lit(body, 0.42, 0.35), PARKED + TRAFFIC, "cars") as ptr
+    cab = shapes.rounded_box(1.66, 0.66, 2.1, 0.26, 2)
+    core.model_matte(cab, 1.0, 1.0, 1.0)
+    core.model_set_pbr(cab, 0.85, 0.12)
+    core.model_set_emissive(cab, 0.004, 0.007, 0.012, 1.0)
+    t.cabs = stamp.stamp(e, cab, PARKED + TRAFFIC, "cabs") as ptr
+    t.rubble = stamp.stamp(e, stamp.lit(stamp.textured(loader.cube(1.0), "firehawk://rubble"), 1.0, 0.0), 16 * 40, "rubble") as ptr
+    sc = stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://scorch"), 1.0, core.BLEND_ALPHA)
+    core.model_set_exposure(sc, 1.0)
+    t.scars = stamp.stamp(e, sc, 40, "scars") as ptr
+    return t
+}
+
+engine_of(t: *Town) -> *Engine { return t.e as *Engine }
+
+keep(t: *Town, m: *Model) -> *Model {
+    list.add_raw(t.statics, m as ptr)
+    engine.engine_add_model(engine_of(t), m)
+    return m
+}
+
+// The last city's models gone.
+clear(t: *Town) {
+    e = engine_of(t)
+    k = 0
+    while k < list.size(t.statics) {
+        engine.engine_remove_model(e, list.get_raw(t.statics, k) as *Model)
+        k = k + 1
+    }
+    list.clear(t.statics)
+    k = 0
+    while k < list.size(t.cars) {
+        heap.free(list.get_raw(t.cars, k) as *Car)
+        k = k + 1
+    }
+    list.clear(t.cars)
+    if t.towers != null {
+        free(t.towers)
+        t.towers = null
+    }
+}
+
+tower_at(t: *Town, k: int) -> *Model { return (t.towers as ptr[])[k] as *Model }
+
+// ── Building a city ────────────────────────────────────────────────────
+
+build(t: *Town, c: *City, p: *Palette) {
+    clear(t)
+    t.night = p.night
+    t.half = c.half
+    ground(t, c, p)
+    t.n = city.bldg_count(c)
+    t.towers = calloc(t.n + 1, 8)
+    k = 0
+    while k < t.n {
+        (t.towers as ptr[])[k] = tower(t, city.bldg_at(c, k)) as ptr
+        k = k + 1
+    }
+    t.burned_seen = -1
+    lay(t, c)
+    traffic(t, c)
+    suburbs(t, c, p)
+    horizon(t, c, p)
+    stamp.reset(stamp_of(t.rubble))
+    stamp.close(stamp_of(t.rubble))
+    stamp.reset(stamp_of(t.scars))
+    stamp.close(stamp_of(t.scars))
+}
+
+// The street grid running six blocks past the play area, and the far
+// ground into the haze.
+ground(t: *Town, c: *City, p: *Palette) {
+    far = keep(t, shapes.slab(2600.0, 2600.0, 120.0, 120.0))
+    core.model_set_texture(far, "firehawk://pave")
+    k = 0.42 + p.night * 0.0
+    fr = lin(p.fog, 16) * 0.34 + lin(0x6e6a70, 16) * 0.66
+    fg = lin(p.fog, 8) * 0.34 + lin(0x6e6a70, 8) * 0.66
+    fb = lin(p.fog, 0) * 0.34 + lin(0x6e6a70, 0) * 0.66
+    core.model_matte(far, fr * k, fg * k, fb * k)
+    core.model_set_position(far, 0.0, -0.06, 0.0)
+    cols = c.cols + EXT * 2
+    rows = c.rows + EXT * 2
+    gw = (cols as float) * CELL
+    gd = (rows as float) * CELL
+    road = keep(t, shapes.slab(gw, gd, cols as float, rows as float))
+    core.model_set_texture(road, "firehawk://road")
+    core.model_matte(road, lin(0x8b8781, 16), lin(0x8b8781, 8), lin(0x8b8781, 0))
+    core.model_set_pbr(road, 0.08, 0.86)
+    core.model_set_position(road, 0.0, 0.0, 0.0)
+}
+
+// A tower: its body (and setback) as one model with its facade by the
+// metre, its tone, its lit windows.
+tower(t: *Town, b: *Bldg) -> *Model {
+    m = core.model_new()
+    stamp.box(m.mesh, 0.0, 0.0, 0.0, b.w, b.body, b.d, 0.0, 14.0, 28.0, ((b.facade * 7) as float) * 2.0)
+    if b.setback {
+        top = b.body + 0.55
+        stamp.box(m.mesh, b.sb_x - b.x, top, b.sb_z - b.z, b.sb_w, b.sb_h, b.sb_d, 0.0, 14.0, 28.0, 3.0)
+    }
+    _f = stamp.finished(m)
+    core.model_set_name(m, "tower")
+    core.model_set_texture(m, art.facade_name(b.facade))
+    core.model_matte(m, lin(b.tone, 16), lin(b.tone, 8), lin(b.tone, 0))
+    core.model_set_pbr(m, 0.05, 0.85)
+    core.model_set_emissive_map(m, art.windows_name(b.facade))
+    lit_windows(t, m, b, 0.0)
+    core.model_set_position(m, b.x, 0.34, b.z)
+    return keep(t, m)
+}
+
+tier_k(tier: int) -> float {
+    if tier == 0 { return 0.45 }
+    if tier == 1 { return 0.85 }
+    return 1.35
+}
+
+// The windows' light: the night's (by the tower's tier), warmed toward the
+// fire's orange as it burns.
+lit_windows(t: *Town, m: *Model, b: *Bldg, heat: float) {
+    k = (0.22 + t.night * 0.85) * tier_k(b.tier) * 0.9
+    if heat > 0.0 {
+        f = 0.6 + heat * 2.6
+        core.model_set_emissive(m, 1.0 * (1.0 - heat) + 1.0 * heat, 1.0 * (1.0 - heat) + 0.42 * heat, 1.0 * (1.0 - heat) + 0.12 * heat, k + f)
+    } else {
+        core.model_set_emissive(m, 1.0, 1.0, 1.0, k)
+    }
+}
+
+// The roofs and everything on them, the lots, parks, lamps and parked
+// cars: laid afresh (the fallen towers' left out).
+lay(t: *Town, c: *City) {
+    roofs = stamp_of(t.roofs)
+    plain = stamp_of(t.plain)
+    lots = stamp_of(t.lots)
+    rounds = stamp_of(t.rounds)
+    cones = stamp_of(t.cones)
+    bulbs = stamp_of(t.bulbs)
+    pools = stamp_of(t.pools)
+    stamp.reset(roofs)
+    stamp.reset(plain)
+    stamp.reset(lots)
+    stamp.reset(rounds)
+    stamp.reset(cones)
+    stamp.reset(bulbs)
+    stamp.reset(pools)
+    burned = 0
+    one = upq(0.0)
+    k = 0
+    while k < list.size(c.blocks) {
+        bk = city.block_at(c, k)
+        hex = city.lot_at(bk.lot)
+        if bk.park { hex = 0x25361f }
+        stamp.put_hex(lots, core.vec3(bk.x, 0.17, bk.z), core.vec3(BLOCK + 1.0, 0.34, BLOCK + 1.0), one, hex, 1.0)
+        stamp.put_hex(plain, core.vec3(bk.x, 0.155, bk.z), core.vec3(BLOCK + 1.5, 0.30, BLOCK + 1.5), one, 0x7c7871, 1.0)
+        if bk.park {
+            j = 0
+            while j < 5 {
+                tx = (bk.trees as float[])[j * 2]
+                tz = (bk.trees as float[])[j * 2 + 1]
+                stamp.put_hex(rounds, core.vec3(tx, 1.1, tz), core.vec3(0.36, 2.2, 0.36), one, 0x503623, 1.0)
+                stamp.put_hex(cones, core.vec3(tx, 3.4, tz), core.vec3(3.2, 3.6, 3.2), upq((j as float) * 0.7), 0x2c4630, 1.0)
+                j = j + 1
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if b.burned {
+            burned = burned + 1
+        } else {
+            roof_of(t, b)
+        }
+        k = k + 1
+    }
+    lamps(t, c)
+    parked(t, c)
+    stamp.close(roofs)
+    stamp.close(plain)
+    stamp.close(lots)
+    stamp.close(rounds)
+    stamp.close(cones)
+    stamp.close(bulbs)
+    stamp.close(pools)
+    t.burned_seen = burned
+}
+
+roof_of(t: *Town, b: *Bldg) {
+    roofs = stamp_of(t.roofs)
+    plain = stamp_of(t.plain)
+    rounds = stamp_of(t.rounds)
+    cones = stamp_of(t.cones)
+    bulbs = stamp_of(t.bulbs)
+    one = upq(0.0)
+    top = b.body + 0.34
+    stamp.put_hex(roofs, core.vec3(b.x, top + 0.27, b.z), core.vec3(b.w + 0.5, 0.55, b.d + 0.5), one, b.roof, 1.0)
+    stamp.put_hex(plain, core.vec3(b.x, top + 0.6, b.z), core.vec3(b.w + 0.9, 0.22, b.d + 0.9), one, 0x55565c, 1.0)
+    iw = b.w - 1.5
+    id = b.d - 1.5
+    if iw > 2.0 && id > 2.0 {
+        stamp.put_hex(roofs, core.vec3(b.x, top + 0.62, b.z), core.vec3(iw, 0.16, id), one, 0x3b4048, 1.0)
+        if b.line {
+            q = one
+            if b.line_turn { q = upq(PI / 2.0) }
+            stamp.put_hex(plain, core.vec3(b.x, top + 0.72, b.line_z), core.vec3(iw * 0.62, 0.05, 0.30), q, 0x8d8f86, 1.0)
+        }
+    }
+    if b.setback {
+        st = top + 0.55 + b.sb_h
+        stamp.put_hex(roofs, core.vec3(b.sb_x, st + 0.2, b.sb_z), core.vec3(b.sb_w + 0.5, 0.4, b.sb_d + 0.5), one, 0x565c66, 1.0)
+        if b.spire {
+            stamp.put_hex(rounds, core.vec3(b.sb_x, st + 0.4 + b.spire_h * 0.5, b.sb_z), core.vec3(0.4, b.spire_h, 0.4), one, 0x9aa0a8, 1.0)
+            stamp.put_hex(bulbs, core.vec3(b.sb_x, st + 0.5 + b.spire_h, b.sb_z), core.vec3(0.4, 0.4, 0.4), one, 0xff3311, 1.0)
+        }
+    }
+    if b.crown {
+        cw = b.w
+        if b.d < cw { cw = b.d }
+        stamp.put_hex(cones, core.vec3(b.x, top + 0.55 + b.crown_h * 0.5, b.z), core.vec3(cw * 1.24, b.crown_h, cw * 1.24), upq(PI / 4.0), 0x565c66, 1.0)
+    }
+    j = 0
+    while j < list.size(b.clutter) {
+        cl = city.clutter_at(b, j)
+        if cl.turn >= 0.0 {
+            if cl.tank {
+                stamp.put_hex(rounds, core.vec3(cl.x, top + 1.4, cl.z), core.vec3(1.8, 1.6, 1.8), one, 0x9a836c, 1.0)
+                stamp.put_hex(rounds, core.vec3(cl.x, top + 0.5, cl.z), core.vec3(1.8, 0.4, 1.8), one, 0x565c66, 1.0)
+            } else {
+                stamp.put_hex(plain, core.vec3(cl.x, top + 1.0, cl.z), core.vec3(1.6, 0.9, 1.2), upq(cl.turn), 0x9aa0a8, 1.0)
+            }
+        }
+        j = j + 1
+    }
+    if b.antenna {
+        stamp.put_hex(rounds, core.vec3(b.ant_x, top + 2.6, b.ant_z), core.vec3(0.14, 4.0, 0.14), one, 0x565c66, 1.0)
+        stamp.put_hex(bulbs, core.vec3(b.ant_x, top + 4.8, b.ant_z), core.vec3(0.32, 0.32, 0.32), one, 0xff3311, 1.0)
+    }
+}
+
+// Lamps at the street crossings inside the city, each with a pool of light.
+lamps(t: *Town, c: *City) {
+    rounds = stamp_of(t.rounds)
+    bulbs = stamp_of(t.bulbs)
+    pools = stamp_of(t.pools)
+    one = upq(0.0)
+    pk = 0.34 + t.night * 0.46
+    i = 0
+    cx = 0
+    while cx <= c.cols {
+        cz = 0
+        while cz <= c.rows {
+            lx = c.ox - CELL / 2.0 + (cx as float) * CELL
+            lz = c.oz - CELL / 2.0 + (cz as float) * CELL
+            stamp.put_hex(rounds, core.vec3(lx, 2.2, lz), core.vec3(0.2, 4.4, 0.2), one, 0x2a2d34, 1.0)
+            stamp.put_hex(bulbs, core.vec3(lx, 4.5, lz), core.vec3(0.44, 0.44, 0.44), one, 0xffd9a0, 1.0)
+            s = 17.0 + sin((i as float) * 2.7) * 3.0
+            stamp.flat(pools, lx, 0.06, lz, s, 0xffb060, pk * 0.55, 0.0)
+            i = i + 1
+            cz = cz + 1
+        }
+        cx = cx + 1
+    }
+}
+
+hash(a: int, b: int) -> float {
+    s = (a * 374761393 + b * 668265263 + 1442695) & 2147483647
+    s = ((s ^ (s >> 13)) * 1274126177) & 2147483647
+    return ((s >> 7) & 65535) as float / 65536.0
+}
+
+car_hex(k: int) -> int {
+    match k {
+        0 -> { return 0xb9b4aa }
+        1 -> { return 0x28303f }
+        2 -> { return 0x6e2a24 }
+        3 -> { return 0x33402f }
+        4 -> { return 0x8a6a2c }
+        5 -> { return 0x191c22 }
+        6 -> { return 0x69727d }
+        7 -> { return 0x9a9285 }
+        _ -> { return 0x3d4652 }
+    }
+}
+
+// Cars parked along the kerbs, down the street arms from each crossing.
+parked(t: *Town, c: *City) {
+    bodies = stamp_of(t.bodies)
+    cabs = stamp_of(t.cabs)
+    stamp.reset(bodies)
+    stamp.reset(cabs)
+    i = 0
+    cx = 0
+    while cx <= c.cols {
+        cz = 0
+        while cz <= c.rows {
+            jx = c.ox - CELL / 2.0 + (cx as float) * CELL
+            jz = c.oz - CELL / 2.0 + (cz as float) * CELL
+            k = 0
+            while k < 3 && stamp.count(bodies) < PARKED {
+                i = i + 1
+                if hash(i, 1) >= 0.42 {
+                    along = k % 2 == 0
+                    side = 1.0
+                    if hash(i, 2) < 0.5 { side = -1.0 }
+                    d = 6.5 + hash(i, 3) * 4.5
+                    lat = side * 2.7
+                    px = jx + lat
+                    pz = jz + d
+                    q = upq(0.0)
+                    if along {
+                        px = jx + d
+                        pz = jz + lat
+                        q = upq(PI / 2.0)
+                    }
+                    if fabs(px) < c.w / 2.0 + CELL && fabs(pz) < c.d / 2.0 + CELL {
+                        stamp.put_hex(bodies, core.vec3(px, 0.72, pz), core.vec3(1.0, 1.0, 1.0), q, car_hex((hash(i, 4) * 9.0) as int), 1.0)
+                        stamp.put_hex(cabs, core.vec3(px, 1.36, pz), core.vec3(1.0, 1.0, 1.0), q, 0x2a3446, 1.0)
+                    }
+                }
+                k = k + 1
+            }
+            cz = cz + 1
+        }
+        cx = cx + 1
+    }
+    t.parked = stamp.count(bodies)
+}
+
+// Moving traffic on the street centre-lines, looping round the map.
+traffic(t: *Town, c: *City) {
+    half = c.w
+    if c.d > half { half = c.d }
+    half = half / 2.0 + CELL * 1.5
+    lanes = list.new()
+    i = 0
+    cx = 0
+    while cx <= c.cols {
+        lx = c.ox - CELL / 2.0 + (cx as float) * CELL
+        k = 0
+        while k < 2 {
+            add_lane(lanes, 0, lx, k, half, i)
+            i = i + 1
+            k = k + 1
+        }
+        cx = cx + 1
+    }
+    cz = 0
+    while cz <= c.rows {
+        lz = c.oz - CELL / 2.0 + (cz as float) * CELL
+        k = 0
+        while k < 2 {
+            add_lane(lanes, 1, lz, k, half, i)
+            i = i + 1
+            k = k + 1
+        }
+        cz = cz + 1
+    }
+    n = list.size(lanes) * 3
+    if n > TRAFFIC { n = TRAFFIC }
+    k = 0
+    while k < n {
+        ln = list.get_raw(lanes, k % list.size(lanes)) as *Car
+        car = heap.new(Car)
+        car.axis = ln.axis
+        car.fixed = ln.fixed
+        car.dir = ln.dir
+        car.span = ln.span
+        car.spd = ln.spd
+        car.pos = (hash(k, 11) * 2.0 - 1.0) * ln.span * 0.5
+        car.hex = car_hex((hash(k, 12) * 9.0) as int)
+        list.add_raw(t.cars, car as ptr)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(lanes) {
+        heap.free(list.get_raw(lanes, k) as *Car)
+        k = k + 1
+    }
+    list.free(lanes)
+}
+
+add_lane(lanes: ptr, axis: int, line: float, k: int, half: float, i: int) {
+    ln = heap.new(Car)
+    ln.axis = axis
+    ln.dir = 1.0
+    if k == 1 { ln.dir = -1.0 }
+    ln.fixed = line + ln.dir * 2.0
+    ln.span = half * 2.0
+    ln.spd = 7.0 + hash(i, 21) * 6.0
+    list.add_raw(lanes, ln as ptr)
+}
+
+drive(t: *Town, dt: float) {
+    bodies = stamp_of(t.bodies)
+    cabs = stamp_of(t.cabs)
+    stamp.reset(bodies)
+    stamp.reset(cabs)
+    bodies.n = t.parked
+    cabs.n = t.parked
+    k = 0
+    while k < list.size(t.cars) {
+        car = list.get_raw(t.cars, k) as *Car
+        car.pos = car.pos + car.dir * car.spd * dt
+        if car.pos > car.span * 0.5 { car.pos = car.pos - car.span }
+        if car.pos < 0.0 - car.span * 0.5 { car.pos = car.pos + car.span }
+        x = car.fixed
+        z = car.pos
+        q = upq(0.0)
+        if car.dir < 0.0 { q = upq(PI) }
+        if car.axis == 1 {
+            x = car.pos
+            z = car.fixed
+            q = upq(PI / 2.0)
+            if car.dir < 0.0 { q = upq(0.0 - PI / 2.0) }
+        }
+        stamp.put_hex(bodies, core.vec3(x, 0.72, z), core.vec3(1.0, 1.0, 1.0), q, car.hex, 1.0)
+        stamp.put_hex(cabs, core.vec3(x, 1.36, z), core.vec3(1.0, 1.0, 1.0), q, 0x2a3446, 1.0)
+        k = k + 1
+    }
+    stamp.close(bodies)
+    stamp.close(cabs)
+}
+
+// ── The ring around the play area ──────────────────────────────────────
+
+// The suburbs: kerbed blocks of lower towers right outside the last kerb,
+// growing with distance; then the outskirts' silhouettes. Each kind one
+// mesh, its windows by the metre.
+suburbs(t: *Town, c: *City, p: *Palette) {
+    kerb = core.model_new()
+    sub = core.model_new()
+    out = core.model_new()
+    nx = c.cols + 9
+    nz = c.rows + 9
+    keep_out = ((c.cols - 1) as float) * CELL
+    if ((c.rows - 1) as float) * CELL > keep_out { keep_out = ((c.rows - 1) as float) * CELL }
+    keep_out = keep_out / 2.0 + CELL * 0.62
+    i = 0
+    ix = 0
+    while ix < nx {
+        iz = 0
+        while iz < nz {
+            cx = ((ix as float) - ((nx - 1) as float) / 2.0) * CELL
+            cz = ((iz as float) - ((nz - 1) as float) / 2.0) * CELL
+            if !(fabs(cx) < keep_out && fabs(cz) < keep_out) {
+                i = i + 1
+                dist = sqrt(cx * cx + cz * cz)
+                w = 12.0 + hash(i, 31) * 9.0
+                d = 12.0 + hash(i, 32) * 9.0
+                grow = dist - c.half
+                if grow < 0.0 { grow = 0.0 }
+                if grow > 230.0 { grow = 230.0 }
+                hh = 7.0 + hash(i, 33) * 15.0 + grow * 0.13
+                stamp.box(kerb.mesh, cx, 0.0, cz, BLOCK + 1.0, 0.34, BLOCK + 1.0, 0.0, 4.5, 4.5, 0.0)
+                stamp.box(sub.mesh, cx, 0.34, cz, w, hh, d, (hash(i, 34) - 0.5) * 0.25, 14.0, 28.0, hash(i, 35) * 14.0)
+            }
+            iz = iz + 1
+        }
+        ix = ix + 1
+    }
+    // the outskirts: hazy silhouettes in a ring 70 to 370 m out
+    k = 0
+    while k < 110 {
+        a = hash(k, 41) * PI * 2.0
+        rr = c.half + 70.0 + pow(hash(k, 42), 0.75) * 300.0
+        hh = (10.0 + hash(k, 43) * 34.0 + (rr - c.half) * 0.09) * 0.7
+        stamp.box(out.mesh, cos(a) * rr, -1.0, sin(a) * rr, 12.0 + hash(k, 44) * 20.0, hh, 12.0 + hash(k, 45) * 20.0, hash(k, 46) * 3.0, 14.0, 28.0, 0.0)
+        k = k + 1
+    }
+    km = keep(t, stamp.finished(kerb))
+    core.model_set_texture(km, "firehawk://pave")
+    core.model_matte(km, lin(0x3d3b3a, 16), lin(0x3d3b3a, 8), lin(0x3d3b3a, 0))
+    sm = keep(t, stamp.finished(sub))
+    core.model_set_texture(sm, art.facade_name(2))
+    core.model_set_emissive_map(sm, art.windows_name(2))
+    core.model_matte(sm, lin(0x5d6068, 16), lin(0x5d6068, 8), lin(0x5d6068, 0))
+    core.model_set_emissive(sm, 1.0, 1.0, 1.0, (0.18 + p.night * 0.7) * 0.8)
+    core.model_set_casts_shadow(sm, false)
+    om = keep(t, stamp.finished(out))
+    core.model_set_texture(om, art.facade_name(2))
+    core.model_set_emissive_map(om, art.windows_name(2))
+    fr = lin(p.fog, 16) * 0.45 + lin(0x6a6f86, 16) * 0.55
+    fg = lin(p.fog, 8) * 0.45 + lin(0x6a6f86, 8) * 0.55
+    fb = lin(p.fog, 0) * 0.45 + lin(0x6a6f86, 0) * 0.55
+    core.model_matte(om, fr, fg, fb)
+    core.model_set_emissive(om, 1.0, 1.0, 1.0, (0.10 + p.night * 0.5) * 0.8)
+    core.model_set_casts_shadow(om, false)
+}
+
+// The skyline ring and the hills, so the horizon never dead-ends.
+horizon(t: *Town, c: *City, p: *Palette) {
+    sky = core.model_new()
+    k = 0
+    while k < 70 {
+        a = ((k as float) / 70.0) * PI * 2.0 + ((k % 5) as float) * 0.031
+        rr = 300.0 + ((k % 6) as float) * 34.0
+        hh = (26.0 + ((k % 7) as float) * 20.0 + ((k % 3) as float) * 12.0) * 0.5
+        stamp.box(sky.mesh, cos(a) * rr, -4.0, sin(a) * rr, 20.0 + ((k % 4) as float) * 13.0, hh, 20.0, a, 14.0, 28.0, 0.0)
+        k = k + 1
+    }
+    sm = keep(t, stamp.finished(sky))
+    core.model_set_texture(sm, art.facade_name(3))
+    core.model_set_emissive_map(sm, art.windows_name(3))
+    k2 = 0.62
+    core.model_matte(sm, lin(p.fog, 16) * k2 * 0.75 + lin(p.top, 16) * 0.25, lin(p.fog, 8) * k2 * 0.75 + lin(p.top, 8) * 0.25, lin(p.fog, 0) * k2 * 0.75 + lin(p.top, 0) * 0.25)
+    core.model_set_emissive(sm, 1.0, 1.0, 1.0, 0.05 + p.night * 0.35)
+    core.model_set_casts_shadow(sm, false)
+    hills = core.model_new()
+    k = 0
+    while k < 22 {
+        a = ((k as float) / 22.0) * PI * 2.0 + 0.4
+        rr = 470.0 + ((k % 4) as float) * 40.0
+        cone = shapes.cone(95.0 + ((k % 4) as float) * 36.0, 78.0 + ((k % 3) as float) * 40.0, 7)
+        shapes.add(hills, cone, core.vec3(cos(a) * rr, -16.0, sin(a) * rr), core.vec3(1.0, 1.0, 1.0), upq(a))
+        k = k + 1
+    }
+    hm = keep(t, stamp.finished(hills))
+    core.model_matte(hm, lin(p.fog, 16) * 0.42, lin(p.fog, 8) * 0.42, lin(p.fog, 0) * 0.42)
+    core.model_set_casts_shadow(hm, false)
+}
+
+// ── Every frame ────────────────────────────────────────────────────────
+
+frame(t: *Town, s: *Sortie, dt: float) {
+    c = sortie.town(s)
+    burned = 0
+    k = 0
+    while k < t.n && k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        m = tower_at(t, k)
+        if b.burned {
+            burned = burned + 1
+            st = blazes.standing(b)
+            fs = 2.2 / (b.body + 0.34)
+            if fs > 0.34 { fs = 0.34 }
+            if fs < 0.05 { fs = 0.05 }
+            if b.col_done {
+                core.model_set_scale(m, 0.0, 0.0, 0.0)
+            } else {
+                core.model_set_scale(m, 1.0, fs + (1.0 - fs) * st, 1.0)
+                core.model_set_rotation(m, core.quat_mul(core.quat_rotate((1.0 - st) * 0.06, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate((1.0 - st) * 0.05, core.vec3(0.0, 0.0, 1.0))))
+            }
+        }
+        k = k + 1
+    }
+    if burned != t.burned_seen {
+        // a tower fell: its roof goes, its walls char, rubble where it stood
+        k = 0
+        while k < t.n && k < city.bldg_count(c) {
+            b = city.bldg_at(c, k)
+            if b.burned {
+                m = tower_at(t, k)
+                core.model_set_texture(m, "firehawk://char")
+                core.model_matte(m, lin(0x8a7f74, 16), lin(0x8a7f74, 8), lin(0x8a7f74, 0))
+                core.model_set_emissive(m, 0.0, 0.0, 0.0, 0.0)
+            }
+            k = k + 1
+        }
+        lay(t, c)
+        wrecks(t, c)
+    }
+    // the burning towers' windows glow with the fire
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if f.bi >= 0 && f.bi < t.n && !city.bldg_at(c, f.bi).burned {
+            heat = 0.0
+            if !f.out { heat = f.heat * (1.0 - f.prog) }
+            lit_windows(t, tower_at(t, f.bi), city.bldg_at(c, f.bi), heat)
+        }
+        k = k + 1
+    }
+    drive(t, dt)
+}
+
+// Rubble and a scorched lot where each fallen tower stood.
+wrecks(t: *Town, c: *City) {
+    rb = stamp_of(t.rubble)
+    sc = stamp_of(t.scars)
+    stamp.reset(rb)
+    stamp.reset(sc)
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if b.burned {
+            r = b.hw
+            if b.hd > r { r = b.hd }
+            j = 0
+            while j < 16 {
+                a = hash(k, j * 5) * PI * 2.0
+                rr = hash(k, j * 5 + 1) * r * 0.95
+                hgt = 0.7 + hash(k, j * 5 + 2) * 2.6
+                q = core.quat_mul(upq(hash(k, j * 5 + 3) * 3.1), core.quat_rotate((hash(k, j * 5 + 4) - 0.5) * 0.7, core.vec3(1.0, 0.0, 0.0)))
+                stamp.put_hex(rb, core.vec3(b.x + cos(a) * rr, 0.34 + hgt * 0.35, b.z + sin(a) * rr), core.vec3(1.6 + hash(k, j + 90) * 3.4, hgt, 1.6 + hash(k, j + 91) * 3.4), q, 0xcfc6ba, 1.0)
+                j = j + 1
+            }
+            stamp.flat(sc, b.x, 0.37, b.z, r * 2.6, 0xffffff, 1.0, hash(k, 3) * 3.0)
+        }
+        k = k + 1
+    }
+    stamp.close(rb)
+    stamp.close(sc)
+}

@@ -1,0 +1,149 @@
+// firehawk.mood: a palette's light and air on the engine (the original's
+// sky, sun, hemisphere, cold counter-light, bounce, fog, ACES exposure,
+// bloom and grade pass): the painted sky (firehawk.heavens), the key light
+// low in the +x +z quarter, warm and pulled toward white (R22: the colour
+// comes from the sky and the fills, not from painting everything orange),
+// the cool counter-light from the far side so every shaded face reads blue,
+// the fog as aerial perspective from 52 m, exposure up for night, bloom held
+// for the fire, and the grade (lift / gamma / gain, a gentle warm-highlight
+// cool-shadow split, saturation 1.05) as one of the engine's grade tables.
+// Inside a smoke bank the fog closes in.
+//
+//     md = mood.mood_new(e)
+//     mood.apply(md, e, missions.palette("dusk"))
+//     mood.smoke(md, e, veil)          // the fog closing in, 0..1
+
+import std.mem
+import ae3d.core
+import ae3d.engine
+import ae3d.grade
+import ae3d.grade (Grade)
+import firehawk.missions
+import firehawk.missions (Palette)
+import firehawk.heavens
+
+extern pow(x: float, y: float) -> float
+
+struct Mood {
+    key: ptr                // *Light
+    fill: ptr               // *Light: the cold counter-light
+    bounce: ptr             // *Light: the sky's bounce from above
+    grade: int
+    pal: ptr                // *Palette now
+    veil: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+rgb(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+smooth(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+clamp1(v: float) -> float {
+    if v < 0.0 { return 0.0 }
+    if v > 1.0 { return 1.0 }
+    return v
+}
+
+byte_of(v: float) -> int {
+    k = (clamp1(v) * 255.0 + 0.5) as int
+    if k > 255 { k = 255 }
+    return k
+}
+
+// The original's grade pass as a table (R25's numbers).
+city_grade() -> *Grade {
+    size = 32
+    g = grade.neutral(size)
+    if g == null { return null }
+    n = size * size * size
+    i = 0
+    while i < n {
+        at = i * 4
+        r = (mem.get_byte(g.texels, at) as float) / 255.0
+        gg = (mem.get_byte(g.texels, at + 1) as float) / 255.0
+        b = (mem.get_byte(g.texels, at + 2) as float) / 255.0
+        // lift, gain, a gentle gamma
+        r = 0.013 + (r - 0.013 * 0.35) * 1.13
+        gg = 0.017 + (gg - 0.017 * 0.35) * 1.03
+        b = 0.030 + (b - 0.030 * 0.35) * 0.98
+        r = pow(clamp1(r), 0.97)
+        gg = pow(clamp1(gg), 0.98)
+        b = pow(clamp1(b), 1.02)
+        // warm highlights, cool shadows, gently
+        l = 0.299 * r + 0.587 * gg + 0.114 * b
+        w = smooth(0.26, 0.92, l) * clamp1(0.34 * 1.7)
+        r = r * (0.83 + (1.055 - 0.83) * w)
+        gg = gg * (0.955 + (0.995 - 0.955) * w)
+        b = b * (1.16 + (0.925 - 1.16) * w)
+        l2 = 0.299 * r + 0.587 * gg + 0.114 * b
+        r = l2 + (r - l2) * 1.05
+        gg = l2 + (gg - l2) * 1.05
+        b = l2 + (b - l2) * 1.05
+        mem.set_uint8(g.texels, at, byte_of(r))
+        mem.set_uint8(g.texels, at + 1, byte_of(gg))
+        mem.set_uint8(g.texels, at + 2, byte_of(b))
+        i = i + 1
+    }
+    return g
+}
+
+mood_new(e: *Engine) -> *Mood {
+    md = heap.new(Mood)
+    key = core.light_directional(core.vec3(heavens.sun_x(), heavens.sun_y(), heavens.sun_z()), core.vec3(1.0, 0.85, 0.7), 2.0)
+    engine.engine_set_light(e, key)
+    fill = core.light_directional(core.vec3(0.0 - 0.72, 0.42, 0.0 - 0.62), rgb(0x7fb0ff), 0.4)
+    engine.engine_add_light(e, fill)
+    bounce = core.light_directional(core.vec3(0.0 - 0.18, 0.95, 0.27), rgb(0x9fc4ff), 0.15)
+    engine.engine_add_light(e, bounce)
+    md.key = key as ptr
+    md.fill = fill as ptr
+    md.bounce = bounce as ptr
+    engine.engine_set_shadows(e, true)
+    engine.engine_set_shadow_distance(e, core.env_float("FIREHAWK_SHADOWS", 220.0))
+    engine.engine_set_ssao(e, core.env_int("FIREHAWK_SSAO", 1) != 0, 1.2, 1.1)
+    if core.env_int("FIREHAWK_GRADE", 1) != 0 {
+        md.grade = engine.engine_add_grade(e, city_grade())
+        engine.engine_set_grade(e, md.grade, 0, 0.0)
+    }
+    return md
+}
+
+// A palette's sky, light and air.
+apply(md: *Mood, e: *Engine, p: *Palette) {
+    if md.pal == p as ptr { return }
+    md.pal = p as ptr
+    _ok = engine.engine_set_sky(e, heavens.paint(p))
+    key = md.key as *Light
+    fill = md.fill as *Light
+    bounce = md.bounce as *Light
+    key.color = core.v3_lerp(rgb(p.sun), rgb(0xffeede), 0.52)
+    key.intensity = p.si * core.env_float("FIREHAWK_KEY", 1.15)
+    fill.color = core.v3_lerp(rgb(p.hemi_sky), rgb(0x7fb0ff), 0.62)
+    fill.intensity = (0.88 + p.night * 0.50) * core.env_float("FIREHAWK_FILL", 1.3)
+    bounce.color = core.v3_lerp(rgb(p.hemi_sky), rgb(0x9fc4ff), 0.55)
+    bounce.intensity = (0.30 + p.night * 0.22) * 0.5
+    g = rgb(p.hemi_ground)
+    engine.engine_set_ground_bounce(e, g.x * 0.6, g.y * 0.6, g.z * 0.6)
+    exp = core.env_float("FIREHAWK_EXPOSURE", 0.6) + p.night * 0.45
+    engine.engine_set_exposure(e, exp)
+    engine.engine_set_post(e, true, true, core.env_float("FIREHAWK_BLOOM_AT", 1.15), core.env_float("FIREHAWK_BLOOM", 0.42))
+    md.veil = -1.0
+    smoke(md, e, 0.0)
+}
+
+// The fog: aerial perspective from 52 m, closing in inside a smoke bank.
+smoke(md: *Mood, e: *Engine, veil: float) {
+    if md.pal == null { return }
+    v = clamp1(veil)
+    if v - md.veil < 0.01 && md.veil - v < 0.01 { return }
+    md.veil = v
+    p = md.pal as *Palette
+    near = 52.0 - 44.0 * v
+    far = 430.0 - 350.0 * v
+    engine.engine_set_fog(e, core.fog_distance(near, far, rgb(p.fog), 1.0))
+}

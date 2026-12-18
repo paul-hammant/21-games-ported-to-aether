@@ -1,0 +1,141 @@
+// firehawk.stamp: one instanced model stamped many times, either once (a
+// city's roofs, kerbs and lamps) or afresh every frame (rings, pools of
+// light, the blazes' glow): put copies, then close to draw that many. The
+// pattern Crypt Cleaver's fx Batch and Neon Drift's figs use, kept here
+// (see the Kit wishes). Also: a model on the lit shader's glow path (lit
+// by nothing, its colour times exposure/10, added or mixed, its material's
+// blend set too, as Ghosthunt found it must be), and a box pushed onto a
+// mesh with its picture repeating by the metre (a facade's windows).
+//
+//     st = stamp.stamp(e, stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://soft"), 1.0, core.BLEND_ADD), 200, "pools")
+//     stamp.reset(st)  stamp.put_hex(st, at, size, q, 0xffb060, 0.5)  stamp.close(st)
+
+import ae3d.core
+import ae3d.engine
+
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Stamp {
+    m: ptr                  // *Model
+    n: int
+    cap: int
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+upq(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// Lit by nothing: colour times `bright`, added (BLEND_ADD) or mixed (BLEND_ALPHA).
+glowing(m: *Model, bright: float, mode: int) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, mode)
+    core.model_set_alpha(m, 1.0)
+    core.model_set_casts_shadow(m, false)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), mode)
+    return m
+}
+
+textured(m: *Model, picture: string) -> *Model {
+    core.model_set_texture(m, picture)
+    return m
+}
+
+// Lit as any surface, white (the instance colours colour it).
+lit(m: *Model, rough: float, metal: float) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_pbr(m, metal, rough)
+    return m
+}
+
+// `m` instanced `cap` times, none drawn yet. Null engine: not added (a suite).
+stamp(e: *Engine, m: *Model, cap: int, name: string) -> *Stamp {
+    s = heap.new(Stamp)
+    core.model_set_name(m, name)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    if e != null { engine.engine_add_model(e, m) }
+    core.model_set_instance_draw_count(m, 0)
+    s.m = m as ptr
+    s.cap = cap
+    return s
+}
+
+model(s: *Stamp) -> *Model { return s.m as *Model }
+
+reset(s: *Stamp) { s.n = 0 }
+
+put(s: *Stamp, at: Vec3, size: Vec3, q: Quat, r: float, g: float, b: float) {
+    if s.n >= s.cap { return }
+    m = s.m as *Model
+    core.model_set_instance_transform(m, s.n, at, size, q)
+    core.model_set_instance_color(m, s.n, r, g, b)
+    s.n = s.n + 1
+}
+
+// In an sRGB hex colour, scaled by `k` (a glow's strength, a fade).
+put_hex(s: *Stamp, at: Vec3, size: Vec3, q: Quat, hex: int, k: float) {
+    put(s, at, size, q, lin(hex, 16) * k, lin(hex, 8) * k, lin(hex, 0) * k)
+}
+
+// A flat thing on the ground (a quad facing up): a pool of light, a ring.
+flat(s: *Stamp, x: float, y: float, z: float, size: float, hex: int, k: float, spin: float) {
+    put_hex(s, core.vec3(x, y, z), core.vec3(size, 1.0, size), upq(spin), hex, k)
+}
+
+close(s: *Stamp) { core.model_set_instance_draw_count(s.m as *Model, s.n) }
+
+count(s: *Stamp) -> int { return s.n }
+
+// ── A box onto a mesh, its picture by the metre ────────────────────────
+
+face(mesh: ptr, p: Vec3, u: Vec3, v: Vec3, n: Vec3, u0: float, u1: float, v0: float, v1: float) {
+    base = core.mesh_vertex_count(mesh)
+    core.mesh_push_vertex(mesh, p, u0, v0, n)
+    core.mesh_push_vertex(mesh, core.v3_add(p, u), u1, v0, n)
+    core.mesh_push_vertex(mesh, core.v3_add(core.v3_add(p, u), v), u1, v1, n)
+    core.mesh_push_vertex(mesh, core.v3_add(p, v), u0, v1, n)
+    core.mesh_push_triangle(mesh, base, base + 1, base + 2)
+    core.mesh_push_triangle(mesh, base, base + 2, base + 3)
+}
+
+// A box standing on (cx, y0, cz), w across x and d across z before it is
+// turned `turn` about y, h tall: its four sides and its top, the picture
+// repeating every `us` metres across and `vs` up (its u starting at `u_at`
+// metres along, so neighbours need not line up). No bottom.
+box(mesh: ptr, cx: float, y0: float, cz: float, w: float, h: float, d: float, turn: float, us: float, vs: float, u_at: float) {
+    c = cos(turn)
+    s = sin(turn)
+    ax = core.vec3(c, 0.0, 0.0 - s)          // the box's own x in the world
+    az = core.vec3(s, 0.0, c)                 // its own z
+    a = w * 0.5
+    b = d * 0.5
+    up = core.vec3(0.0, h, 0.0)
+    o = core.vec3(cx, y0, cz)
+    v1 = h / vs
+    // +x side
+    p = core.v3_add(o, core.v3_add(core.v3_mul(ax, a), core.v3_mul(az, b)))
+    face(mesh, p, core.v3_mul(az, 0.0 - d), up, ax, u_at / us, (u_at + d) / us, 0.0, v1)
+    // -z side
+    p = core.v3_add(o, core.v3_add(core.v3_mul(ax, a), core.v3_mul(az, 0.0 - b)))
+    face(mesh, p, core.v3_mul(ax, 0.0 - w), up, core.v3_mul(az, -1.0), (u_at + d) / us, (u_at + d + w) / us, 0.0, v1)
+    // -x side
+    p = core.v3_add(o, core.v3_add(core.v3_mul(ax, 0.0 - a), core.v3_mul(az, 0.0 - b)))
+    face(mesh, p, core.v3_mul(az, d), up, core.v3_mul(ax, -1.0), (u_at + d + w) / us, (u_at + d + w + d) / us, 0.0, v1)
+    // +z side
+    p = core.v3_add(o, core.v3_add(core.v3_mul(ax, 0.0 - a), core.v3_mul(az, b)))
+    face(mesh, p, core.v3_mul(ax, w), up, az, (u_at + 2.0 * d + w) / us, (u_at + 2.0 * d + 2.0 * w) / us, 0.0, v1)
+    // top: a dark strip of the picture's foot (a roof covers it anyway)
+    p = core.v3_add(o, core.v3_add(core.v3_add(core.v3_mul(ax, 0.0 - a), core.v3_mul(az, b)), up))
+    face(mesh, p, core.v3_mul(ax, w), core.v3_mul(az, 0.0 - d), core.vec3(0.0, 1.0, 0.0), 0.0, 0.05, 0.0, 0.01)
+}
+
+// The model a mesh has become, its bounds known.
+finished(m: *Model) -> *Model {
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}

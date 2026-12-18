@@ -1,0 +1,188 @@
+// firehawk.heavens: each palette's sky, painted in code as the engine's sky
+// picture (equirectangular: engine_set_sky), after the original's sky
+// shader: the horizon's warmth turning over fast into a deep zenith, the sun
+// as a soft warm gradient (no disc: R20's golf ball), a wedge of dusk haze
+// along the horizon toward it, two bands of streaky cloud lit from the sun's
+// side, high cirrus, and a thin haze on the horizon line. The sun stands
+// where firehawk.mood puts the key light.
+//
+//     name = heavens.paint(missions.palette("dusk"))
+
+import ae3d.picture
+import firehawk.missions
+import firehawk.missions (Palette)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const W = 1024
+const H = 512
+const PI = 3.14159265358979323846
+
+// Toward the sun (the original's key light at (1.15, 58 m, 0.72) of the
+// city's half): low over the +x, +z quarter.
+sun_x() -> float { return 0.745 }
+sun_y() -> float { return 0.47 }
+sun_z() -> float { return 0.47 }
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+smooth(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+mixf(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+fract(x: float) -> float { return x - floor(x) }
+
+h2(x: float, y: float) -> float { return fract(sin(x * 27.61 + y * 57.13) * 43758.5453) }
+
+n2(x: float, y: float) -> float {
+    ix = floor(x)
+    iy = floor(y)
+    fx = x - ix
+    fy = y - iy
+    fx = fx * fx * (3.0 - 2.0 * fx)
+    fy = fy * fy * (3.0 - 2.0 * fy)
+    a = h2(ix, iy)
+    b = h2(ix + 1.0, iy)
+    c = h2(ix, iy + 1.0)
+    d = h2(ix + 1.0, iy + 1.0)
+    return mixf(mixf(a, b, fx), mixf(c, d, fx), fy)
+}
+
+fbm(x: float, y: float) -> float {
+    s = 0.0
+    a = 0.5
+    px = x
+    py = y
+    k = 0
+    while k < 4 {
+        s = s + a * n2(px, py)
+        px = px * 2.07
+        py = py * 2.07
+        a = a * 0.5
+        k = k + 1
+    }
+    return s
+}
+
+enc(v: float) -> int {
+    c = v
+    if c < 0.0 { c = 0.0 }
+    if c > 1.0 { c = 1.0 }
+    return (pow(c, 1.0 / 2.2) * 255.0 + 0.5) as int
+}
+
+// The palette's sky, painted and registered under a name of its own.
+paint(p: *Palette) -> string {
+    name = "firehawk://sky/${p.name}"
+    bytes = calloc(W * H, 4)
+    out = bytes as byte[]
+    tr = lin(p.top, 16)
+    tg = lin(p.top, 8)
+    tb = lin(p.top, 0)
+    br = lin(p.bot, 16)
+    bg = lin(p.bot, 8)
+    bb = lin(p.bot, 0)
+    // the sun's light, pulled toward warm white (as the key light is)
+    sr = lin(p.sun, 16) * 0.48 + 1.0 * 0.52
+    sg = lin(p.sun, 8) * 0.48 + 0.93 * 0.52
+    sb = lin(p.sun, 0) * 0.48 + 0.87 * 0.52
+    glow = 1.0 - p.night * 0.45
+    sl = sqrt(sun_x() * sun_x() + sun_y() * sun_y() + sun_z() * sun_z())
+    ux = sun_x() / sl
+    uy = sun_y() / sl
+    uz = sun_z() / sl
+    row = 0
+    while row < H {
+        v = ((row as float) + 0.5) / (H as float)
+        lat = v * PI - PI / 2.0
+        y = sin(lat)
+        cl = cos(lat)
+        col = 0
+        while col < W {
+            u = ((col as float) + 0.5) / (W as float)
+            phi = u * 2.0 * PI - PI
+            dx = cl * cos(phi)
+            dz = cl * sin(phi)
+            t = pow(y * 0.5 + 0.5, 1.35)
+            r = mixf(br, tr, t)
+            g = mixf(bg, tg, t)
+            b = mixf(bb, tb, t)
+            z = smooth(0.18, 0.80, y)
+            r = mixf(r, tr * 0.42, z)
+            g = mixf(g, tg * 0.42, z)
+            b = mixf(b, tb * 0.42, z)
+            sd = dx * ux + y * uy + dz * uz
+            if sd < 0.0 { sd = 0.0 }
+            cr = sr
+            cg = sg * 0.87
+            cb = sb * 0.68
+            sun = pow(sd, 900.0) * 0.55
+            halo = pow(sd, 54.0) * 0.24 + pow(sd, 9.0) * 0.20 + pow(sd, 1.8) * 0.11
+            r = r + (cr * sun + sr * halo) * glow
+            g = g + (cg * sun + sg * halo) * glow
+            b = b + (cb * sun + sb * halo) * glow
+            wedge = pow(sd, 2.2) * 0.30 * smooth(0.34, -0.02, y) * glow
+            r = r + br * wedge
+            g = g + bg * wedge
+            b = b + bb * wedge
+            az = atan2(dz, dx)
+            band = fbm(az * 2.4, y * 5.2)
+            band2 = fbm(az * 5.1 + 11.0, y * 11.0)
+            c1 = smooth(0.38, 0.80, band) * smooth(-0.04, 0.14, y) * (1.0 - smooth(0.40, 0.88, y))
+            c2 = smooth(0.48, 0.88, band2) * smooth(0.0, 0.24, y) * (1.0 - smooth(0.28, 0.76, y))
+            ps = pow(sd, 1.6)
+            lr = mixf(tr * 0.9, sr * 1.2, ps)
+            lg = mixf(tg * 0.9, sg * 1.2, ps)
+            lb = mixf(tb * 0.9, sb * 1.2, ps)
+            dk = 0.5 + 0.5 * pow(sd, 2.0)
+            dr = mixf(tr * 0.30, br * 0.40, dk)
+            dg = mixf(tg * 0.30, bg * 0.40, dk)
+            db = mixf(tb * 0.30, bb * 0.40, dk)
+            r = mixf(r, dr, c1 * 0.74)
+            g = mixf(g, dg, c1 * 0.74)
+            b = mixf(b, db, c1 * 0.74)
+            r = mixf(r, lr, c2 * 0.60)
+            g = mixf(g, lg, c2 * 0.60)
+            b = mixf(b, lb, c2 * 0.60)
+            ci = smooth(0.56, 0.88, fbm(az * 1.25 + 4.0, y * 2.1)) * smooth(0.08, 0.40, y) * (1.0 - smooth(0.58, 0.98, y))
+            p3 = pow(sd, 3.0)
+            r = mixf(r, mixf(br * 0.62, tr * 1.45, 0.62) + sr * 0.16 * p3, ci * 0.46)
+            g = mixf(g, mixf(bg * 0.62, tg * 1.45, 0.62) + sg * 0.16 * p3, ci * 0.46)
+            b = mixf(b, mixf(bb * 0.62, tb * 1.45, 0.62) + sb * 0.16 * p3, ci * 0.46)
+            hz = smooth(0.07, -0.03, y) * 0.45
+            r = mixf(r, br * 0.9, hz)
+            g = mixf(g, bg * 0.9, hz)
+            b = mixf(b, bb * 0.9, hz)
+            // stars on the night palettes, high up
+            if p.night > 0.6 && y > 0.25 && h2(u * 731.0, v * 419.0) > 0.9972 {
+                s = (p.night - 0.6) * 1.6 * smooth(0.25, 0.6, y)
+                r = r + s
+                g = g + s
+                b = b + s * 1.1
+            }
+            o = (row * W + col) * 4
+            out[o] = enc(r) as byte
+            out[o + 1] = enc(g) as byte
+            out[o + 2] = enc(b) as byte
+            out[o + 3] = 255 as byte
+            col = col + 1
+        }
+        row = row + 1
+    }
+    _r = picture.register_rgba(name, bytes, W, H)
+    free(bytes)
+    return name
+}
