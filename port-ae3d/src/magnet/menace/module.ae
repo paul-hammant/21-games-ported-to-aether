@@ -1,0 +1,440 @@
+// magnet.menace: what moves in the yard on its own: the bulldozers on their
+// lanes, the demolisher's wrecking ball on a pendulum, the shunter on its
+// published timetable, the Grubber racing for the same scrap and the
+// flatbed that rolls in as a second bay at x1.6. A shift's numbers from the
+// original, stepped by magnet.sim. Pure.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.yard
+import magnet.run
+import magnet.run (Run, Item, Dozer, Wrecker)
+import magnet.crane
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+// The shift's movers put at their starts.
+open(r: *Run) {
+    sh = run.shift_of(r)
+    i = 0
+    while i < sh.dozer {
+        d = heap.new(Dozer)
+        d.x = yard.dozer_x(i)
+        if yard.dozer_dir(i) > 0.0 { d.z = -15.0 } else { d.z = 15.0 }
+        d.dir = yard.dozer_dir(i)
+        d.spd = 4.2 + (i as float) * 0.9
+        list.add_raw(r.dozers, d as ptr)
+        i = i + 1
+    }
+    i = 0
+    while i < sh.wrecker {
+        w = heap.new(Wrecker)
+        w.x = yard.wrk_x(i)
+        w.z = yard.wrk_z(i)
+        w.amp = yard.wrk_amp(i)
+        w.len = yard.wrk_len(i)
+        w.spd = yard.wrk_spd(i)
+        w.t = (i as float) * 2.1
+        list.add_raw(r.wreckers, w as ptr)
+        i = i + 1
+    }
+    r.train.on = sh.train
+    r.train.st = run.T_IDLE
+    r.train.cd = 99.0
+    if sh.train { r.train.cd = 9.5 }
+    r.train.cd_max = 99.0
+    if sh.train { r.train.cd_max = sh.cycle }
+    r.rival.on = sh.rival
+    r.rival.st = run.R_SEEK
+    r.rival.x = -7.0
+    r.rival.cable = 2.4
+    r.rival.target = -1
+    r.rival.rage = 1.0
+    r.rival.steal = sh.steal
+    r.flat.on = sh.flat
+    r.flat.st = run.F_GONE
+    r.flat.cd = 14.0
+    if !sh.flat { r.flat.cd = 1000000.0 }
+    r.flat.z = -44.0
+    r.flat.dwell = 9.0
+    r.flat.spd = 9.5
+    r.flat.dir = 1.0
+}
+
+step(r: *Run, dt: float) {
+    dozers(r, dt)
+    wreckers(r, dt)
+    train(r, dt)
+    rival(r, dt)
+    flat(r, dt)
+}
+
+dozers(r: *Run, dt: float) {
+    dice = run.rng_of(r)
+    d = 0
+    while d < list.size(r.dozers) {
+        dz = run.dozer_at(r, d)
+        dz.z = dz.z + dz.dir * dz.spd * dt
+        if dz.z > 15.0 {
+            dz.z = 15.0
+            dz.dir = -1.0
+        }
+        if dz.z < -15.0 {
+            dz.z = -15.0
+            dz.dir = 1.0
+        }
+        if rng.unit(dice) < 0.55 * dt * 60.0 * 0.2 { run.spark(r, "dust", dz.x + (rng.unit(dice) - 0.5) * 3.0, 0.5, dz.z - dz.dir * 2.0, 1.0) }
+        if num.abs(dz.z - r.bz) < 5.0 && num.abs(dz.x - r.bx) < 9.0 && rng.unit(dice) < dt * 1.2 { run.say(r, "horn2", 1.0) }
+        d = d + 1
+    }
+}
+
+// Where a wrecking ball is for its swing phase.
+ball_at(w: *Wrecker) {
+    w.angle = sin(w.t) * w.amp
+    w.bx = w.x + sin(w.angle) * w.len
+    w.by = yard.WRK_PIVOT - cos(w.angle) * w.len
+    w.bz = w.z
+}
+
+wreckers(r: *Run, dt: float) {
+    dice = run.rng_of(r)
+    i = 0
+    while i < list.size(r.wreckers) {
+        w = run.wrecker_at(r, i)
+        w.t = w.t + dt * w.spd
+        w.hit_cd = num.most(0.0, w.hit_cd - dt)
+        ball_at(w)
+        w.dust = w.dust - dt
+        if w.by - yard.WRK_BALL_R < 2.6 && w.dust <= 0.0 {
+            w.dust = 0.22
+            run.spark(r, "dust", w.bx, 0.25, w.bz, 7.0)
+        }
+        rr = yard.WRK_BALL_R + 1.25
+        dm = num.hypot(num.hypot(r.mx - w.bx, r.my - w.by), r.mz - w.bz)
+        ly = r.my - 1.7
+        dl = 1000.0
+        if r.held >= 0 { dl = num.hypot(num.hypot(r.mx - w.bx, ly - w.by), r.mz - w.bz) }
+        if (dm < rr || dl < rr + 0.35) && w.hit_cd <= 0.0 {
+            w.hit_cd = 2.6
+            run.knock(r, 1.0, 0.08)
+            juice.flash(run.fx_of(r))
+            run.say(r, "bump", 1.0)
+            run.say(r, "horn", 1.0)
+            run.say(r, "slam", 1.0)
+            run.spark(r, "sparks", w.bx, w.by, w.bz, 44.0)
+            run.spark(r, "dust", w.bx, w.by, w.bz, 22.0)
+            r.tally.wrecker_hits = r.tally.wrecker_hits + 1
+            r.time_left = r.time_left - 2.0
+            if r.held >= 0 {
+                run.popup(r, "DEMOLISHED!  LOAD LOST  -2 s", r.mx, r.my + 2.4, r.mz, juice.BAD)
+            } else {
+                run.popup(r, "WRECKER!  -2 s", r.mx, r.my + 2.4, r.mz, juice.BAD)
+            }
+            r.chain = 0
+            r.chain_t = 0.0
+            if r.held >= 0 { crane.release(r, true) }
+            r.pvx = r.pvx + (r.mx - w.bx) * 2.2
+            r.pvz = r.pvz + (r.mz - w.bz) * 2.2
+        }
+        // it shoves the heaps: scrap inside the sweep is pushed along it
+        k = 0
+        while k < run.item_count(r) {
+            it = run.item_at(r, k)
+            if it.st == run.FREE && num.abs(it.z - w.bz) < 2.4 {
+                dx = it.x - w.bx
+                if num.abs(dx) < 2.2 && w.by < 3.6 {
+                    it.x = num.clamp(it.x + cos(w.angle) * w.spd * 0.42, yard.X0 + 1.5, yard.X1 - 1.5)
+                    it.y = 0.55 + rng.unit(dice) * 0.06
+                    it.moved = true
+                }
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+
+// The pieces of the consist along its length: the loco and three hoppers.
+unit_off(u: int) -> float {
+    if u == 0 { return 0.0 }
+    return 6.4 + ((u - 1) as float) * 7.4
+}
+
+unit_len(u: int) -> float {
+    if u == 0 { return 9.0 }
+    return 7.0
+}
+
+in_lane(x: float, pad: float) -> bool { return num.abs(x - yard.TRACK_X) < pad }
+
+train_z(r: *Run, off: float) -> float { return r.train.z - r.train.dir * off }
+
+train_hit(r: *Run) {
+    t = r.train
+    if t.hit_cd > 0.0 { return }
+    t.hit_cd = 2.2
+    run.knock(r, 1.0, 0.07)
+    juice.flash(run.fx_of(r))
+    run.say(r, "bump", 1.0)
+    run.say(r, "horn", 1.0)
+    run.spark(r, "sparks", yard.TRACK_X, r.my * 0.5 + 1.2, r.mz, 40.0)
+    run.spark(r, "dust", yard.TRACK_X, 1.2, r.mz, 26.0)
+    r.time_left = r.time_left - 3.0
+    run.popup(r, "SHUNTER!  -3 s", r.mx, r.my + 2.0, r.mz, juice.BAD)
+    r.tally.train_hits = r.tally.train_hits + 1
+    r.chain = 0
+    r.chain_t = 0.0
+    if r.held >= 0 { crane.release(r, true) }
+}
+
+train(r: *Run, dt: float) {
+    t = r.train
+    dice = run.rng_of(r)
+    if !t.on { return }
+    t.hit_cd = num.most(0.0, t.hit_cd - dt)
+    if t.st == run.T_IDLE {
+        t.cd = t.cd - dt
+        if t.cd <= 0.0 {
+            t.st = run.T_WARN
+            t.t = 3.0
+            if t.n % 2 == 1 { t.dir = 1.0 } else { t.dir = -1.0 }
+            t.n = t.n + 1
+            t.threat = false
+            t.z = 0.0 - t.dir * 52.0
+            run.say(r, "horn", 1.0)
+        }
+        return
+    }
+    if t.st == run.T_WARN {
+        t.t = t.t - dt
+        if in_lane(r.mx, 3.4) && r.my < 7.0 { t.threat = true }
+        if t.t <= 0.0 { t.st = run.T_RUN }
+        return
+    }
+    t.z = t.z + t.dir * yard.TRAIN_SPD * dt
+    near = num.abs(t.z - r.bz) < 26.0
+    if near { run.knock(r, 0.2, 0.0) }
+    if rng.unit(dice) < 0.6 * dt * 20.0 * 0.1 { run.spark(r, "smoke", yard.TRACK_X, 5.0, t.z + t.dir, 1.0) }
+    // it shoves loose scrap out of the lane
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        if (it.st == run.FREE || it.st == run.FALL) && in_lane(it.x, 2.4) {
+            u = 0
+            while u < 4 {
+                if num.abs(it.z - train_z(r, unit_off(u))) < unit_len(u) / 2.0 + 1.0 {
+                    it.z = it.z + t.dir * 10.0 * dt
+                    it.x = it.x + (rng.unit(dice) - 0.5) * 0.4
+                    if it.st == run.FREE {
+                        it.st = run.FALL
+                        it.vy = 2.4 + rng.unit(dice) * 2.0
+                        it.vx = (rng.unit(dice) - 0.5) * 3.0
+                        it.vz = t.dir * (3.0 + rng.unit(dice) * 5.0)
+                        it.kicked = true
+                    }
+                    run.spark(r, "dust", it.x, 0.6, it.z, 2.0)
+                    u = 4
+                }
+                u = u + 1
+            }
+        }
+        k = k + 1
+    }
+    // and it smashes the magnet
+    if r.my < 5.2 && in_lane(r.mx, 3.1) {
+        u2 = 0
+        while u2 < 4 {
+            if num.abs(r.mz - train_z(r, unit_off(u2))) < unit_len(u2) / 2.0 + 1.3 {
+                train_hit(r)
+                u2 = 4
+            }
+            u2 = u2 + 1
+        }
+    }
+    if (t.dir > 0.0 && t.z > 58.0) || (t.dir < 0.0 && t.z < -58.0) {
+        t.st = run.T_IDLE
+        t.cd = t.cd_max
+        if !t.threat {
+            r.tally.line_clear = r.tally.line_clear + 1
+            r.time_left = r.time_left + 1.5
+            run.popup(r, "LINE CLEARED  +1.5 s", r.mx, r.my + 2.2, r.mz, juice.GOOD)
+            run.say(r, "chain", 4.0)
+        } else {
+            run.popup(r, "SHUNTER PASSED", r.mx, r.my + 2.2, r.mz, juice.PLAIN)
+        }
+    }
+}
+
+// The Grubber picks its scrap: plain ferrous pieces, brass if it may.
+rival_pick(r: *Run) {
+    rv = r.rival
+    best = -1
+    bd = 1000000.0
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        kd = scrap.kind(it.kind)
+        if it.st == run.FREE && !kd.haz && !kd.fragile {
+            w = 0.0
+            if kd.gold && rv.steal && rv.kg < (r.delivered as float) + 250.0 { w = -14.0 }
+            d = num.abs(it.x - rv.x) + num.abs(it.z - yard.RIV_Z) * 2.0 + w
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    rv.target = best
+}
+
+rival(r: *Run, dt: float) {
+    rv = r.rival
+    if !rv.on { return }
+    dice = run.rng_of(r)
+    gap = (r.delivered as float) - rv.kg
+    rv.rage = 1.0 + num.clamp((gap - 400.0) / 900.0, 0.0, 0.75) - num.clamp((0.0 - gap - 500.0) / 1400.0, 0.0, 0.35)
+    rs = rv.rage
+    lead = rv.kg > (r.delivered as float)
+    if lead != rv.lead {
+        rv.lead = lead
+        if r.play_t > 3.0 {
+            if lead {
+                run.popup(r, "GRUBBER PULLS AHEAD!", yard.RIV_X0 + 7.0, 10.0, yard.RIV_Z, juice.BAD)
+                run.say(r, "bad", 1.0)
+            } else {
+                run.popup(r, "WE ARE AHEAD - HOLD THE LINE", yard.RIV_X0 + 7.0, 10.0, yard.RIV_Z, juice.GOOD)
+            }
+        }
+    }
+    if rv.st == run.R_SEEK {
+        rival_pick(r)
+        if rv.target < 0 {
+            rv.st = run.R_IDLE
+            rv.t = 1.5
+            return
+        }
+        rv.st = run.R_OVER
+    } else if rv.st == run.R_OVER {
+        it = run.item_at(r, rv.target)
+        if it.st != run.FREE {
+            rv.st = run.R_SEEK
+            return
+        }
+        d = it.x - rv.x
+        m = num.least(num.abs(d), 8.5 * rs * dt)
+        rv.x = rv.x + num.sign(d) * m
+        rv.cable = rv.cable + (yard.LENDROP - 2.2 - rv.cable) * num.least(1.0, 2.4 * dt)
+        if num.abs(rv.x - it.x) < 0.5 && rv.cable > yard.LENDROP - 3.0 {
+            rv.st = run.R_GRAB
+            rv.t = 0.35
+        }
+    } else if rv.st == run.R_GRAB {
+        rv.t = rv.t - dt
+        if rv.t <= 0.0 {
+            it2 = run.item_at(r, rv.target)
+            if it2.st != run.FREE {
+                rv.st = run.R_SEEK
+                return
+            }
+            wasgold = scrap.kind(it2.kind).gold
+            mulg = 1.0
+            if wasgold { mulg = 1.6 }
+            rv.load_kg = (140.0 + rng.unit(dice) * 130.0) * rs * mulg
+            if wasgold {
+                run.popup(r, "THE GRUBBER STOLE YOUR BRASS! -${num.round(rv.load_kg)} kg", it2.x, 3.0, it2.z, juice.BAD)
+                run.say(r, "bad", 1.0)
+                juice.flash(run.fx_of(r))
+                run.knock(r, 0.16, 0.0)
+            }
+            it2.st = run.GONE
+            rv.target = -1
+            rv.carrying = true
+            rv.st = run.R_UP
+            run.say(r, "horn2", 1.0)
+        }
+    } else if rv.st == run.R_UP {
+        rv.cable = rv.cable + (yard.LENUP - rv.cable) * num.least(1.0, 3.0 * dt)
+        if rv.cable < yard.LENUP + 0.4 { rv.st = run.R_DUMP_TO }
+    } else if rv.st == run.R_DUMP_TO {
+        d2 = -7.0 - rv.x
+        m2 = num.least(num.abs(d2), 10.0 * rs * dt)
+        rv.x = rv.x + num.sign(d2) * m2
+        if num.abs(rv.x + 7.0) < 0.6 {
+            rv.st = run.R_DUMP
+            rv.t = 0.6
+        }
+    } else if rv.st == run.R_DUMP {
+        rv.cable = rv.cable + (4.2 - rv.cable) * num.least(1.0, 3.0 * dt)
+        rv.t = rv.t - dt
+        if rv.t <= 0.0 {
+            haul = 180.0
+            if rv.load_kg > 0.0 { haul = rv.load_kg }
+            rv.kg = rv.kg + haul
+            rv.carrying = false
+            run.spark(r, "dust", -7.0, 2.6, yard.RIV_Z - 5.0, 14.0)
+            run.say(r, "drop", 1.0)
+            rv.st = run.R_IDLE
+            rv.t = (2.8 + rng.unit(dice) * 1.8) / rs
+        }
+    } else {
+        rv.t = rv.t - dt
+        rv.cable = rv.cable + (yard.LENUP - rv.cable) * num.least(1.0, 3.0 * dt)
+        if rv.t <= 0.0 { rv.st = run.R_SEEK }
+    }
+    rv.fill = num.clamp(rv.kg / 2600.0, 0.0, 1.0)
+}
+
+// How far ahead of you the Grubber is, in kilos (negative: you lead).
+rival_lead(r: *Run) -> int {
+    if !r.rival.on { return 0 }
+    return num.round(r.rival.kg) - r.delivered
+}
+
+// The flatbed: in on a published cycle, parked nine seconds, out again.
+flat(r: *Run, dt: float) {
+    f = r.flat
+    dice = run.rng_of(r)
+    if !f.on { return }
+    if f.st == run.F_GONE {
+        f.cd = f.cd - dt
+        if f.cd <= 0.0 {
+            f.st = run.F_IN
+            r.flat_n = 0
+            f.z = -46.0
+            f.dir = 1.0
+            run.say(r, "horn", 1.0)
+            run.popup(r, "FLATBED INCOMING - x1.6 PAY", yard.FLAT_X, 4.0, f.z + 12.0, juice.PLAIN)
+        }
+    } else if f.st == run.F_IN {
+        f.z = f.z + f.spd * dt
+        if f.z >= yard.FLAT_Z {
+            f.z = yard.FLAT_Z
+            f.st = run.F_WAIT
+            f.t = f.dwell
+            run.say(r, "good", 1.0)
+            run.popup(r, "FLATBED PARKED - x1.6", yard.FLAT_X, 4.4, yard.FLAT_Z, juice.GOOD)
+        }
+    } else if f.st == run.F_WAIT {
+        f.t = f.t - dt
+        if f.t <= 0.0 {
+            f.st = run.F_OUT
+            f.dir = -1.0
+            run.say(r, "horn2", 1.0)
+        }
+    } else {
+        f.z = f.z + f.spd * 1.25 * dt
+        if f.z > 46.0 {
+            f.st = run.F_GONE
+            f.cd = 17.0 + rng.unit(dice) * 9.0
+        }
+    }
+}

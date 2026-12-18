@@ -1,0 +1,422 @@
+// magnet.sim: a shift's frame, in the original's order: the one button, the
+// gantry in three sub-steps, the movers, the clock and the chain, the final
+// load, the truck driving off with a win. And laying a shift's yard: the
+// pool of scrap by what the shift asks, sorted into heaps (a family a heap)
+// and stacked. The autopilot is the original's. Pure.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.yard
+import magnet.yard (Box)
+import magnet.run
+import magnet.run (Run, Item, Controls)
+import magnet.crane
+import magnet.menace
+import magnet.pay
+
+extern floor(x: float) -> float
+
+struct Auto {
+    on: bool
+    dwell: float
+    ax: float
+    az: float
+}
+
+auto_new() -> *Auto { return heap.new(Auto) }
+
+// A shift opened and stood in the yard, not yet begun.
+open(index: int, seed: int) -> *Run {
+    r = run.new_run(index, seed)
+    sh = run.shift_of(r)
+    r.state = run.MENU
+    r.target = sh.target
+    r.time_left = sh.time
+    r.wind = sh.wind
+    r.wave = 1
+    r.care = 1.0
+    r.gust_mul = 1.0
+    r.gust_next = 1000000.0
+    if sh.gust { r.gust_next = 9.0 + rng.unit(run.rng_of(r)) * 6.0 }
+    r.truck_x = 0.0
+    r.boxes = yard.boxes(sh.boxes)
+    crane.reset(r)
+    menace.open(r)
+    lay(r)
+    return r
+}
+
+// The shift begins: the clock runs, SPACE drops the magnet.
+begin(r: *Run) {
+    r.state = run.PLAY
+    r.age = 0.0
+    r.play_t = 0.0
+}
+
+// ── Laying the yard ────────────────────────────────────────────────────
+
+add_item(r: *Run, kind: int, x: float, y: float, z: float) {
+    it = heap.new(Item)
+    it.kind = kind
+    it.kg = scrap.kind(kind).kg
+    it.ws = scrap.size_of(kind)
+    it.x = x
+    it.y = y
+    it.z = z
+    it.st = run.FREE
+    it.scale = 1.45 * it.ws
+    it.seed = run.item_count(r) * 7919 + 13
+    list.add_raw(r.items, it as ptr)
+}
+
+struct Pool {
+    kinds: ptr                  // int[]
+    n: int
+}
+
+pool_add(p: *Pool, kind: int) {
+    if p.n < 400 {
+        (p.kinds as int[])[p.n] = kind
+        p.n = p.n + 1
+    }
+}
+
+// The kinds the shift asks for.
+pool_of(r: *Run) -> *Pool {
+    sh = run.shift_of(r)
+    dice = run.rng_of(r)
+    pool = heap.new(Pool)
+    pool.kinds = calloc(400, 4)
+    heavy = num.least_int(scrap.BASE - 1, sh.heavy)
+    i = 0
+    while i < sh.scrap {
+        u = rng.unit(dice)
+        k = 0
+        if u < 0.42 {
+            k = heavy
+        } else if u < 0.74 {
+            k = num.most_int(1, heavy - 1)
+        } else {
+            k = num.most_int(0, heavy - 2 - (floor(rng.unit(dice) * 2.0) as int))
+        }
+        pool_add(pool, num.least_int(heavy, k))
+        i = i + 1
+    }
+    tot = 0
+    i = 0
+    while i < pool.n {
+        tot = tot + scrap.kind((pool.kinds as int[])[i]).kg
+        i = i + 1
+    }
+    while (tot as float) < (sh.target as float) * 1.7 {
+        pool_add(pool, heavy)
+        tot = tot + scrap.kind(heavy).kg
+    }
+    add_n(pool, scrap.HAZ, sh.haz)
+    add_n(pool, scrap.TV, sh.fragile)
+    add_n(pool, scrap.GOLD, sh.gold)
+    add_n(pool, scrap.COIL, sh.beams)
+    add_n(pool, scrap.COPPER, sh.copper)
+    add_n(pool, scrap.JAM, sh.jam)
+    add_n(pool, scrap.CAR, sh.cars)
+    return pool
+}
+
+add_n(pool: *Pool, kind: int, n: int) {
+    i = 0
+    while i < n {
+        pool_add(pool, kind)
+        i = i + 1
+    }
+}
+
+// Whether a heap may stand at (x, z): not in a container, the skip's mouth,
+// the flatbed's apron, a bulldozer's lane or under the gantry's middle.
+clear_at(r: *Run, x: float, z: float, slack: float) -> bool {
+    b = 0
+    while b < run.box_count(r) {
+        c = run.box_at(r, b)
+        if x > c.x - c.hw - slack && x < c.x + c.hw + slack && z > c.z - c.hd - slack && z < c.z + c.hd + slack { return false }
+        b = b + 1
+    }
+    if num.hypot(x - yard.SKIP_X, z - yard.SKIP_Z) < 4.5 { return false }
+    if x < yard.FLAT_X + 5.5 && x > yard.FLAT_X - 5.5 && z < yard.FLAT_Z + 8.0 && z > yard.FLAT_Z - 9.0 { return false }
+    if num.abs(x - yard.dozer_x(0)) < 2.6 || num.abs(x - yard.dozer_x(1)) < 2.6 { return false }
+    if num.hypot(x, z) < 4.0 { return false }
+    return true
+}
+
+const PILES = 6
+
+// The yard's scrap laid in six heaps, a family a heap, the specials first
+// so the prize and the hazards get a mound of their own. (Items are
+// created at heights that stack them; the engine's bodies settle them.)
+lay(r: *Run) {
+    dice = run.rng_of(r)
+    pool = pool_of(r)
+    // families: how many of each kind
+    counts = calloc_ints(scrap.KINDS)
+    i = 0
+    while i < pool.n {
+        k = (pool.kinds as int[])[i]
+        counts[k] = counts[k] + 1
+        i = i + 1
+    }
+    // family ids by size, biggest first
+    order = calloc_ints(scrap.KINDS)
+    i = 0
+    while i < scrap.KINDS {
+        order[i] = i
+        i = i + 1
+    }
+    i = 0
+    while i < scrap.KINDS {
+        j = i + 1
+        while j < scrap.KINDS {
+            if counts[order[j]] > counts[order[i]] {
+                t = order[i]
+                order[i] = order[j]
+                order[j] = t
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // the heaps
+    px = calloc_floats(PILES)
+    pz = calloc_floats(PILES)
+    fam = calloc_ints(PILES)
+    taken = calloc_ints(PILES)
+    p = 0
+    while p < PILES {
+        tries = 0
+        ok = false
+        x = 0.0
+        z = 0.0
+        while !ok && tries < 60 {
+            tries = tries + 1
+            x = yard.X0 + 4.5 + rng.unit(dice) * (yard.X1 - yard.X0 - 9.0)
+            z = yard.Z0 + 4.0 + rng.unit(dice) * (yard.Z1 - yard.Z0 - 8.0)
+            ok = num.hypot(x, z) > 7.0
+            q = 0
+            while q < p {
+                if num.hypot(x - px[q], z - pz[q]) < 8.5 { ok = false }
+                q = q + 1
+            }
+            if !clear_at(r, x, z, 3.0) { ok = false }
+        }
+        px[p] = x
+        pz[p] = z
+        fam[p] = order[p % scrap.KINDS]
+        if counts[fam[p]] == 0 { fam[p] = 0 - 1 }
+        p = p + 1
+    }
+    // the specials down first, round the heaps
+    special = 0
+    sid = 0
+    while sid < 7 {
+        kind = scrap.CAR
+        if sid == 1 { kind = scrap.GOLD }
+        if sid == 2 { kind = scrap.COIL }
+        if sid == 3 { kind = scrap.COPPER }
+        if sid == 4 { kind = scrap.JAM }
+        if sid == 5 { kind = scrap.HAZ }
+        if sid == 6 { kind = scrap.TV }
+        while counts[kind] > 0 {
+            counts[kind] = counts[kind] - 1
+            put(r, kind, special % PILES, px, pz, taken)
+            special = special + 1
+        }
+        sid = sid + 1
+    }
+    f = 0
+    while f < scrap.KINDS {
+        kind2 = order[f]
+        home = 0 - 1
+        p2 = 0
+        while p2 < PILES {
+            if fam[p2] == kind2 && home < 0 { home = p2 }
+            p2 = p2 + 1
+        }
+        if home < 0 { home = rng.below(dice, PILES) }
+        while counts[kind2] > 0 {
+            counts[kind2] = counts[kind2] - 1
+            put(r, kind2, home, px, pz, taken)
+        }
+        f = f + 1
+    }
+    r.tally.haz_start = 0
+    k3 = 0
+    while k3 < run.item_count(r) {
+        if scrap.kind(run.item_at(r, k3).kind).haz { r.tally.haz_start = r.tally.haz_start + 1 }
+        k3 = k3 + 1
+    }
+    r.haz_left = r.tally.haz_start
+}
+
+// One piece set on a heap: scattered round its middle, a layer higher the
+// more the heap has taken.
+put(r: *Run, kind: int, pile: int, px: ptr, pz: ptr, taken: ptr) {
+    dice = run.rng_of(r)
+    xs = px as float[]
+    zs = pz as float[]
+    ts = taken as int[]
+    x = xs[pile] + (rng.unit(dice) - 0.5) * 5.0
+    z = zs[pile] + (rng.unit(dice) - 0.5) * 5.0
+    tries = 0
+    while tries < 40 && !clear_at(r, x, z, 1.6) {
+        tries = tries + 1
+        x = xs[pile] + (rng.unit(dice) - 0.5) * 5.0
+        z = zs[pile] + (rng.unit(dice) - 0.5) * 5.0
+    }
+    x = num.clamp(x, yard.X0 + 2.0, yard.X1 - 2.0)
+    z = num.clamp(z, yard.Z0 + 2.0, yard.Z1 - 2.0)
+    layer = num.least_int(3, ts[pile] / 3)
+    add_item(r, kind, x, 0.55 + (layer as float) * 0.58 + rng.unit(dice) * 0.10, z)
+    ts[pile] = ts[pile] + 1
+}
+
+extern calloc(count: int, size: int) -> ptr
+calloc_ints(n: int) -> int[] { return calloc(n, 4) as int[] }
+calloc_floats(n: int) -> float[] { return calloc(n, 8) as float[] }
+
+// A fresh heap for the endless shift's next wave.
+restock(r: *Run) {
+    k = 0
+    while k < run.item_count(r) {
+        if run.item_at(r, k).st == run.GONE { run.item_at(r, k).st = run.GONE }
+        k = k + 1
+    }
+    r.wave_pending = false
+    lay(r)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// One frame of `dt` seconds (the caller has already applied hit-stop).
+step(r: *Run, c: *Controls, dt0: float) {
+    sh = run.shift_of(r)
+    fx = run.fx_of(r)
+    dt = dt0
+    if r.state == run.OVER {
+        r.end_t = r.end_t + dt
+        r.truck_x = r.truck_x + dt * (1.1 + num.least(2.4, r.end_t * 0.55))
+        return
+    }
+    if r.state != run.PLAY { return }
+    if r.slow_t > 0.0 {
+        r.slow_t = r.slow_t - dt
+        dt = dt * 0.34
+    }
+    r.age = r.age + dt
+    if c.press { crane.toggle(r) }
+    n = 0
+    while n < 3 {
+        crane.step(r, c, dt / 3.0)
+        n = n + 1
+    }
+    menace.step(r, dt)
+    r.time_left = r.time_left - dt
+    r.play_t = r.play_t + dt
+    ts = num.ceil_int(r.time_left)
+    if ts <= 10 && ts != r.last_tick {
+        r.last_tick = ts
+        if ts > 0 { run.say(r, "tick", ts as float) }
+    }
+    if r.leaving {
+        r.leave_t = r.leave_t + dt0
+        r.truck_x = r.truck_x + r.leave_t * r.leave_t * 3.0 * dt
+    }
+    if r.chain_t > 0.0 {
+        r.chain_t = r.chain_t - dt
+        if r.chain_t <= 0.0 { r.chain = 0 }
+    }
+    r.squash = num.most(0.0, r.squash - dt * 4.5)
+    r.pop = num.most(0.0, r.pop - dt * 2.6)
+    if r.time_left <= 0.0 && !r.leaving {
+        if r.held >= 0 && !r.final_load {
+            r.final_load = true
+            r.final_t = 0.0
+            run.popup(r, "FINAL LOAD!  deliver it to win", r.mx, r.my + 2.0, r.mz, juice.BAD)
+        } else if !r.final_load {
+            pay.finish(r, false)
+            return
+        }
+    }
+    if r.final_load && !r.leaving {
+        r.final_t = r.final_t + dt
+        if (r.held < 0 && r.final_t > 1.2) || r.final_t > 30.0 {
+            pay.finish(r, false)
+            return
+        }
+    }
+    if r.leaving && r.leave_t >= 1.9 {
+        pay.finish(r, true)
+        return
+    }
+    if r.wave_pending { restock(r) }
+}
+
+// ── The autopilot ──────────────────────────────────────────────────────
+
+drive_to(a: *Auto, r: *Run, tx: float, tz: float) {
+    dx = tx - r.bx
+    dz = tz - r.bz
+    if dx > 0.55 { a.ax = 1.0 } else if dx < -0.55 { a.ax = -1.0 }
+    if dz > 0.55 { a.az = 1.0 } else if dz < -0.55 { a.az = -1.0 }
+}
+
+// What the autopilot presses this frame (the original's).
+auto_drive(a: *Auto, r: *Run, dt: float) -> *Controls {
+    c = heap.new(Controls)
+    if !a.on || r.state != run.PLAY { return c }
+    a.ax = 0.0
+    a.az = 0.0
+    best = 0 - 1
+    bd = 1000000.0
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        if it.st == run.FREE {
+            d = num.hypot(it.x - r.bx, it.z - r.bz)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    if r.held >= 0 {
+        hi = run.item_at(r, r.held)
+        pad = yard.PAD_TRUCK
+        if pay.bay_open(r, yard.PAD_FLAT) {
+            pad = yard.PAD_FLAT
+        } else if scrap.kind(hi.kind).haz && pay.bay_open(r, yard.PAD_SKIP) {
+            pad = yard.PAD_SKIP
+        }
+        tz = pay.bay_z(r, pad)
+        drive_to(a, r, yard.pad_x(pad), tz)
+        if num.abs(r.mx - yard.pad_x(pad)) < 2.2 && num.abs(r.mz - tz) < 2.2 && r.my > yard.pad_y(pad) + 1.5 { c.press = true }
+    } else if r.mode == run.DOWN {
+        if best >= 0 && bd < 2.6 { drive_to(a, r, run.item_at(r, best).x, run.item_at(r, best).z) }
+        if r.grounded {
+            a.dwell = a.dwell + dt
+            if a.dwell > 0.45 {
+                a.dwell = 0.0
+                c.press = true
+            }
+        }
+    } else if best >= 0 {
+        drive_to(a, r, run.item_at(r, best).x, run.item_at(r, best).z)
+        if bd < 1.2 && r.len < yard.LENUP + 0.5 { c.press = true }
+    }
+    c.ax = a.ax
+    c.az = a.az
+    return c
+}

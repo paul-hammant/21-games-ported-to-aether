@@ -1,0 +1,324 @@
+// magnet.run: one shift as numbers: the gantry and its swinging magnet, the
+// scrap lying in the yard and what hangs on the cable, the clock and the
+// tonnage, the chain, the score and the tallies the contracts read, the
+// bulldozers, the demolisher, the shunter, the Grubber, the flatbed and the
+// bays' stacks, and what the frame said (kit.juice). Pure: no window, no
+// engine. magnet.crane, pay, menace and sim move it on.
+//
+// Metres, seconds, kilos; +x toward the truck, +y up. A piece of scrap is
+// `Item`; when the engine's bodies carry the pile (`bodies`), they move the
+// pieces that lie or tumble and the rules move what the magnet touches.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.yard
+
+extern calloc(count: int, size: int) -> ptr
+
+// A shift's state.
+const MENU = 0
+const PLAY = 1
+const OVER = 2
+
+// What a piece of scrap is doing.
+const FREE = 0                  // lying in the yard (or tumbling, if the bodies say so)
+const HELD = 1                  // on the magnet
+const FALL = 2                  // let go, in the air
+const GONE = 3                  // in a bay, or shattered, or stolen
+
+// The magnet's way.
+const UP = 0
+const DOWN = 1
+
+const MOST_ITEMS = 140
+const BED_SLOTS = 30
+const MOST_DOZERS = 2
+const MOST_WRECKERS = 2
+
+struct Item {
+    kind: int
+    kg: int
+    ws: float                   // its size in the heap
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    st: int
+    scale: float                // eased toward its hanging size while held
+    moved: bool                 // the rules put it somewhere: the body follows
+    kicked: bool                // the rules gave it a velocity: the body takes it
+    spin: float                 // turned in the magnet's pull
+    seed: int
+}
+
+struct Dozer {
+    x: float
+    z: float
+    dir: float
+    spd: float
+    cd: float
+}
+
+struct Wrecker {
+    x: float
+    z: float
+    amp: float
+    len: float
+    spd: float
+    t: float
+    hit_cd: float
+    dust: float
+    bx: float                   // where the ball is
+    by: float
+    bz: float
+    angle: float
+}
+
+// The shunter.
+const T_IDLE = 0
+const T_WARN = 1
+const T_RUN = 2
+
+struct Train {
+    on: bool
+    st: int
+    cd: float
+    cd_max: float
+    t: float
+    z: float
+    dir: float
+    n: int
+    hit_cd: float
+    threat: bool
+}
+
+// The Grubber.
+const R_SEEK = 0
+const R_OVER = 1
+const R_GRAB = 2
+const R_UP = 3
+const R_DUMP_TO = 4
+const R_DUMP = 5
+const R_IDLE = 6
+
+struct Rival {
+    on: bool
+    kg: float
+    st: int
+    t: float
+    x: float
+    cable: float
+    target: int                 // an item, or -1
+    load_kg: float
+    rage: float
+    lead: bool
+    steal: bool
+    fill: float
+    carrying: bool
+}
+
+// The flatbed.
+const F_GONE = 0
+const F_IN = 1
+const F_WAIT = 2
+const F_OUT = 3
+
+struct Flat {
+    on: bool
+    st: int
+    t: float
+    z: float
+    dir: float
+    cd: float
+    dwell: float
+    spd: float
+}
+
+struct Tally {
+    loads: int
+    drops: int
+    max_chain: int
+    gold: int
+    big: int
+    big_max: int
+    crt: int
+    haz: int
+    haz_start: int
+    burns: int
+    bull: int
+    train_hits: int
+    rival_kg: int
+    delivered: int
+    cop: int
+    line_clear: int
+    wrecker_hits: int
+    wrecks: int
+    flat: int
+}
+
+struct Controls {
+    ax: float                   // the gantry's wish, -1..1 (x right, z toward you)
+    az: float
+    press: bool                 // SPACE went down this frame
+}
+
+struct Run {
+    shift: ptr                  // *Shift
+    index: int
+    state: int
+    won: bool
+    bodies: bool                // the engine's rigid bodies carry the loose scrap
+    items: ptr                  // list of *Item
+    boxes: ptr                  // list of *Box
+    dozers: ptr                 // list of *Dozer
+    wreckers: ptr               // list of *Wrecker
+    train: *Train
+    rival: *Rival
+    flat: *Flat
+    tally: *Tally
+    fx: ptr                     // *KitJuice
+    rng: ptr                    // *KitRng
+    // the clock and the haul
+    time_left: float
+    target: int
+    delivered: int
+    score: int
+    wave: int
+    age: float                  // seconds since the shift opened
+    play_t: float
+    milestone: int
+    slow_t: float
+    care: float                 // a CRT's health
+    haz_left: int
+    haz_done: int
+    last_tick: int
+    // the wind
+    wind: float
+    wind_phase: float
+    wind_x: float
+    wind_z: float
+    gust_next: float
+    gust_warn: float
+    gust_t: float
+    gust_mul: float
+    // the gantry
+    bx: float
+    bz: float
+    vx: float
+    vz: float
+    len: float
+    want_len: float
+    held: int                   // the item on the magnet, or -1
+    mx: float                   // the magnet
+    my: float
+    mz: float
+    pvx: float
+    pvy: float
+    pvz: float
+    mode: int
+    grounded: bool
+    squash: float
+    chain: int
+    chain_t: float
+    final_load: bool
+    final_t: float
+    acc: float                  // how near the bay's middle the last release was, 0..1
+    wall_t: float
+    heat: float
+    burn_t: float
+    smoke_t: float
+    hum: float                  // the gantry's speed, for the motor's note
+    // the bays
+    truck_x: float              // the truck's drive away
+    leaving: bool
+    leave_t: float
+    bed: ptr                    // int[BED_SLOTS]: the kind in each slot of the bed, -1 empty
+    bed_n: int
+    skip_n: int
+    flat_n: int
+    pop: float                  // the newest piece's landing squash, 1 to 0
+    end_t: float                // seconds since the shift ended
+    wave_pending: bool          // the endless shift wants a new heap
+    seed: int
+    autopilot: bool
+}
+
+new_run(index: int, seed: int) -> *Run {
+    r = heap.new(Run)
+    r.index = index
+    r.shift = levels.get(index) as ptr
+    r.fx = juice.new() as ptr
+    r.rng = rng.seeded(seed) as ptr
+    r.seed = seed
+    r.train = heap.new(Train)
+    r.rival = heap.new(Rival)
+    r.flat = heap.new(Flat)
+    r.tally = heap.new(Tally)
+    r.items = list.new()
+    r.boxes = list.new()
+    r.dozers = list.new()
+    r.wreckers = list.new()
+    r.bed = calloc(BED_SLOTS, 4)
+    return r
+}
+
+shift_of(r: *Run) -> *Shift { return r.shift as *Shift }
+fx_of(r: *Run) -> *KitJuice { return r.fx as *KitJuice }
+rng_of(r: *Run) -> *KitRng { return r.rng as *KitRng }
+item_count(r: *Run) -> int { return list.size(r.items) }
+item_at(r: *Run, k: int) -> *Item { return list.get_raw(r.items, k) as *Item }
+box_count(r: *Run) -> int { return list.size(r.boxes) }
+box_at(r: *Run, k: int) -> *Box { return list.get_raw(r.boxes, k) as *Box }
+dozer_at(r: *Run, k: int) -> *Dozer { return list.get_raw(r.dozers, k) as *Dozer }
+wrecker_at(r: *Run, k: int) -> *Wrecker { return list.get_raw(r.wreckers, k) as *Wrecker }
+bed_kind(r: *Run, k: int) -> int { return (r.bed as int[])[k] }
+
+held_item(r: *Run) -> *Item {
+    if r.held < 0 { return null }
+    return item_at(r, r.held)
+}
+
+// Where the winch's drum is, over the trolley.
+anchor_y() -> float { return yard.ANCHOR_Y }
+
+// Add a line of the frame's words.
+popup(r: *Run, text: string, x: float, y: float, z: float, tone: int) { juice.popup(fx_of(r), text, x, y, z, tone) }
+say(r: *Run, name: string, amount: float) { juice.sound(fx_of(r), name, amount) }
+spark(r: *Run, name: string, x: float, y: float, z: float, count: float) { juice.burst(fx_of(r), name, x, y, z, count) }
+knock(r: *Run, shake: float, stop: float) {
+    fx = fx_of(r)
+    juice.shake(fx, shake)
+    if stop > 0.0 { juice.hit_stop(fx, stop) }
+}
+
+// How many of the items are still to be had (not in a bay, not broken).
+loose_count(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < item_count(r) {
+        if item_at(r, k).st != GONE { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The kilos still lying in the yard or hanging on the cable.
+loose_kg(r: *Run) -> int {
+    n = 0
+    k = 0
+    while k < item_count(r) {
+        it = item_at(r, k)
+        if it.st != GONE { n = n + it.kg }
+        k = k + 1
+    }
+    return n
+}

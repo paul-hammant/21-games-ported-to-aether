@@ -1,0 +1,331 @@
+// magnet.pay: what a load is worth when it lands: the chain's multiplier,
+// the bullseye and on-target bonuses, copper's double and the flatbed's
+// x1.6, the gas bottle that goes off on the truck, the score, the bays'
+// stacks; and what a shift is worth at its end: the contracts, the stars,
+// the operator's rating. Pure.
+
+import kit.num
+import kit.juice
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.scrap (Kind)
+import magnet.yard
+import magnet.run
+import magnet.run (Run, Item, Tally)
+
+// How near the bay's middle the magnet is: 1 at the middle, .72 on the
+// gold ring (a bullseye), falling to 0 outside.
+acc_at(r: *Run, pad: int) -> float {
+    dx = (r.mx - yard.pad_x(pad)) / yard.bull_rx(pad)
+    dz = (r.mz - yard.pad_z(pad)) / yard.bull_rz(pad)
+    return num.clamp(1.0 - 0.28 * num.hypot(dx, dz), 0.0, 1.0)
+}
+
+// The pad the magnet is over, or -1; the skip forgives a sloppy drop.
+pad_under(r: *Run) -> int {
+    p = 0
+    while p < 3 {
+        if bay_open(r, p) {
+            slack = 2.0
+            if p == yard.PAD_SKIP { slack = 2.6 }
+            if num.abs(r.mx - yard.pad_x(p)) < yard.pad_w(p) / 2.0 + slack && num.abs(r.mz - bay_z(r, p)) < yard.pad_d(p) / 2.0 + slack && r.my > yard.pad_y(p) + 0.3 { return p }
+        }
+        p = p + 1
+    }
+    return -1
+}
+
+// Whether a bay takes loads now.
+bay_open(r: *Run, p: int) -> bool {
+    if p == yard.PAD_SKIP { return r.tally.haz_start > 0 }
+    if p == yard.PAD_FLAT { return r.flat.on && r.flat.st == run.F_WAIT }
+    return true
+}
+
+// Where a bay is along z (the flatbed rolls).
+bay_z(r: *Run, p: int) -> float {
+    if p == yard.PAD_FLAT { return r.flat.z }
+    return yard.pad_z(p)
+}
+
+// The chain: back-to-back loads pay more. A load pushes the window to 9 s.
+chain_tick(r: *Run) {
+    r.chain_t = 9.0
+    r.chain = r.chain + 1
+    if r.chain > r.tally.max_chain { r.tally.max_chain = r.chain }
+    if r.chain >= 2 { run.say(r, "chain", r.chain as float) }
+}
+
+// A load let go over a bay: paid at once, no waiting for it to fall.
+deliver(r: *Run, k: int, pad: int) {
+    it = run.item_at(r, k)
+    kd = scrap.kind(it.kind)
+    sh = run.shift_of(r)
+    t = r.tally
+    it.st = run.GONE
+    skip = pad == yard.PAD_SKIP
+    flat = pad == yard.PAD_FLAT
+    px = yard.pad_x(pad)
+    py = yard.pad_y(pad)
+    pz = bay_z(r, pad)
+    // a gas bottle on the truck is a disaster
+    if kd.haz && !skip {
+        if r.haz_left > 0 { r.haz_left = r.haz_left - 1 }
+        r.time_left = r.time_left - 8.0
+        run.knock(r, 0.8, 0.1)
+        juice.flash(run.fx_of(r))
+        run.spark(r, "fire", yard.TRUCK_X, yard.BED_Y + 1.4, 0.0, 60.0)
+        run.spark(r, "smoke", yard.TRUCK_X, yard.BED_Y + 1.4, 0.0, 30.0)
+        run.popup(r, "BOOM!  HAZMAT ON THE TRUCK  -8s", yard.TRUCK_X, yard.BED_Y + 3.0, 0.0, juice.BAD)
+        run.say(r, "bad", 1.0)
+        run.say(r, "horn", 1.0)
+        return
+    }
+    kg = it.kg
+    mult = 1.0 + 0.16 * (r.chain as float)
+    cm = 1.0 + 0.13 * (num.most((r.chain - 1) as float, 0.0))
+    gold_m = 1.0
+    if kd.gold { gold_m = 1.6 }
+    pay_m = 1.0
+    if kd.pay > 1 { pay_m = 1.7 }
+    flat_m = 1.0
+    if flat { flat_m = 1.3 }
+    acc = r.acc
+    bull = acc > 0.72
+    on_t = acc > 0.55
+    if skip && kd.haz {
+        r.haz_done = r.haz_done + 1
+        if r.haz_left > 0 { r.haz_left = r.haz_left - 1 }
+        r.time_left = r.time_left + 5.0
+        kg = num.round(kg as float * 1.5 * mult)
+        r.delivered = r.delivered + kg
+        t.loads = t.loads + 1
+        run.spark(r, "fire", px, py + 1.0, pz, 40.0)
+        run.spark(r, "green", px, py + 1.0, pz, 20.0)
+        run.popup(r, "HAZMAT SECURED  +${kg} kg  +5s", px, py + 3.0, pz, juice.GOOD)
+        run.say(r, "good", 1.0)
+    } else if skip {
+        kg = num.round(kg as float * mult)
+        r.delivered = r.delivered + kg
+        t.loads = t.loads + 1
+        run.spark(r, "sparks", px, py + 1.0, pz, 16.0)
+        run.popup(r, "+${kg} kg (skip - no bonus)", px, py + 2.6, pz, juice.PLAIN)
+        run.say(r, "deliver", 1.0)
+    } else if flat {
+        bm = 1.0
+        if bull { bm = 1.35 } else if on_t { bm = 1.18 }
+        kg = num.round(kg as float * mult * bm * (kd.pay as float) * 1.6)
+        r.delivered = r.delivered + kg
+        t.loads = t.loads + 1
+        t.flat = t.flat + 1
+        if bull { t.bull = t.bull + 1 }
+        if kg >= 300 { t.big = t.big + 1 }
+        if kg > t.big_max { t.big_max = kg }
+        r.time_left = r.time_left + 2.0
+        run.spark(r, "cyan", px, py + 1.0, pz, 34.0)
+        run.spark(r, "gold", px, py + 1.4, pz, 16.0)
+        run.popup(r, "FLATBED x1.6  +${kg} kg  +2s", px, py + 3.0, pz, juice.GOOD)
+        run.spark(r, "confetti", px, py + 2.0, pz, 26.0)
+        run.knock(r, 0.22, 0.0)
+        juice.flash(run.fx_of(r))
+        run.say(r, "good", 1.0)
+        run.say(r, "chain", 4.0)
+        if r.flat_n < 14 { r.flat_n = r.flat_n + 1 }
+    } else {
+        pm = 1.0
+        if bull { pm = 1.30 } else if on_t { pm = 1.15 }
+        if kd.pay > 1 {
+            kg = kg * kd.pay
+            t.cop = t.cop + 1
+        }
+        kg = num.round(kg as float * mult * pm)
+        r.delivered = r.delivered + kg
+        t.loads = t.loads + 1
+        if bull {
+            t.bull = t.bull + 1
+            r.time_left = r.time_left + 1.5
+            r.slow_t = num.most(r.slow_t, 0.26)
+        }
+        if kd.gold { t.gold = t.gold + 1 }
+        if kg >= 300 { t.big = t.big + 1 }
+        if kd.fragile { t.crt = t.crt + 1 }
+        if it.kind == scrap.CAR { t.wrecks = t.wrecks + 1 }
+        if kg > t.big_max { t.big_max = kg }
+        run.spark(r, "green", px, py + 1.0, pz, 22.0)
+        words = "+${kg} kg"
+        if kd.gold { words = "${words}  PRIZE!" }
+        if mult > 1.01 { words = "${words}  x${num.fixed(mult, 2)}" }
+        tone = juice.GOOD
+        if kd.gold { tone = juice.PLAIN }
+        run.popup(r, words, px, py + 2.4, pz, tone)
+        if bull {
+            run.popup(r, "BULLSEYE  +30%  +1.5s", px, py + 4.4, pz, juice.GOOD)
+            run.spark(r, "confetti", px, py + 2.2, pz, 34.0)
+            run.knock(r, 0.26, 0.07)
+            juice.flash(run.fx_of(r))
+            run.say(r, "chain", (5 + t.bull) as float)
+        } else if on_t {
+            run.popup(r, "ON TARGET  +15%", px, py + 3.6, pz, juice.GOOD)
+        }
+        if kd.gold {
+            run.say(r, "good", 1.0)
+            run.say(r, "chain", 3.0)
+            run.spark(r, "confetti", px, py + 2.0, pz, 50.0)
+        } else {
+            run.say(r, "deliver", 1.0)
+        }
+    }
+    // the punch scales with the load (ROUND 14)
+    q = num.clamp(kg as float / 520.0, 0.0, 1.4)
+    run.knock(r, num.least(0.85, 0.16 + q * 0.30), 0.04 + q * 0.09)
+    if !skip && !flat {
+        run.spark(r, "dust", px, py + 0.5, pz, (10.0 + q * 46.0))
+        run.spark(r, "sparks", px, py + 1.4, pz, (2.0 + q * 7.0) * 2.0)
+        if q > 0.55 { run.say(r, "chain", (2 + num.round(q * 5.0)) as float) }
+        if kd.pay > 1 {
+            run.popup(r, "x2 COPPER  +${kg} kg", px, py + 5.6, pz, juice.GOOD)
+            run.spark(r, "confetti", px, py + 2.4, pz, 40.0)
+            run.say(r, "good", 1.0)
+        }
+    }
+    // the score: chain, precision, prize metal and big loads all pay
+    big_m = 1.0
+    if kg >= 300 { big_m = 1.25 }
+    sm = cm * gold_m * pay_m * big_m * flat_m
+    pts = num.round(kg as float * 10.0 * sm)
+    r.score = r.score + pts
+    run.popup(r, "+${num.thousands(pts)}", px, py + 1.2, pz, juice.PLAIN)
+    chain_tick(r)
+    // the bays' stacks
+    if skip {
+        r.skip_n = r.skip_n + 1
+    } else if !flat {
+        slot = r.bed_n % run.BED_SLOTS
+        (r.bed as int[])[slot] = it.kind
+        r.bed_n = r.bed_n + 1
+        r.pop = 1.0
+    }
+    // the shift's end, or the next heap
+    if sh.endless && r.delivered >= r.wave * 900 {
+        r.wave = r.wave + 1
+        r.time_left = r.time_left + 22.0
+        r.wave_pending = true
+        run.popup(r, "WAVE ${r.wave}!  +22s", yard.TRUCK_X, yard.BED_Y + 4.0, 0.0, juice.GOOD)
+        run.say(r, "horn", 1.0)
+        run.spark(r, "confetti", yard.TRUCK_X, yard.BED_Y + 3.0, 0.0, 70.0)
+        run.knock(r, 0.7, 0.0)
+    }
+    if !sh.endless && r.delivered >= r.target && !r.leaving {
+        r.slow_t = 0.60
+        run.knock(r, 0.8, 0.0)
+        run.say(r, "horn", 1.0)
+        r.leaving = true
+        r.leave_t = 0.0
+    }
+}
+
+// Whether a contract holds on the shift's tallies so far.
+contract_met(r: *Run, c: int) -> bool {
+    t = r.tally
+    match (c) {
+        0 -> { return t.max_chain >= 4 }
+        1 -> { return t.drops == 0 }
+        2 -> { return t.haz_start > 0 && r.haz_left == 0 }
+        3 -> { return t.gold > 0 }
+        4 -> { return t.big > 0 }
+        5 -> { return t.loads >= 6 }
+        6 -> { return t.crt > 0 }
+        7 -> { return t.bull >= 3 }
+        8 -> { return t.burns == 0 && t.loads >= 4 }
+        9 -> { return t.train_hits == 0 }
+        10 -> { return t.cop >= 3 }
+        11 -> { return t.line_clear >= 5 }
+        12 -> { return t.flat >= 3 }
+        13 -> { return t.wrecker_hits == 0 }
+        14 -> { return t.wrecks >= 2 }
+        _ -> { return t.delivered > t.rival_kg }
+    }
+}
+
+// A contract's live progress words ("3/6").
+progress(r: *Run, c: int) -> string {
+    t = r.tally
+    match (c) {
+        0 -> { return "${num.least_int(4, t.max_chain)}/4" }
+        1 -> { return "${t.drops} MISS" }
+        2 -> { return "${t.haz_start - r.haz_left}/${t.haz_start}" }
+        3 -> { return "${num.least_int(1, t.gold)}/1" }
+        4 -> { return "${t.big_max} kg" }
+        5 -> { return "${num.least_int(6, t.loads)}/6" }
+        6 -> { return "${num.least_int(1, t.crt)}/1" }
+        7 -> { return "${num.least_int(3, t.bull)}/3" }
+        8 -> { return "${t.burns} BURN" }
+        9 -> { return "HITS ${t.train_hits}" }
+        10 -> { return "${num.least_int(3, t.cop)}/3" }
+        11 -> { return "${num.least_int(5, t.line_clear)}/5" }
+        12 -> { return "${num.least_int(3, t.flat)}/3" }
+        13 -> { return "HITS ${t.wrecker_hits}" }
+        14 -> { return "${num.least_int(2, t.wrecks)}/2" }
+        _ -> { return "V ${r.delivered} / R ${num.round(r.rival.kg)}" }
+    }
+}
+
+// The contracts a shift carries, how many are met.
+contracts_met(r: *Run) -> int {
+    sh = run.shift_of(r)
+    n = 0
+    if sh.ctr_a >= 0 && contract_met(r, sh.ctr_a) { n = n + 1 }
+    if sh.ctr_b >= 0 && contract_met(r, sh.ctr_b) { n = n + 1 }
+    return n
+}
+
+contracts_count(r: *Run) -> int {
+    sh = run.shift_of(r)
+    n = 0
+    if sh.ctr_a >= 0 { n = n + 1 }
+    if sh.ctr_b >= 0 { n = n + 1 }
+    return n
+}
+
+// The operator's rating: score against the target.
+grade_of(score: int, target: int) -> string {
+    k = score as float / num.most(1.0, target as float)
+    if k >= 26.0 { return "S" }
+    if k >= 20.0 { return "A" }
+    if k >= 14.0 { return "B" }
+    return "C"
+}
+
+// Medals earned by a won shift: one for the truck, one for the speed
+// (the par), one for both contracts.
+medals(r: *Run) -> int {
+    sh = run.shift_of(r)
+    if !r.won || sh.endless { return 0 }
+    n = 1
+    if r.time_left >= (levels.par(sh) as float) { n = n + 1 }
+    if contracts_count(r) > 0 && contracts_met(r) == contracts_count(r) { n = n + 1 }
+    return n
+}
+
+// The shift over: the clock pays out, a win's stars are counted.
+finish(r: *Run, won: bool) {
+    if r.state == run.OVER { return }
+    sh = run.shift_of(r)
+    r.state = run.OVER
+    r.won = won
+    if sh.endless { r.won = r.delivered > 0 }
+    r.tally.delivered = r.delivered
+    r.tally.rival_kg = num.round(r.rival.kg)
+    r.end_t = 0.0
+    if r.won && !sh.endless {
+        stars = medals(r)
+        bonus = num.round(num.most(r.time_left, 0.0) * 260.0) + stars * 900
+        r.score = r.score + bonus
+        run.say(r, "win", 1.0)
+    } else if r.won {
+        run.say(r, "win", 1.0)
+    } else {
+        run.say(r, "lose", 1.0)
+    }
+}

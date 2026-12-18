@@ -1,0 +1,534 @@
+// magnet.crane: the gantry and its magnet: the drive (a speed that falls
+// with the load, a jammer that drags it), the cable's pendulum under wind
+// and gusts, the magnet's pull on loose scrap, the grab, the haul, the
+// one button (drop, stow, let go), the coil's heat, the working limit, the
+// containers, the bulldozers. A shift's numbers from the original. Pure.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.scrap (Kind)
+import magnet.yard
+import magnet.yard (Box)
+import magnet.run
+import magnet.run (Run, Item, Dozer, Controls)
+import magnet.pay
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const COOL_RATE = 0.155
+const HEAT_BASE = 0.085
+
+// The magnet and the cable put back over the middle of the yard, stowed.
+reset(r: *Run) {
+    r.bx = (yard.X0 + yard.X1) / 2.0
+    r.bz = 0.0
+    r.vx = 0.0
+    r.vz = 0.0
+    r.len = yard.LENUP
+    r.want_len = yard.LENUP
+    r.held = -1
+    r.mode = run.UP
+    r.mx = r.bx
+    r.my = yard.ANCHOR_Y - yard.LENUP
+    r.mz = r.bz
+    r.pvx = 0.0
+    r.pvy = 0.0
+    r.pvz = 0.0
+    r.grounded = false
+}
+
+// The one button: drop the magnet, stow it, or let go of the load.
+toggle(r: *Run) {
+    if r.burn_t > 0.0 {
+        run.popup(r, "COIL COOLING - ${num.fixed(r.burn_t, 1)}s", r.mx, r.my + 1.4, r.mz, juice.BAD)
+        run.say(r, "bad", 1.0)
+        return
+    }
+    if r.held >= 0 {
+        release(r, false)
+        return
+    }
+    if r.mode == run.DOWN {
+        r.mode = run.UP
+        r.want_len = yard.LENUP
+    } else {
+        r.mode = run.DOWN
+        r.want_len = yard.LENDROP
+    }
+    run.say(r, "hoist", 1.0)
+}
+
+// Let go of what hangs on the cable: over a bay it is paid at once, else it
+// falls (and a miss is counted unless it was forced off).
+release(r: *Run, force: bool) {
+    if r.held < 0 { return }
+    k = r.held
+    it = run.item_at(r, k)
+    r.held = -1
+    pad = -1
+    if !force { pad = pay.pad_under(r) }
+    if pad >= 0 && (!r.leaving || pad == yard.PAD_SKIP) {
+        r.acc = pay.acc_at(r, pad)
+        pay.deliver(r, k, pad)
+        return
+    }
+    r.acc = 0.0
+    it.st = run.FALL
+    it.vy = -1.2
+    it.vx = r.pvx * 0.55
+    it.vz = r.pvz * 0.55
+    it.kicked = true
+    run.say(r, "drop", 1.0)
+    if pad < 0 {
+        r.tally.drops = r.tally.drops + 1
+        run.knock(r, 0.12, 0.0)
+        if force {
+            run.popup(r, "LOAD LOST!", r.mx, r.my - 1.0, r.mz, juice.BAD)
+        } else {
+            run.popup(r, "MISSED!", r.mx, r.my - 1.0, r.mz, juice.BAD)
+        }
+    }
+}
+
+// A CRT hits the dirt or is swung too hard: it shatters, the load is gone.
+shatter(r: *Run, k: int) {
+    it = run.item_at(r, k)
+    if !scrap.kind(it.kind).fragile { return }
+    it.st = run.GONE
+    if r.held == k { r.held = -1 }
+    run.say(r, "shatter", 1.0)
+    run.knock(r, 0.6, 0.05)
+    juice.flash(run.fx_of(r))
+    run.spark(r, "glass", it.x, it.y + 0.5, it.z, 34.0)
+    run.spark(r, "debris", it.x, it.y + 0.5, it.z, 18.0)
+    run.popup(r, "CRT SHATTERED - 0 kg", it.x, it.y + 1.8, it.z, juice.BAD)
+    r.care = 1.0
+}
+
+burnout(r: *Run) {
+    r.burn_t = 2.8
+    r.heat = 0.0
+    r.tally.burns = r.tally.burns + 1
+    run.say(r, "bad", 1.0)
+    run.say(r, "shatter", 1.0)
+    run.knock(r, 0.75, 0.08)
+    juice.flash(run.fx_of(r))
+    run.spark(r, "fire", r.mx, r.my - 0.5, r.mz, 34.0)
+    run.spark(r, "sparks", r.mx, r.my - 0.5, r.mz, 18.0)
+    run.spark(r, "smoke", r.mx, r.my - 0.3, r.mz, 20.0)
+    if r.held >= 0 {
+        run.popup(r, "COIL BURNOUT!  LOAD DROPPED", r.mx, r.my + 1.2, r.mz, juice.BAD)
+        release(r, true)
+    } else {
+        run.popup(r, "COIL BURNOUT!  COOLING DOWN", r.mx, r.my + 1.2, r.mz, juice.BAD)
+    }
+    r.mode = run.UP
+    r.want_len = yard.LENUP
+    run.say(r, "slam", 1.0)
+}
+
+step_heat(r: *Run, dt: float) {
+    sh = run.shift_of(r)
+    if !sh.heat {
+        r.heat = 0.0
+        r.burn_t = 0.0
+        return
+    }
+    if r.burn_t > 0.0 {
+        r.burn_t = r.burn_t - dt
+        return
+    }
+    load = 0.0
+    heavy = 0.0
+    if r.held >= 0 {
+        it = run.item_at(r, r.held)
+        load = it.kg as float
+        if scrap.kind(it.kind).heavy { heavy = 0.11 }
+    }
+    // holding the current down cooks the coil, stowed it cools (the original's
+    // signs were the other way about, so its coil cooked while idle)
+    rate = 0.0 - COOL_RATE
+    if r.mode == run.DOWN || r.held >= 0 {
+        wind_add = 0.0
+        if r.wind > 3.0 { wind_add = 0.014 }
+        rate = HEAT_BASE + load / 9000.0 + heavy + wind_add
+    }
+    r.heat = num.clamp(r.heat + rate * dt, 0.0, 1.0)
+    if r.heat >= 1.0 { burnout(r) }
+    if r.heat > 0.55 {
+        r.smoke_t = r.smoke_t - dt
+        if r.smoke_t <= 0.0 {
+            r.smoke_t = 0.06
+            run.spark(r, "smoke", r.mx, r.my + 0.5, r.mz, 1.0)
+        }
+    }
+}
+
+// The gantry's, the cable's and the load's frame.
+step(r: *Run, c: *Controls, dt: float) {
+    sh = run.shift_of(r)
+    dice = run.rng_of(r)
+    step_heat(r, dt)
+    jam = 1.0
+    held_kg = 0.0
+    if r.held >= 0 {
+        hi = run.item_at(r, r.held)
+        held_kg = hi.kg as float
+        if scrap.kind(hi.kind).jam { jam = 0.55 }
+    }
+    spd = 12.5 * jam / (1.0 + held_kg / 430.0)
+    ax = c.ax
+    az = c.az
+    il = num.hypot(ax, az)
+    if il < 0.0001 { il = 1.0 }
+    acc = spd * 6.5
+    r.vx = r.vx + ax / il * acc * dt
+    r.vz = r.vz + az / il * acc * dt
+    fr = pow(0.0015, dt)
+    r.vx = r.vx * fr
+    r.vz = r.vz * fr
+    v = num.hypot(r.vx, r.vz)
+    if v > spd {
+        r.vx = r.vx * spd / v
+        r.vz = r.vz * spd / v
+    }
+    r.hum = v
+    // the working limit: a clunk and a shove back
+    nx = r.bx + r.vx * dt
+    nz = r.bz + r.vz * dt
+    bx = num.clamp(nx, yard.LIM_X0, yard.LIM_X1)
+    bz = num.clamp(nz, 0.0 - yard.LIM_Z, yard.LIM_Z)
+    if bx != nx {
+        sp = num.abs(r.vx)
+        if sp > 3.4 && r.age - r.wall_t > 0.45 {
+            r.wall_t = r.age
+            run.say(r, "bump", 1.0)
+            run.knock(r, num.least(0.6, sp * 0.03), 0.0)
+            run.spark(r, "sparks", bx, 0.9, r.bz, 10.0)
+            if r.vx > 0.0 { r.pvx = r.pvx - sp * 0.45 } else { r.pvx = r.pvx + sp * 0.45 }
+        }
+        r.bx = bx
+        r.vx = r.vx * 0.25
+    } else {
+        r.bx = nx
+    }
+    if bz != nz {
+        sp2 = num.abs(r.vz)
+        if sp2 > 3.4 && r.age - r.wall_t > 0.45 {
+            r.wall_t = r.age
+            run.say(r, "bump", 1.0)
+            run.knock(r, num.least(0.6, sp2 * 0.03), 0.0)
+            run.spark(r, "sparks", r.bx, 0.9, bz, 10.0)
+            if r.vz > 0.0 { r.pvz = r.pvz - sp2 * 0.45 } else { r.pvz = r.pvz + sp2 * 0.45 }
+        }
+        r.bz = bz
+        r.vz = r.vz * 0.25
+    } else {
+        r.bz = nz
+    }
+    r.len = r.len + (r.want_len - r.len) * num.least(1.0, 6.5 * dt)
+    wind_step(r, dt)
+    // the pendulum
+    px = r.mx
+    py = r.my
+    pz = r.mz
+    r.pvy = r.pvy - yard.GRAV * dt
+    r.pvx = r.pvx + (ax / il * acc * 0.17 + r.wind_x) * dt
+    r.pvz = r.pvz + (az / il * acc * 0.17 + r.wind_z) * dt
+    if jam < 1.0 {
+        r.pvx = r.pvx + (rng.unit(dice) - 0.5) * 26.0 * dt
+        r.pvz = r.pvz + (rng.unit(dice) - 0.5) * 26.0 * dt
+        if rng.unit(dice) < dt * 14.0 { run.spark(r, "sparks", r.mx, r.my - 0.7, r.mz, 2.0) }
+        if rng.unit(dice) < dt * 2.4 { run.say(r, "horn2", 1.0) }
+    }
+    damp_base = 0.34
+    if r.held >= 0 { damp_base = 0.50 }
+    damp = pow(damp_base, dt)
+    r.pvx = r.pvx * damp
+    r.pvz = r.pvz * damp
+    sp3 = sqrt3(r.pvx, r.pvy, r.pvz)
+    if sp3 > 13.0 {
+        k13 = 13.0 / sp3
+        r.pvx = r.pvx * k13
+        r.pvy = r.pvy * k13
+        r.pvz = r.pvz * k13
+    }
+    px = px + r.pvx * dt
+    py = py + r.pvy * dt
+    pz = pz + r.pvz * dt
+    ay = yard.ANCHOR_Y
+    dx = px - r.bx
+    dy = py - ay
+    dz = pz - r.bz
+    dist = sqrt3(dx, dy, dz)
+    if dist < 0.0001 { dist = 0.0001 }
+    if dist > r.len {
+        kk = r.len / dist
+        dx = dx * kk
+        dy = dy * kk
+        dz = dz * kk
+        nnx = dx / r.len
+        nny = dy / r.len
+        nnz = dz / r.len
+        vr = r.pvx * nnx + r.pvy * nny + r.pvz * nnz
+        if vr > 0.0 {
+            r.pvx = r.pvx - vr * nnx * 0.6
+            r.pvy = r.pvy - vr * nny
+            r.pvz = r.pvz - vr * nnz * 0.6
+        }
+    }
+    px = r.bx + dx
+    py = ay + dy
+    pz = r.bz + dz
+    min_y = 0.62
+    if py < min_y {
+        if !r.grounded && r.pvy < -4.0 {
+            r.grounded = true
+            r.squash = 1.0
+            run.say(r, "slam", 1.0)
+            run.knock(r, 0.2, 0.0)
+            run.spark(r, "dust", px, 0.25, pz, 20.0)
+            run.spark(r, "dirt", px, 0.2, pz, 10.0)
+        }
+        r.grounded = true
+        py = min_y
+        if r.pvy < 0.0 { r.pvy = 0.0 }
+        r.pvx = r.pvx * 0.86
+        r.pvz = r.pvz * 0.86
+    } else if py > min_y + 0.5 {
+        r.grounded = false
+    }
+    // the containers are walls to the magnet
+    b = 0
+    while b < run.box_count(r) {
+        bb = run.box_at(r, b)
+        if py <= bb.y1 + 1.0 {
+            cx = num.clamp(px, bb.x - bb.hw, bb.x + bb.hw)
+            cz = num.clamp(pz, bb.z - bb.hd, bb.z + bb.hd)
+            ddx = px - cx
+            ddz = pz - cz
+            dd = num.hypot(ddx, ddz)
+            if dd < 1.15 {
+                nxx = 1.0
+                nzz = 0.0
+                if dd > 0.01 {
+                    nxx = ddx / dd
+                    nzz = ddz / dd
+                }
+                px = cx + nxx * 1.15
+                pz = cz + nzz * 1.15
+                vn = r.pvx * nxx + r.pvz * nzz
+                if vn < 0.0 {
+                    r.pvx = r.pvx - vn * nxx * 1.4
+                    r.pvz = r.pvz - vn * nzz * 1.4
+                    if num.abs(vn) > 3.0 {
+                        run.say(r, "bump", 1.0)
+                        run.knock(r, 0.15, 0.0)
+                        run.spark(r, "sparks", px, py, pz, 8.0)
+                    }
+                }
+            }
+        }
+        b = b + 1
+    }
+    r.mx = px
+    r.my = py
+    r.mz = pz
+    if r.held < 0 && py < 3.4 { pull(r, dt) }
+    if r.held >= 0 { carry(r, dt) }
+    dozers_hit(r, dt)
+    falling(r, dt)
+}
+
+sqrt3(a: float, b: float, c: float) -> float { return num.hypot(num.hypot(a, b), c) }
+
+// The wind, and the gusts a shift telegraphs for two seconds.
+wind_step(r: *Run, dt: float) {
+    sh = run.shift_of(r)
+    dice = run.rng_of(r)
+    r.wind_phase = r.wind_phase + dt
+    r.wind_x = 0.0
+    r.wind_z = 0.0
+    if r.wind <= 0.0 { return }
+    if sh.gust {
+        r.gust_next = r.gust_next - dt
+        if r.gust_next <= 0.0 && r.gust_warn <= 0.0 && r.gust_t <= 0.0 {
+            r.gust_warn = 2.0
+            r.gust_next = 13.0 + rng.unit(dice) * 8.0
+            run.say(r, "horn2", 1.0)
+        }
+        if r.gust_warn > 0.0 {
+            r.gust_warn = r.gust_warn - dt
+            if r.gust_warn <= 0.0 {
+                r.gust_t = 3.2
+                run.knock(r, 0.18, 0.0)
+            }
+        }
+        if r.gust_t > 0.0 {
+            r.gust_t = r.gust_t - dt
+            r.gust_mul = 1.0 + 2.2 * sin(num.least(1.0, (3.2 - r.gust_t) / 3.2) * num.PI)
+        } else {
+            r.gust_mul = 1.0
+        }
+    }
+    s = sin(r.wind_phase * 0.7) * 0.6 + sin(r.wind_phase * 1.9) * 0.4
+    r.wind_x = r.wind * s * r.gust_mul
+    r.wind_z = r.wind * cos(r.wind_phase * 0.5) * 0.5 * r.gust_mul
+}
+
+// The magnet's field drags loose scrap towards it; near enough, it grabs.
+pull(r: *Run, dt: float) {
+    dice = run.rng_of(r)
+    best = -1
+    bd = 4.2
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        if it.st == run.FREE {
+            d = num.hypot(it.x - r.mx, it.z - r.mz)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    if best < 0 { return }
+    it = run.item_at(r, best)
+    dy = r.my - 0.5
+    pl = num.least(1.0, (4.2 - bd) / 4.2) * 13.0 * dt
+    it.x = it.x + (r.mx - it.x) * pl
+    it.z = it.z + (r.mz - it.z) * pl
+    it.y = it.y + (dy - it.y) * num.least(1.0, pl * 1.2)
+    it.spin = it.spin + dt * 4.0
+    it.moved = true
+    if rng.unit(dice) < 0.5 { run.spark(r, "pull", it.x, it.y + 0.3, it.z, 1.0) }
+    if bd < 1.25 {
+        it.st = run.HELD
+        r.held = best
+        r.mode = run.UP
+        r.want_len = yard.LENUP
+        run.say(r, "grab", 1.0)
+        run.knock(r, 0.14, 0.045)
+        run.spark(r, "gold", r.mx, r.my - 0.4, r.mz, 16.0)
+        r.squash = 0.6
+        run.popup(r, scrap.kind(it.kind).tag, r.mx, r.my + 1.6, r.mz, juice.PLAIN)
+    }
+}
+
+// What hangs on the cable follows the magnet, swinging and bulking up.
+carry(r: *Run, dt: float) {
+    dice = run.rng_of(r)
+    it = run.item_at(r, r.held)
+    kd = scrap.kind(it.kind)
+    yy = num.most(r.my - 2.15, 0.55)
+    it.x = r.mx
+    it.y = yy
+    it.z = r.mz
+    it.vx = 0.0
+    it.vy = 0.0
+    it.vz = 0.0
+    it.moved = true
+    t2 = 1.0 + num.clamp((it.kg as float - 60.0) / 520.0, 0.0, 1.0) * 0.30
+    want = 1.45 * it.ws * t2
+    if it.scale < 0.1 { it.scale = 1.45 * it.ws }
+    it.scale = it.scale + (want - it.scale) * num.least(1.0, 6.0 * dt)
+    if r.my < 3.0 && rng.unit(dice) < 0.3 { run.spark(r, "dust", r.mx, 0.2, r.mz, 1.0) }
+    if kd.fragile {
+        sp = num.hypot(r.pvx, r.pvz)
+        if sp > 4.6 {
+            r.care = r.care - num.most(0.0, sp - 4.6) * dt * 0.30
+            if rng.unit(dice) < 0.25 { run.say(r, "crack", 1.0) }
+        } else {
+            r.care = num.least(1.0, r.care + dt * 0.16)
+        }
+        if r.care <= 0.0 { shatter(r, r.held) }
+    }
+}
+
+// Bulldozers shove the gantry's magnet and rip a load off it.
+dozers_hit(r: *Run, dt: float) {
+    d = 0
+    while d < list.size(r.dozers) {
+        dz = run.dozer_at(r, d)
+        dz.cd = num.most(0.0, dz.cd - dt)
+        ddx = r.mx - dz.x
+        ddz = r.mz - dz.z
+        if r.my < 4.2 && num.abs(ddx) < 3.0 && num.abs(ddz) < 3.4 && dz.cd <= 0.0 {
+            dz.cd = 1.1
+            l = num.hypot(ddx, ddz)
+            if l < 0.0001 { l = 1.0 }
+            nx = ddx / l
+            nz = ddz / l
+            r.pvx = r.pvx + nx * 9.0
+            r.pvz = r.pvz + nz * 9.0
+            r.pvy = r.pvy + 2.2
+            run.knock(r, 0.75, 0.06)
+            juice.flash(run.fx_of(r))
+            run.say(r, "bump", 1.0)
+            run.say(r, "horn2", 1.0)
+            run.spark(r, "sparks", dz.x + nx * 1.6, r.my * 0.6 + 0.6, dz.z + nz * 1.6, 22.0)
+            run.spark(r, "dust", dz.x, 1.0, dz.z, 16.0)
+            if r.held >= 0 {
+                run.popup(r, "BULLDOZER!  load dropped", r.mx, r.my + 1.5, r.mz, juice.BAD)
+                release(r, true)
+            } else {
+                run.popup(r, "BULLDOZER!", r.mx, r.my + 1.5, r.mz, juice.BAD)
+            }
+        }
+        d = d + 1
+    }
+}
+
+// Pieces let go in the air: over a bay they are paid, on the dirt they land
+// (when the engine's bodies carry them, they land themselves).
+falling(r: *Run, dt: float) {
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        if it.st == run.FREE {
+            // settle back to the heap's size once the magnet lets go (ROUND 21)
+            rest = 1.45 * it.ws
+            if num.abs(it.scale - rest) > 0.01 { it.scale = it.scale + (rest - it.scale) * num.least(1.0, 6.0 * dt) }
+        }
+        if it.st == run.FALL {
+            rest2 = 1.45 * it.ws
+            if num.abs(it.scale - rest2) > 0.01 { it.scale = it.scale + (rest2 - it.scale) * num.least(1.0, 6.0 * dt) }
+            if !r.bodies {
+                it.vy = it.vy - yard.GRAV * dt
+                it.x = it.x + it.vx * dt
+                it.z = it.z + it.vz * dt
+                it.y = it.y + it.vy * dt
+            }
+            p = 0
+            while p < 3 && it.st == run.FALL {
+                if pay.bay_open(r, p) && !(p == yard.PAD_TRUCK && r.truck_x != 0.0) {
+                    if it.vy < 0.0 && it.y < yard.pad_y(p) + 1.3 && it.y > yard.pad_y(p) - 0.6 && num.abs(it.x - yard.pad_x(p)) < yard.pad_w(p) / 2.0 + 0.6 && num.abs(it.z - pay.bay_z(r, p)) < yard.pad_d(p) / 2.0 + 0.6 {
+                        r.acc = 0.0
+                        pay.deliver(r, k, p)
+                    }
+                }
+                p = p + 1
+            }
+            if it.st == run.FALL && !r.bodies && it.y <= 0.55 {
+                it.y = 0.55
+                it.vy = 0.0
+                it.vx = 0.0
+                it.vz = 0.0
+                it.st = run.FREE
+                run.spark(r, "dust", it.x, 0.3, it.z, 10.0)
+                run.say(r, "drop", 1.0)
+            }
+        }
+        k = k + 1
+    }
+}
