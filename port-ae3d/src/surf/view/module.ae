@@ -1,7 +1,9 @@
 // surf.view: the window's side of Surf Rush: one frame of the game: the
-// keys, the pilot or a demo's plan read, the ride stepped, the stage posed,
-// the lens set, what the ride said turned into sparks, sounds and overlays,
-// the HUD drawn, a finished ride written into the record.
+// menus and what their clicks asked for, the keys, the pilot or a demo's plan
+// read, the ride stepped, the stage posed, the lens set, what the ride said
+// turned into sparks, sounds and the HUD, a finished ride written into the
+// record and the results panel opened. Behind the menu the pilot carves a
+// hazard-free wave (the original's attract mode).
 
 import std.list
 import std.os
@@ -23,8 +25,19 @@ import surf.lens
 import surf.lens (Lens)
 import surf.stage
 import surf.stage (Stage)
+import surf.rider (Rider)
 import surf.keys
 import surf.debug
+import surf.panels
+import surf.panels (Panels)
+import surf.screens
+import surf.screens (Screens)
+import surf.record
+import surf.record (Record, Result)
+import surf.sound
+import surf.sound (Sounds)
+import surf.demos
+import surf.demos (Plan)
 
 const MENU = 0
 const PLAY = 1
@@ -38,12 +51,22 @@ struct View {
     keys: ptr
     pilot: ptr
     lens: ptr
+    panels: ptr
+    scr: ptr
+    rec: ptr
+    snd: ptr
+    plan: ptr
     mode: int
     li: int
     t: float
+    clock: float
     frames: int
     fps: float
     log_at: float
+    ended_at: float
+    shown: bool
+    scripted: bool
+    stars: int
 }
 
 view(e: *Engine) -> *View {
@@ -51,25 +74,62 @@ view(e: *Engine) -> *View {
     v.e = e as ptr
     keys.bind(engine.engine_input(e))
     v.fx = juice.new() as ptr
-    board = debug.board()
-    if board < 0 { board = 0 }
-    suit = debug.suit()
-    if suit < 0 { suit = 0 }
-    v.st = stage.stage(e, board, suit) as ptr
+    v.plan = demos.plan(debug.demo()) as ptr
+    pl = v.plan as *Plan
+    v.scripted = debug.demo() > 0 || debug.level() >= 0
+    path = "surf"
+    sp = os.getenv("SURF_SAVE")
+    if sp != null {
+        path = string.copy(sp)
+        v.scripted = false
+    } else if v.scripted {
+        path = "build/surf.tmp/scripted"
+    }
+    rc = record.open(path, debug.all_unlocked())
+    v.rec = rc as ptr
+    if debug.board() >= 0 { rc.board = debug.board() }
+    if debug.suit() >= 0 { rc.suit = debug.suit() }
+    if debug.pro() || pl.pro { rc.pro = true }
+    v.st = stage.stage(e, rc.board, rc.suit) as ptr
     v.keys = heap.new(Controls) as ptr
     v.pilot = pilot.pilot() as ptr
     v.lens = lens.lens() as ptr
+    v.panels = panels.panels() as ptr
+    v.snd = sound.build(e) as ptr
+    v.scr = screens.screens(e, rc) as ptr
     li = debug.level()
-    if li < 0 { li = 0 }
-    open(v, li)
+    if debug.demo() > 0 { li = pl.beach }
+    first = pl.first
+    if debug.screen() != "" { first = debug.screen() }
+    if li < 0 && first == "" { first = "menu" }
+    if li < 0 { li = record.first(rc) }
+    if first == "menu" {
+        to_menu(v, e, li)
+    } else {
+        open(v, e, li)
+        if first == "pause" { screens.open_pause(v.scr as *Screens, e) }
+        if first == "win" || first == "lose" { stage_end(v, e, first == "win") }
+    }
     return v
 }
 
-open(v: *View, li: int) {
+ride_of(v: *View) -> *Ride { return v.ride as *Ride }
+plan_of(v: *View) -> *Plan { return v.plan as *Plan }
+
+// Beach `li` laid and its ride begun.
+open(v: *View, e: *Engine, li: int) {
     v.li = li
+    rc = v.rec as *Record
     st = v.st as *Stage
+    rr = st.rider as *Rider
+    rr.board = rc.board
+    rr.suit = rc.suit
     stage.open(st, li)
-    r = ride.open(beaches.get(li), v.fx as *KitJuice, debug.seed(), debug.pro(), 0)
+    pl = plan_of(v)
+    seed = debug.seed()
+    if pl.number > 0 { seed = pl.seed }
+    pro = rc.pro && record.pro_open(rc)
+    r = ride.open(beaches.get(li), v.fx as *KitJuice, seed, pro || pl.pro, record.best(rc, li))
     r.auto = false
     v.ride = r as ptr
     p = debug.pos()
@@ -77,31 +137,161 @@ open(v: *View, li: int) {
         r.dist = p
         r.scroll = p
     }
+    demos.stage(pl, r)
     (v.lens as *Lens).snap = true
+    panels.reset(v.panels as *Panels, record.best(rc, li))
+    juice.clear(v.fx as *KitJuice)
+    game.banner(r, string.to_upper(beaches.get(li).name), goal_words(beaches.get(li), r.pro))
     v.mode = PLAY
+    v.shown = false
+    v.ended_at = 0.0
 }
 
-ride_of(v: *View) -> *Ride { return v.ride as *Ride }
+goal_words(b: *beaches.Beach, pro: bool) -> string {
+    if b.endless { return "endless wave - survive and stack" }
+    w = "${num.thousands(b.goal_score)} pts  -  ${b.goal_tricks} tricks  -  ${b.goal_tubes} tubes"
+    if b.goal_gates > 0 { w = "${w}  -  ${b.goal_gates} gates" }
+    if b.goal_dolphins > 0 { w = "${w}  -  ${b.goal_dolphins} dolphin hits" }
+    if pro { w = "PRO  -  ${w}" }
+    return w
+}
+
+// The menu over the attract ride.
+to_menu(v: *View, e: *Engine, li: int) {
+    open(v, e, li)
+    r = ride_of(v)
+    ride.attract(r)
+    juice.clear(v.fx as *KitJuice)
+    v.mode = MENU
+    screens.open_menu(v.scr as *Screens, e)
+}
+
+// A finished ride made up for the results panels.
+stage_end(v: *View, e: *Engine, won: bool) {
+    r = ride_of(v)
+    b = game.beach_of(r)
+    r.tricks = b.goal_tricks + 1
+    r.tubes = b.goal_tubes
+    r.shells_got = b.shells * 3 / 4
+    r.near_misses = 9
+    r.chain_best = 2
+    r.best_combo = 5
+    r.stomps = 3
+    r.flow_best = 4
+    r.pockets = 6
+    r.sec_bonus = 3
+    r.top_speed = b.speed * 1.3
+    if won {
+        r.score = (b.goal_score as float) * 1.6
+        r.dist = b.len
+        ride.finish(r, true, "")
+    } else {
+        r.score = (b.goal_score as float) * 0.42
+        r.dist = b.len * 0.58
+        r.lives = 0
+        r.tricks = 2
+        ride.finish(r, false, "the close-out swallowed you")
+    }
+    juice.clear(v.fx as *KitJuice)
+    finish(v, e, true)
+}
+
+// The ride over: the record written, the results panel opened.
+finish(v: *View, e: *Engine, staged: bool) {
+    r = ride_of(v)
+    rc = v.rec as *Record
+    v.shown = true
+    v.mode = END
+    b = game.beach_of(r)
+    stars = ride.stars_for(r, r.won)
+    v.stars = stars
+    res = record.note(rc, v.li, stars, game.whole(r), r.won || b.endless)
+    if !v.scripted && !staged { _s = record.flush(rc) }
+    screens.open_end(v.scr as *Screens, e, r, v.li, stars, res)
+}
 
 frame(v: *View, e: *Engine, dt0: float) {
     dt = num.least(dt0, 0.05)
     v.frames = v.frames + 1
     v.t = v.t + dt
+    v.clock = v.clock + dt
     v.fps = v.fps + (1.0 / num.most(0.001, dt0) - v.fps) * 0.06
+    scr = v.scr as *Screens
+    rc = v.rec as *Record
+    input_ = engine.engine_input(e)
+    // the menus' clicks
+    screens.update(scr, e)
+    if scr.want_quit {
+        engine.engine_stop(e)
+        return
+    }
+    if scr.kit_changed {
+        rr = (v.st as *Stage).rider as *Rider
+        rr.board = rc.board
+        rr.suit = rc.suit
+    }
+    if scr.want_ride >= 0 {
+        rc.pick = scr.want_ride
+        if !v.scripted { _s = record.flush(rc) }
+        open(v, e, scr.want_ride)
+    }
+    if scr.want_again { open(v, e, v.li) }
+    if scr.want_next { open(v, e, num.least_int(beaches.LEVELS - 1, v.li + 1)) }
+    if scr.want_menu {
+        screens.close_all(e)
+        to_menu(v, e, v.li)
+    }
+    menu_open = screens.is_open(e)
+    snd = v.snd as *Sounds
+    if input.pressed(input_, "sr_mute") { sound.toggle_mute(snd) }
+    if !menu_open {
+        if input.pressed(input_, "sr_pause") && v.mode == PLAY { screens.open_pause(scr, e) }
+        if input.pressed(input_, "sr_again") && (v.mode == PLAY || v.mode == END) { open(v, e, v.li) }
+        if input.pressed(input_, "sr_menu") && v.mode == PLAY {
+            to_menu(v, e, v.li)
+            return
+        }
+    } else if v.mode == MENU && input.pressed(input_, "sr_accept") && screens.top_is(e, scr.menu) {
+        screens.close_all(e)
+        open(v, e, scr.pick)
+    } else if v.mode == END && input.pressed(input_, "sr_again") {
+        screens.close_all(e)
+        open(v, e, v.li)
+    }
+    menu_open = screens.is_open(e)
     r = ride_of(v)
     k = v.keys as *Controls
-    if debug.auto() {
-        pilot.fly(v.pilot as *Pilot, r, k, dt)
-    } else {
-        keys.read(engine.engine_input(e), k)
+    pl = plan_of(v)
+    paused = menu_open && v.mode == PLAY
+    if !paused {
+        if v.mode == MENU {
+            pilot.fly(v.pilot as *Pilot, r, k, dt)
+            k.jump = false
+        } else if pl.number > 0 {
+            demos.drive(pl, r, k, v.pilot as *Pilot, dt)
+        } else if debug.auto() {
+            pilot.fly(v.pilot as *Pilot, r, k, dt)
+        } else {
+            keys.read(input_, k)
+        }
+        ride.frame(r, k, dt)
     }
-    ride.frame(r, k, dt)
+    if v.mode == PLAY && r.mode == game.OVER && !v.shown {
+        v.ended_at = v.ended_at + dt
+        wait = 0.4
+        if r.won { wait = 0.7 }
+        if v.ended_at >= wait { finish(v, e, false) }
+    }
     st = v.st as *Stage
     l = v.lens as *Lens
-    lens.update(l, r, dt, false)
-    stage.frame(st, r, dt, v.t, l.px, l.py, l.pz)
+    lens.update(l, r, dt, v.mode == MENU)
+    stage.frame(st, r, dt, v.clock, l.px, l.py, l.pz)
     fx = v.fx as *KitJuice
     sparks.hear(stage.sparks_of(st), fx)
+    pn = v.panels as *Panels
+    panels.hear(pn, fx)
+    panels.step(pn, dt)
+    sound.frame(snd, r, fx, dt)
     juice.clear(fx)
     cam = engine.engine_camera(e)
     sx = (wob(v.frames * 7919) - 0.5) * r.shake * 0.84
@@ -111,11 +301,37 @@ frame(v: *View, e: *Engine, dt0: float) {
     core.camera_set_roll(cam, l.roll)
     core.camera_set_fov(cam, l.fov)
     core.camera_set_far(cam, 4000.0)
+    free_cam(e)
+    if debug.hud() && v.mode == PLAY { panels.draw(pn, e, r, dt) }
     if debug.log() && v.t - v.log_at >= 1.0 {
         v.log_at = v.t
-        println("surf: t ${num.fixed(r.t, 1)} dist ${num.round(r.dist)} fp ${num.fixed(r.fp, 2)} spd ${num.fixed(r.spd, 1)} score ${game.whole(r)} lives ${r.lives} combo ${r.combo} tricks ${r.tricks} tubes ${r.tubes} mode ${r.mode} fps ${num.round(v.fps)}")
+        println("surf: t ${num.fixed(r.t, 1)} dist ${num.round(r.dist)} fp ${num.fixed(r.fp, 2)} spd ${num.fixed(r.spd, 1)} score ${game.whole(r)} lives ${r.lives} combo ${r.combo} mul ${num.fixed(r.mul, 1)} tricks ${r.tricks} tubes ${r.tubes} leg ${r.leg} mode ${r.mode} fps ${num.round(v.fps)}")
     }
 }
+
+// SURF_CAM=x,y,z,lx,ly,lz,fov: the original's __surf.cam, a free camera.
+free_cam(e: *Engine) {
+    c = debug.cam()
+    if c == "" { return }
+    parts = string.split(c, ",")
+    if string.array_size(parts) >= 6 {
+        f = calloc(7, 8) as float[]
+        i = 0
+        while i < 7 && i < string.array_size(parts) {
+            v, err = string.to_float(string.array_get(parts, i))
+            if err == "" { f[i] = v }
+            i = i + 1
+        }
+        cam = engine.engine_camera(e)
+        core.camera_set_position(cam, core.vec3(f[0], f[1], f[2]))
+        core.camera_look_at(cam, core.vec3(f[3], f[4], f[5]))
+        core.camera_set_roll(cam, 0.0)
+        if f[6] > 1.0 { core.camera_set_fov(cam, f[6]) }
+    }
+    string.array_free(parts)
+}
+
+extern calloc(count: int, size: int) -> ptr
 
 // A repeatable wobble from a counter, 0 to 1.
 wob(n: int) -> float {
@@ -123,7 +339,8 @@ wob(n: int) -> float {
     return ((s >> 8) & 65535) as float / 65536.0
 }
 
+// What a headless run reports at its end: how the ride stands.
 report(v: *View) {
     r = ride_of(v)
-    println("surf: beach ${v.li + 1} mode ${r.mode} won ${r.won} score ${game.whole(r)} dist ${num.round(r.dist)} lives ${r.lives} tricks ${r.tricks} tubes ${r.tubes} shells ${r.shells_got} reason ${r.reason}")
+    println("surf: beach ${v.li + 1} mode ${r.mode} won ${r.won} stars ${v.stars} score ${game.whole(r)} dist ${num.round(r.dist)} lives ${r.lives} tricks ${r.tricks} tubes ${r.tubes} shells ${r.shells_got} gates ${r.gates} hoops ${r.hoops} spouts ${r.spouts} reason ${r.reason}")
 }

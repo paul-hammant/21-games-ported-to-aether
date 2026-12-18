@@ -1,0 +1,630 @@
+// surf.panels: the HUD over the wave, after the original's sea-glass plates,
+// in points on ae3d.hudvg: the score panel (the score, the target or the
+// three-star pace, the pace readout, the ride's progress with a tick for each
+// section, the beach's name and the clock, the fever bar and the multiplier),
+// the section and its objective, the boards left, a column of chips that
+// light only while their thing is live (combo with its fuse, set wave, last
+// set, pearl rush, rip, gale, hunter, kicker, sky hoops, waterspout, flow or
+// the zone), the goal row, the speed and the face meter (your place, the
+// close-out's wall, the next pocket), the telegraph of the nearest hazard
+// with which way to carve, the close-out's band, the trick readout and the
+// landing call, the banner, the pop column over the rider, the hint line, the
+// flash and the tube's warm edge. It hears the ride's words through kit.juice.
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kit.chrome
+import kit.chrome (KitScreen)
+import surf.beaches
+import surf.beaches (Beach, Section)
+import surf.game
+import surf.game (Ride, Thing, Leg, Chain)
+import surf.ride
+
+const POPS = 4
+const POP_LIFE = 1.2
+const BANNER_LIFE = 1.6
+
+struct Pop {
+    text: string
+    hex: int
+    age: float
+    big: bool
+    side: float
+}
+
+struct Panels {
+    banner: string
+    sub: string
+    banner_t: float
+    pops: ptr                // list of *Pop
+    hint: string
+    hint_t: float
+    best: int                // the record on this beach (for the pace line)
+}
+
+panels() -> *Panels {
+    p = heap.new(Panels)
+    p.pops = list.new()
+    p.banner = ""
+    p.sub = ""
+    p.hint = ""
+    return p
+}
+
+reset(p: *Panels, best: int) {
+    p.banner_t = 0.0
+    list.clear(p.pops)
+    p.best = best
+    p.hint = "A / D carve  -  W pump  -  Space off the lip  -  S duck into the barrel"
+    p.hint_t = 7.0
+}
+
+// The frame's words: banners and pops.
+hear(p: *Panels, fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BANNER {
+            p.banner = ev.text
+            p.sub = ev.sub
+            p.banner_t = BANNER_LIFE
+        }
+        if ev.kind == juice.POPUP { add_pop(p, ev.text, ev.tone) }
+        k = k + 1
+    }
+}
+
+big_word(t: string) -> bool {
+    return string.contains(t, "CHAIN") == 1 || string.contains(t, "BARRELLED") == 1 || string.contains(t, "STOMPED") == 1 || string.contains(t, "PEARL") == 1 || string.contains(t, "ESCAPED") == 1 || string.contains(t, "BEST") == 1 || string.contains(t, "DOLPHIN") == 1 || string.contains(t, "GAUNTLET") == 1 || string.contains(t, "BOARD") == 1
+}
+
+add_pop(p: *Panels, text: string, hex: int) {
+    n = list.size(p.pops)
+    q = heap.new(Pop)
+    q.text = text
+    q.hex = hex
+    q.big = big_word(text)
+    // a burst fans out sideways rather than stacking into one column
+    q.side = 0.0
+    if n > 0 {
+        q.side = (18.0 + (n as float) * 13.0)
+        if n % 2 == 1 { q.side = 0.0 - q.side }
+    }
+    list.add_raw(p.pops, q as ptr)
+    while list.size(p.pops) > POPS { list.remove(p.pops, 0) }
+}
+
+step(p: *Panels, dt: float) {
+    if p.banner_t > 0.0 { p.banner_t = p.banner_t - dt }
+    if p.hint_t > 0.0 { p.hint_t = p.hint_t - dt }
+    k = list.size(p.pops) - 1
+    while k >= 0 {
+        q = list.get_raw(p.pops, k) as *Pop
+        q.age = q.age + dt
+        if q.age > POP_LIFE { list.remove(p.pops, k) }
+        k = k - 1
+    }
+}
+
+banner_on(p: *Panels) -> bool { return p.banner_t > 0.0 }
+pop_count(p: *Panels) -> int { return list.size(p.pops) }
+pop_at(p: *Panels, k: int) -> *Pop { return list.get_raw(p.pops, k) as *Pop }
+
+// ── Colours ───────────────────────────────────────────────────────────
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+hexa(hex: int, a: float) -> Vec4 { return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a) }
+glass() -> Vec4 { return rgba(0.03, 0.17, 0.22, 0.62) }
+ink() -> Vec4 { return rgba(0.95, 0.99, 1.0, 1.0) }
+soft() -> Vec4 { return rgba(0.70, 0.88, 0.92, 1.0) }
+gold() -> Vec4 { return hexa(0xffd166, 1.0) }
+mint() -> Vec4 { return hexa(0x8affc4, 1.0) }
+alarm() -> Vec4 { return hexa(0xff6b5a, 1.0) }
+cyan() -> Vec4 { return hexa(0x9ef7ff, 1.0) }
+
+say(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.colour(t as ptr, col)
+}
+
+say_right(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.right(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+say_centre(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+shout(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4, a: float) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, col)
+    hudvg.outline(t as ptr, 3.0, rgba(0.02, 0.10, 0.14, 0.75 * a))
+}
+
+bar(_ctx: ptr, x: float, y: float, w: float, h: float, share: float, col: Vec4) {
+    s = num.clamp(share, 0.0, 1.0)
+    tr = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(tr as ptr, h * 0.5)
+    hudvg.fill(tr as ptr, rgba(1.0, 1.0, 1.0, 0.16))
+    if s > 0.004 {
+        b = hudvg.panel(_ctx, x, y, w * s, h)
+        hudvg.radius(b as ptr, h * 0.5)
+        hudvg.fill(b as ptr, col)
+    }
+}
+
+plate(_ctx: ptr, x: float, y: float, w: float, h: float, back: Vec4) -> ptr {
+    n = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(n as ptr, 10.0)
+    hudvg.fill(n as ptr, back)
+    hudvg.stroke(n as ptr, 1.0, rgba(0.75, 0.97, 1.0, 0.28))
+    hudvg.shadow(n as ptr, 0.0, 3.0, 10.0, rgba(0.0, 0.0, 0.0, 0.30))
+    return n as ptr
+}
+
+// A chip in the left column: a label, a value, a bar under them.
+chip(_ctx: ptr, y: float, label: string, value: string, share: float, col: Vec4) {
+    n = plate(_ctx, 14.0, y, 196.0, 42.0, glass())
+    say(n, 10.0, 5.0, 13.0, label, soft())
+    say_right(n, 186.0, 4.0, 16.0, value, col)
+    bar(n, 10.0, 29.0, 176.0, 6.0, share, col)
+}
+
+// ── The HUD ───────────────────────────────────────────────────────────
+
+draw(p: *Panels, e: *Engine, r: *Ride, dt: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    b = game.beach_of(r)
+    sc = game.whole(r)
+    W = s.w
+    H = s.h
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            if r.tube {
+                panel(0.0, 0.0, W, H) { fill(rgba(1.0, 0.62, 0.30, 0.10)) }
+            }
+            score_plate(r, b, sc, W, p.best)
+            section_plate(r, W)
+            chips(r, H)
+            goal_row(r, b, H)
+            face_meter(r, W, H)
+            warn(r, W, H)
+            trick(r, W, H)
+            if p.banner_t > 0.0 {
+                age = BANNER_LIFE - p.banner_t
+                a = num.clamp(p.banner_t / 0.35, 0.0, 1.0)
+                pop = 1.0
+                if age < 0.18 { pop = 1.22 - 0.22 * age / 0.18 }
+                shout(W * 0.5, H * 0.17, 40.0 * pop, p.banner, rgba(1.0, 0.96, 0.82, a), a)
+                if p.sub != "" { shout(W * 0.5, H * 0.17 + 36.0, 17.0, p.sub, rgba(0.85, 0.97, 1.0, a), a) }
+            }
+            // the pops: newest at the bottom, the older pushed up
+            n = list.size(p.pops)
+            k = 0
+            while k < n {
+                q = list.get_raw(p.pops, k) as *Pop
+                rise = q.age / POP_LIFE
+                a = 1.0
+                if rise > 0.6 { a = (1.0 - rise) / 0.4 }
+                size = 20.0
+                if q.big { size = 26.0 }
+                y = H * 0.44 - ((n - 1 - k) as float) * 28.0 - rise * 22.0
+                shout(W * 0.5 + q.side, y, size, q.text, hexa(q.hex, a), a)
+                k = k + 1
+            }
+            hint_line(p, r, W, H)
+            if r.flash > 0.001 {
+                panel(0.0, 0.0, W, H) { fill(rgba(1.0, 0.98, 0.92, num.clamp(r.flash, 0.0, 0.6))) }
+            }
+        }
+    }
+}
+
+score_plate(_ctx: ptr, r: *Ride, b: *Beach, sc: int, W: float, best: int) {
+    n = plate(_ctx, 14.0, 14.0, 300.0, 128.0, glass())
+    hot = r.fever_t > 0.0
+    say(n, 14.0, 8.0, 34.0, num.thousands(sc), ink())
+    goal = "target ${num.thousands(b.goal_score)}"
+    gcol = soft()
+    if b.endless {
+        goal = "3 stars at ${num.thousands(b.star3)}"
+        if sc >= b.star3 {
+            goal = "OK  3-star pace"
+            gcol = mint()
+        }
+    } else if sc >= b.goal_score {
+        goal = "OK  target cleared"
+        gcol = mint()
+    }
+    say_right(n, 286.0, 10.0, 14.0, goal, gcol)
+    say_right(n, 286.0, 28.0, 13.0, pace(r, b, best), pace_colour(r, b))
+    // the ride's progress, a tick where each section starts
+    share = 0.0
+    if b.endless { share = num.clamp((sc as float) / ((b.star3 as float) * 1.25), 0.0, 1.0) } else { share = num.clamp(r.dist / b.len, 0.0, 1.0) }
+    bar(n, 14.0, 52.0, 272.0, 7.0, share, rgba(0.55, 0.92, 1.0, 1.0))
+    if !b.endless {
+        k = 1
+        while k < game.leg_count(r) {
+            l = game.leg_at(r, k)
+            t = hudvg.panel(n, 14.0 + 272.0 * num.clamp(l.d0 / b.len, 0.0, 1.0) - 1.0, 49.0, 2.0, 13.0)
+            hudvg.fill(t as ptr, rgba(1.0, 1.0, 1.0, 0.55))
+            k = k + 1
+        }
+    }
+    name = b.name
+    if r.pro { name = "${name}  -  PRO" }
+    say(n, 14.0, 64.0, 13.0, name, soft())
+    dist = "${num.round(r.dist)} / ${num.round(b.len)} m"
+    if b.endless { dist = "${num.thousands(num.round(r.dist))} m ridden" }
+    say_right(n, 286.0, 64.0, 13.0, dist, soft())
+    // the fever bar and the multiplier
+    fcol = rgba(1.0, 0.72, 0.35, 1.0)
+    if hot { fcol = gold() }
+    bar(n, 14.0, 88.0, 272.0, 9.0, r.fever / 100.0, fcol)
+    words = "points x${num.fixed(r.mul, 1)}  -  ${string.to_lower(game.cur(r).name)}"
+    if hot { words = "FEVER x2  -  ${num.fixed(r.fever_t, 1)}s" } else if r.fever > 6.0 { words = "${num.round(r.fever)}% fever - keep skimming" }
+    say(n, 14.0, 102.0, 13.0, words, fcol)
+    say_right(n, 286.0, 102.0, 13.0, "${num.fixed(r.t, 1)}s", soft())
+}
+
+pace(r: *Ride, b: *Beach, best: int) -> string {
+    if b.endless {
+        if best > 0 { return "best ${num.thousands(best)}" }
+        return ""
+    }
+    if r.dist <= b.len * 0.20 {
+        if best > 0 { return "best ${num.thousands(best)}" }
+        return ""
+    }
+    need = (b.goal_score as float) * num.clamp(r.dist / b.len, 0.0, 1.0)
+    q = 1.0
+    if need > 1.0 { q = r.score / need }
+    if r.best_passed { return "NEW RECORD PACE  +${num.round((q - 1.0) * 100.0)}%" }
+    if q >= 1.25 { return "pace +${num.round((q - 1.0) * 100.0)}%  crushing it" }
+    if q >= 1.0 { return "pace +${num.round((q - 1.0) * 100.0)}%  on target" }
+    if q >= 0.9 { return "pace -${num.round((1.0 - q) * 100.0)}%  hold the line" }
+    return "pace -${num.round((1.0 - q) * 100.0)}%  behind - go big"
+}
+
+pace_colour(r: *Ride, b: *Beach) -> Vec4 {
+    if b.endless || r.dist <= b.len * 0.20 { return soft() }
+    need = (b.goal_score as float) * num.clamp(r.dist / b.len, 0.0, 1.0)
+    if need > 1.0 && r.score / need < 0.9 { return alarm() }
+    if r.best_passed { return gold() }
+    return mint()
+}
+
+section_plate(_ctx: ptr, r: *Ride, W: float) {
+    if game.leg_count(r) == 0 { return }
+    l = game.leg_at(r, r.leg)
+    sec = game.sec_of(l)
+    b = game.beach_of(r)
+    n = plate(_ctx, W * 0.5 - 190.0, 14.0, 380.0, 50.0, glass())
+    head = "${r.leg + 1}/${game.leg_count(r)}  ${sec.name}"
+    if b.endless { head = "SECTION  ${sec.name}" }
+    if l.cleared { head = "${head}  OK" }
+    say_centre(n, 190.0, 6.0, 17.0, head, gold())
+    got = num.least_int(l.need, l.got)
+    obj = "${l.text}  ${got}/${l.need}"
+    col = soft()
+    if l.cleared {
+        obj = "${obj}  CLEAR"
+        col = mint()
+    }
+    say_centre(n, 190.0, 28.0, 14.0, obj, col)
+    // the boards left
+    k = 0
+    while k < b.life {
+        pc = hudvg.panel(_ctx, W - 40.0 - (k as float) * 26.0, 18.0, 12.0, 34.0)
+        hudvg.radius(pc as ptr, 6.0)
+        if k < r.lives { hudvg.fill(pc as ptr, hexa(0xffb03d, 1.0)) } else { hudvg.fill(pc as ptr, rgba(1.0, 1.0, 1.0, 0.18)) }
+        k = k + 1
+    }
+    say_right(_ctx, W - 14.0, 56.0, 13.0, "BOARDS", soft())
+}
+
+// The chips: each lit only while its thing is live.
+chips(_ctx: ptr, r: *Ride, H: float) {
+    y = 152.0
+    if r.combo > 1 {
+        chip(_ctx, y, "COMBO", "x${r.combo}", num.clamp(r.combo_t / 3.4, 0.0, 1.0), gold())
+        y = y + 48.0
+    }
+    if r.set_on {
+        chip(_ctx, y, "SET WAVE", "x2  ${num.ceil_int(num.most(0.0, 19.0 - r.set_t))}s", 1.0 - r.set_t / 19.0, cyan())
+        y = y + 48.0
+    }
+    if r.last_set {
+        chip(_ctx, y, "THE LAST SET", "x2", 1.0, gold())
+        y = y + 48.0
+    }
+    if r.pearl_t > 0.0 {
+        chip(_ctx, y, "PEARL RUSH", "x3  ${num.fixed(r.pearl_t, 1)}s", r.pearl_t / game.PEARL_TIME, hexa(0xffd6f4, 1.0))
+        y = y + 48.0
+    }
+    if r.rip_in != null && r.wipe <= 0.0 {
+        words = "HOLD ON ${num.fixed(num.most(0.0, 2.9 - r.rip_hold), 1)}s"
+        if r.rip_hold < 0.35 { words = "FIGHT UP ^" }
+        chip(_ctx, y, "RIP", words, r.rip_hold / 2.9, alarm())
+        y = y + 48.0
+    }
+    if game.beach_of(r).wind > 0.0 && r.mode == game.PLAY {
+        wv = r.wind
+        words = "CALM"
+        if num.abs(wv) >= 0.12 {
+            if wv >= 0.0 { words = "LIFTS ^ ${num.fixed(num.abs(wv), 1)}" } else { words = "PUSHES v ${num.fixed(num.abs(wv), 1)}" }
+        }
+        col = soft()
+        if num.abs(wv) > 0.75 { col = alarm() }
+        chip(_ctx, y, "GALE", words, num.abs(wv) / 1.6, col)
+        y = y + 48.0
+    }
+    hz = null as *Thing
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.HUNTER { hz = o }
+        k = k + 1
+    }
+    if hz != null {
+        words = "${num.round(hz.lead)} m AHEAD"
+        if hz.lead < 12.0 { words = "${num.round(hz.lead)} m CLOSING" }
+        if hz.gone { words = "OUT-SWAM" }
+        col = soft()
+        if hz.lead < 12.0 { col = alarm() }
+        chip(_ctx, y, "HUNTER", words, 1.0 - hz.lead / 52.0, col)
+        y = y + 48.0
+    }
+    if r.ramp_t > 0.0 {
+        chip(_ctx, y, "KICKER AIR", "x2  ${num.fixed(r.ramp_t, 1)}s", r.ramp_t / 2.6, cyan())
+        y = y + 48.0
+    }
+    if game.live(r, game.HOOP) > 0 && game.chain_count(r) > 0 {
+        c = game.chain_at(r, game.chain_count(r) - 1)
+        chip(_ctx, y, "SKY HOOPS", "${c.got}/${c.total}", (c.got as float) / num.most(1.0, c.total as float), cyan())
+        y = y + 48.0
+    }
+    if r.spout_pull > 0.12 {
+        words = "PULLED IN"
+        if r.spout_pull > 0.6 { words = "ESCAPING!" }
+        if r.spout_near > 0.0 { words = "${num.round(r.spout_near)} M  ${words}" }
+        chip(_ctx, y, "WATERSPOUT", words, r.spout_pull, alarm())
+        y = y + 48.0
+    }
+    if r.mode == game.PLAY {
+        if r.zone_t > 0.0 { chip(_ctx, y, "IN THE ZONE", "x2", 1.0, gold()) } else { chip(_ctx, y, "FLOW", "${num.round(r.flow)}%", r.flow / 100.0, rgba(0.6, 0.95, 1.0, 1.0)) }
+    }
+}
+
+// The goal row: what the beach asks, and how far along it is.
+goal_row(_ctx: ptr, r: *Ride, b: *Beach, H: float) {
+    x = 14.0
+    y = H - 62.0
+    en = b.endless
+    x = goal(_ctx, x, y, "TRICKS", r.tricks, b.goal_tricks, en)
+    x = goal(_ctx, x, y, "TUBES", r.tubes, b.goal_tubes, en)
+    x = goal(_ctx, x, y, "SHELLS", r.shells_got, b.shells, en)
+    if b.gates > 0 {
+        need = b.goal_gates
+        if need == 0 { need = b.gates }
+        x = goal(_ctx, x, y, "GATES", r.gates, need, en || b.gates >= 9000)
+    }
+    if b.goal_dolphins > 0 { x = goal(_ctx, x, y, "DOLPHINS", r.dolphins, b.goal_dolphins, en) }
+    if b.hoops > 0 { x = goal(_ctx, x, y, "HOOPS", r.hoops, b.hoops * 3, en) }
+    if beaches.haz(b, beaches.H_SPOUT) > 0.0 { x = goal(_ctx, x, y, "SPOUTS", r.spouts, 6, en) }
+}
+
+goal(_ctx: ptr, x: float, y: float, label: string, got: int, need: int, endless: bool) -> float {
+    words = "${got} / ${need}"
+    if endless { words = "${got}" }
+    done = !endless && need > 0 && got >= need
+    w = 96.0
+    back = glass()
+    if done { back = rgba(0.10, 0.36, 0.24, 0.70) }
+    n = plate(_ctx, x, y, w, 46.0, back)
+    say(n, 10.0, 5.0, 13.0, label, soft())
+    col = ink()
+    if done { col = mint() }
+    say(n, 10.0, 22.0, 17.0, words, col)
+    return x + w + 8.0
+}
+
+// The face meter: the trough at the left, the lip at the right; your place,
+// the close-out's whitewater climbing from the left, the next pocket.
+face_meter(_ctx: ptr, r: *Ride, W: float, H: float) {
+    n = plate(_ctx, W - 290.0, H - 62.0, 276.0, 46.0, glass())
+    say(n, 12.0, 5.0, 13.0, "FACE", soft())
+    say_right(n, 264.0, 4.0, 15.0, "${num.fixed(r.spd, 1)} m/s", ink())
+    tr = hudvg.panel(n, 12.0, 26.0, 252.0, 10.0)
+    hudvg.radius(tr as ptr, 5.0)
+    hudvg.fill(tr as ptr, rgba(0.55, 0.95, 1.0, 0.22))
+    if r.wall_fp > 0.01 {
+        wl = hudvg.panel(n, 12.0, 26.0, 252.0 * num.clamp(r.wall_fp, 0.0, 1.0), 10.0)
+        hudvg.radius(wl as ptr, 5.0)
+        hudvg.fill(wl as ptr, rgba(1.0, 1.0, 1.0, 0.85))
+    }
+    near = null as *Thing
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.POCKET && o.z > -1.0 && (near == null || o.z < near.z) { near = o }
+        k = k + 1
+    }
+    if near != null {
+        pk = hudvg.ring(n, 12.0 + 252.0 * num.clamp(near.fp, 0.0, 1.0), 31.0, 8.0)
+        hudvg.thickness(pk as ptr, 2.5)
+        if r.zone_t > 0.0 { hudvg.colour(pk as ptr, hexa(0xffc85a, 1.0)) } else { hudvg.colour(pk as ptr, hexa(0x62e6ff, 1.0)) }
+    }
+    dot = hudvg.circle(n, 12.0 + 252.0 * num.clamp(r.fp, 0.0, 1.0), 31.0, 6.5)
+    hudvg.fill(dot as ptr, gold())
+}
+
+// The telegraph: the nearest thing in front of you, and which way to move.
+warn(_ctx: ptr, r: *Ride, W: float, H: float) {
+    if r.mode != game.PLAY || r.wipe > 0.0 { return }
+    best = null as *Thing
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        reach = 46.0
+        if o.kind == game.SPOUT { reach = 90.0 }
+        danger = o.kind == game.ROCK || o.kind == game.SURFER || o.kind == game.JELLY || o.kind == game.SHARK || o.kind == game.LOG || o.kind == game.KELP || o.kind == game.SPOUT
+        if o.on && danger && o.z >= 3.0 && o.z <= reach && (best == null || o.z < best.z) { best = o }
+        k = k + 1
+    }
+    words = ""
+    col = rgba(1.0, 0.62, 0.42, 0.95)
+    ink2 = rgba(0.18, 0.05, 0.02, 1.0)
+    band = null as *Thing
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.SURGE && o.z > 2.0 && o.z < 110.0 && (band == null || o.z < band.z) { band = o }
+        k = k + 1
+    }
+    if best != null {
+        d = num.round(best.z)
+        move = ""
+        if best.z < 55.0 {
+            diff = best.fp - r.fp
+            if num.abs(diff) > 0.10 {
+                if diff > 0.0 { move = "  -  CARVE DOWN v" } else { move = "  -  CARVE UP ^" }
+            } else {
+                move = "  -  YOU ARE IN THE LINE"
+            }
+        }
+        words = "${hazard_name(best.kind)}  ${d} m${move}"
+        if best.z < 26.0 { col = rgba(1.0, 0.36, 0.30, 0.97) }
+    } else {
+        rip = null as *Thing
+        k = 0
+        while k < game.thing_count(r) {
+            o = game.thing_at(r, k)
+            lead = o.z - o.len * 0.5
+            if o.on && o.kind == game.RIP && lead >= 4.0 && lead <= 110.0 && (rip == null || lead < rip.z - rip.len * 0.5) { rip = o }
+            k = k + 1
+        }
+        if rip != null {
+            words = "rip current  ${num.round(rip.z - rip.len * 0.5)} m  -  CARVE UP ^"
+            col = rgba(0.84, 0.93, 0.96, 0.96)
+            ink2 = rgba(0.07, 0.24, 0.30, 1.0)
+        } else if band != null && band.z > 5.0 && band.z < 96.0 {
+            way = "GO HIGH ^"
+            if band.band0 > 0.3 { way = "GO LOW v" }
+            words = "CLOSE-OUT  ${num.round(band.z)} m  -  ${way} or SPACE"
+            col = rgba(1.0, 1.0, 1.0, 0.97)
+            ink2 = rgba(0.06, 0.30, 0.40, 1.0)
+        } else {
+            g = null as *Thing
+            k = 0
+            while k < game.thing_count(r) {
+                o = game.thing_at(r, k)
+                if o.on && o.kind == game.GATE && !o.done && !o.miss && o.z >= 6.0 && o.z <= 110.0 && (g == null || o.z < g.z) { g = o }
+                k = k + 1
+            }
+            if g != null {
+                words = "ribbon gate  ${num.round(g.z)} m"
+                if r.gate_streak > 0 { words = "LINE x${r.gate_streak}  -  ${words}" }
+                col = rgba(0.81, 0.97, 1.0, 0.96)
+                ink2 = rgba(0.05, 0.43, 0.52, 1.0)
+            }
+        }
+    }
+    if words != "" {
+        w = 470.0
+        n = plate(_ctx, W * 0.5 - w * 0.5, H - 118.0, w, 34.0, col)
+        say_centre(n, w * 0.5, 8.0, 16.0, words, ink2)
+    }
+    // the close-out's band on the face, and your dot against it
+    if band != null {
+        bw = 300.0
+        n2 = plate(_ctx, W * 0.5 - bw * 0.5, H - 74.0, bw, 22.0, glass())
+        a = num.clamp(band.band0, 0.0, 1.0)
+        bb = num.clamp(band.band1, 0.0, 1.0)
+        blk = hudvg.panel(n2, 8.0 + (bw - 16.0) * a, 6.0, num.most(4.0, (bw - 16.0) * (bb - a)), 10.0)
+        hudvg.fill(blk as ptr, rgba(1.0, 1.0, 1.0, 0.85))
+        inside = r.fp > band.band0 - 0.04 && r.fp < band.band1 + 0.04
+        dcol = hexa(0x39d98a, 1.0)
+        if inside { dcol = hexa(0xff3b30, 1.0) }
+        d2 = hudvg.circle(n2, 8.0 + (bw - 16.0) * num.clamp(r.fp, 0.0, 1.0), 11.0, 6.0)
+        hudvg.fill(d2 as ptr, dcol)
+    }
+}
+
+hazard_name(kind: int) -> string {
+    if kind == game.ROCK { return "rock" }
+    if kind == game.SURFER { return "surfer" }
+    if kind == game.JELLY { return "jellyfish" }
+    if kind == game.SHARK { return "shark" }
+    if kind == game.LOG { return "driftwood" }
+    if kind == game.KELP { return "kelp bed" }
+    if kind == game.SPOUT { return "waterspout" }
+    return "hazard"
+}
+
+// The trick in the air: its degrees, what it is so far, and the landing call.
+trick(_ctx: ptr, r: *Ride, W: float, H: float) {
+    if !r.air || r.wipe > 0.0 { return }
+    sp = ride.spins(r)
+    fl = ride.flips(r)
+    deg = num.most_int(num.round(num.abs(r.spin) * 57.2958), num.round(num.abs(r.flip) * 57.2958))
+    started = sp > 0 || fl > 0
+    cx = W * 0.5
+    y = H * 0.26
+    if started { shout(cx, y + 30.0, 44.0, "${deg}", gold(), 1.0) }
+    ok = started && ride.near_half(r.spin) < 0.55 && ride.near_half(r.flip) < 0.55 && num.abs(r.spinv) < 9.0 && num.abs(r.flipv) < 9.0
+    sub = "SPIN  A / D     FLIP  W / S     HOLD SPACE TO GRAB"
+    if started {
+        sub = ""
+        if sp > 0 { sub = "${sp * 180} SPIN" }
+        if fl > 0 {
+            dir = "BACKFLIP"
+            if r.flip > 0.0 { dir = "FRONTFLIP" }
+            sub = "${sub}   ${fl}x ${dir}"
+        }
+        if ride.grabbed(r) { sub = "${sub}   GRAB" }
+    }
+    if ok { sub = "RELEASE - LAND IT" }
+    shout(cx, y + 64.0, 15.0, sub, ink(), 1.0)
+    // the landing call: how straight, how much runway is left
+    h = r.y - game.wave_y(r, r.fp)
+    if h < 6.0 && r.vy < 1.5 {
+        good = ride.land_ok(r)
+        col = alarm()
+        if good { col = hexa(0x4de8a0, 1.0) }
+        n = plate(_ctx, cx - 110.0, H * 0.60, 220.0, 44.0, glass())
+        bar(n, 12.0, 8.0, 196.0, 9.0, ride.straightness(r), col)
+        words = "STRAIGHTEN"
+        if r.bailed { words = "STRAIGHTEN OR BAIL" }
+        if good { words = "LAND IT" }
+        say_centre(n, 110.0, 21.0, 16.0, words, col)
+    }
+}
+
+hint_line(_ctx: ptr, p: *Panels, r: *Ride, W: float, H: float) {
+    words = ""
+    if p.hint_t > 0.0 { words = p.hint }
+    if r.mode == game.PLAY {
+        bn = ride.barrel_ahead(r)
+        if bn != null { words = "BARREL AHEAD IN ${num.round(bn.z)} m  -  RIDE HIGH AND HOLD S" }
+    }
+    if words == "" { return }
+    w = 560.0
+    n = plate(_ctx, W * 0.5 - w * 0.5, H - 160.0, w, 30.0, rgba(0.02, 0.12, 0.16, 0.55))
+    say_centre(n, w * 0.5, 7.0, 14.0, words, rgba(0.85, 0.97, 1.0, 1.0))
+}

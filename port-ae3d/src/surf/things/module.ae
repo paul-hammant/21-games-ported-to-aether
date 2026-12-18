@@ -131,6 +131,7 @@ spawn_surge(r: *Ride, high: int) -> *Thing {
     o.nm = false
     o.cov = false
     o.late = false
+    o.passed = false
     o.ph = game.rnd(r, 0.0, TAU)
     if !r.surge_taught {
         r.surge_taught = true
@@ -1083,7 +1084,7 @@ pockets(r: *Ride, dt: float) {
             o.fp = num.clamp(o.fp + o.drift * dt, 0.16, 0.94)
             if o.fp <= 0.16 || o.fp >= 0.94 { o.drift = 0.0 - o.drift }
             o.x = swell.face_x(o.fp)
-            o.y = game.wave_y_at(r, o.fp, o.z) + 1.15
+            o.y = game.wave_y_at(r, o.fp, o.z) + 3.0
             if !o.hit && o.z < 1.4 {
                 if !r.air && r.wipe <= 0.0 && num.abs(r.fp - o.fp) < 0.185 {
                     pocket_hit(r, o)
@@ -1138,7 +1139,7 @@ spawn_pocket(r: *Ride) -> *Thing {
     if r.pro { pro = 0.05 }
     o.drift = (0.05 + 0.13 * heat + pro) * game.sign_coin(r)
     o.x = swell.face_x(o.fp)
-    o.y = game.wave_y_at(r, o.fp, o.z) + 1.15
+    o.y = game.wave_y_at(r, o.fp, o.z) + 3.0
     if !r.pocket_taught {
         r.pocket_taught = true
         game.banner(r, "THE POCKET", "carve up and down the face to ride THROUGH the hoop - flow pays")
@@ -1368,4 +1369,79 @@ check_section(r: *Ride) {
         game.sound(r, "cheer", 0.9)
         game.sound(r, "chime", 3.0)
     }
+}
+
+// The read window: a close-out 34 m out slows the world for half a second
+// so its band can be read and a line picked (once in six seconds).
+read_window(r: *Ride, real: float) {
+    if r.slow_cd > 0.0 { r.slow_cd = r.slow_cd - real }
+    if r.mode != game.PLAY || r.wipe > 0.0 || r.slow_cd > 0.0 { return }
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.SURGE && !o.passed && o.z < 34.0 && o.z > 6.0 {
+            o.passed = true
+            r.slow_cd = 6.0
+            r.time_scale = 0.45
+            r.slow_t = 0.55
+            game.flash(r, 0.10)
+            game.sound(r, "sting_set", 1.0)
+            game.banner(r, "READ THE FACE", "carve out of the stripes - or SPACE over the top")
+            return
+        }
+        k = k + 1
+    }
+}
+
+// A thing of `kind` set down `z` metres ahead at `fp` on the face (for the
+// demos and the suites: the spawner's own placing, then moved). A close-out
+// takes `fp` over 0.5 as its upper band. Null if its pool is full.
+put(r: *Ride, kind: int, z: float, fp: float) -> *Thing {
+    o = null as *Thing
+    if kind == game.SURGE {
+        hi = 0
+        if fp > 0.5 { hi = 1 }
+        o = spawn_surge(r, hi)
+        if o != null { o.z = z }
+        return o
+    }
+    if kind == game.POCKET {
+        o = spawn_pocket(r)
+        if o != null {
+            o.z = z
+            o.fp = fp
+            o.drift = 0.0
+        }
+        return o
+    }
+    if kind == game.SHELL {
+        o = game.grab(r, game.SHELL)
+        if o == null { return null }
+        place(r, o, fp, 0.6)
+        o.r = 1.25
+    } else if kind == game.GATE {
+        o = game.grab(r, game.GATE)
+        if o == null { return null }
+        place(r, o, fp, 2.35 * (1.0 - 0.55 * fp))
+        o.r = 2.2
+    } else {
+        o = spawn_one(r, kind)
+    }
+    if o == null { return null }
+    o.z = z
+    if kind == game.HUNTER { o.lead = z }
+    if o.fp >= 0.0 && kind != game.RIP {
+        o.fp = fp
+        o.x = swell.face_x(fp)
+    }
+    o.y = game.wave_y_at(r, num.clamp(o.fp, 0.0, 1.0), o.z) + o.lift
+    return o
+}
+
+// A barrel `z` metres ahead, hollow enough to ride.
+put_barrel(r: *Ride, z: float) {
+    spawn_barrel(r)
+    b = game.barrel_at(r, game.barrel_count(r) - 1)
+    b.z = z
+    b.str = num.most(b.str, 0.9)
 }

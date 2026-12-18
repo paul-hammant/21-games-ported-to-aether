@@ -1,0 +1,351 @@
+// surf.demos: scripted plays of the game that need no keyboard: a table of
+// them, each a block that says which beach, where on it, what is set down on
+// the wave ahead, what the rider does and when (keys held over stretches of
+// the ride's own clock), or that the pilot rides it. Shot on both renderers
+// by `demo.sh`, and run under coverage. `SURF_NEEDS=1` prints `<frames>
+// ENV=value ...` for the demo `SURF_DEMO=n`.
+//
+//     demo("a barrel: ride high, hold S") {
+//         beach(4)  pos(300.0)  barrel(30.0)
+//         hold(LEFT, 0.0, 1.0)  hold(DOWN, 1.0, 4.0)
+//         frames(300)
+//     }
+
+import std.list
+import kit.num
+import surf.game
+import surf.game (Ride, Controls)
+import surf.things
+import surf.pilot
+import surf.pilot (Pilot)
+
+const LEFT = 0
+const RIGHT = 1
+const UP = 2
+const DOWN = 3
+const JUMP = 4
+
+struct Hold {
+    key: int
+    from: float
+    to: float
+}
+
+struct Put {
+    kind: int
+    z: float
+    fp: float
+}
+
+struct Plan {
+    number: int
+    words: string
+    frames: int
+    beach: int
+    pos: float
+    seed: int
+    fp: float                // where on the face the rider starts (-1 as the ride does)
+    auto: bool
+    script: bool
+    no_jumps: bool           // the pilot keeps to the water
+    first: string            // a screen to open first
+    hot: string              // a state set at the start: fever, zone, set, pearl, last
+    pro: bool
+    holds: ptr               // list of *Hold
+    puts: ptr                // list of *Put
+    barrels: ptr             // list of *Put (z only)
+    clean: bool              // nothing on the wave but what is put
+}
+
+var g_plans: ptr = null
+
+all() -> ptr {
+    if g_plans == null { g_plans = table() }
+    return g_plans
+}
+
+count() -> int { return list.size(all()) }
+
+plan(n: int) -> *Plan {
+    if n >= 1 && n <= count() { return list.get_raw(all(), n - 1) as *Plan }
+    return fresh(0, "")
+}
+
+fresh(number: int, words: string) -> *Plan {
+    p = heap.new(Plan)
+    p.number = number
+    p.words = words
+    p.frames = 300
+    p.beach = 0
+    p.pos = 0.0 - 1.0
+    p.seed = 7
+    p.fp = 0.0 - 1.0
+    p.first = ""
+    p.hot = ""
+    p.holds = list.new()
+    p.puts = list.new()
+    p.barrels = list.new()
+    return p
+}
+
+// ── The table ──────────────────────────────────────────────────────────
+
+table() -> ptr {
+    return plans() {
+        demo("carving: up the face and down it, pumping") {
+            beach(0)  frames(360)
+            hold(LEFT, 0.3, 1.6)  hold(RIGHT, 2.0, 3.6)  hold(LEFT, 4.0, 5.4)  hold(UP, 0.0, 6.0)
+        }
+        demo("the pilot rides Turtle Cove to the sand") {
+            beach(0)  auto()  frames(4300)
+        }
+        demo("off the lip: a 360 spin, landed square") {
+            beach(0)  pos(120.0)  start_fp(0.86)  clean()  frames(240)
+            hold(UP, 0.0, 0.8)  hold(JUMP, 0.8, 0.9)  hold(RIGHT, 0.85, 1.45)
+        }
+        demo("a backflip with a grab") {
+            beach(1)  pos(140.0)  start_fp(0.88)  clean()  frames(240)
+            hold(UP, 0.0, 0.8)  hold(JUMP, 0.8, 1.6)  hold(DOWN, 0.85, 1.5)
+        }
+        demo("a barrel: ride high into the curl and hold S") {
+            beach(4)  pos(260.0)  start_fp(0.86)  barrel(16.0)  clean()  frames(300)
+            hold(LEFT, 0.0, 0.6)  hold(DOWN, 0.3, 3.4)
+        }
+        demo("the close-out: a wall of whitewater over the upper face") {
+            beach(13)  pos(200.0)  start_fp(0.7)  put(game.SURGE, 70.0, 0.9)  clean()  auto()  no_jumps()  frames(300)
+        }
+        demo("a rip current drags you down the face") {
+            beach(11)  pos(200.0)  start_fp(0.7)  put(game.RIP, 30.0, 0.5)  clean()  frames(260)
+            hold(LEFT, 0.6, 3.0)
+        }
+        demo("a pearl: PEARL RUSH, triple points") {
+            beach(11)  pos(300.0)  start_fp(0.6)  put(game.PEARL, 34.0, 0.6)  clean()  auto()  no_jumps()  frames(240)
+        }
+        demo("ribbon gates: thread the line") {
+            beach(7)  pos(200.0)  put(game.GATE, 40.0, 0.68)  put(game.GATE, 66.0, 0.74)  put(game.GATE, 92.0, 0.66)  clean()  auto()  no_jumps()  frames(330)
+        }
+        demo("a dolphin pod breaching in the trough") {
+            beach(8)  pos(250.0)  start_fp(0.4)  put(game.DOLPHIN, 46.0, 0.3)  put(game.DOLPHIN, 60.0, 0.24)  clean()  frames(240)
+            hold(RIGHT, 0.0, 0.8)
+        }
+        demo("driftwood rolling down the face") {
+            beach(9)  pos(300.0)  put(game.LOG, 60.0, 0.6)  put(game.LOG, 90.0, 0.4)  clean()  auto()  no_jumps()  frames(260)
+        }
+        demo("Moonlight Reef: the night set") {
+            beach(10)  pos(400.0)  auto()  frames(300)
+        }
+        demo("a shark's fin in the channel") {
+            beach(5)  pos(300.0)  put(game.SHARK, 50.0, 0.55)  clean()  auto()  no_jumps()  frames(220)
+        }
+        demo("the hunter: it follows your line") {
+            beach(16)  pos(300.0)  put(game.HUNTER, 30.0, 0.6)  clean()  frames(360)
+            hold(UP, 0.0, 6.0)  hold(LEFT, 0.5, 1.5)
+        }
+        demo("a reef kicker: free air, tricks pay double") {
+            beach(17)  pos(200.0)  start_fp(0.4)  put(game.RAMP, 40.0, 0.36)  clean()  frames(260)
+            hold(UP, 0.0, 2.0)  hold(RIGHT, 2.1, 2.7)
+        }
+        demo("the gale: gusts on the face") {
+            beach(15)  pos(400.0)  auto()  no_jumps()  frames(420)
+        }
+        demo("sky hoops along your own jump") {
+            beach(19)  pos(300.0)  start_fp(0.9)  clean()  frames(240)
+            hold(UP, 0.0, 0.6)  hold(JUMP, 0.6, 0.7)
+        }
+        demo("a waterspout pulls at your line") {
+            beach(20)  pos(300.0)  start_fp(0.6)  put(game.SPOUT, 60.0, 0.66)  clean()  frames(300)
+        }
+        demo("kelp: tangled, the speed gone") {
+            beach(8)  pos(200.0)  start_fp(0.5)  put(game.KELP, 30.0, 0.5)  clean()  frames(200)
+        }
+        demo("jellyfish in the swell") {
+            beach(3)  pos(300.0)  put(game.JELLY, 40.0, 0.62)  put(game.JELLY, 55.0, 0.5)  clean()  auto()  no_jumps()  frames(220)
+        }
+        demo("a close call: shaved past a rock") {
+            beach(1)  pos(200.0)  start_fp(0.6)  put(game.ROCK, 36.0, 0.44)  clean()  frames(200)
+        }
+        demo("FEVER MODE: double points on top") {
+            beach(2)  pos(300.0)  hot("fever")  auto()  frames(300)
+        }
+        demo("the pocket: ride through the hoop, the zone") {
+            beach(0)  pos(300.0)  start_fp(0.62)  put(game.POCKET, 40.0, 0.62)  hot("flow")  clean()  frames(220)
+        }
+        demo("a set wave: the swell lifts, double points") {
+            beach(12)  pos(300.0)  hot("set")  auto()  frames(400)
+        }
+        demo("a wipeout: straight into a rock") {
+            beach(1)  pos(200.0)  start_fp(0.5)  put(game.ROCK, 30.0, 0.5)  clean()  frames(220)
+        }
+        demo("a sketchy landing: crooked, kept up") {
+            beach(0)  pos(120.0)  start_fp(0.86)  clean()  frames(220)
+            hold(UP, 0.0, 0.8)  hold(JUMP, 0.8, 0.9)  hold(RIGHT, 0.85, 1.15)  hold(LEFT, 1.2, 1.25)
+        }
+        demo("the menu") {
+            beach(0)  first("menu")  frames(200)
+        }
+        demo("the results of a clean set") {
+            beach(0)  first("win")  frames(160)
+        }
+        demo("the results of a wipeout") {
+            beach(6)  first("lose")  frames(160)
+        }
+        demo("the pause card") {
+            beach(2)  pos(200.0)  first("pause")  frames(140)
+        }
+        demo("Score Attack: the endless wave") {
+            beach(21)  auto()  frames(1200)
+        }
+        demo("Barrel Jam: barrel after barrel") {
+            beach(14)  pos(200.0)  auto()  frames(600)
+        }
+        demo("Big Wave Day: the swell of the year") {
+            beach(12)  pos(500.0)  auto()  frames(420)
+        }
+        demo("the pilot rides Typhoon Alley, the last beach") {
+            beach(18)  auto()  frames(9000)
+        }
+        demo("PRO mode on Palm Point") {
+            beach(1)  pro()  auto()  frames(600)
+        }
+        demo("Cliff Break at golden hour") {
+            beach(6)  pos(300.0)  auto()  frames(300)
+        }
+        demo("the last set: the final stretch pays double") {
+            beach(0)  pos(960.0)  auto()  frames(400)
+        }
+    }
+}
+
+// ── The table's words ──────────────────────────────────────────────────
+
+plans() -> ptr { return list.new() }
+
+demo(_ctx: @into ptr, words: string) -> ptr {
+    p = fresh(list.size(_ctx) + 1, words)
+    list.add_raw(_ctx, p as ptr)
+    return p as ptr
+}
+
+beach(_ctx: ptr, i: int) { (_ctx as *Plan).beach = i }
+pos(_ctx: ptr, m: float) { (_ctx as *Plan).pos = m }
+start_fp(_ctx: ptr, fp: float) { (_ctx as *Plan).fp = fp }
+frames(_ctx: ptr, n: int) { (_ctx as *Plan).frames = n }
+auto(_ctx: ptr) { (_ctx as *Plan).auto = true }
+no_jumps(_ctx: ptr) { (_ctx as *Plan).no_jumps = true }
+first(_ctx: ptr, name: string) { (_ctx as *Plan).first = name }
+hot(_ctx: ptr, name: string) { (_ctx as *Plan).hot = name }
+pro(_ctx: ptr) { (_ctx as *Plan).pro = true }
+clean(_ctx: ptr) { (_ctx as *Plan).clean = true }
+
+hold(_ctx: ptr, key: int, from: float, to: float) {
+    p = _ctx as *Plan
+    h = heap.new(Hold)
+    h.key = key
+    h.from = from
+    h.to = to
+    list.add_raw(p.holds, h as ptr)
+    p.script = true
+}
+
+put(_ctx: ptr, kind: int, z: float, fp: float) {
+    p = _ctx as *Plan
+    q = heap.new(Put)
+    q.kind = kind
+    q.z = z
+    q.fp = fp
+    list.add_raw(p.puts, q as ptr)
+}
+
+barrel(_ctx: ptr, z: float) {
+    p = _ctx as *Plan
+    q = heap.new(Put)
+    q.z = z
+    list.add_raw(p.barrels, q as ptr)
+}
+
+// ── Playing one ────────────────────────────────────────────────────────
+
+// The ride set as the plan says: where, what is on the wave, how hot.
+stage(p: *Plan, r: *Ride) {
+    if p.pos > 0.0 {
+        r.dist = p.pos
+        r.scroll = p.pos
+    }
+    if p.fp >= 0.0 {
+        r.fp = p.fp
+        r.y = game.wave_y(r, p.fp)
+    }
+    if p.clean {
+        k = 0
+        while k < game.thing_count(r) {
+            game.thing_at(r, k).on = false
+            k = k + 1
+        }
+        k = 0
+        while k < game.KINDS {
+            game.set_acc(r, k, -2.0)
+            k = k + 1
+        }
+        r.pocket_cd = 30.0
+        r.set_cd = 99.0
+    }
+    k = 0
+    while k < list.size(p.puts) {
+        q = list.get_raw(p.puts, k) as *Put
+        _o = things.put(r, q.kind, q.z, q.fp)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(p.barrels) {
+        q = list.get_raw(p.barrels, k) as *Put
+        things.put_barrel(r, q.z)
+        k = k + 1
+    }
+    if p.hot == "fever" {
+        r.fever_t = game.FEVER_TIME
+        r.fever = 100.0
+    }
+    if p.hot == "zone" { r.zone_t = game.ZONE_TIME }
+    if p.hot == "flow" {
+        r.flow = 80.0
+        r.flow_streak = 4
+    }
+    if p.hot == "set" { r.set_cd = 0.5 }
+    if p.hot == "pearl" { r.pearl_t = game.PEARL_TIME }
+    r.inv = 0.0
+}
+
+held(p: *Plan, key: int, t: float) -> bool {
+    k = 0
+    while k < list.size(p.holds) {
+        h = list.get_raw(p.holds, k) as *Hold
+        if h.key == key && t >= h.from && t < h.to { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// A frame of the plan's keys, on the ride's own clock.
+drive(p: *Plan, r: *Ride, k: *Controls, pl: *Pilot, dt: float) {
+    if p.auto {
+        pl.jumps = !p.no_jumps
+        pilot.fly(pl, r, k, dt)
+    } else {
+        k.left = false
+        k.right = false
+        k.up = false
+        k.down = false
+        k.jump = false
+        k.press = false
+    }
+    t = r.t
+    if held(p, LEFT, t) { k.left = true }
+    if held(p, RIGHT, t) { k.right = true }
+    if held(p, UP, t) { k.up = true }
+    if held(p, DOWN, t) { k.down = true }
+    if held(p, JUMP, t) { k.jump = true }
+}
+
+needs(p: *Plan) -> string {
+    return "${p.frames} SURF_DEMO=${p.number}"
+}

@@ -1,0 +1,159 @@
+// surf.record: the rider's record, kept beside the program (the original
+// kept it in localStorage as surfRushSave1): each beach's stars and best
+// score (kit.campaign, `surf.save`), and the board, the wetsuit, the beach
+// last picked and whether PRO is on (`surf.extra`). The unlock rules are the
+// original's: a beach opens when the one before it has a star; Barrel Jam
+// (the challenge) wants nine stars all told and Score Attack (the bonus
+// mode) four; boards and wetsuits by total stars; PRO at six.
+
+import std.fs
+import std.string
+import kit.num
+import kit.campaign
+import kit.campaign (KitCampaign)
+import surf.beaches
+import surf.beaches (Beach, Skin)
+
+struct Record {
+    camp: ptr                // *KitCampaign
+    extra_path: string
+    board: int
+    suit: int
+    pick: int                // the beach last picked
+    pro: bool
+    all: bool                // the debug start's unlock-all
+}
+
+// What writing a finished ride in changed.
+struct Result {
+    new_best: bool
+    prev_best: int
+    stars_before: int
+    stars_after: int
+    opened: string
+}
+
+open(path: string, all: bool) -> *Record {
+    s = heap.new(Record)
+    s.camp = campaign.fresh("surf", beaches.LEVELS) as ptr
+    c = s.camp as *KitCampaign
+    c.path = "${path}.save"
+    s.extra_path = "${path}.extra"
+    s.all = all
+    text, err = fs.read(c.path)
+    if err == "" { _ok = campaign.read(c, text) }
+    extra, err2 = fs.read(s.extra_path)
+    if err2 == "" { read_extra(s, extra) }
+    return s
+}
+
+camp_of(s: *Record) -> *KitCampaign { return s.camp as *KitCampaign }
+
+stars(s: *Record, i: int) -> int { return campaign.stars(camp_of(s), i) }
+best(s: *Record, i: int) -> int { return campaign.best(camp_of(s), i) }
+total_stars(s: *Record) -> int { return campaign.total_stars(camp_of(s)) }
+
+// Whether beach `i` may be ridden.
+unlocked(s: *Record, i: int) -> bool {
+    if i < 0 || i >= beaches.LEVELS { return false }
+    if s.all || i == 0 { return true }
+    b = beaches.get(i)
+    if b.endless { return total_stars(s) >= beaches.NEED_ENDLESS }
+    if b.jam { return total_stars(s) >= beaches.NEED_JAM }
+    return stars(s, i - 1) > 0
+}
+
+// Why a locked beach is locked, in a few words.
+lock_words(s: *Record, i: int) -> string {
+    b = beaches.get(i)
+    if b.endless { return "BONUS MODE - ${beaches.NEED_ENDLESS} stars to open" }
+    if b.jam { return "CHALLENGE MODE - ${beaches.NEED_JAM} stars to open" }
+    return "finish beach ${i} to open"
+}
+
+board_open(s: *Record, i: int) -> bool { return s.all || total_stars(s) >= beaches.board(i).need }
+suit_open(s: *Record, i: int) -> bool { return s.all || total_stars(s) >= beaches.suit(i).need }
+pro_open(s: *Record) -> bool { return s.all || total_stars(s) >= beaches.PRO_NEED }
+
+// The first beach to offer: the one last picked if it is open.
+first(s: *Record) -> int {
+    if unlocked(s, s.pick) { return s.pick }
+    return 0
+}
+
+// A finished ride written in: the best kept on any ride, the stars on a
+// win (or on the endless wave). What it opened is said back.
+note(s: *Record, i: int, stars_won: int, score: int, counts: bool) -> *Result {
+    res = heap.new(Result)
+    c = camp_of(s)
+    res.prev_best = best(s, i)
+    res.stars_before = total_stars(s)
+    locked = list_locked(s)
+    if score > res.prev_best {
+        (c.best as int[])[i] = score
+        res.new_best = true
+    }
+    if counts && stars_won > stars(s, i) { (c.stars as int[])[i] = stars_won }
+    res.stars_after = total_stars(s)
+    // anything the new stars just opened
+    words = ""
+    k = 0
+    while k < 4 {
+        b = beaches.board(k)
+        if b.need > res.stars_before && b.need <= res.stars_after { words = join(words, "board - ${b.name}") }
+        k = k + 1
+    }
+    k = 0
+    while k < 3 {
+        su = beaches.suit(k)
+        if su.need > res.stars_before && su.need <= res.stars_after { words = join(words, "kit - ${su.name}") }
+        k = k + 1
+    }
+    k = 0
+    while k < beaches.LEVELS {
+        if string.char_at(locked, k) == 49 && unlocked(s, k) && !s.all { words = join(words, "beach ${k + 1}") }
+        k = k + 1
+    }
+    res.opened = words
+    return res
+}
+
+join(a: string, b: string) -> string {
+    if a == "" { return b }
+    return "${a}  -  ${b}"
+}
+
+// Which beaches are locked now, as a string of 0s and 1s.
+list_locked(s: *Record) -> string {
+    out = ""
+    k = 0
+    while k < beaches.LEVELS {
+        if unlocked(s, k) { out = "${out}0" } else { out = "${out}1" }
+        k = k + 1
+    }
+    return out
+}
+
+write_extra(s: *Record) -> string {
+    p = 0
+    if s.pro { p = 1 }
+    return "surf-extra ${s.board} ${s.suit} ${s.pick} ${p}\n"
+}
+
+read_extra(s: *Record, text: string) {
+    parts = string.split(string.trim(text), " ")
+    if string.array_size(parts) >= 5 && string.array_get(parts, 0) == "surf-extra" {
+        s.board = num.clamp_int(campaign.number(parts, 1), 0, 3)
+        s.suit = num.clamp_int(campaign.number(parts, 2), 0, 2)
+        s.pick = num.clamp_int(campaign.number(parts, 3), 0, beaches.LEVELS - 1)
+        s.pro = campaign.number(parts, 4) != 0
+    }
+    string.array_free(parts)
+}
+
+// Written to its files. False if it could not be.
+flush(s: *Record) -> bool {
+    ok = campaign.save(camp_of(s))
+    err = fs.write(s.extra_path, write_extra(s))
+    return ok && err == ""
+}

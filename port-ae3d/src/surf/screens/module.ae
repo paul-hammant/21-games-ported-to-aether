@@ -1,0 +1,397 @@
+// surf.screens: the menu, the pause card and the results panel, as the
+// engine's menus (ae3d.menu), over the attract ride. The menu: SURF RUSH, the
+// how-to line and the keys, the 22 beaches as cards in a list (each with its
+// number or its mode, its name, its line and length, its difficulty pips and
+// edge colour, its stars and best, or what opens it), the board and the
+// wetsuit (each click the next one the stars have opened), PRO mode, and
+// RIDE. The results panel: the verdict, the cause or the one gap that cost
+// the most, the stars, the wave grade and its coaching line, what the ride
+// opened, the new best, the numbers of the ride, and Menu / Again / Next.
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import kit.num
+import surf.beaches
+import surf.beaches (Beach, Skin)
+import surf.game
+import surf.game (Ride)
+import surf.ride
+import surf.record
+import surf.record (Record, Result)
+
+struct Screens {
+    rec: ptr                 // *Record
+    pick: int                // the beach selected
+    menu: ptr
+    menu_list: ptr
+    menu_stars: int
+    menu_board: int
+    menu_suit: int
+    menu_pro: int
+    menu_pro_line: int
+    menu_ride: int
+    menu_quit: int
+    pause: ptr
+    pause_resume: int
+    pause_again: int
+    pause_menu: int
+    pause_quit: int
+    end: ptr
+    end_kick: int
+    end_title: int
+    end_cause: int
+    end_stars: int
+    end_grade: int
+    end_tip: int
+    end_open: int
+    end_best: int
+    end_l1: int
+    end_l2: int
+    end_l3: int
+    end_menu: int
+    end_again: int
+    end_next: int
+    // what the frame's clicks asked for
+    want_ride: int           // a beach to ride (-1 none)
+    want_again: bool
+    want_next: bool
+    want_menu: bool
+    want_quit: bool
+    kit_changed: bool
+}
+
+sea_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.0, 0.08, 0.12, 0.30),
+        panel: hud.rgba(0.03, 0.16, 0.21, 0.94),
+        panel_line: hud.rgba(0.62, 0.97, 1.0, 0.45),
+        face: hud.rgba(0.07, 0.30, 0.38, 1.0),
+        face_hover: hud.rgba(0.10, 0.42, 0.52, 1.0),
+        face_down: hud.rgba(0.04, 0.20, 0.26, 1.0),
+        text: hud.rgba(0.95, 0.99, 1.0, 1.0),
+        text_dim: hud.rgba(0.66, 0.86, 0.90, 1.0),
+        accent: hud.rgba(1.0, 0.82, 0.40, 1.0),
+        field: hud.rgba(0.02, 0.10, 0.14, 1.0)
+    }
+}
+
+cream() -> Vec4 { return hud.rgba(0.95, 0.99, 1.0, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.66, 0.86, 0.90, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.69, 0.18, 1.0) }
+off() -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, 0.20) }
+
+pip_colour(p: int) -> Vec4 {
+    if p <= 1 { return hud.rgba(0.247, 0.722, 0.678, 1.0) }
+    if p == 2 { return hud.rgba(0.388, 0.812, 0.561, 1.0) }
+    if p == 3 { return hud.rgba(1.0, 0.769, 0.302, 1.0) }
+    if p == 4 { return hud.rgba(1.0, 0.541, 0.239, 1.0) }
+    return hud.rgba(1.0, 0.365, 0.365, 1.0)
+}
+
+// A beach's card in the list.
+draw_card(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    sc = context as *Screens
+    rc = sc.rec as *Record
+    s = hud.px(o, 1.0)
+    b = beaches.get(row)
+    open = record.unlocked(rc, row)
+    face = hud.rgba(0.06, 0.27, 0.34, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.09, 0.38, 0.47, 1.0) }
+    if row == sc.pick { face = hud.rgba(0.11, 0.44, 0.52, 1.0) }
+    if !open { face = hud.rgba(0.05, 0.17, 0.21, 1.0) }
+    hud.round_rect(o, x, y, w, h, 8.0 * s, face)
+    p = beaches.pips(row)
+    hud.round_rect(o, x, y, 6.0 * s, h, 3.0 * s, pip_colour(p))
+    if row == sc.pick { hud.rect_outline(o, x, y, w, h, 2.0 * s, gold()) }
+    nc = cream()
+    if !open { nc = hud.rgba(0.5, 0.62, 0.66, 1.0) }
+    head = "BEACH ${row + 1}"
+    if b.endless { head = "BONUS MODE" }
+    if b.jam { head = "CHALLENGE MODE" }
+    _a = hud.text(o, x + 18.0 * s, y + 6.0 * s, 13.0 * s, head, dim())
+    _b = hud.text(o, x + 18.0 * s, y + 22.0 * s, 19.0 * s, b.name, nc)
+    k = 0
+    while k < 5 {
+        c = off()
+        if k < p { c = pip_colour(p) }
+        hud.circle(o, x + w - 96.0 * s + (k as float) * 14.0 * s, y + 14.0 * s, 4.5 * s, hud.style(c))
+        k = k + 1
+    }
+    if !open {
+        _c = hud.text(o, x + 18.0 * s, y + 46.0 * s, 13.0 * s, "locked - ${record.lock_words(rc, row)}", dim())
+        return
+    }
+    line = "${b.sub}  -  ${num.round(b.len)} m"
+    if b.endless || b.jam { line = b.sub }
+    _d = hud.text(o, x + 18.0 * s, y + 46.0 * s, 13.0 * s, line, dim())
+    st = record.stars(rc, row)
+    k = 0
+    while k < 3 {
+        c = off()
+        if k < st { c = gold() }
+        hud.circle(o, x + w - 96.0 * s + (k as float) * 22.0 * s, y + 40.0 * s, 7.0 * s, hud.style(c))
+        k = k + 1
+    }
+    bs = record.best(rc, row)
+    best = "not ridden"
+    if bs > 0 { best = "best ${num.thousands(bs)}" }
+    _e = hud.text_box(o, x, y + 52.0 * s, w - 14.0 * s, 16.0 * s, best, dim(), hud.ALIGN_RIGHT)
+}
+
+screens(e: *Engine, rc: *Record) -> *Screens {
+    sc = heap.new(Screens)
+    sc.rec = rc as ptr
+    sc.pick = record.first(rc)
+    sc.want_ride = 0 - 1
+    menu.set_theme(engine.engine_menus(e), sea_theme())
+
+    m = menu.menu_new("menu")
+    menu.set_closable(m, false)
+    menu.set_panel(m, hud.CENTRE, 0.0, 0.0, 600.0, 690.0)
+    _t1 = menu.label(m, "SURF RUSH", hud.CENTRE, 0.0, 0.0 - 306.0, 560.0, 56.0)
+    _t2 = menu.label(m, "carve the face, launch off the lip, ride the barrel", hud.CENTRE, 0.0, 0.0 - 266.0, 560.0, 28.0)
+    _t3 = menu.label(m, "A / D carve   W pump   S duck   Space launch   R again   Esc menu", hud.CENTRE, 0.0, 0.0 - 238.0, 560.0, 28.0)
+    sc.menu_stars = menu.label(m, "", hud.CENTRE, 0.0, 0.0 - 212.0, 560.0, 26.0)
+    sc.menu_list = menu.scroll_list(m, hud.CENTRE, 0.0, 0.0 - 36.0, 560.0, 320.0) {
+        rows(beaches.LEVELS, 72.0)
+        gap(4.0)
+        draw_rows(draw_card, sc as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+    } as ptr
+    sc.menu_board = menu.button(m, "", hud.CENTRE, 0.0 - 140.0, 150.0, 270.0, 36.0)
+    sc.menu_suit = menu.button(m, "", hud.CENTRE, 140.0, 150.0, 270.0, 36.0)
+    sc.menu_pro = menu.button(m, "", hud.CENTRE, 0.0, 196.0, 270.0, 36.0)
+    sc.menu_pro_line = menu.label(m, "", hud.CENTRE, 0.0, 230.0, 560.0, 24.0)
+    sc.menu_ride = menu.button(m, "RIDE", hud.CENTRE, 0.0 - 70.0, 284.0, 240.0, 46.0)
+    sc.menu_quit = menu.button(m, "Quit", hud.CENTRE, 170.0, 284.0, 120.0, 46.0)
+    sc.menu = m as ptr
+
+    p = menu.menu_new("pause")
+    menu.set_panel(p, hud.CENTRE, 0.0, 0.0, 340.0, 300.0)
+    _p = menu.label(p, "PAUSED", hud.CENTRE, 0.0, 0.0 - 118.0, 300.0, 34.0)
+    sc.pause_resume = menu.button(p, "Resume", hud.CENTRE, 0.0, 0.0 - 62.0, 240.0, 38.0)
+    sc.pause_again = menu.button(p, "Ride again  (R)", hud.CENTRE, 0.0, 0.0 - 16.0, 240.0, 38.0)
+    sc.pause_menu = menu.button(p, "Beaches  (Esc)", hud.CENTRE, 0.0, 30.0, 240.0, 38.0)
+    sc.pause_quit = menu.button(p, "Quit", hud.CENTRE, 0.0, 76.0, 240.0, 38.0)
+    sc.pause = p as ptr
+
+    en = menu.menu_new("results")
+    menu.set_closable(en, false)
+    menu.set_panel(en, hud.CENTRE, 0.0, 0.0, 780.0, 600.0)
+    sc.end_kick = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 264.0, 740.0, 28.0)
+    sc.end_title = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 220.0, 740.0, 60.0)
+    sc.end_cause = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 176.0, 740.0, 28.0)
+    sc.end_stars = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 136.0, 740.0, 40.0)
+    sc.end_grade = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 92.0, 740.0, 34.0)
+    sc.end_tip = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 58.0, 740.0, 26.0)
+    sc.end_open = menu.label(en, "", hud.CENTRE, 0.0, 0.0 - 26.0, 740.0, 26.0)
+    sc.end_best = menu.label(en, "", hud.CENTRE, 0.0, 6.0, 740.0, 26.0)
+    sc.end_l1 = menu.label(en, "", hud.CENTRE, 0.0, 52.0, 740.0, 34.0)
+    sc.end_l2 = menu.label(en, "", hud.CENTRE, 0.0, 94.0, 740.0, 28.0)
+    sc.end_l3 = menu.label(en, "", hud.CENTRE, 0.0, 128.0, 740.0, 28.0)
+    sc.end_menu = menu.button(en, "Beaches", hud.CENTRE, 0.0 - 230.0, 232.0, 200.0, 44.0)
+    sc.end_again = menu.button(en, "Again  (R)", hud.CENTRE, 0.0, 232.0, 200.0, 44.0)
+    sc.end_next = menu.button(en, "Next beach", hud.CENTRE, 230.0, 232.0, 200.0, 44.0)
+    sc.end = en as ptr
+    return sc
+}
+
+open(m: ptr, e: *Engine, focus: int) {
+    menus = engine.engine_menus(e)
+    if menu.top(menus) == (m as *Menu) { return }
+    menu.push(menus, m as *Menu)
+    menu.set_focus(m as *Menu, focus)
+}
+
+// The labels that follow the record: stars, the kit, PRO.
+refresh(sc: *Screens) {
+    rc = sc.rec as *Record
+    m = sc.menu as *Menu
+    menu.set_label(m, sc.menu_stars, "stars ${record.total_stars(rc)} / ${beaches.LEVELS * 3}   -   beach ${sc.pick + 1}: ${beaches.get(sc.pick).name}")
+    menu.set_label(m, sc.menu_board, "Board: ${beaches.board(rc.board).name}")
+    menu.set_label(m, sc.menu_suit, "Wetsuit: ${beaches.suit(rc.suit).name}")
+    if record.pro_open(rc) {
+        if rc.pro {
+            menu.set_label(m, sc.menu_pro, "PRO MODE - ON")
+            menu.set_label(m, sc.menu_pro_line, "hazards x1.35 - score x1.7 - +1 star for finishing")
+        } else {
+            menu.set_label(m, sc.menu_pro, "PRO MODE - off")
+            menu.set_label(m, sc.menu_pro_line, "turn it on for a harder, richer ride")
+        }
+    } else {
+        menu.set_label(m, sc.menu_pro, "PRO MODE - locked")
+        menu.set_label(m, sc.menu_pro_line, "earn ${beaches.PRO_NEED} stars to unlock")
+    }
+}
+
+open_menu(sc: *Screens, e: *Engine) {
+    refresh(sc)
+    open(sc.menu, e, sc.menu_ride)
+}
+
+open_pause(sc: *Screens, e: *Engine) {
+    if menu.is_open(engine.engine_menus(e)) { return }
+    open(sc.pause, e, sc.pause_resume)
+}
+
+close_all(e: *Engine) {
+    menus = engine.engine_menus(e)
+    while menu.is_open(menus) { _p = menu.pop(menus) }
+}
+
+// The results panel for a finished ride.
+open_end(sc: *Screens, e: *Engine, r: *Ride, li: int, stars: int, res: *Result) {
+    m = sc.end as *Menu
+    b = beaches.get(li)
+    sc_ = game.whole(r)
+    en = b.endless
+    win = r.won
+    kick = "BEACH ${li + 1}  -  ${b.name}"
+    if en { kick = "BONUS MODE  -  ${b.name}" }
+    if r.pro { kick = "${kick}  -  PRO" }
+    menu.set_label(m, sc.end_kick, kick)
+    title = "Wiped Out"
+    if en {
+        if stars == 3 { title = "Legend of the Reef" } else if stars == 2 { title = "Heavy Set" } else if stars == 1 { title = "Score Posted" }
+    } else if win {
+        title = "Session Logged"
+        if stars == 3 { title = "Perfect Wave" } else if stars == 2 { title = "Clean Set" }
+    }
+    menu.set_label(m, sc.end_title, title)
+    cause = r.reason
+    if en {
+        if stars < 3 { cause = "${stars} stars  -  3 stars at ${num.thousands(b.star3)}" } else { cause = "top score on the board" }
+    } else if win {
+        if ride.goals_met(r) { cause = "every objective cleared" } else { cause = "you made the beach - goals missed" }
+    } else if b.len > 0.0 {
+        cause = "${r.reason}  -  ${ride.short_of(r)}  -  ${num.round(r.dist / b.len * 100.0)}% of the beach"
+    }
+    menu.set_label(m, sc.end_cause, cause)
+    st = ""
+    k = 0
+    while k < 3 {
+        if k < stars { st = "${st} * " } else { st = "${st} . " }
+        k = k + 1
+    }
+    menu.set_label(m, sc.end_stars, "${stars} OF 3 STARS")
+    share = ride.grade_share(r)
+    menu.set_label(m, sc.end_grade, "WAVE GRADE  ${ride.grade_letter(share)}   -   ${num.round(share * 100.0)}%")
+    menu.set_label(m, sc.end_tip, ride.coaching(r))
+    op = ""
+    if res.opened != "" { op = "UNLOCKED - ${res.opened}" }
+    menu.set_label(m, sc.end_open, op)
+    best = ""
+    if res.new_best && sc_ > 200 {
+        best = "FIRST RUN - score set"
+        if res.prev_best > 0 { best = "NEW BEST - beat ${num.thousands(res.prev_best)}" }
+    } else if !en && res.prev_best > 0 {
+        best = "best on this beach: ${num.thousands(res.prev_best)}"
+    }
+    menu.set_label(m, sc.end_best, best)
+    menu.set_label(m, sc.end_l1, "SCORE ${num.thousands(sc_)}    ${num.round(r.dist)} m ridden    top speed ${num.round(r.top_speed)} m/s")
+    menu.set_label(m, sc.end_l2, "tricks ${r.tricks}   tubes ${r.tubes}   close calls ${r.near_misses}   best chain x${r.chain_best}   best combo x${r.best_combo}   stomps ${r.stomps}")
+    l3 = "shells ${r.shells_got}   gates ${r.gates}   pockets ${r.pockets}   best flow ${r.flow_best}   rips ${r.rips_escaped}   pearls ${r.pearls_got}   sections ${r.sec_bonus}/${game.leg_count(r)}"
+    if r.surges > 0 { l3 = "${l3}   close-outs ${r.surges}" }
+    if r.ramps > 0 { l3 = "${l3}   kickers ${r.ramps}" }
+    if r.hunters > 0 { l3 = "${l3}   hunters ${r.hunters}" }
+    if r.hoops > 0 { l3 = "${l3}   hoops ${r.hoops}" }
+    if r.spouts > 0 { l3 = "${l3}   spouts ${r.spouts}" }
+    menu.set_label(m, sc.end_l3, l3)
+    menu.push(engine.engine_menus(e), m)
+    has_next = win && !en && li < beaches.LEVELS - 1 && !beaches.get(li + 1).endless
+    menu.set_focus(m, sc.end_again)
+    if has_next { menu.set_focus(m, sc.end_next) }
+}
+
+// ── Reading them ───────────────────────────────────────────────────────
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+top_is(e: *Engine, m: ptr) -> bool { return menu.top(engine.engine_menus(e)) == (m as *Menu) }
+
+clicked(menus: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(menus) == m && menu.activated(m, id) }
+
+// The next board (or wetsuit) the stars have opened after `i`.
+next_open(rc: *Record, i: int, n: int, boards: bool) -> int {
+    k = 1
+    while k <= n {
+        j = (i + k) % n
+        if boards && record.board_open(rc, j) { return j }
+        if !boards && record.suit_open(rc, j) { return j }
+        k = k + 1
+    }
+    return i
+}
+
+// The frame's clicks, left in the want_ fields.
+update(sc: *Screens, e: *Engine) {
+    menus = engine.engine_menus(e)
+    rc = sc.rec as *Record
+    sc.want_ride = 0 - 1
+    sc.want_again = false
+    sc.want_next = false
+    sc.want_menu = false
+    sc.want_quit = false
+    sc.kit_changed = false
+    m = sc.menu as *Menu
+    if top_is(e, sc.menu) {
+        picked = menu.picked(sc.menu_list as *Scroll)
+        if picked >= 0 && record.unlocked(rc, picked) {
+            if picked == sc.pick {
+                _a = menu.pop(menus)
+                sc.want_ride = picked
+            } else {
+                sc.pick = picked
+                rc.pick = picked
+                refresh(sc)
+            }
+        }
+    }
+    if clicked(menus, m, sc.menu_ride) {
+        _b = menu.pop(menus)
+        sc.want_ride = sc.pick
+    }
+    if clicked(menus, m, sc.menu_board) {
+        rc.board = next_open(rc, rc.board, 4, true)
+        sc.kit_changed = true
+        refresh(sc)
+    }
+    if clicked(menus, m, sc.menu_suit) {
+        rc.suit = next_open(rc, rc.suit, 3, false)
+        sc.kit_changed = true
+        refresh(sc)
+    }
+    if clicked(menus, m, sc.menu_pro) && record.pro_open(rc) {
+        rc.pro = !rc.pro
+        refresh(sc)
+    }
+    if clicked(menus, m, sc.menu_quit) { sc.want_quit = true }
+    pm = sc.pause as *Menu
+    if clicked(menus, pm, sc.pause_resume) { _c = menu.pop(menus) }
+    if clicked(menus, pm, sc.pause_again) {
+        _d = menu.pop(menus)
+        sc.want_again = true
+    }
+    if clicked(menus, pm, sc.pause_menu) {
+        _e = menu.pop(menus)
+        sc.want_menu = true
+    }
+    if clicked(menus, pm, sc.pause_quit) { sc.want_quit = true }
+    em = sc.end as *Menu
+    if clicked(menus, em, sc.end_next) {
+        _f = menu.pop(menus)
+        sc.want_next = true
+    }
+    if clicked(menus, em, sc.end_again) {
+        _g = menu.pop(menus)
+        sc.want_again = true
+    }
+    if clicked(menus, em, sc.end_menu) {
+        _h = menu.pop(menus)
+        sc.want_menu = true
+    }
+}
