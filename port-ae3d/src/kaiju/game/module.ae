@@ -1,0 +1,143 @@
+// kaiju.game: the frame. The run (kaiju.world and its rules), the city,
+// the monster, the army and the street life drawn, the light and dirt of
+// what happens, the lens, the HUD and the screens, the save and the sound,
+// joined; and what the keys, the autopilot or a demo asked for.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import kit.juice
+import kit.juice (KitJuice)
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run, Brute, Breath, Fire)
+import kaiju.brute
+import kaiju.brute (Intent)
+import kaiju.rampage
+import kaiju.controls
+import kaiju.skyline
+import kaiju.skyline (Skyline)
+import kaiju.mood
+import kaiju.mood (Mood)
+import kaiju.monster
+import kaiju.monster (Monster)
+import kaiju.lens
+import kaiju.lens (Lens)
+import kaiju.bot
+import kaiju.bot (Bot)
+
+struct Game {
+    engine: ptr
+    run: ptr                // *Run
+    sky: ptr                // *Skyline
+    mood: ptr               // *Mood
+    beast: ptr              // *Monster
+    lens: ptr               // *Lens
+    bot: ptr                // *Bot
+    level: int
+    real: float
+    time: float
+    scripted: bool
+    autopilot: bool
+    seed: int
+    log: bool
+}
+
+game_new() -> *Game {
+    g = heap.new(Game)
+    g.level = core.env_int("KAIJU_LEVEL", 1) - 1
+    if g.level < 0 { g.level = 0 }
+    if g.level >= cities.CITIES { g.level = cities.CITIES - 1 }
+    g.scripted = core.env_int("AE3D_FRAMES", 0) > 0
+    g.autopilot = core.env_int("KAIJU_BOT", 0) != 0
+    g.seed = core.env_int("KAIJU_SEED", 1)
+    g.log = core.env_int("KAIJU_LOG", 0) != 0
+    return g
+}
+
+setup(g: *Game, e: *Engine) {
+    g.engine = e as ptr
+    engine.engine_set_camera_input(e, false)
+    engine.engine_set_fixed_step(e, 1.0 / 120.0)
+    controls.bind(engine.engine_input(e))
+}
+
+start(g: *Game, e: *Engine) {
+    g.mood = mood.mood(e) as ptr
+    g.sky = skyline.build(e) as ptr
+    g.beast = monster.monster(e, core.env_int("KAIJU_SKIN", 0)) as ptr
+    g.lens = lens.lens_new() as ptr
+    g.bot = bot.bot_new(g.seed * 13 + 1) as ptr
+    begin(g, e, g.level)
+}
+
+begin(g: *Game, e: *Engine, lv: int) {
+    w = world.run_new(lv, 1, g.seed * 7919 + lv)
+    g.run = w as ptr
+    g.level = lv
+    c = world.city(w)
+    mood.sky(g.mood as *Mood, e, c.sky)
+    skyline.lay(g.sky as *Skyline, w, e)
+    (g.lens as *Lens).snap = true
+    if g.log { println("kaiju: city ${lv + 1} ${c.name}: ${w.total} blocks, target ${w.target}, ${w.time_left} s") }
+}
+
+asked(g: *Game, e: *Engine, rdt: float) -> Intent {
+    keys = engine.engine_input(e)
+    it = brute.intent_none()
+    if !g.scripted {
+        it.ix = input.axis(keys, "walk_x")
+        it.iz = input.axis(keys, "walk_z")
+        it.leap = input.pressed(keys, "leap")
+        it.leap_held = input.held(keys, "leap")
+        it.rush = input.pressed(keys, "rush")
+        it.breath = input.pressed(keys, "breath")
+        it.breath_held = input.held(keys, "breath")
+        it.latch = input.pressed(keys, "latch")
+        it.roar = input.pressed(keys, "roar")
+        it.fury = input.pressed(keys, "fury")
+    }
+    if g.autopilot { it = bot.drive(g.bot as *Bot, g.run as *Run, rdt, it) }
+    return it
+}
+
+frame(g: *Game, e: *Engine, delta: float) {
+    rdt = delta
+    if rdt > 0.05 { rdt = 0.05 }
+    g.real = g.real + rdt
+    w = g.run as *Run
+    it = asked(g, e, rdt)
+    dt = rampage.step(w, it, rdt)
+    g.time = g.time + dt
+    j = world.fx(w)
+    v = g.lens as *Lens
+    lens.follow(v, w, rdt, juice.sway(j))
+    lens.apply(v, engine.engine_camera(e))
+    m = g.beast as *Monster
+    monster.pose(m, w, g.time, dt, 0)
+    monster.draw(m, w, g.time)
+    skyline.frame(g.sky as *Skyline, w)
+    p = world.brute(w)
+    fx = 0.0
+    fz = 0.0
+    nf = list.size(w.fires)
+    if nf > 0 {
+        f = list.get_raw(w.fires, ((g.time * 3.0) as int) % nf) as *Fire
+        fx = f.x
+        fz = f.z
+    }
+    mood.frame(g.mood as *Mood, p.x, p.y, p.z, v.px, v.pz, fx, fz, nf, g.time, false)
+    juice.settle(j, rdt)
+    if g.log && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
+        println("  t=${g.real} kaiju ${p.x},${p.z} hp ${p.hp} flattened ${w.destroyed}/${w.target} money ${w.money} combo ${w.combo} time ${w.time_left} won ${w.won} lost ${w.lost}")
+    }
+    world.clear_blasts(w)
+    juice.clear(j)
+}
+
+finish(g: *Game, e: *Engine) {
+    w = g.run as *Run
+    if g.log && w != null { println("kaiju: city ${w.lv + 1} flattened ${w.destroyed}/${w.target} money ${w.money} kills ${w.kills} won ${w.won} lost ${w.lost}") }
+    _e = e
+}

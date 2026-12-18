@@ -1,0 +1,310 @@
+// kaiju.art: every picture of the toy city, painted in code (the original
+// drew them on a 2D canvas): the facade tile (one floor by one window bay,
+// white so a block's own colour tints it; a dusk one with amber glass), the
+// lit windows for dusk and night (only the glass, the rest see-through), the
+// asphalt, the plaza's paving, the soft dark pool under a block, a scorch,
+// the barrage's hazard plate, the monster's hide.
+//
+// kit.paint's strokes where they do; the shapes a stroke cannot draw (a
+// window's glass, a cut-out's alpha, a hide's scale rows) are painted pixel
+// by pixel on a kit.paint draft and registered with paint.register.
+
+import kit.paint
+import kit.paint (KitCanvas)
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern floor(x: float) -> float
+
+const FACADE = "kaiju://facade"
+const FACADE_DUSK = "kaiju://facade-dusk"
+const WINDOWS = "kaiju://windows"
+const WINDOWS_WARM = "kaiju://windows-warm"
+const ASPHALT = "kaiju://asphalt"
+const PAVING = "kaiju://paving"
+const POOL = "kaiju://pool"
+const SCORCH = "kaiju://scorch"
+const HAZARD = "kaiju://hazard"
+const HIDE = "kaiju://hide"
+const LOT = "kaiju://lot"
+const GRASS = "kaiju://grass"
+const DASH = "kaiju://dash"
+
+var g_done = false
+
+chan(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// Pixel (x, y) set (r, g, b, a), all 0..1.
+put(c: *KitCanvas, x: int, y: int, r: float, g: float, b: float, a: float) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return }
+    px = c.px as float[]
+    o = (y * c.w + x) * 4
+    px[o] = r
+    px[o + 1] = g
+    px[o + 2] = b
+    px[o + 3] = a
+}
+
+// A rectangle in pixels blended toward a colour by `amount`.
+box(c: *KitCanvas, x0: int, y0: int, x1: int, y1: int, hex: int, amount: float) {
+    px = c.px as float[]
+    y = y0
+    while y < y1 {
+        x = x0
+        while x < x1 {
+            if x >= 0 && y >= 0 && x < c.w && y < c.h {
+                o = (y * c.w + x) * 4
+                px[o] = px[o] + (chan(hex, 16) - px[o]) * amount
+                px[o + 1] = px[o + 1] + (chan(hex, 8) - px[o + 1]) * amount
+                px[o + 2] = px[o + 2] + (chan(hex, 0) - px[o + 2]) * amount
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A vertical gradient in a rectangle, top colour to bottom colour.
+ramp(c: *KitCanvas, x0: int, y0: int, x1: int, y1: int, top: int, mid: int, bottom: int) {
+    y = y0
+    while y < y1 {
+        t = ((y - y0) as float) / ((y1 - y0) as float)
+        r = 0.0
+        g = 0.0
+        b = 0.0
+        if t < 0.45 {
+            q = t / 0.45
+            r = chan(top, 16) + (chan(mid, 16) - chan(top, 16)) * q
+            g = chan(top, 8) + (chan(mid, 8) - chan(top, 8)) * q
+            b = chan(top, 0) + (chan(mid, 0) - chan(top, 0)) * q
+        } else {
+            q = (t - 0.45) / 0.55
+            r = chan(mid, 16) + (chan(bottom, 16) - chan(mid, 16)) * q
+            g = chan(mid, 8) + (chan(bottom, 8) - chan(mid, 8)) * q
+            b = chan(mid, 0) + (chan(bottom, 0) - chan(mid, 0)) * q
+        }
+        x = x0
+        while x < x1 {
+            put(c, x, y, r, g, b, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// R12: the facade, value-structured: pale piers at the edges, a slab band
+// under the window, a recessed glass bay with a sky glint. White, so the
+// block's colour is the instance's. R17: near-neutral glass, so the
+// palette shows.
+facade(name: string, dusk: bool) {
+    s = 64
+    c = paint.draft(s, s) {
+        fill(0xffffff)
+        speckle(0.08, 3)
+    }
+    // the piers
+    box(c, 0, 0, 4, s, 0xffffff, 0.95)
+    box(c, s - 4, 0, s, s, 0xffffff, 0.95)
+    box(c, 4, 0, 6, s, 0xd8d8d8, 0.6)
+    box(c, s - 6, 0, s - 4, s, 0xd8d8d8, 0.6)
+    // the spandrel (the floor's slab), at the foot of the tile
+    box(c, 0, s - 9, s, s, 0xe4e4e4, 1.0)
+    box(c, 0, s - 9, s, s - 8, 0xaaaaaa, 1.0)
+    box(c, 0, s - 2, s, s, 0xbcbcbc, 1.0)
+    // the recessed window: reveal, frame, glass
+    x0 = 9
+    y0 = 7
+    x1 = s - 9
+    y1 = s - 15
+    box(c, x0 - 2, y0 - 2, x1 + 2, y1 + 2, 0x8e8b86, 1.0)
+    if dusk {
+        box(c, x0 - 1, y0 - 1, x1 + 1, y1 + 1, 0x3a3038, 1.0)
+        ramp(c, x0, y0, x1, y1, 0xf0d3ad, 0xa8836a, 0x3d3440)
+    } else {
+        box(c, x0 - 1, y0 - 1, x1 + 1, y1 + 1, 0x4a4f56, 1.0)
+        ramp(c, x0, y0, x1, y1, 0xe6eaec, 0x9aa4ab, 0x525a62)
+    }
+    // a slanted glint across the glass
+    y = y0
+    while y < y1 {
+        t = ((y1 - y) as float) / ((y1 - y0) as float)
+        gx = x0 + (t * 10.0) as int
+        box(c, gx, y, gx + 7, y + 1, 0xffffff, 0.3)
+        y = y + 1
+    }
+    // the mullion and the frame's highlight; the sill's shadow
+    box(c, s / 2 - 1, y0, s / 2 + 1, y1, 0xf4f4f4, 1.0)
+    box(c, x0 - 2, y0 - 2, x1 + 2, y0 - 1, 0xffffff, 1.0)
+    box(c, x0 - 3, y1 + 2, x1 + 3, y1 + 4, 0x000000, 0.22)
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// The lit glass alone (R12: inset, so the piers and slabs stay): opaque in
+// the window, see-through elsewhere, for a cut-out glow over the facade.
+windows(name: string, warm: bool) {
+    s = 64
+    c = paint.draft(s, s) {
+        clear(0x000000)
+    }
+    x0 = 13
+    y0 = 11
+    x1 = s - 13
+    y1 = s - 18
+    y = y0
+    while y < y1 {
+        t = ((y - y0) as float) / ((y1 - y0) as float)
+        r = 0.0
+        g = 0.0
+        b = 0.0
+        if warm {
+            r = 1.0
+            g = 0.83 + (0.60 - 0.83) * t
+            b = 0.54 + (0.24 - 0.54) * t
+        } else {
+            r = 0.75 + (0.44 - 0.75) * t
+            g = 0.89 + (0.75 - 0.89) * t
+            b = 1.0 + (0.91 - 1.0) * t
+        }
+        x = x0
+        while x < x1 {
+            k = 1.0
+            if x >= s / 2 - 1 && x < s / 2 + 1 { k = 0.65 }
+            put(c, x, y, r * k, g * k, b * k, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// A radial pool: `rgb` at the middle fading out, the alpha (1 - t)^pow.
+pool(name: string, hex: int, middle: float, power: float) {
+    s = 64
+    c = paint.draft(s, s) {
+        clear(0x000000)
+    }
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = ((x as float) + 0.5 - 32.0) / 31.0
+            dy = ((y as float) + 0.5 - 32.0) / 31.0
+            t = sqrt(dx * dx + dy * dy)
+            a = 0.0
+            if t < 1.0 { a = pow(1.0 - t, power) * middle }
+            put(c, x, y, chan(hex, 16), chan(hex, 8), chan(hex, 0), a)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// R18: the barrage zone, a hatched danger plate (diagonal stripes in a disc).
+hazard(name: string) {
+    s = 128
+    c = paint.draft(s, s) {
+        clear(0xff4620)
+    }
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            dx = (x as float) + 0.5 - 64.0
+            dy = (y as float) + 0.5 - 64.0
+            d = sqrt(dx * dx + dy * dy)
+            if d < 63.0 {
+                stripe = ((x - y + 256) % 21) < 7
+                if stripe {
+                    put(c, x, y, 1.0, 0.59, 0.24, 0.62)
+                } else {
+                    put(c, x, y, 1.0, 0.27, 0.12, 0.24)
+                }
+                if d > 58.0 { put(c, x, y, 1.0, 0.33, 0.15, 0.85) }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// The hide (R22): soft dorsal blotches and rows of scales, white so the
+// skin's colours tint it.
+skin_picture(name: string) {
+    s = 128
+    c = paint.draft(s, s) {
+        fill(0xffffff)
+        blotches(26, 0.09, 0xc8c8c8, 0.45, 5)
+        noise(8, 0xd6d6d6, 0.35, 9)
+    }
+    y = 0
+    while y < s {
+        x = 0
+        while x < s {
+            // offset rows of rounded scales, darker at their lower rim
+            row = y / 8
+            ox = 0
+            if row % 2 == 1 { ox = 4 }
+            fx = (((x + ox) % 8) as float) - 3.5
+            fy = ((y % 8) as float) - 3.5
+            d = sqrt(fx * fx + fy * fy) / 4.0
+            if d > 0.82 {
+                px = c.px as float[]
+                o = (y * s + x) * 4
+                px[o] = px[o] * 0.86
+                px[o + 1] = px[o + 1] * 0.86
+                px[o + 2] = px[o + 2] * 0.86
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    paint.register(c, name)
+    paint.discard(c)
+}
+
+// Every picture once.
+common() {
+    if g_done { return }
+    g_done = true
+    facade(FACADE, false)
+    facade(FACADE_DUSK, true)
+    windows(WINDOWS, false)
+    windows(WINDOWS_WARM, true)
+    _a = paint.picture(ASPHALT, 128, 128) {
+        fill(0x43474f)
+        speckle(0.30, 4)
+        noise(16, 0x2a2c33, 0.25, 7)
+        stripes(2, 0.08, 0x1c1e24, 0.18)
+    }
+    _p = paint.picture(PAVING, 256, 256) {
+        fill(0xb8b1a0)
+        blotches(80, 0.03, 0xa39a86, 0.5, 5)
+        speckle(0.15, 3)
+        ring(0.20, 0.215, 0x605a50, 0.55)
+        ring(0.42, 0.435, 0x605a50, 0.55)
+        ring(0.64, 0.655, 0x605a50, 0.55)
+        ring(0.86, 0.875, 0x605a50, 0.55)
+    }
+    _l = paint.picture(LOT, 128, 128) {
+        fill(0xa9a596)
+        speckle(0.12, 6)
+        noise(6, 0x8f8a7c, 0.3, 2)
+    }
+    _g = paint.picture(GRASS, 128, 128) {
+        fill(0x7fb257)
+        blotches(40, 0.08, 0x6a9c48, 0.5, 3)
+        speckle(0.10, 8)
+    }
+    pool(POOL, 0x101622, 1.0, 1.6)
+    pool(SCORCH, 0x221b16, 0.95, 0.8)
+    hazard(HAZARD)
+    skin_picture(HIDE)
+}

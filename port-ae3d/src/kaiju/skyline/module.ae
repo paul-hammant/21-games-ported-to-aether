@@ -1,0 +1,511 @@
+// kaiju.skyline: the toy city drawn. The ground, the road grid (one
+// asphalt sheet, the dashes and the zebra crossings as instances), the block
+// pads (concrete lots and park lawns), the paved spawn plaza with its
+// fountain, bollards, lamps and benches, the boundary hedge, the ring of
+// hills, the park trees, the street lamps after dark; and every block as a
+// handful of shared instanced solids (R8/R16/R17: the facade, a roof cap, a
+// podium step, a shopfront band and an awning, an antenna, roof AC units,
+// a soft dark pool under it), a block's wobble, white hit-flash, collapse
+// (it sinks to a stump and tips) and the lens's sinking. The rubble mounds,
+// scorches and street rings it leaves are kaiju.blasts'.
+//
+// The facade is mapped from the world (triplanar), so every block's windows
+// are the same world size (the original's per-instance uv patch, R8).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool, KitModel)
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run, Block, Tree, Park)
+import kaiju.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const MOST = 170            // blocks a city has at the most (135 is the original's most)
+const PADS = 81
+const TREES = 80
+
+struct Skyline {
+    facade: ptr             // *KitPool, each a block's part
+    roof: ptr
+    podium: ptr
+    shop: ptr
+    awning: ptr
+    antenna: ptr
+    ac: ptr                 // two a block
+    pool: ptr
+    pads: ptr
+    trunks: ptr
+    leaves: ptr
+    lamps: ptr              // the street lamps' posts
+    heads: ptr              // and their heads, lit after dark
+    hills: ptr
+    sky: int
+    count: int
+    trees: int
+    lamp_count: int
+}
+
+lin(hex: int, shift: int) -> float { return parts.channel(hex, shift) }
+
+// A colour toward another by t (sRGB hex both), times k.
+mix_hex(a: int, b: int, t: float, k: float) -> int {
+    r = (((a >> 16) & 255) as float * (1.0 - t) + ((b >> 16) & 255) as float * t) * k
+    g = (((a >> 8) & 255) as float * (1.0 - t) + ((b >> 8) & 255) as float * t) * k
+    bb = ((a & 255) as float * (1.0 - t) + (b & 255) as float * t) * k
+    return (clamp_byte(r) << 16) | (clamp_byte(g) << 8) | clamp_byte(bb)
+}
+
+clamp_byte(v: float) -> int {
+    i = (v + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+pool_of(e: *Engine, name: string, mesh: *Model, most: int) -> *KitPool { return parts.pool(e, name, mesh, most) }
+
+build(e: *Engine) -> *Skyline {
+    art.common()
+    s = heap.new(Skyline)
+    ground(e)
+    roads(e)
+    plaza(e)
+    hedge(e)
+    // the blocks' solids
+    fac = loader.cube(1.0)
+    s.facade = pool_of(e, "Facades", fac, MOST) as ptr
+    core.model_set_texture(fac, art.FACADE)
+    core.model_set_triplanar(fac, 3.4)
+    core.model_set_pbr(fac, 0.05, 0.7)
+    s.roof = pool_of(e, "Roof caps", loader.cube(1.0), MOST) as ptr
+    s.podium = pool_of(e, "Podiums", loader.cube(1.0), MOST) as ptr
+    shop = loader.cube(1.0)
+    s.shop = pool_of(e, "Shopfronts", shop, MOST) as ptr
+    core.model_set_pbr(shop, 0.55, 0.18)
+    s.awning = pool_of(e, "Awnings", loader.cube(1.0), MOST) as ptr
+    ant = loader.cube(1.0)
+    s.antenna = pool_of(e, "Antennas", ant, MOST) as ptr
+    core.model_set_pbr(ant, 0.5, 0.45)
+    s.ac = pool_of(e, "Roof units", loader.cube(1.0), MOST * 2) as ptr
+    pl = shapes.slab(1.0, 1.0, 1.0, 1.0)
+    core.model_set_name(pl, "Block pools")
+    core.model_matte(pl, 1.0, 1.0, 1.0)
+    core.model_set_texture(pl, art.POOL)
+    core.model_set_blend(pl, core.BLEND_ALPHA)
+    core.model_set_alpha(pl, 0.30)
+    core.model_set_casts_shadow(pl, false)
+    s.pool = pool_of(e, "Block pools", pl, MOST) as ptr
+    pad = loader.cube(1.0)
+    s.pads = pool_of(e, "Pads", pad, PADS) as ptr
+    core.model_set_texture(pad, art.LOT)
+    core.model_set_triplanar(pad, 6.0)
+    s.trunks = pool_of(e, "Trunks", shapes.frustum(0.45, 0.6, 2.8, 6), TREES) as ptr
+    s.leaves = pool_of(e, "Leaves", shapes.icosahedron(2.4), TREES) as ptr
+    s.hills = pool_of(e, "Hills", shapes.cone(1.0, 1.0, 7), 64) as ptr
+    hills(s)
+    lamps(s, e)
+    return s
+}
+
+// ── The ground ─────────────────────────────────────────────────────────
+
+ground(e: *Engine) {
+    g = shapes.slab(1400.0, 1400.0, 120.0, 120.0)
+    core.model_set_name(g, "Ground")
+    core.model_matte(g, 1.0, 1.0, 1.0)
+    core.model_set_texture(g, art.GRASS)
+    core.model_set_casts_shadow(g, false)
+    engine.engine_add_model(e, g)
+}
+
+// The grid: ten lanes each way, 11 m wide, one sheet of asphalt; a dash
+// every 13 m down every lane; zebra crossings at every crossing.
+roads(e: *Engine) {
+    span = world.CITY * 2.0 + 30.0
+    sheet = shapes.empty()
+    k = 0
+    while k < world.LANES {
+        l = ((k - 5) as float + 0.5) * world.PITCH
+        shapes.add(sheet, shapes.slab(span, 11.0, span / 12.0, 1.0), core.vec3(0.0, 0.02, l), core.vec3(1.0, 1.0, 1.0), parts.upright())
+        shapes.add(sheet, shapes.slab(11.0, span, 1.0, span / 12.0), core.vec3(l, 0.03, 0.0), core.vec3(1.0, 1.0, 1.0), parts.upright())
+        k = k + 1
+    }
+    m = shapes.done(sheet)
+    core.model_set_name(m, "Roads")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_texture(m, art.ASPHALT)
+    core.model_set_pbr(m, 0.0, 0.92)
+    core.model_set_casts_shadow(m, false)
+    engine.engine_add_model(e, m)
+    // dashes along every lane
+    n = world.LANES * 2 * 21
+    dash = parts.pool(e, "Dashes", shapes.slab(1.0, 1.0, 1.0, 1.0), n)
+    core.model_set_casts_shadow(parts.pool_mesh(dash), false)
+    i = 0
+    k = 0
+    while k < world.LANES {
+        l = ((k - 5) as float + 0.5) * world.PITCH
+        x = 0.0 - world.CITY
+        while x < world.CITY {
+            parts.put(dash, i, core.vec3(x, 0.05, l), core.vec3(2.6, 1.0, 0.5), parts.upright(), 0xf3e6b4)
+            i = i + 1
+            parts.put(dash, i, core.vec3(l, 0.055, x), core.vec3(0.5, 1.0, 2.6), parts.upright(), 0xf3e6b4)
+            i = i + 1
+            x = x + 13.0
+        }
+        k = k + 1
+    }
+    // zebra crossings: seven bars on each of a crossing's four legs
+    zn = world.LANES * world.LANES * 28
+    zeb = parts.pool(e, "Crossings", shapes.slab(1.0, 1.0, 1.0, 1.0), zn)
+    core.model_set_casts_shadow(parts.pool_mesh(zeb), false)
+    i = 0
+    a = 0
+    while a < world.LANES {
+        b = 0
+        while b < world.LANES {
+            x = ((a - 5) as float + 0.5) * world.PITCH
+            z = ((b - 5) as float + 0.5) * world.PITCH
+            j = 0
+            while j < 7 {
+                o = ((j - 3) as float) * 1.3
+                parts.put(zeb, i, core.vec3(x - 7.0, 0.06, z + o), core.vec3(2.6, 1.0, 0.5), parts.upright(), 0xe6ecf4)
+                parts.put(zeb, i + 1, core.vec3(x + 7.0, 0.06, z + o), core.vec3(2.6, 1.0, 0.5), parts.upright(), 0xe6ecf4)
+                parts.put(zeb, i + 2, core.vec3(x + o, 0.06, z - 7.0), core.vec3(0.5, 1.0, 2.6), parts.upright(), 0xe6ecf4)
+                parts.put(zeb, i + 3, core.vec3(x + o, 0.06, z + 7.0), core.vec3(0.5, 1.0, 2.6), parts.upright(), 0xe6ecf4)
+                i = i + 4
+                j = j + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+}
+
+// R18: the plaza the monster always lands in: paving with joint rings, an
+// inlay, a rim, a stepped fountain, ten bollards, four lamps, four benches.
+plaza(e: *Engine) {
+    disc = shapes.disc(13.6, 48)
+    core.model_set_name(disc, "Plaza")
+    core.model_matte(disc, 1.0, 1.0, 1.0)
+    core.model_set_texture(disc, art.PAVING)
+    core.model_set_casts_shadow(disc, false)
+    core.model_set_position(disc, 0.0, 0.30, 0.0)
+    engine.engine_add_model(e, disc)
+    inlay = shapes.ring(5.2, 6.1, 40)
+    core.model_set_name(inlay, "Plaza inlay")
+    core.model_matte(inlay, lin(0x8f8878, 16), lin(0x8f8878, 8), lin(0x8f8878, 0))
+    core.model_set_position(inlay, 0.0, 0.33, 0.0)
+    engine.engine_add_model(e, inlay)
+    rim = shapes.ring(11.4, 12.9, 48)
+    core.model_set_name(rim, "Plaza rim")
+    core.model_matte(rim, lin(0xcdc4ad, 16), lin(0xcdc4ad, 8), lin(0xcdc4ad, 0))
+    core.model_set_position(rim, 0.0, 0.335, 0.0)
+    engine.engine_add_model(e, rim)
+    _f = parts.model(e, "Fountain") {
+        shape(shapes.frustum(3.4, 3.7, 0.7, 20), 0.0, 0.65, 0.0, 1.0, 1.0, 1.0, 0x9d968a)
+        cyl(0.0, 1.0, 0.0, 3.0, 0.2, 0x5fa8d8)
+        shape(shapes.frustum(0.42, 0.6, 2.6, 10), 0.0, 2.2, 0.0, 1.0, 1.0, 1.0, 0x9d968a)
+        shape(shapes.frustum(1.5, 0.7, 0.4, 14), 0.0, 3.5, 0.0, 1.0, 1.0, 1.0, 0x9d968a)
+        k = 0
+        while k < 10 {
+            a = (k as float) / 10.0 * 6.283
+            shape(shapes.frustum(0.34, 0.42, 1.5, 8), cos(a) * 12.2, 1.0, sin(a) * 12.2, 1.0, 1.0, 1.0, 0x9d968a)
+            k = k + 1
+        }
+        k = 0
+        while k < 4 {
+            a = (k as float) / 4.0 * 6.283 + 0.78
+            cyl(cos(a) * 9.4, 3.3, sin(a) * 9.4, 0.2, 6.0, 0x4a5568)
+            ball(cos(a) * 9.4, 6.5, sin(a) * 9.4, 0.55, 0xffe9a8)
+            b = (k as float) / 4.0 * 6.283 + 1.57
+            bx = cos(b) * 7.6
+            bz = sin(b) * 7.6
+            box_turned(bx, 1.1, bz, 3.0, 0.24, 0.9, 0x8a5f3a, 0.0, 0.0 - b, 0.0)
+            box_turned(bx - cos(b) * 0.4, 1.5, bz - sin(b) * 0.4, 3.0, 0.7, 0.18, 0x8a5f3a, 0.0, 0.0 - b, 0.0)
+            k = k + 1
+        }
+    }
+}
+
+// The boundary hedge round the whole city.
+hedge(e: *Engine) {
+    c = world.CITY
+    _h = parts.model(e, "Hedge") {
+        jitter(0.04)
+        box(0.0, 3.5, 0.0 - c - 7.0, c * 2.0 + 22.0, 7.0, 5.0, 0x2f7a3a)
+        box(0.0, 3.5, c + 7.0, c * 2.0 + 22.0, 7.0, 5.0, 0x2f7a3a)
+        box(0.0 - c - 7.0, 3.5, 0.0, 5.0, 7.0, c * 2.0 + 22.0, 0x2f7a3a)
+        box(c + 7.0, 3.5, 0.0, 5.0, 7.0, c * 2.0 + 22.0, 0x2f7a3a)
+    }
+}
+
+// Distant hills (the horizon is never empty), a fixed ring.
+hills(s: *Skyline) {
+    hp = s.hills as *KitPool
+    seed = 17
+    k = 0
+    while k < 64 {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        r1 = ((seed >> 7) & 65535) as float / 65536.0
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        r2 = ((seed >> 7) & 65535) as float / 65536.0
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        r3 = ((seed >> 7) & 65535) as float / 65536.0
+        a = (k as float) / 64.0 * 6.283
+        r = 330.0 + r1 * 140.0
+        h = 30.0 + r2 * 66.0
+        wd = 70.0 + r3 * 80.0
+        parts.put(hp, k, core.vec3(cos(a) * r, 0.0 - 4.0, sin(a) * r), core.vec3(wd, h, wd), parts.upright(), mix_hex(0x4f8f3a, 0x6a9a50, r1, 1.0))
+        k = k + 1
+    }
+}
+
+// Street lamps at a corner of every crossing, lit after dark.
+lamps(s: *Skyline, e: *Engine) {
+    n = world.LANES * world.LANES * 2
+    post = shapes.frustum(0.22, 0.3, 8.0, 6)
+    s.lamps = parts.pool(e, "Lamp posts", post, n) as ptr
+    head = loader.sphere(0.85, 8, 6)
+    s.heads = parts.pool(e, "Lamp heads", head, n) as ptr
+    core.model_set_casts_shadow(head, false)
+    s.lamp_count = n
+}
+
+// ── A city ─────────────────────────────────────────────────────────────
+
+// The city of a run: the pads, the parks' trees, every block, the lamps
+// for the sky (after dark) and the colours of the sky.
+lay(s: *Skyline, w: *Run, e: *Engine) {
+    c = world.city(w)
+    s.sky = c.sky
+    s.count = list.size(w.blocks)
+    // pads: concrete lots and park lawns
+    pads = s.pads as *KitPool
+    i = 0
+    ix = 0 - world.HALF
+    while ix <= world.HALF {
+        iz = 0 - world.HALF
+        while iz <= world.HALF {
+            bx = (ix as float) * world.PITCH
+            bz = (iz as float) * world.PITCH
+            if world.hypot(bx, bz) >= 14.0 {
+                hex = 0xa9a596
+                if is_park(w, bx, bz) { hex = 0x5f9a41 }
+                parts.put(pads, i, core.vec3(bx, 0.27, bz), core.vec3(23.6, 0.55, 23.6), parts.upright(), hex)
+                i = i + 1
+            }
+            iz = iz + 1
+        }
+        ix = ix + 1
+    }
+    parts.drop_from(pads, i)
+    s.trees = list.size(w.trees)
+    k = 0
+    while k < TREES {
+        if k < s.trees { tree(s, w, k) } else {
+            parts.drop(s.trunks as *KitPool, k)
+            parts.drop(s.leaves as *KitPool, k)
+        }
+        k = k + 1
+    }
+    // the facade's glass by the sky: amber at dusk; the windows lit after dark
+    fac = parts.pool_mesh(s.facade as *KitPool)
+    if c.sky == cities.SUNNY {
+        core.model_set_texture(fac, art.FACADE)
+        core.model_set_emissive_map(fac, "")
+        core.model_set_emissive(fac, 0.0, 0.0, 0.0, 0.0)
+    } else {
+        core.model_set_texture(fac, art.FACADE_DUSK)
+        if c.sky == cities.NIGHT {
+            core.model_set_texture(fac, art.FACADE)
+            core.model_set_emissive_map(fac, art.WINDOWS)
+            core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.62)
+        } else {
+            core.model_set_emissive_map(fac, art.WINDOWS_WARM)
+            core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.3)
+        }
+    }
+    // the lamps stand at every sky; their heads glow after dark
+    lp = s.lamps as *KitPool
+    hd = s.heads as *KitPool
+    i = 0
+    a = 0
+    while a < world.LANES {
+        b = 0
+        while b < world.LANES {
+            x = world.lane(w, a)
+            z = world.lane(w, b)
+            parts.put(lp, i, core.vec3(x + 7.4, 4.0, z + 7.4), core.vec3(1.0, 1.0, 1.0), parts.upright(), 0x2c3346)
+            parts.put(lp, i + 1, core.vec3(x - 7.4, 4.0, z - 7.4), core.vec3(1.0, 1.0, 1.0), parts.upright(), 0x2c3346)
+            parts.put(hd, i, core.vec3(x + 7.4, 8.2, z + 7.4), core.vec3(1.0, 1.0, 1.0), parts.upright(), 0xffdca8)
+            parts.put(hd, i + 1, core.vec3(x - 7.4, 8.2, z - 7.4), core.vec3(1.0, 1.0, 1.0), parts.upright(), 0xffdca8)
+            i = i + 2
+            b = b + 1
+        }
+        a = a + 1
+    }
+    head = parts.pool_mesh(hd)
+    if c.sky == cities.SUNNY {
+        // the street lamps are the night city's (nightGrp): gone by day
+        parts.drop_from(lp, 0)
+        parts.drop_from(hd, 0)
+    } else {
+        core.model_set_emissive(head, 1.0, 0.86, 0.66, 3.0)
+    }
+    k = 0
+    while k < MOST {
+        if k < s.count { draw_block(s, w, world.block(w, k)) } else { hide_block(s, k) }
+        k = k + 1
+    }
+}
+
+is_park(w: *Run, x: float, z: float) -> bool {
+    k = 0
+    while k < list.size(w.parks) {
+        p = list.get_raw(w.parks, k) as *Park
+        if p.x == x && p.z == z { return true }
+        k = k + 1
+    }
+    return false
+}
+
+tree(s: *Skyline, w: *Run, k: int) {
+    t = list.get_raw(w.trees, k) as *Tree
+    if !t.alive {
+        parts.drop(s.trunks as *KitPool, k)
+        parts.drop(s.leaves as *KitPool, k)
+        return
+    }
+    sx = 0.8 + ((k * 37) % 50) as float / 100.0
+    sy = 0.9 + ((k * 53) % 50) as float / 100.0
+    parts.put(s.trunks as *KitPool, k, core.vec3(t.x, 1.65 - 1.4, t.z), core.vec3(1.0, 1.0, 1.0), parts.upright(), 0x8a5a33)
+    parts.put(s.leaves as *KitPool, k, core.vec3(t.x, 4.4, t.z), core.vec3(sx, sy, 1.0), parts.upright(), 0x3f9e4d)
+}
+
+hide_block(s: *Skyline, k: int) {
+    parts.drop(s.facade as *KitPool, k)
+    parts.drop(s.roof as *KitPool, k)
+    parts.drop(s.podium as *KitPool, k)
+    parts.drop(s.shop as *KitPool, k)
+    parts.drop(s.awning as *KitPool, k)
+    parts.drop(s.antenna as *KitPool, k)
+    parts.drop(s.ac as *KitPool, k * 2)
+    parts.drop(s.ac as *KitPool, k * 2 + 1)
+    parts.drop(s.pool as *KitPool, k)
+}
+
+awning_hex(r: float) -> int {
+    k = (r * 7.0) as int
+    match k {
+        0 -> { return 0xd8503f }
+        1 -> { return 0x2f8e84 }
+        2 -> { return 0xe0a63c }
+        3 -> { return 0x4a6fb8 }
+        4 -> { return 0xc0567e }
+        5 -> { return 0x6a9448 }
+        _ -> { return 0xd97a35 }
+    }
+}
+
+// A block as it stands now (writeBuilding): every part from its height
+// share, its tilt, its wobble and the lens's sinking.
+draw_block(s: *Skyline, w: *Run, b: *Block) {
+    k = b.i
+    wob = 0.0
+    if b.wob > 0.0 { wob = sin(w.clock * 60.0) * b.wob * 0.085 }
+    q = parts.euler(b.tilt_x + wob, b.rot_y, b.tilt_z + wob * 0.7)
+    sh = b.sh * b.lens
+    hh = world.maxf(0.6, b.h * sh)
+    rw = 1.0
+    if !b.alive { rw = 0.62 }
+    vis = sh > 0.12
+    // the body
+    col = b.col
+    jit = b.jit
+    if !b.alive {
+        col = mix_hex(b.col, 0x2a2620, 0.78, 0.5)
+        jit = 1.0
+    }
+    hex = mix_hex(col, col, 0.0, jit)
+    if b.flash > 0.0 && b.alive { hex = mix_hex(hex, 0xffffff, world.minf(1.0, b.flash) * 0.75, 1.0) }
+    up = core.quat_apply(q, core.vec3(0.0, hh / 2.0, 0.0))
+    if vis {
+        parts.put(s.facade as *KitPool, k, core.vec3(b.x + up.x, up.y, b.z + up.z), core.vec3(b.w * rw, hh, b.d * rw), q, hex)
+    } else {
+        parts.drop(s.facade as *KitPool, k)
+    }
+    // the roof cap: R17 a little of the facade's hue, dropped hard in value
+    if sh > 0.2 && vis {
+        top = core.quat_apply(q, core.vec3(0.0, hh + 0.55, 0.0))
+        roof = mix_hex(col, 0x4c5260, 0.74, 0.86)
+        parts.put(s.roof as *KitPool, k, core.vec3(b.x + top.x, top.y, b.z + top.z), core.vec3(b.w * rw + 1.7, 1.1, b.d * rw + 1.7), q, roof)
+    } else {
+        parts.drop(s.roof as *KitPool, k)
+    }
+    // the podium: R16, gone with the block
+    ph = 0.0
+    if b.alive { ph = world.minf(3.4, b.h * 0.16) * world.clampf(sh * 1.6, 0.0, 1.0) }
+    if ph > 0.4 {
+        parts.put(s.podium as *KitPool, k, core.vec3(b.x, ph / 2.0, b.z), core.vec3(b.w + 2.8, ph, b.d + 2.8), parts.upright(), mix_hex(0x8e8878, b.col, 0.22, 0.92))
+    } else {
+        parts.drop(s.podium as *KitPool, k)
+    }
+    // R8: the shopfront band and its awning, only on a whole standing block
+    if b.alive && sh > 0.92 && b.h > 11.0 {
+        parts.put(s.shop as *KitPool, k, core.vec3(b.x, ph + 1.45, b.z), core.vec3(b.w + 0.35, 2.9, b.d + 0.35), parts.upright(), 0x27324a)
+        parts.put(s.awning as *KitPool, k, core.vec3(b.x, ph + 3.15, b.z), core.vec3(b.w + 1.6, 0.5, b.d + 1.6), parts.upright(), mix_hex(awning_hex(b.r), b.col, 0.45, 0.82))
+    } else {
+        parts.drop(s.shop as *KitPool, k)
+        parts.drop(s.awning as *KitPool, k)
+    }
+    if b.ant && vis && b.alive {
+        at = core.quat_apply(q, core.vec3(0.0, hh + 3.2, 0.0))
+        parts.put(s.antenna as *KitPool, k, core.vec3(b.x + at.x, at.y, b.z + at.z), core.vec3(0.55, 6.4, 0.55), q, 0x8f97a6)
+    } else {
+        parts.drop(s.antenna as *KitPool, k)
+    }
+    if b.h > 13.0 && vis && sh > 0.45 {
+        j = 0
+        while j < 2 {
+            sx = 1.0
+            sz = -1.0
+            if j == 0 {
+                sx = -1.0
+                sz = 1.0
+            }
+            o = core.quat_apply(q, core.vec3(sx * b.w * 0.22, hh + 0.75, sz * b.d * 0.2))
+            parts.put(s.ac as *KitPool, k * 2 + j, core.vec3(b.x + o.x, o.y, b.z + o.z), core.vec3(2.0, 1.4, 1.6), q, 0xb9bfc9)
+            j = j + 1
+        }
+    } else {
+        parts.drop(s.ac as *KitPool, k * 2)
+        parts.drop(s.ac as *KitPool, k * 2 + 1)
+    }
+    // the soft pool that grounds it
+    g = world.maxf(0.35, sh)
+    if !b.alive { g = g * 1.25 }
+    parts.put(s.pool as *KitPool, k, core.vec3(b.x, 0.58, b.z), core.vec3((b.w + 5.5) * g, 1.0, (b.d + 5.5) * g), parts.upright(), 0x223046)
+}
+
+// A frame: every block (they move, flash and fall) and the trees.
+frame(s: *Skyline, w: *Run) {
+    k = 0
+    while k < s.count {
+        draw_block(s, w, world.block(w, k))
+        k = k + 1
+    }
+    k = 0
+    while k < s.trees {
+        tree(s, w, k)
+        k = k + 1
+    }
+}

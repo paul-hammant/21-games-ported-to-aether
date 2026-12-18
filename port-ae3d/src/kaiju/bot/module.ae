@@ -1,0 +1,145 @@
+// kaiju.bot: the original's test autopilot (window.DBG.auto, autoDrive):
+// every quarter second it picks the nearest silo, blimp, tank, gunship or
+// the mech (each weighted by how much it matters), or else the nearest tall
+// block, and walks the rampaging line at it through the lens's own steering
+// (W toward it, A/D to turn); it rushes a long way, breathes when the
+// charge is up and the target is in range, and leaps and slams now and then.
+// Pure: an intent from a Run.
+
+import std.list
+import kit.rng
+import kit.rng (KitRng)
+import kaiju.world
+import kaiju.world (Run, Brute, Breath, Block, Tank, Heli, Silo, Blimp, Mech)
+import kaiju.brute
+import kaiju.brute (Intent)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Bot {
+    t: float
+    tx: float
+    tz: float
+    breath_t: float
+    leap_t: float
+    rng: ptr                // *KitRng
+    has: bool
+}
+
+bot_new(seed: int) -> *Bot {
+    b = heap.new(Bot)
+    b.rng = rng.seeded(seed) as ptr
+    b.breath_t = 0.0
+    return b
+}
+
+struct Pick {
+    x: float
+    z: float
+    best: float
+}
+
+consider(p: Pick, px: float, pz: float, x: float, z: float, weight: float) -> Pick {
+    d = world.hypot(x - px, z - pz) - weight
+    if d < p.best { return Pick { x: x, z: z, best: d } }
+    return p
+}
+
+choose(b: *Bot, w: *Run) {
+    p = world.brute(w)
+    pk = Pick { x: 0.0, z: 0.0, best: 1.0e9 }
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead { pk = consider(pk, p.x, p.z, s.x, s.z, 40.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blimps) {
+        bl = list.get_raw(w.blimps, k) as *Blimp
+        if !bl.dead { pk = consider(pk, p.x, p.z, bl.x, bl.z, 30.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead { pk = consider(pk, p.x, p.z, t.x, t.z, 20.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        if !h.dead { pk = consider(pk, p.x, p.z, h.x, h.z, 10.0) }
+        k = k + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        pk = consider(pk, p.x, p.z, m.x, m.z, 0.0)
+    }
+    if pk.best > 1.0e8 {
+        k = 0
+        while k < list.size(w.blocks) {
+            bk = world.block(w, k)
+            if bk.alive && bk.h > 12.0 { pk = consider(pk, p.x, p.z, bk.x, bk.z, 0.0) }
+            k = k + 1
+        }
+    }
+    b.has = pk.best < 1.0e8
+    b.tx = pk.x
+    b.tz = pk.z
+}
+
+drive(b: *Bot, w: *Run, dt: float, it: Intent) -> Intent {
+    p = world.brute(w)
+    br = world.breath(w)
+    r = b.rng as *KitRng
+    b.t = b.t - dt
+    if b.t <= 0.0 {
+        b.t = 0.25
+        choose(b, w)
+    }
+    if !b.has { return it }
+    dx = b.tx - p.x
+    dz = b.tz - p.z
+    dl = world.maxf(0.001, world.hypot(dx, dz))
+    nx = dx / dl
+    nz = dz / dl
+    fx = sin(w.cam_yaw)
+    fz = cos(w.cam_yaw)
+    rx = cos(w.cam_yaw)
+    rz = 0.0 - sin(w.cam_yaw)
+    iz = nx * fx + nz * fz
+    ix = nx * rx + nz * rz
+    o = it
+    o.iz = 0.0
+    o.ix = 0.0
+    if iz > 0.3 { o.iz = 1.0 }
+    if iz < -0.3 { o.iz = -1.0 }
+    if ix > 0.3 { o.ix = 1.0 }
+    if ix < -0.3 { o.ix = -1.0 }
+    o.rush = dl > 55.0 && p.stam > 60.0 && p.dash_t <= 0.0 && p.dash_cd <= 0.0
+    // the breath: on when charged and in range, off after 1.8 s
+    if br.charge > 55.0 && dl < 70.0 && b.breath_t <= 0.0 && !br.on {
+        o.latch = true
+        b.breath_t = 2.4
+    }
+    if b.breath_t > 0.0 {
+        b.breath_t = b.breath_t - dt
+        if b.breath_t < 0.6 && br.on {
+            o.latch = true
+            b.breath_t = -6.0
+        }
+    } else if b.breath_t < 0.0 {
+        b.breath_t = world.minf(0.0, b.breath_t + dt)
+    }
+    // a leap now and then, slammed at its top
+    if p.grounded && rng.unit(r) < 0.02 * dt * 60.0 {
+        o.leap = true
+        b.leap_t = 0.45
+    } else if b.leap_t > 0.0 {
+        b.leap_t = b.leap_t - dt
+        if b.leap_t <= 0.0 && !p.grounded { o.leap = true }
+    }
+    return o
+}

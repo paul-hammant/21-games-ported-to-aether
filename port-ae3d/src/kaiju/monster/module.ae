@@ -1,0 +1,674 @@
+// kaiju.monster: the 40 m toy kaiju, drawn. A rig of joints (the hips,
+// the torso that leans, the neck, the head with its jaw, four legs, two
+// arms with forearms, a five-joint tail), each holding rounded boxes,
+// balls and cones as instances of a few shared meshes: the original's
+// buildKaiju, R11-R26 (the neck column, the big head and snout, the eyes,
+// brows and horns, four belly scutes, the dark dorsal saddle, five swept
+// crest blades with dark roots, R26's thick S-curved tail, the splayed
+// clawed arms, the hide's three tones), described in a block. Posed every
+// frame from kaiju.world's numbers (animateKaiju): the walk, the leap and
+// the slam, the lean, the jaw, the breath, the tail's sway, the squash and
+// R26's launch stretch, FURY's swell, the end poses.
+//
+//     j = joint("neck", "torso", 0.0, 10.4, 1.7)
+//     rbox(0.0, 1.0, 0.0, 5.0, 3.6, 5.0, BODY)     // on the last joint named
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import kaiju.cities
+import kaiju.cities (Skin)
+import kaiju.world
+import kaiju.world (Run, Brute, Breath)
+import kaiju.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.14159265358979
+const KJS = 0.95
+
+// the hide's tones (resolved per skin)
+const BODY = 0
+const BELLY = 1
+const BACK = 2
+const SPIKE = 3
+const ROOT = 4
+const WHITE = 5
+const DARK = 6
+const EYE = 7
+
+// the shared meshes
+const M_RBOX = 0
+const M_BALL = 1
+const M_CONE = 2
+const M_FIN = 3             // a four-sided blade: the crest, glowing in FURY
+const M_NECK = 4
+const M_TAIL = 5            // M_TAIL + k: the tail's five tapers
+const M_TIP = 10
+const MESHES = 11
+
+struct Joint {
+    name: string
+    parent: int
+    x: float                // its pivot in its parent's frame
+    y: float
+    z: float
+    rx: float               // its turn now
+    ry: float
+    rz: float
+    dy: float               // a lift of its pivot now
+    scale: float
+    // in the model's frame, this frame
+    wq: Quat
+    wp: Vec3
+    ws: float
+}
+
+struct Part {
+    joint: int
+    mesh: int
+    slot: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    q: Quat
+    tone: int
+}
+
+struct Rig {
+    joints: ptr             // list of *Joint
+    parts: ptr              // list of *Part
+    counts: ptr             // int[MESHES]
+    current: int
+}
+
+struct Monster {
+    rig: ptr                // *Rig
+    pools: ptr              // ptr[MESHES]: *KitPool each
+    blob: ptr               // *Model: the contact shadow
+    skin: int
+    tones: ptr              // int[8]: the hide's hexes
+    yaw: float
+    // joint indices
+    torso: int
+    neck: int
+    head: int
+    jaw: int
+    legs: ptr               // int[4]
+    arms: ptr               // int[2]
+    fores: ptr              // int[2]
+    tail: ptr               // int[5]
+    shown: bool
+    fury: bool
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// ── The rig, described ─────────────────────────────────────────────────
+
+rig_new() -> ptr {
+    r = heap.new(Rig)
+    r.joints = list.new()
+    r.parts = list.new()
+    r.counts = calloc(MESHES, 4)
+    r.current = -1
+    return r as ptr
+}
+
+find(r: *Rig, name: string) -> int {
+    k = 0
+    while k < list.size(r.joints) {
+        if (list.get_raw(r.joints, k) as *Joint).name == name { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+joint(_ctx: ptr, name: string, parent: string, x: float, y: float, z: float) {
+    r = _ctx as *Rig
+    j = heap.new(Joint)
+    j.name = name
+    j.parent = find(r, parent)
+    j.x = x
+    j.y = y
+    j.z = z
+    j.scale = 1.0
+    r.current = list.size(r.joints)
+    list.add_raw(r.joints, j as ptr)
+}
+
+// The joint's own turn at rest and its size (the head is 1.12).
+rest(_ctx: ptr, rx: float, ry: float, rz: float) {
+    r = _ctx as *Rig
+    j = list.get_raw(r.joints, r.current) as *Joint
+    j.rx = rx
+    j.ry = ry
+    j.rz = rz
+}
+
+sized(_ctx: ptr, s: float) {
+    r = _ctx as *Rig
+    (list.get_raw(r.joints, r.current) as *Joint).scale = s
+}
+
+add_part(_ctx: ptr, mesh: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, tone: int) {
+    r = _ctx as *Rig
+    p = heap.new(Part)
+    p.joint = r.current
+    p.mesh = mesh
+    counts = r.counts as int[]
+    p.slot = counts[mesh]
+    counts[mesh] = counts[mesh] + 1
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.q = q
+    p.tone = tone
+    list.add_raw(r.parts, p as ptr)
+}
+
+// RoundedBoxGeometry(w, h, d) at (x, y, z) on the joint.
+rbox(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, tone: int) {
+    add_part(_ctx, M_RBOX, x, y, z, w, h, d, parts.upright(), tone)
+}
+
+rbox_turned(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, tone: int, rx: float, ry: float, rz: float) {
+    add_part(_ctx, M_RBOX, x, y, z, w, h, d, parts.euler(rx, ry, rz), tone)
+}
+
+// A ball of radius r (squashed by sy, sz).
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, tone: int) {
+    add_part(_ctx, M_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, parts.upright(), tone)
+}
+
+ball_squashed(_ctx: ptr, x: float, y: float, z: float, r: float, kz: float, tone: int) {
+    add_part(_ctx, M_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0 * kz, parts.upright(), tone)
+}
+
+// ConeGeometry(r, h) turned.
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, tone: int, rx: float, ry: float, rz: float) {
+    add_part(_ctx, M_CONE, x, y, z, r * 2.0, h, r * 2.0, parts.euler(rx, ry, rz), tone)
+}
+
+// A crest blade: a four-sided cone flattened to kz, turned a quarter.
+fin(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, kz: float, rx: float) {
+    add_part(_ctx, M_FIN, x, y, z, r * 2.0, h, r * 2.0 * kz, parts.euler(rx, PI * 0.25, 0.0), SPIKE)
+}
+
+// One of the shaped meshes, at its own size, turned about x.
+shaped(_ctx: ptr, mesh: int, x: float, y: float, z: float, rx: float, tone: int) {
+    add_part(_ctx, mesh, x, y, z, 1.0, 1.0, 1.0, parts.euler(rx, 0.0, 0.0), tone)
+}
+
+// ── The kaiju (buildKaiju) ─────────────────────────────────────────────
+
+TR(k: int) -> float {
+    match k {
+        0 -> { return 2.85 }
+        1 -> { return 2.35 }
+        2 -> { return 1.85 }
+        3 -> { return 1.40 }
+        4 -> { return 0.95 }
+        _ -> { return 0.50 }
+    }
+}
+
+TL(k: int) -> float {
+    match k {
+        0 -> { return 3.4 }
+        1 -> { return 3.1 }
+        2 -> { return 2.7 }
+        3 -> { return 2.3 }
+        _ -> { return 2.0 }
+    }
+}
+
+// R26: drops off the hips, runs along the street, flicks up at the tip.
+BEND(k: int) -> float {
+    match k {
+        0 -> { return -0.52 }
+        1 -> { return -0.34 }
+        2 -> { return -0.10 }
+        3 -> { return 0.26 }
+        _ -> { return 0.56 }
+    }
+}
+
+describe() -> *Rig {
+    r = rig_new() {
+        joint("root", "", 0.0, 0.0, 0.0)
+        // a hip mass so the tail grows out of the body
+        rbox(0.0, 5.0, -1.0, 6.8, 4.4, 6.4, BODY)
+        // the torso pivots at the hips so the whole upper body can lean
+        joint("torso", "root", 0.0, 6.4, 0.0)
+        rbox(0.0, 3.5, 0.0, 8.6, 7.8, 9.6, BODY)
+        // R22: four belly scutes shrinking down the belly
+        k = 0
+        while k < 4 {
+            s = 1.0 - (k as float) * 0.14
+            rbox(0.0, 5.0 - (k as float) * 1.9, 4.35 - (k as float) * 0.12, 6.0 * s, 2.0, 2.4 - s * 0.3, BELLY)
+            k = k + 1
+        }
+        // R17: the dark dorsal saddle; the shoulder humps
+        rbox(0.0, 4.3, -4.7, 7.8, 7.0, 2.8, BACK)
+        rbox(-4.6, 5.1, -0.4, 3.1, 3.4, 4.4, BODY)
+        rbox(4.6, 5.1, -0.4, 3.1, 3.4, 4.4, BODY)
+        // R22: five big swept crest blades, a dark root under each
+        k = 0
+        while k < 6 {
+            t = (k as float) / 5.0
+            ball_squashed(0.0, 9.9 - t * 4.9, -1.5 - t * 3.7, 1.15 - t * 0.34, 0.55, ROOT)
+            fin(0.0, 11.3 - t * 4.6, -2.5 - t * 3.7, 1.75 - t * 0.62, 6.2 - t * 2.4, 0.30, -1.15 + t * 0.55)
+            k = k + 1
+        }
+        // R11/R17: the neck column
+        joint("neck", "torso", 0.0, 10.4, 1.7)
+        shaped(M_NECK, 0.0, -2.2, -0.2, 0.0, BODY)
+        rbox(0.0, -2.6, -2.6, 4.6, 2.2, 4.2, BACK)
+        rbox(0.0, 1.0, 0.0, 5.0, 3.6, 5.0, BODY)
+        // R12: the head out-scales the torso
+        joint("head", "neck", 0.0, 3.5, 0.6)
+        sized(1.12)
+        rbox(0.0, 3.0, -0.3, 6.6, 2.6, 5.8, BACK)
+        rbox(0.0, 0.5, 0.3, 7.0, 5.0, 6.2, BODY)
+        rbox(0.0, -0.5, 4.2, 5.2, 3.1, 4.6, BODY)
+        rbox(0.0, -1.6, 5.2, 4.4, 1.5, 2.2, BELLY)
+        side = -1.0
+        while side <= 1.0 {
+            ball(side * 2.25, 1.35, 3.05, 1.06, WHITE)
+            ball(side * 2.42, 1.28, 3.82, 0.56, DARK)
+            ball(side * 2.2, 1.72, 4.06, 0.22, EYE)
+            rbox_turned(side * 2.35, 2.55, 3.35, 2.5, 0.85, 1.8, SPIKE, -0.2, 0.0, side * 0.38)
+            cone(side * 2.1, 2.9, -1.3, 0.6, 2.0, BODY, -0.5, 0.0, 0.0)
+            ball(side * 1.1, 0.5, 6.2, 0.3, DARK)
+            side = side + 2.0
+        }
+        joint("jaw", "head", 0.0, -1.7, 1.6)
+        rbox(0.0, -0.4, 2.2, 4.9, 1.5, 5.4, BELLY)
+        side = -1.0
+        while side <= 1.0 {
+            k = 0
+            while k < 3 {
+                cone(side * (1.0 + (k as float) * 1.1) * 0.6, -1.0, 4.1, 0.38, 1.05, WHITE, PI, 0.0, 0.0)
+                k = k + 1
+            }
+            side = side + 2.0
+        }
+        // R15/R26: the tail, an S of thick tapers with balls at the joints
+        k = 0
+        while k < 5 {
+            name = "tail${k}"
+            if k == 0 {
+                joint(name, "torso", 0.0, 1.4, -3.4)
+            } else {
+                joint(name, "tail${k - 1}", 0.0, 0.0, 0.0 - TL(k - 1) * 0.94)
+            }
+            rest(BEND(k), 0.0, 0.0)
+            ball(0.0, 0.0, 0.0, TR(k), BODY)
+            shaped(M_TAIL + k, 0.0, 0.0, 0.0 - TL(k) * 0.58, PI / 2.0, BACK)
+            if k < 4 {
+                add_part(M_FIN, 0.0, TR(k) * 0.95, 0.0 - TL(k) * 0.42, TR(k) * 1.56, 2.6 - (k as float) * 0.28, TR(k) * 1.56 * 0.4, parts.euler(-0.5, PI * 0.25, 0.0), SPIKE)
+            } else {
+                shaped(M_TIP, 0.0, 0.0, -1.2, 0.0 - PI / 2.0, BODY)
+            }
+            k = k + 1
+        }
+        // the legs, front and back on both sides
+        k = 0
+        while k < 4 {
+            sx = -1.0
+            if k == 1 || k == 3 { sx = 1.0 }
+            fz = 2.4
+            if k >= 2 { fz = -2.4 }
+            joint("leg${k}", "root", sx * 3.2, 6.4, fz)
+            rbox(0.0, -2.1, 0.0, 3.1, 4.6, 3.6, BODY)
+            rbox(0.0, -5.0, 0.7, 3.5, 1.5, 4.6, BELLY)
+            c = 0
+            while c < 3 {
+                cone(-0.9 + (c as float) * 0.9, -5.1, 3.0, 0.35, 1.0, WHITE, PI / 2.0, 0.0, 0.0)
+                c = c + 1
+            }
+            k = k + 1
+        }
+        // R15/R17: arms splayed wide and forward, big clawed hands
+        k = 0
+        while k < 2 {
+            sx = -1.0
+            if k == 1 { sx = 1.0 }
+            joint("arm${k}", "torso", sx * 6.1, 5.4, 1.2)
+            rest(0.30, 0.0, sx * -0.52)
+            rbox(0.0, -2.3, 0.0, 3.2, 5.2, 3.4, BODY)
+            rbox(0.0, -0.6, -0.6, 2.6, 2.4, 3.0, BACK)
+            joint("fore${k}", "arm${k}", 0.0, -4.6, 0.0)
+            rest(-0.5, 0.0, 0.0)
+            rbox(0.0, -1.9, 0.3, 2.7, 4.4, 2.9, BODY)
+            rbox(0.0, -3.9, 0.6, 3.0, 1.9, 3.2, BELLY)
+            c = 0
+            while c < 3 {
+                cone(-0.85 + (c as float) * 0.85, -4.6, 1.5, 0.46, 1.9, WHITE, 2.35, 0.0, ((c - 1) as float) * 0.22)
+                c = c + 1
+            }
+            cone(sx * 1.3, -4.0, -0.4, 0.42, 1.5, WHITE, 2.6, 0.0, 0.0)
+            k = k + 1
+        }
+    }
+    return r
+}
+
+// ── Built ──────────────────────────────────────────────────────────────
+
+mesh_for(k: int) -> *Model {
+    if k == M_RBOX { return shapes.rounded_box(1.0, 1.0, 1.0, 0.24, 2) }
+    if k == M_BALL { return loader.sphere(0.5, 16, 12) }
+    if k == M_CONE { return shapes.cone(0.5, 1.0, 6) }
+    if k == M_FIN { return shapes.cone(0.5, 1.0, 4) }
+    if k == M_NECK { return shapes.frustum(2.7, 3.7, 6.0, 14) }
+    if k == M_TIP { return shapes.cone(TR(5) * 2.6, 3.0, 10) }
+    t = k - M_TAIL
+    return shapes.frustum(TR(t + 1), TR(t), TL(t) * 1.16, 16)
+}
+
+monster(e: *Engine, skin: int) -> *Monster {
+    art.common()
+    m = heap.new(Monster)
+    r = describe()
+    m.rig = r as ptr
+    m.pools = calloc(MESHES, 8)
+    counts = r.counts as int[]
+    k = 0
+    while k < MESHES {
+        if counts[k] > 0 {
+            mesh = mesh_for(k)
+            p = parts.pool(e, "Kaiju ${k}", mesh, counts[k])
+            if k != M_FIN { core.model_set_texture(mesh, art.HIDE) }
+            core.model_set_pbr(mesh, 0.0, 0.62)
+            (m.pools as ptr[])[k] = p as ptr
+        }
+        k = k + 1
+    }
+    m.torso = find(r, "torso")
+    m.neck = find(r, "neck")
+    m.head = find(r, "head")
+    m.jaw = find(r, "jaw")
+    m.legs = calloc(4, 4)
+    m.arms = calloc(2, 4)
+    m.fores = calloc(2, 4)
+    m.tail = calloc(5, 4)
+    k = 0
+    while k < 4 {
+        (m.legs as int[])[k] = find(r, "leg${k}")
+        k = k + 1
+    }
+    k = 0
+    while k < 2 {
+        (m.arms as int[])[k] = find(r, "arm${k}")
+        (m.fores as int[])[k] = find(r, "fore${k}")
+        k = k + 1
+    }
+    k = 0
+    while k < 5 {
+        (m.tail as int[])[k] = find(r, "tail${k}")
+        k = k + 1
+    }
+    m.tones = calloc(8, 4)
+    // R22: the contact shadow, a tight dark pool under the feet
+    blob = shapes.slab(1.0, 1.0, 1.0, 1.0)
+    core.model_set_name(blob, "Kaiju shadow")
+    core.model_matte(blob, 1.0, 1.0, 1.0)
+    core.model_set_texture(blob, art.POOL)
+    core.model_set_blend(blob, core.BLEND_ALPHA)
+    core.model_set_alpha(blob, 0.62)
+    core.model_set_casts_shadow(blob, false)
+    if e != null { engine.engine_add_model(e, blob) }
+    m.blob = blob as ptr
+    paint_skin(m, skin)
+    m.shown = true
+    return m
+}
+
+joint_at(r: *Rig, k: int) -> *Joint { return list.get_raw(r.joints, k) as *Joint }
+
+// A skin's tones (R17: the albedo pulled down; a third, darker dorsal tone).
+paint_skin(m: *Monster, skin: int) {
+    m.skin = skin
+    s = cities.skin_at(skin)
+    t = m.tones as int[]
+    t[BODY] = scale_hex(s.body, 0.88)
+    t[BELLY] = scale_hex(s.belly, 0.92)
+    t[BACK] = scale_hex(s.body, 0.62)
+    t[SPIKE] = scale_hex(s.spike, 0.86)
+    t[ROOT] = scale_hex(s.spike, 0.42)
+    t[WHITE] = 0xfdfdff
+    t[DARK] = 0x15152c
+    t[EYE] = s.eye
+    fin = (m.pools as ptr[])[M_FIN] as *KitPool
+    if fin != null {
+        sp = s.spike
+        core.model_set_emissive(parts.pool_mesh(fin), parts.channel(sp, 16), parts.channel(sp, 8), parts.channel(sp, 0), 0.26)
+    }
+}
+
+scale_hex(hex: int, k: float) -> int {
+    r = ((((hex >> 16) & 255) as float) * k + 0.5) as int
+    g = ((((hex >> 8) & 255) as float) * k + 0.5) as int
+    b = (((hex & 255) as float) * k + 0.5) as int
+    return (r << 16) | (g << 8) | b
+}
+
+// ── Posed ──────────────────────────────────────────────────────────────
+
+lerp(a: float, b: float, t: float) -> float {
+    k = t
+    if k > 1.0 { k = 1.0 }
+    return a + (b - a) * k
+}
+
+// animateKaiju: the joints' turns from the monster's numbers.
+// `ending` is 1 on a win's card, -1 on a loss's, 0 in play.
+pose(m: *Monster, w: *Run, t: float, dt: float, ending: int) {
+    r = m.rig as *Rig
+    p = world.brute(w)
+    b = world.breath(w)
+    sn = world.clampf(p.speed / 21.0, 0.0, 1.0)
+    air = !p.grounded
+    slam = p.slamming
+    k = 0
+    while k < 4 {
+        l = joint_at(r, (m.legs as int[])[k])
+        front = k < 2
+        ph = p.walk
+        if k == 1 || k == 2 { ph = p.walk + PI }
+        rx = sin(ph) * 0.66 * sn
+        if air {
+            rx = 0.34
+            if front { rx = -0.5 }
+        }
+        if slam {
+            rx = 0.55
+            if front { rx = -0.8 }
+        }
+        lift = world.maxf(0.0, sin(ph)) * 0.8 * sn
+        if air || slam { lift = 0.6 }
+        if ending > 0 {
+            rx = 0.7
+            if front { rx = -0.6 }
+            lift = 0.0
+        } else if ending < 0 {
+            rx = 1.4
+            if front { rx = -1.6 }
+            lift = -3.2
+        }
+        l.rx = lerp(l.rx, rx, dt * 15.0)
+        l.dy = lerp(l.dy, lift, dt * 15.0)
+        k = k + 1
+    }
+    bob = world.absf(sin(p.walk)) * 0.55 * sn
+    if air { bob = 0.4 }
+    tor = joint_at(r, m.torso)
+    ty = bob - p.crouch * 1.6
+    if slam { ty = ty - 0.5 }
+    trx = 0.0 - sn * 0.16
+    if slam { trx = trx + 0.3 }
+    if air { trx = trx - 0.1 }
+    trz = p.lean * 1.7
+    if ending > 0 {
+        ty = 1.5
+        trx = -0.12 + sin(t * 1.7) * 0.03
+        trz = 0.0
+    } else if ending < 0 {
+        ty = -3.6
+        trx = 0.40
+        trz = 0.16
+    }
+    tor.dy = lerp(tor.dy, ty, dt * 11.0)
+    tor.rx = lerp(tor.rx, trx, dt * 9.0)
+    tor.rz = lerp(tor.rz, trz, dt * 9.0)
+    nk = joint_at(r, m.neck)
+    nrx = sn * 0.14 - p.jaw * 0.4
+    if air { nrx = nrx + 0.15 }
+    nry = sin(t * 0.8) * 0.14 * (1.0 - sn * 0.7)
+    if ending > 0 {
+        nrx = -0.22 + sin(t * 2.2) * 0.07
+        nry = sin(t * 0.55) * 0.22
+    } else if ending < 0 {
+        nrx = 0.55
+        nry = 0.45
+    }
+    nk.rx = lerp(nk.rx, nrx, dt * 9.0)
+    nk.ry = lerp(nk.ry, nry, dt * 4.0)
+    jw = joint_at(r, m.jaw)
+    jaw = p.jaw
+    if ending > 0 { jaw = world.maxf(jaw, 0.5 + sin(t * 2.6) * 0.24) }
+    jrx = jaw * 0.8
+    if slam { jrx = jrx + 0.35 }
+    jw.rx = lerp(jw.rx, jrx, dt * 12.0)
+    k = 0
+    while k < 2 {
+        s = -1.0
+        if k == 1 { s = 1.0 }
+        ph = p.walk
+        if k == 0 { ph = p.walk + PI }
+        a = joint_at(r, (m.arms as int[])[k])
+        f = joint_at(r, (m.fores as int[])[k])
+        arx = sin(ph) * 0.55 * sn - 0.2
+        arz = s * (0.46 + sin(ph) * 0.08 * sn)
+        frx = -0.5
+        if air || slam {
+            arx = -2.3
+            arz = s * 0.78
+            frx = -0.9
+        }
+        if b.on {
+            arx = -0.9
+            arz = s * 0.6
+        }
+        if ending > 0 {
+            arx = -1.55 + sin(t * 2.3 + (k as float) * 1.3) * 0.18
+            arz = s * 0.98
+            frx = -0.30
+        } else if ending < 0 {
+            arx = 0.55
+            arz = s * 0.22
+            frx = -0.15
+        }
+        // the three.js arm splays outward with z: -s * 0.52 at rest
+        a.rx = lerp(a.rx, arx, dt * 11.0)
+        a.rz = lerp(a.rz, 0.0 - arz, dt * 11.0)
+        f.rx = lerp(f.rx, frx, dt * 11.0)
+        k = k + 1
+    }
+    k = 0
+    while k < 5 {
+        tj = joint_at(r, (m.tail as int[])[k])
+        tj.ry = sin(t * 2.3 - (k as float) * 0.75) * (0.09 + sn * 0.11) + p.lean * 0.5
+        ex = 0.02
+        if air { ex = -0.08 }
+        if ending > 0 { ex = 0.02 }
+        if ending < 0 { ex = 0.20 }
+        tj.rx = BEND(k) + sin(t * 1.6 - (k as float) * 0.5) * 0.05 + ex + p.crouch * 0.06
+        k = k + 1
+    }
+}
+
+// The monster drawn where the run has it, posed as pose() left it.
+draw(m: *Monster, w: *Run, t: float) {
+    r = m.rig as *Rig
+    p = world.brute(w)
+    // the squash and R26's stretch; FURY swells it
+    sq = 1.0 - p.squash * 0.34
+    st = 1.0 + (1.0 - sq) * 0.42
+    fu = 1.0
+    if w.fury_t > 0.0 { fu = 1.1 + sin(t * 17.0) * 0.025 }
+    sl = 1.0
+    if p.slamming { sl = 1.1 }
+    kx = KJS * st * fu
+    ky = KJS * sq * sl * fu
+    yaw = core.quat_rotate(p.yaw, core.vec3(0.0, 1.0, 0.0))
+    root = core.vec3(p.x, p.y, p.z)
+    // the joints, parents first
+    k = 0
+    while k < list.size(r.joints) {
+        j = joint_at(r, k)
+        lq = parts.euler(j.rx, j.ry, j.rz)
+        lp = core.vec3(j.x, j.y + j.dy, j.z)
+        if j.parent < 0 {
+            j.wq = lq
+            j.wp = lp
+            j.ws = j.scale
+        } else {
+            pj = joint_at(r, j.parent)
+            j.wq = core.quat_mul(pj.wq, lq)
+            j.wp = core.v3_add(pj.wp, core.quat_apply(pj.wq, core.v3_mul(lp, pj.ws)))
+            j.ws = pj.ws * j.scale
+        }
+        k = k + 1
+    }
+    tones = m.tones as int[]
+    k = 0
+    while k < list.size(r.parts) {
+        pt = list.get_raw(r.parts, k) as *Part
+        j = joint_at(r, pt.joint)
+        local = core.v3_add(j.wp, core.quat_apply(j.wq, core.v3_mul(core.vec3(pt.x, pt.y, pt.z), j.ws)))
+        scaled = core.vec3(local.x * kx, local.y * ky, local.z * kx)
+        at = core.v3_add(root, core.quat_apply(yaw, scaled))
+        size = core.vec3(pt.sx * j.ws * kx, pt.sy * j.ws * ky, pt.sz * j.ws * kx)
+        q = core.quat_mul(yaw, core.quat_mul(j.wq, pt.q))
+        pool = (m.pools as ptr[])[pt.mesh] as *KitPool
+        parts.put(pool, pt.slot, at, size, q, tones[pt.tone])
+        k = k + 1
+    }
+    // FURY: the crest burns (R25: the hide keeps its colour)
+    fury = w.fury_t > 0.0
+    if fury != m.fury {
+        m.fury = fury
+        s = cities.skin_at(m.skin)
+        fin = (m.pools as ptr[])[M_FIN] as *KitPool
+        k2 = 0.26
+        if fury { k2 = 3.0 }
+        core.model_set_emissive(parts.pool_mesh(fin), parts.channel(s.spike, 16), parts.channel(s.spike, 8), parts.channel(s.spike, 0), k2)
+    }
+    // the contact shadow tightens as the monster leaves the ground
+    blob = m.blob as *Model
+    sz = KJS * (20.0 + p.y * 0.5)
+    core.model_set_transform(blob, core.vec3(p.x, 0.62, p.z), yaw, core.vec3(sz, 1.0, sz))
+    core.model_set_alpha(blob, 0.62 * world.clampf(1.0 - p.y / 26.0, 0.3, 1.0))
+}
+
+// The mouth in the world (where the breath's jet leaves), as drawn.
+mouth(m: *Monster) -> Vec3 {
+    r = m.rig as *Rig
+    j = joint_at(r, m.jaw)
+    return j.wp
+}

@@ -1,0 +1,144 @@
+// kaiju.mood: the three skies (R17/R22's toy palette per sky, its
+// exposure and grade): a sunny afternoon, a dusk with the sun low and warm
+// and the windows coming on, a night lit by its own windows and lamps.
+// The engine's own sky at an hour carries the sun, the sky's colours and the
+// clouds; the fog starts inside the city (R12's aerial perspective); a cool
+// back light rides opposite the sun (R17's rim); a soft light over the
+// monster's lens-side shoulder keeps its face readable at night (R19-R21).
+//
+//     m = mood.mood(e)
+//     mood.sky(m, e, cities.DUSK)
+//     mood.frame(m, e, px, py, pz, cam_x, cam_z)
+
+import ae3d.core
+import ae3d.engine
+import ae3d.grade
+import ae3d.grade (Grade)
+import kit.look
+import kaiju.cities
+
+struct Mood {
+    sky: int
+    rim: ptr                // *Light
+    hero: ptr               // *Light: the point light over the shoulder
+    fire: ptr               // *Light: the nearest fire's flicker
+    grades: ptr             // int[3]: the engine's grade per sky
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+lin(hex: int, shift: int) -> float {
+    v = ((hex >> shift) & 255) as float / 255.0
+    return pow(v, 2.2)
+}
+
+extern pow(x: float, y: float) -> float
+
+rgb(hex: int) -> Vec3 { return core.vec3(lin(hex, 16), lin(hex, 8), lin(hex, 0)) }
+
+mood(e: *Engine) -> *Mood {
+    m = heap.new(Mood)
+    m.sky = -1
+    rim = core.light_directional(core.v3_normalize(core.vec3(-0.4, 0.5, -0.3)), rgb(0x86b0e8), 0.4)
+    engine.engine_add_light(e, rim)
+    m.rim = rim as ptr
+    hero = core.light_point(core.vec3(0.0, 15.0, 0.0), rgb(0xcfe0ff), 0.0, 44.0)
+    engine.engine_add_light(e, hero)
+    m.hero = hero as ptr
+    fire = core.light_point(core.vec3(0.0, 3.0, 0.0), rgb(0xff7722), 0.0, 46.0)
+    engine.engine_add_light(e, fire)
+    m.fire = fire as ptr
+    engine.engine_set_shadows(e, true)
+    cam = engine.engine_camera(e)
+    if cam != null {
+        core.camera_set_near(cam, 0.5)
+        core.camera_set_far(cam, 1400.0)
+    }
+    // R7/R22: the film grade per sky: saturation and contrast up, split toned
+    m.grades = calloc(3, 4)
+    g = m.grades as int[]
+    g[0] = engine.engine_add_grade(e, grade_for(1.30, 1.16, 1.0, 1.0, 0.98))
+    g[1] = engine.engine_add_grade(e, grade_for(1.28, 1.14, 1.04, 0.97, 0.94))
+    g[2] = engine.engine_add_grade(e, grade_for(1.22, 1.12, 0.94, 0.98, 1.08))
+    return m
+}
+
+grade_for(sat: float, con: float, r: float, gr: float, b: float) -> *Grade {
+    return grade.toned(32, core.vec3(r, gr, b), sat, con)
+}
+
+// A sky: SUNNY, DUSK or NIGHT.
+sky(m: *Mood, e: *Engine, which: int) {
+    m.sky = which
+    rim = m.rim as *Light
+    if which == cities.NIGHT {
+        look.set(e) {
+            hour(core.env_float("KAIJU_HOUR", 22.6))
+            exposure(core.env_float("KAIJU_EXPOSURE", 1.7))
+            bloom(0.82, 0.5)
+            fog(70.0, 300.0, 0x141c3a)
+            clouds(0.25, 0.6)
+            contact(0.6, 1.0)
+            shadows(160.0)
+        }
+        rim.color = rgb(0x445cc8)
+        rim.intensity = 0.5
+        engine.engine_set_ground_bounce(e, 0.02, 0.03, 0.06)
+    } else if which == cities.DUSK {
+        look.set(e) {
+            hour(core.env_float("KAIJU_HOUR", 18.1))
+            exposure(core.env_float("KAIJU_EXPOSURE", 0.55))
+            bloom(0.84, 0.42)
+            fog(95.0, 420.0, 0xc9704f)
+            clouds(0.35, 0.8)
+            contact(0.6, 1.0)
+            shadows(160.0)
+        }
+        rim.color = rgb(0x8f7ef0)
+        rim.intensity = 1.2
+        engine.engine_set_ground_bounce(e, 0.10, 0.06, 0.04)
+    } else {
+        look.set(e) {
+            hour(core.env_float("KAIJU_HOUR", 14.2))
+            exposure(core.env_float("KAIJU_EXPOSURE", 0.35))
+            bloom(0.9, 0.3)
+            fog(120.0, 470.0, 0x8fc9e8)
+            clouds(0.32, 0.8)
+            contact(0.6, 1.0)
+            shadows(160.0)
+        }
+        rim.color = rgb(0x86b0e8)
+        rim.intensity = 0.42
+        engine.engine_set_ground_bounce(e, 0.06, 0.08, 0.04)
+    }
+    if core.env_int("KAIJU_GRADE", 1) != 0 {
+        g = (m.grades as int[])[which]
+        engine.engine_set_grade(e, g, g, 0.0)
+    }
+}
+
+// A frame: the hero light over the monster's lens-side shoulder, the
+// nearest fire's flicker.
+frame(m: *Mood, px: float, py: float, pz: float, cam_x: float, cam_z: float, fire_x: float, fire_z: float, fires: int, t: float, menu: bool) {
+    dx = cam_x - px
+    dz = cam_z - pz
+    l = sqrt(dx * dx + dz * dz)
+    if l < 0.001 { l = 1.0 }
+    hero = m.hero as *Light
+    hero.position = core.vec3(px + dx / l * 11.0, py + 15.0, pz + dz / l * 11.0)
+    k = 16.0
+    if m.sky == cities.DUSK { k = 30.0 }
+    if m.sky == cities.NIGHT { k = 52.0 }
+    if menu { k = 26.0 }
+    hero.intensity = k * core.env_float("KAIJU_HERO", 0.05)
+    f = m.fire as *Light
+    if fires > 0 {
+        f.position = core.vec3(fire_x, 3.0, fire_z)
+        f.intensity = (1.8 + sin(t * 17.0) * 0.8) * 0.6
+    } else {
+        f.intensity = 0.0
+    }
+}
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
