@@ -1,0 +1,149 @@
+// sandcastle.keep: what is kept between runs: each beach's stars, best
+// score and goals met (kit.campaign, `sandcastle.save`), and beside it
+// (`sandcastle.pearls`) the pearls, the six upgrades bought with them, the
+// Endless Tide's best (tide and score) and each beach's Storm Surge best.
+// A beach opens when the one before it has a star (the original's rule).
+
+import std.fs
+import std.string
+import kit.num
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import sandcastle.tables
+import sandcastle.tables (Upgrade)
+
+extern calloc(count: int, size: int) -> ptr
+
+struct Keep {
+    camp: ptr                   // *KitCampaign
+    pearls: int
+    ups: ptr                    // int[6]
+    endless_tide: int
+    endless_score: int
+    surge: ptr                  // int[21]: the best surge score a beach
+    path: string
+}
+
+fresh() -> *Keep {
+    k = heap.new(Keep)
+    k.camp = campaign.fresh("sandcastle", tables.beach_count()) as ptr
+    k.ups = calloc(8, 4)
+    k.surge = calloc(tables.beach_count() + 1, 4)
+    k.path = "sandcastle.pearls"
+    return k
+}
+
+open() -> *Keep {
+    k = fresh()
+    k.camp = campaign.open("sandcastle", tables.beach_count()) as ptr
+    text, err = fs.read(k.path)
+    if err == "" { _r = read(k, text) }
+    return k
+}
+
+camp_of(k: *Keep) -> *KitCampaign { return k.camp as *KitCampaign }
+
+up(k: *Keep, id: int) -> int { return (k.ups as int[])[id] }
+
+stars(k: *Keep, i: int) -> int { return campaign.stars(camp_of(k), i) }
+best(k: *Keep, i: int) -> int { return campaign.best(camp_of(k), i) }
+total_stars(k: *Keep) -> int { return campaign.total_stars(camp_of(k)) }
+surge_best(k: *Keep, i: int) -> int { return (k.surge as int[])[i] }
+
+// The original's rule: the first beach, or one whose beach before it has a star.
+unlocked(k: *Keep, i: int, everything: bool) -> bool {
+    if everything || i <= 0 { return true }
+    return stars(k, i - 1) > 0
+}
+
+endless_open(k: *Keep, everything: bool) -> bool { return everything || up(k, tables.U_END) > 0 || total_stars(k) > 0 }
+
+// A pearl upgrade bought, if it can be: false (and nothing spent) if not.
+buy(k: *Keep, id: int) -> bool {
+    u = tables.upgrade_at(id)
+    price = tables.upgrade_price(u, up(k, id))
+    if price < 0 || k.pearls < price { return false }
+    k.pearls = k.pearls - price
+    (k.ups as int[])[id] = up(k, id) + 1
+    return true
+}
+
+// A run's end banked: pearls always, the record on a win, the surge best,
+// the endless best. Answers whether the score (or the tide) was a record.
+bank(k: *Keep, beach: int, endless: bool, surge: bool, won: bool, stars_won: int, score: int, goals: int, tide: int, pearls: int) -> bool {
+    k.pearls = k.pearls + pearls
+    if endless {
+        rec = tide > k.endless_tide || (tide == k.endless_tide && score > k.endless_score)
+        if rec {
+            k.endless_tide = tide
+            k.endless_score = score
+        }
+        return rec
+    }
+    if !won { return false }
+    r = campaign.record(camp_of(k), beach, stars_won, score, 0.0, goals)
+    if surge && score > surge_best(k, beach) { (k.surge as int[])[beach] = score }
+    return r.new_best
+}
+
+write(k: *Keep) -> string {
+    out = "sandcastle-pearls 1 ${k.pearls} ${k.endless_tide} ${k.endless_score}\n"
+    u = ""
+    i = 0
+    while i < tables.UPGRADES {
+        u = "${u}${up(k, i)} "
+        i = i + 1
+    }
+    out = "${out}${u}\n"
+    s = ""
+    i = 0
+    while i < tables.beach_count() {
+        s = "${s}${surge_best(k, i)} "
+        i = i + 1
+    }
+    return "${out}${s}\n"
+}
+
+num_at(parts: ptr, i: int) -> int {
+    if i >= string.array_size(parts) { return 0 }
+    v, err = string.to_int(string.array_get(parts, i))
+    if err != "" { return 0 }
+    return v
+}
+
+read(k: *Keep, text: string) -> bool {
+    lines = string.split(text, "\n")
+    if string.array_size(lines) < 3 {
+        string.array_free(lines)
+        return false
+    }
+    head = string.split(string.array_get(lines, 0), " ")
+    ok = string.array_size(head) >= 5 && string.array_get(head, 0) == "sandcastle-pearls"
+    if ok {
+        k.pearls = num.most_int(0, num_at(head, 2))
+        k.endless_tide = num_at(head, 3)
+        k.endless_score = num_at(head, 4)
+        ups = string.split(string.array_get(lines, 1), " ")
+        i = 0
+        while i < tables.UPGRADES {
+            (k.ups as int[])[i] = num.clamp_int(num_at(ups, i), 0, tables.upgrade_at(i).levels)
+            i = i + 1
+        }
+        string.array_free(ups)
+        sv = string.split(string.array_get(lines, 2), " ")
+        i = 0
+        while i < tables.beach_count() {
+            (k.surge as int[])[i] = num_at(sv, i)
+            i = i + 1
+        }
+        string.array_free(sv)
+    }
+    string.array_free(head)
+    string.array_free(lines)
+    return ok
+}
+
+save(k: *Keep) -> bool {
+    _c = campaign.save(camp_of(k))
+    return fs.write(k.path, write(k)) == ""
+}

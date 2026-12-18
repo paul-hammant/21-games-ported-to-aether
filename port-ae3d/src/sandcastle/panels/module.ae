@@ -1,0 +1,806 @@
+// sandcastle.panels: what is drawn over the beach, in points (kit.chrome
+// over ae3d.hudvg): the play HUD (the beach's plate, the wave chip, the
+// shells, the castle's integrity bar with its cream number, the streak, the
+// five goal chips, the gifts taken, the build bar of seven cards with keys
+// and costs and the beach a locked one opens on, the two tide powers with
+// their cooldowns, the countdown with the early-call bonus, the INCOMING
+// chip with its threat number and five-notch meter (R25), the king's boss
+// bar, hit-point bars over what is hurt, the picked tower's card, the
+// critical vignette) and the screens: the title, the beach board (21 beaches
+// with stars and bests, the Endless Tide, the Storm Surge switch, the pearl
+// shop), the gift draft, the pause card and the end card (score, stars, the
+// goals ticked, the pearls, what is next). Clickable places are answered by
+// `hit_*` for the view.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import sandcastle.tables
+import sandcastle.tables (Tower, FoeKind, Beach, Perk, Goal, Upgrade)
+import sandcastle.fight
+import sandcastle.fight (Fight, Foe, Post)
+import sandcastle.battle
+import sandcastle.keep
+import sandcastle.keep (Keep)
+import sandcastle.isle
+
+extern sin(x: float) -> float
+
+const CARD_W = 104.0
+const CARD_H = 74.0
+const CARD_GAP = 8.0
+const BOARD_COLS = 7
+const CELL_W = 150.0
+const CELL_H = 74.0
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+hex_c(hex: int, a: float) -> Vec4 { return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a) }
+
+cream() -> Vec4 { return rgba(1.0, 0.96, 0.86, 1.0) }
+dim_ink() -> Vec4 { return rgba(0.82, 0.76, 0.64, 0.95) }
+gold_ink() -> Vec4 { return rgba(1.0, 0.84, 0.31, 1.0) }
+mint() -> Vec4 { return rgba(0.56, 1.0, 0.75, 1.0) }
+coral() -> Vec4 { return rgba(1.0, 0.52, 0.40, 1.0) }
+sea_ink() -> Vec4 { return rgba(0.62, 0.90, 1.0, 1.0) }
+plate() -> Vec4 { return rgba(0.05, 0.16, 0.22, 0.74) }
+plate_edge() -> Vec4 { return rgba(0.75, 0.95, 1.0, 0.25) }
+sandy() -> Vec4 { return rgba(0.95, 0.85, 0.62, 0.95) }
+shadow_ink() -> Vec4 { return rgba(0.0, 0.0, 0.0, 0.6) }
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+// The build bar's left edge.
+bar_x(w: float) -> float { return (w - (CARD_W * 7.0 + CARD_GAP * 6.0)) * 0.5 }
+bar_y(h: float) -> float { return h - CARD_H - 14.0 }
+
+// ── The play HUD ───────────────────────────────────────────────────────
+
+beach_title(f: *Fight) -> string {
+    if f.endless { return "ENDLESS TIDE" }
+    b = battle.beach_of(f)
+    t = "${b.index + 1}. ${b.name}"
+    if f.surge { t = "${t}  STORM SURGE" }
+    return t
+}
+
+wave_chip(f: *Fight) -> string {
+    if f.endless {
+        if f.wave < 0 { return "Tide 1" }
+        if f.phase == fight.WAVE { return "Tide ${f.wave + 1}" }
+        return "Tide ${f.wave + 1} clear"
+    }
+    n = battle.waves_in(f)
+    if f.wave < 0 { return "Wave 1/${n}" }
+    if f.phase == fight.WAVE { return "Wave ${f.wave + 1}/${n}" }
+    return "Wave ${f.wave + 1} clear"
+}
+
+play(e: *Engine, f: *Fight, sel_kind: int, sel_post: *Post, hover_card: int, t: float, show_bars: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    cam = engine.engine_camera(e)
+    hpk = num.clamp(f.castle_hp / num.most(1.0, f.castle_max), 0.0, 1.0)
+    hp_col = mint()
+    if hpk < 0.6 { hp_col = gold_ink() }
+    if hpk < 0.3 { hp_col = coral() }
+    combo = ""
+    if f.combo >= 2 { combo = "STREAK x${f.combo}" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            // the critical vignette
+            if hpk < 0.3 && f.castle_hp > 0.0 {
+                a = 0.22 + 0.1 * sin(t * 6.0)
+                panel(0.0, 0.0, s.w, 26.0) { fill(rgba(0.8, 0.1, 0.05, a)) gradient(rgba(0.8, 0.1, 0.05, 0.0), 0.5) }
+                panel(0.0, s.h - 26.0, s.w, 26.0) { fill(rgba(0.8, 0.1, 0.05, 0.0)) gradient(rgba(0.8, 0.1, 0.05, a), 0.5) }
+            }
+            // the plate: beach, wave, shells, castle
+            panel(14.0, 12.0, 470.0, 64.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                text(14.0, 9.0, 14.0, beach_title(f)) { colour(sandy()) }
+                text(14.0, 30.0, 22.0, wave_chip(f)) { colour(cream()) }
+                text(170.0, 9.0, 13.0, "SHELLS") { colour(dim_ink()) }
+                text(170.0, 27.0, 26.0, "${num.floor_int(f.shells)}") { colour(gold_ink()) }
+                text(276.0, 9.0, 13.0, "CASTLE") { colour(dim_ink()) }
+                chrome.meter(276.0, 34.0, 180.0, 14.0, hpk, hp_col)
+                text(366.0, 41.0, 13.0, "${num.round(hpk * 100.0)}%") { centre() colour(cream()) outline(2.0, shadow_ink()) }
+            }
+            if combo != "" {
+                text(500.0, 34.0, 22.0, combo) { colour(gold_ink()) outline(2.0, shadow_ink()) }
+            }
+            // the goals, top right
+            if !f.endless {
+                g = 0
+                while g < tables.GOALS {
+                    go = tables.goal_at(g)
+                    met = battle.goal_met(f, g)
+                    dead = battle.goal_dead(f, g)
+                    back = rgba(0.05, 0.12, 0.16, 0.62)
+                    ink = dim_ink()
+                    mark = "o"
+                    if met {
+                        back = rgba(0.10, 0.42, 0.24, 0.80)
+                        ink = mint()
+                        mark = "+"
+                    } else if dead {
+                        back = rgba(0.3, 0.08, 0.06, 0.55)
+                        ink = rgba(0.8, 0.5, 0.45, 0.8)
+                        mark = "x"
+                    }
+                    gy = 12.0 + (g as float) * 26.0
+                    panel(s.w - 230.0, gy, 216.0, 22.0) {
+                        radius(11.0)
+                        fill(back)
+                        text(10.0, 4.0, 13.0, "${mark} ${go.name}") { colour(ink) }
+                        text(206.0, 4.0, 13.0, "+${go.pts}") { right() colour(ink) }
+                    }
+                    g = g + 1
+                }
+            }
+            // the gifts taken, under the plate
+            if f.picked_n > 0 {
+                k = 0
+                while k < f.picked_n && k < 8 {
+                    pk = tables.perk_at(battle.picked_at(f, k))
+                    panel(14.0 + (k as float) * 118.0, 82.0, 112.0, 20.0) {
+                        radius(10.0)
+                        fill(hex_c(pk.tint, 0.75))
+                        text(56.0, 10.0, 11.0, pk.name) { centre() colour(cream()) }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+    hp_bars(e, s, ui, f, show_bars)
+    king_bar(s, ui, f)
+    build_bar(s, ui, f, sel_kind, hover_card, t)
+    powers(s, ui, f, t)
+    countdown(s, ui, f, t)
+    if sel_post != null && !sel_post.dead { post_card(s, ui, f, sel_post) }
+}
+
+// Bars over the foes and towers that are hurt.
+hp_bars(e: *Engine, s: KitScreen, ui: *Hud, f: *Fight, show: bool) {
+    if !show { return }
+    cam = engine.engine_camera(e)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            k = 0
+            while k < fight.foe_count(f) {
+                fo = fight.foe_at(f, k)
+                if !fo.dead && fo.hurt_t < 3.0 && fo.burrowed <= 0.0 {
+                    d = tables.foe_at(fo.kind)
+                    top = 1.75 * fo.scale
+                    if tables.airborne(d) { top = fo.y + 1.5 }
+                    at = core.camera_world_to_screen(cam, core.vec3(fo.x, isle.terrain_y(fo.x, fo.z) + top, fo.z), s.w as int, s.h as int)
+                    if at.w > 0.001 {
+                        sh = fo.hp / num.most(1.0, fo.max_hp)
+                        col = rgba(0.37, 0.88, 0.55, 1.0)
+                        if sh < 0.5 { col = gold_ink() }
+                        if sh < 0.22 { col = coral() }
+                        if fo.sh > 0.0 { col = sea_ink() }
+                        bw = 34.0
+                        if fo.kind == tables.KING || fo.kind == tables.NEST { bw = 56.0 }
+                        chrome.meter(at.x - bw * 0.5, at.y, bw, 5.0, sh, col)
+                    }
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < fight.post_count(f) {
+                p = fight.post_at(f, k)
+                if !p.dead && p.hp < p.max_hp && p.kind != tables.TRAP {
+                    at = core.camera_world_to_screen(cam, core.vec3(p.x, isle.terrain_y(p.x, p.z) + 3.0, p.z), s.w as int, s.h as int)
+                    if at.w > 0.001 {
+                        sh = p.hp / num.most(1.0, p.max_hp)
+                        col = sea_ink()
+                        if sh < 0.5 { col = gold_ink() }
+                        chrome.meter(at.x - 20.0, at.y, 40.0, 5.0, sh, col)
+                    }
+                }
+                if !p.dead && p.ink > 0.0 {
+                    at2 = core.camera_world_to_screen(cam, core.vec3(p.x, isle.terrain_y(p.x, p.z) + 3.4, p.z), s.w as int, s.h as int)
+                    if at2.w > 0.001 { text(at2.x, at2.y - 10.0, 14.0, "JAMMED ${num.ceil_int(p.ink)}") { centre() colour(rgba(0.8, 0.65, 1.0, 1.0)) outline(2.0, shadow_ink()) } }
+                }
+                k = k + 1
+            }
+        }
+    }
+}
+
+king_bar(s: KitScreen, ui: *Hud, f: *Fight) {
+    hp = 0.0
+    most = 0.0
+    k = 0
+    while k < fight.foe_count(f) {
+        fo = fight.foe_at(f, k)
+        if !fo.dead && fo.kind == tables.KING {
+            hp = hp + fo.hp
+            most = most + fo.max_hp
+        }
+        k = k + 1
+    }
+    if most <= 0.0 { return }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(s.w * 0.5 - 180.0, 84.0, 360.0, 34.0) {
+                radius(10.0)
+                fill(rgba(0.25, 0.04, 0.02, 0.78))
+                stroke(1.5, rgba(1.0, 0.3, 0.2, 0.7))
+                text(180.0, 4.0, 13.0, "KING CRAB") { centre() colour(rgba(1.0, 0.8, 0.5, 1.0)) }
+                chrome.meter(14.0, 19.0, 332.0, 9.0, hp / most, rgba(1.0, 0.3, 0.16, 1.0))
+            }
+        }
+    }
+}
+
+card_text(f: *Fight, k: int) -> string {
+    if !battle.tower_open(f, k) { return "BEACH ${tables.tower_from(k) + 1}" }
+    return "${battle.cost(f, k)}"
+}
+
+build_bar(s: KitScreen, ui: *Hud, f: *Fight, sel_kind: int, hover_card: int, t: float) {
+    x0 = bar_x(s.w)
+    y0 = bar_y(s.h)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            k = 0
+            while k < tables.TOWERS {
+                tw = tables.tower_at(k)
+                open = battle.tower_open(f, k)
+                cost = battle.cost(f, k)
+                afford = f.shells >= (cost as float)
+                back = rgba(0.06, 0.18, 0.24, 0.80)
+                edge = plate_edge()
+                ink = cream()
+                if !open {
+                    back = rgba(0.10, 0.10, 0.12, 0.66)
+                    ink = rgba(0.6, 0.6, 0.62, 0.9)
+                } else if !afford {
+                    ink = rgba(0.85, 0.7, 0.55, 0.85)
+                }
+                if k == sel_kind {
+                    back = rgba(0.85, 0.55, 0.12, 0.92)
+                    edge = rgba(1.0, 0.95, 0.7, 1.0)
+                } else if k == hover_card {
+                    edge = rgba(1.0, 0.95, 0.7, 0.8)
+                }
+                cx = x0 + (k as float) * (CARD_W + CARD_GAP)
+                panel(cx, y0, CARD_W, CARD_H) {
+                    radius(10.0)
+                    fill(back)
+                    stroke(1.5, edge)
+                    text(8.0, 6.0, 13.0, "${k + 1}") { colour(gold_ink()) }
+                    text(CARD_W * 0.5, 30.0, 14.0, tw.short) { centre() colour(ink) }
+                    if open {
+                        text(CARD_W * 0.5, 54.0, 15.0, "${cost}") { centre() colour(gold_ink()) }
+                    } else {
+                        text(CARD_W * 0.5, 54.0, 13.0, "BEACH ${tables.tower_from(k) + 1}") { centre() colour(ink) }
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+}
+
+// The two tide powers, left of the bar.
+powers(s: KitScreen, ui: *Hud, f: *Fight, t: float) {
+    x0 = bar_x(s.w) - 150.0
+    y0 = bar_y(s.h)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            k = 0
+            while k < 2 {
+                cd = f.wave_cd
+                most = f.wave_max
+                name = "TIDAL WAVE"
+                key = "Q"
+                col = rgba(0.15, 0.55, 0.9, 0.85)
+                if k == 1 {
+                    cd = f.mend_cd
+                    most = f.mend_max
+                    name = "SAND MEND"
+                    key = "E"
+                    col = rgba(0.85, 0.62, 0.18, 0.85)
+                }
+                ready = cd <= 0.0
+                px = x0 + (k as float) * 72.0
+                panel(px, y0, 66.0, CARD_H) {
+                    radius(10.0)
+                    fill(col)
+                    if ready && f.phase == fight.WAVE { stroke(2.0, rgba(1.0, 1.0, 0.85, 0.6 + 0.4 * sin(t * 6.0))) }
+                    if !ready {
+                        frac = cd / num.most(1.0, most)
+                        panel(0.0, 0.0, 66.0, CARD_H * frac) { radius(10.0) fill(rgba(0.0, 0.0, 0.0, 0.55)) }
+                        text(33.0, 40.0, 20.0, "${num.ceil_int(cd)}") { centre() colour(cream()) }
+                    }
+                    text(6.0, 5.0, 12.0, key) { colour(cream()) }
+                    text(33.0, 62.0, 10.0, name) { centre() colour(cream()) }
+                }
+                k = k + 1
+            }
+        }
+    }
+}
+
+countdown(s: KitScreen, ui: *Hud, f: *Fight, t: float) {
+    if f.phase != fight.BUILD || f.game_over { return }
+    more = f.endless || f.wave + 1 < battle.waves_in(f)
+    if !more { return }
+    nx = f.wave + 1
+    word = "Wave ${nx + 1} of ${battle.waves_in(f)}"
+    if f.endless { word = "Tide ${nx + 1}" }
+    secs = num.most_int(0, num.ceil_int(f.count_t))
+    soon = f.count_t <= 4.0
+    n = battle.notch(f, nx)
+    th = battle.threat(f, nx)
+    y0 = bar_y(s.h) - 64.0
+    w = 520.0
+    x0 = (s.w - w) * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            back = plate()
+            if soon { back = rgba(0.45, 0.12, 0.06, 0.8) }
+            panel(x0, y0, w, 52.0) {
+                radius(12.0)
+                fill(back)
+                stroke(1.0, plate_edge())
+                text(14.0, 7.0, 17.0, "${word} in ${secs}s") { colour(cream()) }
+                text(14.0, 30.0, 13.0, "SPACE call now +${num.round(f.count_t * 4.0)}") { colour(gold_ink()) }
+                text(220.0, 7.0, 13.0, "INCOMING  threat ${th}  ${battle.notch_word(f, n)}") { colour(dim_ink()) }
+                k = 0
+                while k < 5 {
+                    on = k < n
+                    c = rgba(1.0, 1.0, 1.0, 0.15)
+                    if on {
+                        c = mint()
+                        if n >= 3 { c = gold_ink() }
+                        if n >= 4 { c = coral() }
+                    }
+                    panel(220.0 + (k as float) * 22.0, 28.0, 18.0, 8.0) { radius(3.0) fill(c) }
+                    k = k + 1
+                }
+                text(340.0, 26.0, 12.0, battle.wave_words(f, nx)) { colour(cream()) }
+            }
+        }
+    }
+}
+
+post_card(s: KitScreen, ui: *Hud, f: *Fight, p: *Post) {
+    tw = tables.tower_at(p.kind)
+    line1 = tw.words
+    line2 = ""
+    if p.kind == tables.PARA {
+        line1 = "Slows by ${num.round(fight.post_slow(p) * 100.0)}%"
+        line2 = "Radius ${num.fixed(fight.post_range(f, p), 1)} m"
+    } else if p.kind == tables.SUN {
+        line1 = "Beam ${num.round(fight.post_dps(p))} dps, ignores armour"
+        line2 = "Range ${num.fixed(fight.post_range(f, p), 1)} m"
+    } else if p.kind == tables.TRAP {
+        line1 = "Snap ${num.round(fight.post_dmg(f, p))} and a snare"
+        line2 = "${p.charges} of ${tables.stat_charges(tw, p.lvl)} charges left"
+    } else if p.kind == tables.URCHIN {
+        line1 = "ROOTS ${num.fixed(fight.post_snare(p), 1)} s over ${num.fixed(fight.post_aoe(p), 1)} m"
+        line2 = "${num.round(fight.post_dmg(f, p))} chip every ${num.fixed(fight.post_rate(f, p), 2)} s"
+    } else if p.kind != tables.WALL {
+        line1 = "Damage ${num.round(fight.post_dmg(f, p))} every ${num.fixed(fight.post_rate(f, p), 2)} s"
+        line2 = "Range ${num.fixed(fight.post_range(f, p), 1)} m"
+    }
+    up = "U upgrade ${battle.upgrade_cost(f, p)}"
+    if p.lvl >= 3 { up = "MAX LEVEL" }
+    sell = "X sell +${tables.sell_value(p.invested)}"
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(s.w - 250.0, 150.0, 236.0, 150.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                text(14.0, 10.0, 17.0, tw.name) { colour(cream()) }
+                text(14.0, 32.0, 13.0, "LEVEL ${p.lvl}") { colour(gold_ink()) }
+                text(14.0, 54.0, 13.0, line1) { colour(cream()) }
+                text(14.0, 72.0, 13.0, line2) { colour(cream()) }
+                text(14.0, 90.0, 13.0, "HP ${num.ceil_int(num.most(0.0, p.hp))} / ${num.round(p.max_hp)}") { colour(dim_ink()) }
+                text(14.0, 112.0, 14.0, up) { colour(gold_ink()) }
+                text(14.0, 130.0, 14.0, sell) { colour(mint()) }
+            }
+        }
+    }
+}
+
+// The keys, once, at the start of a beach.
+key_hint(e: *Engine, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.pill(ui, s.k, s.w * 0.5, 112.0, 13.0, "1-7 tower   click or arrows + Enter build   U upgrade   X sell   Space call wave   Q tidal   E mend   F speed   P pause", rgba(0.04, 0.05, 0.06, 0.66), dim_ink())
+        }
+    }
+}
+
+// ── The gift draft ─────────────────────────────────────────────────────
+
+draft_card_x(w: float, k: int) -> float { return w * 0.5 - 330.0 + (k as float) * 230.0 }
+
+draft(e: *Engine, f: *Fight, hover: int, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    head = "WAVE ${f.wave + 1} CLEARED"
+    if f.endless { head = "TIDE ${f.wave + 1} SURVIVED" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, s.h) { fill(rgba(0.02, 0.08, 0.12, 0.55)) }
+            text(s.w * 0.5, 150.0, 40.0, head) { centre() colour(gold_ink()) outline(3.0, shadow_ink()) }
+            text(s.w * 0.5, 190.0, 17.0, "Choose a tide gift (1, 2, 3)") { centre() colour(cream()) }
+            k = 0
+            while k < 3 {
+                id = battle.draft_at(f, k)
+                if id >= 0 {
+                    pk = tables.perk_at(id)
+                    edge = rgba(1.0, 0.92, 0.70, 0.35)
+                    if k == hover { edge = rgba(1.0, 0.95, 0.6, 1.0) }
+                    panel(draft_card_x(s.w, k), 230.0, 200.0, 250.0) {
+                        radius(16.0)
+                        fill(rgba(0.97, 0.92, 0.80, 0.96))
+                        stroke(2.0, edge)
+                        circle(100.0, 70.0, 42.0) { fill(hex_c(pk.tint, 1.0)) }
+                        text(100.0, 70.0, 30.0, "${k + 1}") { centre() colour(cream()) outline(2.0, shadow_ink()) }
+                        text(100.0, 136.0, 17.0, pk.name) { centre() colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                        text(100.0, 170.0, 13.0, pk.words) { centre() colour(rgba(0.35, 0.25, 0.15, 1.0)) }
+                    }
+                }
+                k = k + 1
+            }
+            chrome.pill(ui, s.k, s.w * 0.5, 510.0, 14.0, "S skip for +60 shells", rgba(0.04, 0.05, 0.06, 0.7), gold_ink())
+        }
+    }
+}
+
+// ── Pause ──────────────────────────────────────────────────────────────
+
+paused(e: *Engine) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, s.h) { fill(rgba(0.02, 0.06, 0.1, 0.5)) }
+            panel(s.w * 0.5 - 180.0, s.h * 0.5 - 110.0, 360.0, 220.0) {
+                radius(16.0)
+                fill(plate())
+                stroke(1.0, plate_edge())
+                text(180.0, 40.0, 34.0, "PAUSED") { centre() colour(cream()) }
+                text(180.0, 100.0, 16.0, "P or Esc  resume") { centre() colour(cream()) }
+                text(180.0, 128.0, 16.0, "R  restart the beach") { centre() colour(cream()) }
+                text(180.0, 156.0, 16.0, "B  back to the board") { centre() colour(cream()) }
+                text(180.0, 184.0, 16.0, "M  music on or off") { centre() colour(dim_ink()) }
+            }
+        }
+    }
+}
+
+// ── The title ──────────────────────────────────────────────────────────
+
+title(e: *Engine, kp: *Keep, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    stars = keep.total_stars(kp)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, 250.0) { fill(rgba(0.02, 0.10, 0.16, 0.55)) gradient(rgba(0.02, 0.10, 0.16, 0.0), 0.5) }
+            text(s.w * 0.5, 80.0, 64.0, "SANDCASTLE DEFENSE") { centre() colour(rgba(1.0, 0.88, 0.55, 1.0)) outline(4.0, rgba(0.25, 0.12, 0.02, 0.85)) }
+            text(s.w * 0.5, 132.0, 20.0, "Hold the beach. Build on the sand. Stop the tide of crabs.") { centre() colour(cream()) outline(2.0, shadow_ink()) }
+            text(s.w * 0.5, 162.0, 15.0, "${stars} stars   ${kp.pearls} pearls") { centre() colour(gold_ink()) outline(2.0, shadow_ink()) }
+            pulse = 0.75 + 0.25 * sin(t * 3.0)
+            chrome.pill(ui, s.k, s.w * 0.5, s.h - 130.0, 18.0, "ENTER  play", rgba(0.85, 0.55, 0.12, 0.9 * pulse), cream())
+            chrome.pill(ui, s.k, s.w * 0.5, s.h - 80.0, 13.0, "1-7 towers   click a pad to build   Space call wave   Q E tide powers", rgba(0.04, 0.05, 0.06, 0.6), dim_ink())
+        }
+    }
+}
+
+// ── The beach board ────────────────────────────────────────────────────
+
+board_x(w: float) -> float { return (w - (CELL_W * (BOARD_COLS as float) + 8.0 * ((BOARD_COLS - 1) as float))) * 0.5 }
+board_y() -> float { return 120.0 }
+
+cell_x(w: float, i: int) -> float { return board_x(w) + ((i % BOARD_COLS) as float) * (CELL_W + 8.0) }
+cell_y(i: int) -> float { return board_y() + ((i / BOARD_COLS) as float) * (CELL_H + 8.0) }
+
+board(e: *Engine, kp: *Keep, sel: int, surge: bool, all: bool, shop: bool, shop_sel: int, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = tables.beach_count()
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(0.0, 0.0, s.w, s.h) { fill(rgba(0.02, 0.08, 0.12, 0.62)) }
+            text(s.w * 0.5, 46.0, 34.0, "CHOOSE A BEACH") { centre() colour(gold_ink()) outline(3.0, shadow_ink()) }
+            text(s.w * 0.5, 84.0, 15.0, "${keep.total_stars(kp)} stars   ${kp.pearls} pearls   arrows choose, ENTER play, S surge, T shop, Esc back") { centre() colour(cream()) }
+            i = 0
+            while i < n {
+                b = tables.beach_at(i)
+                open = keep.unlocked(kp, i, all)
+                back = rgba(0.06, 0.20, 0.27, 0.88)
+                if !open { back = rgba(0.12, 0.12, 0.14, 0.75) }
+                edge = plate_edge()
+                if i == sel {
+                    edge = rgba(1.0, 0.9, 0.5, 1.0)
+                    back = rgba(0.12, 0.34, 0.44, 0.95)
+                }
+                panel(cell_x(s.w, i), cell_y(i), CELL_W, CELL_H) {
+                    radius(10.0)
+                    fill(back)
+                    stroke(1.5, edge)
+                    text(8.0, 6.0, 12.0, "${i + 1}") { colour(gold_ink()) }
+                    nm = b.name
+                    if !open { nm = "LOCKED" }
+                    text(CELL_W * 0.5, 26.0, 13.0, nm) { centre() colour(cream()) }
+                    if open {
+                        text(CELL_W * 0.5, 46.0, 14.0, stars_text(keep.stars(kp, i))) { centre() colour(gold_ink()) }
+                        if keep.best(kp, i) > 0 { text(CELL_W * 0.5, 62.0, 11.0, "best ${num.thousands(keep.best(kp, i))}") { centre() colour(dim_ink()) } }
+                        if b.tag != "" { text(CELL_W - 8.0, 6.0, 10.0, b.tag) { right() colour(coral()) } }
+                    }
+                }
+                i = i + 1
+            }
+            // the endless tide and the surge
+            ey = cell_y(n) + 8.0
+            eopen = keep.endless_open(kp, all)
+            eback = rgba(0.55, 0.18, 0.45, 0.88)
+            if !eopen { eback = rgba(0.12, 0.12, 0.14, 0.75) }
+            eedge = plate_edge()
+            if sel == n { eedge = rgba(1.0, 0.9, 0.5, 1.0) }
+            panel(board_x(s.w), ey, 520.0, 56.0) {
+                radius(12.0)
+                fill(eback)
+                stroke(1.5, eedge)
+                text(14.0, 8.0, 18.0, "ENDLESS TIDE") { colour(cream()) }
+                words = "best tide ${kp.endless_tide}  ${num.thousands(kp.endless_score)} pts"
+                if !eopen { words = "clear a beach (or buy the Moon Tide) to open" }
+                text(14.0, 32.0, 13.0, words) { colour(cream()) }
+            }
+            sback = rgba(0.10, 0.10, 0.12, 0.8)
+            sword = "STORM SURGE: off (S)"
+            if surge {
+                sback = rgba(0.85, 0.35, 0.12, 0.92)
+                sword = "STORM SURGE: ON  double bite, +50% HP, x2 score (S)"
+            }
+            panel(board_x(s.w) + 540.0, ey, 530.0, 56.0) {
+                radius(12.0)
+                fill(sback)
+                stroke(1.0, plate_edge())
+                text(14.0, 18.0, 15.0, sword) { colour(cream()) }
+            }
+            if sel >= 0 && sel < n {
+                b2 = tables.beach_at(sel)
+                hint = b2.hint
+                if b2.novelty != "" { hint = "NEW: ${b2.novelty}.  ${hint}" }
+                text(s.w * 0.5, ey + 76.0, 13.0, hint) { centre() colour(cream()) }
+            }
+        }
+    }
+    if shop { shop_card(e, kp, shop_sel) }
+}
+
+shop_card(e: *Engine, kp: *Keep, sel: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            panel(s.w * 0.5 - 300.0, 140.0, 600.0, 390.0) {
+                radius(16.0)
+                fill(rgba(0.97, 0.92, 0.80, 0.97))
+                stroke(2.0, rgba(0.6, 0.4, 0.2, 0.6))
+                text(300.0, 30.0, 26.0, "TIDE SHOP") { centre() colour(rgba(0.05, 0.38, 0.5, 1.0)) }
+                text(300.0, 62.0, 15.0, "${kp.pearls} pearls   up/down choose, ENTER buy, T close") { centre() colour(rgba(0.3, 0.2, 0.1, 1.0)) }
+                k = 0
+                while k < tables.UPGRADES {
+                    u = tables.upgrade_at(k)
+                    have = keep.up(kp, k)
+                    price = tables.upgrade_price(u, have)
+                    py = 90.0 + (k as float) * 48.0
+                    rowc = rgba(1.0, 1.0, 1.0, 0.0)
+                    if k == sel { rowc = rgba(0.95, 0.75, 0.35, 0.6) }
+                    panel(20.0, py, 560.0, 42.0) {
+                        radius(8.0)
+                        fill(rowc)
+                        text(14.0, 6.0, 15.0, u.name) { colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                        text(14.0, 25.0, 12.0, u.words) { colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                        pips = ""
+                        j = 0
+                        while j < u.levels {
+                            if j < have { pips = "${pips}# " } else { pips = "${pips}. " }
+                            j = j + 1
+                        }
+                        text(330.0, 14.0, 15.0, pips) { colour(rgba(0.05, 0.38, 0.5, 1.0)) }
+                        pw = "MAX"
+                        if price >= 0 { pw = "${price} pearls" }
+                        text(546.0, 14.0, 15.0, pw) { right() colour(rgba(0.55, 0.3, 0.05, 1.0)) }
+                    }
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+// ── The end card ───────────────────────────────────────────────────────
+
+end_card(e: *Engine, f: *Fight, kp: *Keep, pearls: int, record: bool, t: float) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    sc = battle.score(f)
+    st = battle.stars(f)
+    head = "THE CASTLE FELL..."
+    if f.won {
+        head = "BEACH HELD!"
+        if !f.endless && f.beach >= tables.beach_count() - 1 { head = "THE BEACH IS SAFE!" }
+    }
+    if f.endless { head = "THE TIDE WON..." }
+    sub = ""
+    if f.endless {
+        sub = "ENDLESS TIDE - reached tide ${f.wave + 1}"
+    } else {
+        b = battle.beach_of(f)
+        sub = "BEACH ${b.index + 1} - ${b.name}"
+        if f.surge { sub = "STORM SURGE  ${sub}" }
+    }
+    next = ""
+    if f.won && !f.endless && f.beach + 1 < tables.beach_count() {
+        nb = tables.beach_at(f.beach + 1)
+        next = "NEXT: ${f.beach + 2} ${nb.name}"
+        if tables.towers_on(f.beach + 1) > tables.towers_on(f.beach) { next = "${next} - unlocks ${tables.tower_at(tables.towers_on(f.beach + 1) - 1).name}" }
+    }
+    words = "Crabs broke through. Try a wall line with cannons behind it, and call waves early for bonus shells."
+    if f.won {
+        words = "You held on. Walls up front and cannons behind will do better."
+        if st == 2 { words = "Good defence. Keep the castle above 92% for 3 stars." }
+        if st == 3 { words = "3 stars! Keep the castle at 100% for the gold badge." }
+        if f.castle_hp >= 100.0 { words = "Flawless sand: the castle never cracked. Gold badge earned." }
+    }
+    if f.endless { words = "Every tide is bigger and stronger: mix mortars into the crowd and keep sun rays on the shellbacks." }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            px = s.w * 0.5 + 40.0
+            panel(px, 60.0, 560.0, 600.0) {
+                radius(18.0)
+                fill(rgba(0.97, 0.92, 0.80, 0.97))
+                stroke(2.0, rgba(0.6, 0.4, 0.2, 0.5))
+                tcol = rgba(0.05, 0.38, 0.5, 1.0)
+                if !f.won { tcol = rgba(0.65, 0.2, 0.1, 1.0) }
+                text(280.0, 30.0, 34.0, head) { centre() colour(tcol) }
+                text(280.0, 70.0, 15.0, sub) { centre() colour(rgba(0.35, 0.25, 0.15, 1.0)) }
+                if f.won && !f.endless { text(280.0, 104.0, 30.0, stars_text(st)) { centre() colour(rgba(0.9, 0.6, 0.05, 1.0)) } }
+                text(40.0, 140.0, 13.0, "SCORE") { colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                text(40.0, 156.0, 24.0, num.thousands(sc)) { colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                text(200.0, 140.0, 13.0, "CRABS STOPPED") { colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                text(200.0, 156.0, 24.0, "${f.killed}") { colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                text(380.0, 140.0, 13.0, "CASTLE") { colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                text(380.0, 156.0, 24.0, "${num.round(f.castle_hp)}%") { colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                if !f.endless {
+                    g = 0
+                    while g < tables.GOALS {
+                        go = tables.goal_at(g)
+                        met = battle.goal_met(f, g)
+                        gy = 200.0 + (g as float) * 32.0
+                        rowc = rgba(0.0, 0.0, 0.0, 0.05)
+                        if met { rowc = rgba(0.3, 0.75, 0.45, 0.35) }
+                        panel(30.0, gy, 500.0, 28.0) {
+                            radius(6.0)
+                            fill(rowc)
+                            mark = "  "
+                            if met { mark = "+ " }
+                            text(10.0, 6.0, 14.0, "${mark}${go.name}") { colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                            text(230.0, 6.0, 13.0, go.words) { colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                            pt = "not earned"
+                            if met { pt = "+${go.pts}" } else if f.won { pt = "${go.pts} pts" }
+                            text(490.0, 6.0, 13.0, pt) { right() colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+                        }
+                        g = g + 1
+                    }
+                }
+                rec = ""
+                if record { rec = "   NEW BEST!" }
+                text(280.0, 380.0, 17.0, "+${pearls} pearls${rec}") { centre() colour(rgba(0.05, 0.38, 0.5, 1.0)) }
+                if f.picked_n > 0 {
+                    gifts = ""
+                    k = 0
+                    while k < f.picked_n && k < 6 {
+                        gifts = "${gifts}${tables.perk_at(battle.picked_at(f, k)).name}  "
+                        k = k + 1
+                    }
+                    text(280.0, 410.0, 12.0, gifts) { centre() colour(rgba(0.4, 0.3, 0.2, 1.0)) }
+                }
+                text(280.0, 446.0, 13.0, words) { centre() colour(rgba(0.35, 0.25, 0.15, 1.0)) }
+                if next != "" { text(280.0, 480.0, 14.0, next) { centre() colour(rgba(0.65, 0.35, 0.05, 1.0)) } }
+                keys = "ENTER retry   B board"
+                if next != "" { keys = "ENTER next beach   R retry   B board" }
+                text(280.0, 550.0, 15.0, keys) { centre() colour(rgba(0.25, 0.15, 0.06, 1.0)) }
+            }
+        }
+    }
+}
+
+// ── What a click hits ──────────────────────────────────────────────────
+
+// The build card under a point (in points), -1 none.
+hit_card(e: *Engine, x: float, y: float) -> int {
+    s = chrome.screen(e)
+    x0 = bar_x(s.w)
+    y0 = bar_y(s.h)
+    if y < y0 || y > y0 + CARD_H { return 0 - 1 }
+    k = 0
+    while k < tables.TOWERS {
+        cx = x0 + (k as float) * (CARD_W + CARD_GAP)
+        if x >= cx && x <= cx + CARD_W { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// The power button under a point: 0 tidal, 1 mend, -1 none.
+hit_power(e: *Engine, x: float, y: float) -> int {
+    s = chrome.screen(e)
+    x0 = bar_x(s.w) - 150.0
+    y0 = bar_y(s.h)
+    if y < y0 || y > y0 + CARD_H { return 0 - 1 }
+    if x >= x0 && x <= x0 + 66.0 { return 0 }
+    if x >= x0 + 72.0 && x <= x0 + 138.0 { return 1 }
+    return 0 - 1
+}
+
+hit_draft(e: *Engine, x: float, y: float) -> int {
+    s = chrome.screen(e)
+    if y < 230.0 || y > 480.0 { return 0 - 1 }
+    k = 0
+    while k < 3 {
+        cx = draft_card_x(s.w, k)
+        if x >= cx && x <= cx + 200.0 { return k }
+        k = k + 1
+    }
+    return 0 - 1
+}
+
+// The beach cell under a point (the count of beaches: the endless tide), -1 none.
+hit_board(e: *Engine, x: float, y: float) -> int {
+    s = chrome.screen(e)
+    n = tables.beach_count()
+    i = 0
+    while i < n {
+        cx = cell_x(s.w, i)
+        cy = cell_y(i)
+        if x >= cx && x <= cx + CELL_W && y >= cy && y <= cy + CELL_H { return i }
+        i = i + 1
+    }
+    ey = cell_y(n) + 8.0
+    if y >= ey && y <= ey + 56.0 && x >= board_x(s.w) && x <= board_x(s.w) + 520.0 { return n }
+    return 0 - 1
+}
+
+// Points from window pixels.
+points_of(e: *Engine, px: float) -> float { return px / chrome.screen(e).k }

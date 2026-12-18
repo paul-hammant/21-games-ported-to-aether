@@ -1,0 +1,193 @@
+// sandcastle.pilot: a player for the demos and the suites, pure. In the
+// build it spends its shells on the tower the beach most wants (a gun by
+// every lane first, then splash, shade, the sun ray, traps and snares, then
+// upgrades), on the free pad nearest the lanes the foes walk; it takes the
+// first gift it likes, calls the wave early once its guns are up, and fires
+// the Tidal Wave when the pack is at the gate and the Sand Mend when the
+// castle is hurt.
+
+import std.list
+import ae3d.nav
+import ae3d.nav (Path)
+import kit.num
+import sandcastle.tables
+import sandcastle.fight
+import sandcastle.fight (Fight, Foe, Post)
+import sandcastle.battle
+
+struct Pilot {
+    think: float                // seconds to the next decision
+    builds: int
+    calls: bool                 // whether it calls waves early
+    order: int                  // where it is in its shopping list
+}
+
+pilot() -> *Pilot {
+    p = heap.new(Pilot)
+    p.calls = true
+    return p
+}
+
+// What it buys next, in turn.
+want(n: int) -> int {
+    match n % 12 {
+        0 -> { return tables.BUCKET }
+        1 -> { return tables.BUCKET }
+        2 -> { return tables.BALL }
+        3 -> { return tables.SUN }
+        4 -> { return tables.PARA }
+        5 -> { return tables.BUCKET }
+        6 -> { return tables.URCHIN }
+        7 -> { return tables.BALL }
+        8 -> { return tables.TRAP }
+        9 -> { return tables.SUN }
+        10 -> { return tables.WALL }
+        _ -> { return tables.BALL }
+    }
+}
+
+// How far a pad is from the nearest point of any lane.
+lane_gap(f: *Fight, x: float, z: float) -> float {
+    best = 1000.0
+    i = 0
+    while i < fight.lane_count(f) {
+        pa = fight.lane_at(f, i)
+        if pa != null {
+            k = 0
+            while k < pa.count {
+                d = num.hypot(nav.path_point_x(pa, k) - x, nav.path_point_z(pa, k) - z)
+                if d < best { best = d }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// The free pad for a tower of `kind`: guns by the lanes, inner ring first;
+// walls and traps on the lane itself.
+best_pad(f: *Fight, kind: int) -> int {
+    best = 0 - 1
+    bs = 1000000.0
+    k = 0
+    while k < battle.pad_count(f) {
+        if !battle.pad_taken(f, k) {
+            s = battle.pad_at(f, k)
+            if battle.placement_ok(f, s.x, s.z) {
+                g = lane_gap(f, s.x, s.z)
+                r = num.hypot(s.x, s.z)
+                sc = g + num.abs(r - 8.0) * 0.4
+                if kind == tables.BALL || kind == tables.URCHIN { sc = g * 0.5 + num.abs(r - 7.0) * 0.6 }
+                if sc < bs {
+                    bs = sc
+                    best = k
+                }
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// The cheapest upgrade it can pay for, or null.
+cheapest_upgrade(f: *Fight) -> *Post {
+    best = null as *Post
+    bc = 1000000
+    k = 0
+    while k < fight.post_count(f) {
+        p = fight.post_at(f, k)
+        if !p.dead && p.lvl < 3 && p.kind != tables.WALL && p.kind != tables.TRAP {
+            c = battle.upgrade_cost(f, p)
+            if c < bc {
+                bc = c
+                best = p
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+near_castle(f: *Fight, r: float) -> int {
+    n = 0
+    k = 0
+    while k < fight.foe_count(f) {
+        e = fight.foe_at(f, k)
+        if !e.dead && num.hypot(e.x, e.z) < r { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// A gift by its use to a pilot: damage, rate, range first.
+gift_rank(id: int) -> int {
+    match id {
+        0 -> { return 0 }
+        1 -> { return 1 }
+        2 -> { return 2 }
+        6 -> { return 3 }
+        3 -> { return 4 }
+        8 -> { return 5 }
+        _ -> { return 6 + id }
+    }
+}
+
+step(pl: *Pilot, f: *Fight, dt: float) {
+    if f.game_over { return }
+    if f.draft_open {
+        bk = 0
+        br = 1000
+        k = 0
+        while k < 3 {
+            id = battle.draft_at(f, k)
+            if id >= 0 && gift_rank(id) < br {
+                br = gift_rank(id)
+                bk = k
+            }
+            k = k + 1
+        }
+        _p = battle.pick(f, bk)
+        return
+    }
+    // the powers
+    if near_castle(f, 7.0) >= 4 { _w = battle.use_power(f, 0) }
+    if f.castle_hp < f.castle_max * 0.6 { _m = battle.use_power(f, 1) }
+    pl.think = pl.think - dt
+    if pl.think > 0.0 { return }
+    pl.think = 0.4
+    // buy what is next on the list, if it is open; else skip it
+    tries = 0
+    while tries < 12 {
+        kind = want(pl.order)
+        if !battle.tower_open(f, kind) {
+            pl.order = pl.order + 1
+            tries = tries + 1
+        } else {
+            tries = 99
+        }
+    }
+    kind = want(pl.order)
+    c = battle.cost(f, kind)
+    pad = best_pad(f, kind)
+    if pad >= 0 && f.shells >= (c as float) {
+        s = battle.pad_at(f, pad)
+        p = battle.build(f, kind, s.x, s.z)
+        if p != null {
+            pl.builds = pl.builds + 1
+            pl.order = pl.order + 1
+        }
+        return
+    }
+    if pad < 0 || pl.builds >= 6 {
+        up = cheapest_upgrade(f)
+        if up != null && f.shells >= (battle.upgrade_cost(f, up) as float) + 30.0 {
+            _u = battle.upgrade(f, up)
+            return
+        }
+    }
+    // the guns are up: call the wave for shells
+    if pl.calls && f.phase == fight.BUILD && fight.live_posts(f) >= 2 && f.count_t > 1.0 && (f.shells < (c as float) || pad < 0) {
+        _c = battle.call_early(f)
+    }
+}

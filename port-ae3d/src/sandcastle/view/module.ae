@@ -1,91 +1,764 @@
-// sandcastle.view: the game on the engine (first cut: the place).
+// sandcastle.view: the game on the engine. Each frame: the keys and the
+// pointer read (a tower card, a pad, a tower picked, the powers, the draft),
+// the beach stepped (sandcastle.battle; the pilot playing it on a demo or
+// SANDCASTLE_AUTO), what happened shown (particles, rings and decals, sounds,
+// banners and floating numbers), the island laid (the tide, the burrows'
+// warnings, the lanes, the pads), everything that moves drawn, the camera
+// set, the HUD drawn. Four modes: the title, the beach board (with the
+// shop), a beach (paused, or drafting a gift), and its end card.
 
+import std.list
 import std.os
 import std.string
 import ae3d.core
 import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
 import kit.num
 import kit.rng
 import kit.rng (KitRng)
 import kit.juice
 import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
 import sandcastle.tables
 import sandcastle.fight
-import sandcastle.fight (Fight)
+import sandcastle.fight (Fight, Foe, Post)
 import sandcastle.battle
 import sandcastle.beach
 import sandcastle.beach (Beach)
 import sandcastle.rig
 import sandcastle.rig (Rig)
-import sandcastle.debug
 import sandcastle.figures
 import sandcastle.figures (Figures)
+import sandcastle.effects
+import sandcastle.effects (Effects)
+import sandcastle.sound
+import sandcastle.sound (Sounds)
+import sandcastle.panels
+import sandcastle.keep
+import sandcastle.keep (Keep)
+import sandcastle.pilot
+import sandcastle.pilot (Pilot)
+import sandcastle.demos
+import sandcastle.demos (Demo)
+import sandcastle.debug
+import sandcastle.isle
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const TITLE = 0
+const BOARD = 1
+const PLAY = 2
+const END = 3
 
 struct View {
     e: ptr
+    mode: int
+    paused: bool
     beach: ptr
     rig: ptr
-    fight: ptr
     figs: ptr
+    effects: ptr
+    sounds: ptr
+    chrome: ptr
     juice: ptr
+    keep: ptr
+    pilot: ptr
+    fight: ptr
     gen: ptr
+    demo: ptr                   // *Demo or null
     t: float
+    frames: int
+    sel_beach: int              // on the board; the beach count is the Endless Tide
+    surge: bool
+    shop: bool
+    shop_sel: int
+    sel_kind: int               // the tower card chosen (-1 none)
+    sel_post: ptr               // the tower picked (*Post)
+    cur_x: float                // the build cursor on the ground
+    cur_z: float
+    cur_on: bool
+    seen_x: float
+    seen_y: float
+    speed: float
+    auto: bool
+    banked: bool
+    pearls_won: int
+    record: bool
+    hover_card: int
+    hover_draft: int
 }
+
+// ── Making it ──────────────────────────────────────────────────────────
 
 view(e: *Engine) -> *View {
     v = heap.new(View)
     v.e = e as ptr
+    bind(engine.engine_input(e))
     cam = engine.engine_camera(e)
     core.camera_set_near(cam, 0.1)
     core.camera_set_far(cam, 1500.0)
     v.beach = beach.build(e) as ptr
     v.rig = rig.rig() as ptr
     v.figs = figures.build(e) as ptr
+    v.effects = effects.build(e) as ptr
+    v.sounds = sound.build(e) as ptr
+    v.chrome = chrome.new() as ptr
     v.juice = juice.new() as ptr
+    v.keep = keep.open() as ptr
+    v.pilot = pilot.pilot() as ptr
     v.gen = rng.seeded(77) as ptr
-    lv = num.most_int(1, debug.level()) - 1
-    f = battle.begin(lv, false, false, null, debug.seed(), v.juice as *KitJuice)
-    v.fight = f as ptr
-    beach.lay(v.beach as *Beach, f)
-    if debug.screen() == "cast" { cast(f) }
-    rig.settle(v.rig as *Rig)
+    v.sel_kind = 0 - 1
+    v.speed = 1.0
+    v.hover_card = 0 - 1
+    v.hover_draft = 0 - 1
+    d = demos.get(debug.demo())
+    v.demo = d as ptr
+    if d != null { println("sandcastle: demo ${d.number}: ${d.words}") }
+    kp = v.keep as *Keep
+    pe = debug.pearls()
+    if d != null && d.pearls >= 0 { pe = d.pearls }
+    if pe >= 0 { kp.pearls = pe }
+    if debug.only() == "sea" && (v.beach as *Beach).sea_model != null { core.model_set_position((v.beach as *Beach).sea_model as *Model, 0.0, -100.0, 0.0) }
+    start_screen(v)
     return v
 }
 
-frame(v: *View, e: *Engine, dt: float) {
-    v.t = v.t + dt
-    f = v.fight as *Fight
-    battle.step(f, dt)
-    fight.take_marks(f)
-    juice.clear(v.juice as *KitJuice)
-    beach.frame(v.beach as *Beach, f, dt, true, 0 - 1)
-    figures.draw(v.figs as *Figures, f, v.t)
-    g = v.rig as *Rig
-    rig.update(g, f, rig.PLAY, dt, 0.0, null)
-    cam = engine.engine_camera(e)
-    core.camera_set_position(cam, core.vec3(g.px, g.py, g.pz))
-    core.camera_look_at(cam, core.vec3(g.lx, g.ly, g.lz))
-    core.camera_set_fov(cam, g.fov)
+bind(keys: *Input) {
+    input.bind_mouse(keys, "sc_click", platform.MOUSE_LEFT)
+    input.bind_mouse(keys, "sc_back", platform.MOUSE_RIGHT)
+    input.bind_key(keys, "sc_1", platform.KEY_1)
+    input.bind_key(keys, "sc_2", platform.KEY_2)
+    input.bind_key(keys, "sc_3", platform.KEY_3)
+    input.bind_key(keys, "sc_4", platform.KEY_4)
+    input.bind_key(keys, "sc_5", platform.KEY_5)
+    input.bind_key(keys, "sc_6", platform.KEY_6)
+    input.bind_key(keys, "sc_7", platform.KEY_7)
+    input.bind_key(keys, "sc_left", platform.KEY_LEFT)
+    input.bind_key(keys, "sc_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "sc_up", platform.KEY_UP)
+    input.bind_key(keys, "sc_down", platform.KEY_DOWN)
+    input.bind_key(keys, "sc_enter", platform.KEY_ENTER)
+    input.bind_key(keys, "sc_space", platform.KEY_SPACE)
+    input.bind_key(keys, "sc_escape", platform.KEY_ESCAPE)
+    input.bind_key(keys, "sc_pause", platform.KEY_P)
+    input.bind_key(keys, "sc_tidal", platform.KEY_Q)
+    input.bind_key(keys, "sc_mend", platform.KEY_E)
+    input.bind_key(keys, "sc_speed", platform.KEY_F)
+    input.bind_key(keys, "sc_upgrade", platform.KEY_U)
+    input.bind_key(keys, "sc_sell", platform.KEY_X)
+    input.bind_key(keys, "sc_zoom_in", platform.KEY_Z)
+    input.bind_key(keys, "sc_zoom_out", platform.KEY_C)
+    input.bind_key(keys, "sc_music", platform.KEY_M)
+    input.bind_key(keys, "sc_restart", platform.KEY_R)
+    input.bind_key(keys, "sc_board", platform.KEY_B)
+    input.bind_key(keys, "sc_surge", platform.KEY_S)
+    input.bind_key(keys, "sc_shop", platform.KEY_T)
 }
 
-extern sin(x: float) -> float
-extern cos(x: float) -> float
+demo_of(v: *View) -> *Demo { return v.demo as *Demo }
+
+// The first screen: the title, or a demo's or the debug start's.
+start_screen(v: *View) {
+    d = demo_of(v)
+    want = debug.screen()
+    lv = debug.level()
+    v.auto = debug.auto()
+    v.surge = debug.surge()
+    if d != null {
+        want = d.screen
+        lv = d.level
+        if d.auto { v.auto = true }
+        if d.surge { v.surge = true }
+    }
+    if want == "title" || (lv < 0 && want == "") {
+        idle(v)
+        v.mode = TITLE
+        return
+    }
+    if want == "board" || want == "shop" || lv < 0 {
+        idle(v)
+        v.mode = BOARD
+        v.shop = want == "shop"
+        return
+    }
+    begin(v, lv - 1, lv == 0)
+    f = v.fight as *Fight
+    wave = debug.wave()
+    if d != null && d.wave > 0 { wave = d.wave }
+    if wave > 1 {
+        f.wave = wave - 2
+        f.count_t = 3.0
+    }
+    shells = debug.shells()
+    if d != null && d.shells >= 0 { shells = d.shells }
+    if shells >= 0 { f.shells = shells as float }
+    spec = debug.towers()
+    if d != null && d.towers != "" { spec = d.towers }
+    stand_towers(f, spec)
+    spec2 = debug.foes()
+    if d != null && d.foes != "" { spec2 = d.foes }
+    stand_foes(f, spec2)
+    if want == "cast" { cast(f) }
+    if want == "pause" { v.paused = true }
+    if want == "draft" {
+        f.wave = 0
+        f.phase = fight.GIFT
+        battle.open_draft(f)
+    }
+    if want == "win" {
+        f.killed = 54
+        f.spent = 420
+        f.wave = battle.waves_in(f) - 1
+        f.castle_hp = 96.0
+        f.towers_built = 6
+        battle.take_perk(f, tables.P_DMG)
+        battle.take_perk(f, tables.P_RANGE)
+        battle.win(f)
+        f.end_delay = 0.0
+    }
+    if want == "lose" {
+        f.killed = 31
+        if f.endless { f.wave = num.most_int(f.wave, 0) }
+        battle.lose(f)
+        f.end_delay = 0.0
+    }
+}
+
+// A beach under the title and the board, with nothing on it.
+idle(v: *View) {
+    begin(v, 0, false)
+    f = v.fight as *Fight
+    f.count_t = 1000000.0
+}
+
+// Beach i (or the Endless Tide) begun.
+begin(v: *View, i: int, endless: bool) {
+    kp = v.keep as *Keep
+    jx = v.juice as *KitJuice
+    juice.clear(jx)
+    f = battle.begin(num.clamp_int(i, 0, tables.beach_count() - 1), endless, v.surge, kp.ups, debug.seed(), jx)
+    v.fight = f as ptr
+    beach.lay(v.beach as *Beach, f)
+    effects.clear(v.effects as *Effects)
+    chrome.reset(v.chrome as *KitChrome)
+    rig.settle(v.rig as *Rig)
+    v.mode = PLAY
+    v.paused = false
+    v.sel_post = null
+    v.banked = false
+    v.speed = 1.0
+    v.sel_kind = 0 - 1
+    if battle.tower_open(f, tables.BUCKET) { v.sel_kind = tables.BUCKET }
+    v.cur_x = 0.0
+    v.cur_z = 7.0
+    v.cur_on = false
+    v.pilot = pilot.pilot() as ptr
+}
+
+// "kind@pad,kind@pad": towers stood at the start, free.
+stand_towers(f: *Fight, spec: string) {
+    if spec == "" { return }
+    items = string.split(spec, ",")
+    k = 0
+    while k < string.array_size(items) {
+        pair = string.split(string.array_get(items, k), "@")
+        if string.array_size(pair) == 2 {
+            kind, e1 = string.to_int(string.array_get(pair, 0))
+            pad, e2 = string.to_int(string.array_get(pair, 1))
+            if e1 == "" && e2 == "" && pad >= 0 && pad < battle.pad_count(f) && kind >= 1 && kind <= tables.TOWERS {
+                s = battle.pad_at(f, pad)
+                _p = fight.raise(f, kind - 1, s.x, s.z, tables.tower_at(kind - 1).cost)
+            }
+        }
+        string.array_free(pair)
+        k = k + 1
+    }
+    string.array_free(items)
+    f.towers_built = fight.post_count(f)
+}
+
+// "kind@x:z,...": foes put on the beach at the start.
+stand_foes(f: *Fight, spec: string) {
+    if spec == "" { return }
+    items = string.split(spec, ",")
+    k = 0
+    while k < string.array_size(items) {
+        pair = string.split(string.array_get(items, k), "@")
+        if string.array_size(pair) == 2 {
+            kind, e1 = string.to_int(string.array_get(pair, 0))
+            xz = string.split(string.array_get(pair, 1), ":")
+            if string.array_size(xz) == 2 && e1 == "" && kind >= 1 && kind <= tables.FOES {
+                x, ex = string.to_float(string.array_get(xz, 0))
+                z, ez = string.to_float(string.array_get(xz, 1))
+                if ex == "" && ez == "" {
+                    fo = fight.emerge(f, kind - 1, 0, 1.0, true, x, z)
+                    fo.scale = tables.foe_at(kind - 1).size
+                    fo.hatchling = false
+                }
+            }
+            string.array_free(xz)
+        }
+        string.array_free(pair)
+        k = k + 1
+    }
+    string.array_free(items)
+}
 
 // The whole cast stood on the beach for a look (SANDCASTLE_SCREEN=cast).
 cast(f: *Fight) {
     k = 0
     while k < tables.TOWERS && k < battle.pad_count(f) {
         s = battle.pad_at(f, k)
-        _p = fight.raise(f, k, s.x, s.z, 0)
+        p = fight.raise(f, k, s.x, s.z, 0)
+        if k == tables.BUCKET || k == tables.SUN { p.lvl = 3 }
         k = k + 1
     }
     k = 0
     while k < tables.FOES {
         a = (k as float) / (tables.FOES as float) * 6.283
-        e = fight.emerge(f, k, 0, 1.0, true, cos(a) * 9.5, sin(a) * 9.5)
-        e.scale = tables.foe_at(k).size
-        e.hatchling = false
+        fo = fight.emerge(f, k, 0, 1.0, true, cos(a) * 9.5, sin(a) * 9.5)
+        fo.scale = tables.foe_at(k).size
+        fo.hatchling = false
+        fo.hurt_t = 0.0
+        fo.hp = fo.max_hp * 0.6
         k = k + 1
     }
     f.count_t = 1000.0
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    v.frames = v.frames + 1
+    keys = engine.engine_input(e)
+    d = num.least(dt, 0.05)
+    if input.pressed(keys, "sc_music") {
+        so = v.sounds as *Sounds
+        so.music_on = !so.music_on
+    }
+    if v.mode == TITLE {
+        title_frame(v, e, keys, d)
+    } else if v.mode == BOARD {
+        board_frame(v, e, keys, d)
+    } else if v.mode == PLAY {
+        play_frame(v, e, keys, d)
+    } else {
+        end_frame(v, e, keys, d)
+    }
+}
+
+// The beach shown for a frame, whatever the mode.
+show(v: *View, e: *Engine, dt: float, kind: int) {
+    f = v.fight as *Fight
+    jx = v.juice as *KitJuice
+    ch = v.chrome as *KitChrome
+    effects.hear(v.effects as *Effects, f, jx)
+    pressure = 0.0
+    if f.phase == fight.WAVE { pressure = num.least(1.0, (fight.live_foes(f) as float) / 20.0) }
+    sound.frame(v.sounds as *Sounds, jx, dt, pressure)
+    chrome.hear(ch, jx)
+    chrome.step(ch, dt)
+    sway = juice.sway(jx)
+    juice.settle(jx, dt)
+    juice.clear(jx)
+    effects.frame(v.effects as *Effects, dt)
+    hover = 0 - 1
+    if kind == rig.PLAY && v.sel_kind >= 0 && v.cur_on { hover = battle.snap_pad(f, v.cur_x, v.cur_z) }
+    beach.frame(v.beach as *Beach, f, dt, kind == rig.PLAY && debug.only() != "pads", hover)
+    fg = v.figs as *Figures
+    fg.ghost_kind = 0 - 1
+    fg.range_r = 0.0
+    if kind == rig.PLAY && !f.game_over && v.sel_kind >= 0 && v.cur_on {
+        gx = v.cur_x
+        gz = v.cur_z
+        if hover >= 0 {
+            gx = battle.pad_at(f, hover).x
+            gz = battle.pad_at(f, hover).z
+        }
+        fg.ghost_kind = v.sel_kind
+        fg.ghost_x = gx
+        fg.ghost_z = gz
+        fg.ghost_ok = battle.refusal(f, v.sel_kind, gx, gz) == ""
+        tw = tables.tower_at(v.sel_kind)
+        if tw.range > 0.0 {
+            fg.range_r = tables.stat_range(tw, 1, f.p_range)
+            fg.range_x = gx
+            fg.range_z = gz
+            fg.range_hex = 0xffe9b8
+            if !fg.ghost_ok { fg.range_hex = 0xff4a2c }
+        }
+    }
+    sp = v.sel_post as *Post
+    if kind == rig.PLAY && sp != null && !sp.dead && fight.tower_of(sp).range > 0.0 {
+        fg.range_r = fight.post_range(f, sp)
+        fg.range_x = sp.x
+        fg.range_z = sp.z
+        fg.range_hex = 0x9fe8ff
+    }
+    figures.draw(fg, f, v.t)
+    g = v.rig as *Rig
+    rig.update(g, f, kind, dt, sway, v.gen as *KitRng)
+    cam = engine.engine_camera(e)
+    px = g.px
+    py = g.py
+    pz = g.pz
+    lx = g.lx
+    ly = g.ly
+    lz = g.lz
+    fov = g.fov
+    if os.getenv("SANDCASTLE_CAM") != null {
+        px = num_at("SANDCASTLE_CAM", 0)
+        py = num_at("SANDCASTLE_CAM", 1)
+        pz = num_at("SANDCASTLE_CAM", 2)
+        lx = num_at("SANDCASTLE_CAM", 3)
+        ly = num_at("SANDCASTLE_CAM", 4)
+        lz = num_at("SANDCASTLE_CAM", 5)
+        fov = num_at("SANDCASTLE_CAM", 6)
+    }
+    core.camera_set_position(cam, core.vec3(px, py, pz))
+    core.camera_look_at(cam, core.vec3(lx, ly, lz))
+    core.camera_set_fov(cam, fov)
+}
+
+num_at(name: string, k: int) -> float {
+    text = os.getenv(name)
+    if text == null { return 0.0 }
+    parts = string.split(text, ",")
+    if string.array_size(parts) <= k {
+        string.array_free(parts)
+        return 0.0
+    }
+    x, err = string.to_float(string.array_get(parts, k))
+    string.array_free(parts)
+    if err != "" { return 0.0 }
+    return x
+}
+
+ui_sound(v: *View, name: string) { juice.sound(v.juice as *KitJuice, name, 0.0) }
+
+// Whether the pointer moved since it was last seen.
+pointer(v: *View, e: *Engine, keys: *Input) -> bool {
+    mx = input.mouse_x(keys)
+    my = input.mouse_y(keys)
+    moved = mx != v.seen_x || my != v.seen_y
+    v.seen_x = mx
+    v.seen_y = my
+    return moved && v.frames > 2
+}
+
+// The ground under the pointer: a ray from the eye to the sand's plane.
+ground_under(v: *View, e: *Engine, keys: *Input) -> bool {
+    win = engine.engine_window(e)
+    if win == null { return false }
+    ww = platform.window_width(win)
+    wh = platform.window_height(win)
+    cam = engine.engine_camera(e)
+    dir = core.camera_screen_to_world(cam, input.mouse_x(keys), input.mouse_y(keys), ww, wh)
+    g = v.rig as *Rig
+    if dir.y > -0.01 { return false }
+    t = (0.0 - g.py) / dir.y
+    v.cur_x = g.px + dir.x * t
+    v.cur_z = g.pz + dir.z * t
+    return true
+}
+
+// ── The title and the board ────────────────────────────────────────────
+
+title_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    f = v.fight as *Fight
+    battle.step(f, dt)
+    show(v, e, dt, rig.MENU)
+    panels.title(e, v.keep as *Keep, v.t)
+    if input.pressed(keys, "sc_enter") || input.pressed(keys, "sc_space") || input.pressed(keys, "sc_click") {
+        ui_sound(v, "wave")
+        v.mode = BOARD
+        v.sel_beach = furthest(v.keep as *Keep)
+    }
+}
+
+furthest(kp: *Keep) -> int {
+    i = tables.beach_count() - 1
+    while i > 0 {
+        if keep.unlocked(kp, i, debug.all()) { return i }
+        i = i - 1
+    }
+    return 0
+}
+
+board_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    f = v.fight as *Fight
+    kp = v.keep as *Keep
+    battle.step(f, dt)
+    show(v, e, dt, rig.MENU)
+    n = tables.beach_count()
+    if v.shop {
+        if input.pressed(keys, "sc_down") { v.shop_sel = num.clamp_int(v.shop_sel + 1, 0, tables.UPGRADES - 1) }
+        if input.pressed(keys, "sc_up") { v.shop_sel = num.clamp_int(v.shop_sel - 1, 0, tables.UPGRADES - 1) }
+        if input.pressed(keys, "sc_enter") {
+            if keep.buy(kp, v.shop_sel) {
+                ui_sound(v, "star")
+                if !demo_running(v) { _s = keep.save(kp) }
+            } else {
+                ui_sound(v, "nope")
+            }
+        }
+        if input.pressed(keys, "sc_shop") || input.pressed(keys, "sc_escape") { v.shop = false }
+        panels.board(e, kp, v.sel_beach, v.surge, debug.all(), true, v.shop_sel, v.t)
+        return
+    }
+    want = v.sel_beach
+    if input.pressed(keys, "sc_right") { want = want + 1 }
+    if input.pressed(keys, "sc_left") { want = want - 1 }
+    if input.pressed(keys, "sc_down") { want = want + panels.BOARD_COLS }
+    if input.pressed(keys, "sc_up") { want = want - panels.BOARD_COLS }
+    if pointer(v, e, keys) {
+        k = (chrome.screen(e)).k
+        hit = panels.hit_board(e, input.mouse_x(keys) / k, input.mouse_y(keys) / k)
+        if hit >= 0 { want = hit }
+    }
+    want = num.clamp_int(want, 0, n)
+    if want != v.sel_beach {
+        v.sel_beach = want
+        ui_sound(v, "tick")
+    }
+    if input.pressed(keys, "sc_surge") {
+        v.surge = !v.surge
+        ui_sound(v, "tick")
+    }
+    if input.pressed(keys, "sc_shop") {
+        v.shop = true
+        ui_sound(v, "tick")
+    }
+    panels.board(e, kp, v.sel_beach, v.surge, debug.all(), false, v.shop_sel, v.t)
+    if input.pressed(keys, "sc_enter") || input.pressed(keys, "sc_click") {
+        if v.sel_beach == n {
+            if keep.endless_open(kp, debug.all()) {
+                ui_sound(v, "horn")
+                saved = v.surge
+                v.surge = false
+                begin(v, 0, true)
+                v.surge = saved
+            } else {
+                ui_sound(v, "nope")
+            }
+        } else if keep.unlocked(kp, v.sel_beach, debug.all()) {
+            begin(v, v.sel_beach, false)
+        } else {
+            ui_sound(v, "nope")
+        }
+    } else if input.pressed(keys, "sc_escape") {
+        v.mode = TITLE
+    }
+}
+
+demo_running(v: *View) -> bool { return v.demo != null || v.auto }
+
+// ── A beach ────────────────────────────────────────────────────────────
+
+play_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    f = v.fight as *Fight
+    if !f.game_over && (input.pressed(keys, "sc_pause") || (input.pressed(keys, "sc_escape") && v.paused)) {
+        v.paused = !v.paused
+    }
+    if v.paused {
+        if input.pressed(keys, "sc_restart") {
+            restart(v)
+            return
+        }
+        if input.pressed(keys, "sc_board") {
+            to_board(v)
+            return
+        }
+        show(v, e, 0.0, rig.PLAY)
+        hud(v, e)
+        panels.paused(e)
+        return
+    }
+    if v.auto && !f.game_over {
+        pilot.step(v.pilot as *Pilot, f, dt * v.speed)
+    } else {
+        hands(v, e, keys, f)
+    }
+    steps = debug.fast()
+    if v.demo != null { steps = num.most_int(steps, demo_of(v).fast) }
+    s = 0
+    while s < steps {
+        k = 1.0
+        if f.hit_stop > 0.0 { k = 0.2 }
+        battle.step(f, dt * k * v.speed)
+        if v.auto && s > 0 && !f.game_over { pilot.step(v.pilot as *Pilot, f, dt) }
+        s = s + 1
+    }
+    if debug.log() && v.frames % 60 == 0 { println("sandcastle: t ${num.fixed(f.t, 1)} wave ${f.wave} phase ${f.phase} foes ${fight.live_foes(f)} towers ${fight.live_posts(f)} shells ${num.floor_int(f.shells)} castle ${num.round(f.castle_hp)} killed ${f.killed}") }
+    sp = v.sel_post as *Post
+    if sp != null && !fight.post_alive(f, sp) { v.sel_post = null }
+    show(v, e, dt, rig.PLAY)
+    hud(v, e)
+    if f.draft_open { panels.draft(e, f, v.hover_draft, v.t) }
+    if f.ended { finish(v) }
+}
+
+hud(v: *View, e: *Engine) {
+    f = v.fight as *Fight
+    if debug.no_hud() { return }
+    panels.play(e, f, v.sel_kind, v.sel_post as *Post, v.hover_card, v.t, true)
+    if f.t < 12.0 && f.wave < 0 && !v.auto { panels.key_hint(e, v.t) }
+    chrome.overlays(v.chrome as *KitChrome, e)
+}
+
+// The player's hands on the beach.
+hands(v: *View, e: *Engine, keys: *Input, f: *Fight) {
+    k = (chrome.screen(e)).k
+    mxp = input.mouse_x(keys) / k
+    myp = input.mouse_y(keys) / k
+    moved = pointer(v, e, keys)
+    if f.draft_open {
+        v.hover_draft = panels.hit_draft(e, mxp, myp)
+        if input.pressed(keys, "sc_1") || input.pressed(keys, "sc_enter") || input.pressed(keys, "sc_space") { _a = battle.pick(f, 0) }
+        if input.pressed(keys, "sc_2") { _b = battle.pick(f, 1) }
+        if input.pressed(keys, "sc_3") { _c = battle.pick(f, 2) }
+        if input.pressed(keys, "sc_surge") { _d = battle.skip_draft(f) }
+        if input.pressed(keys, "sc_click") && v.hover_draft >= 0 { _e = battle.pick(f, v.hover_draft) }
+        return
+    }
+    if f.game_over { return }
+    c = 0
+    while c < tables.TOWERS {
+        if input.pressed(keys, "sc_${c + 1}") { choose(v, f, c) }
+        c = c + 1
+    }
+    v.hover_card = panels.hit_card(e, mxp, myp)
+    if moved && v.hover_card < 0 && panels.hit_power(e, mxp, myp) < 0 {
+        v.cur_on = ground_under(v, e, keys)
+    }
+    // the arrows step the build cursor round the pads
+    dx = 0.0
+    dz = 0.0
+    if input.pressed(keys, "sc_left") { dx = -1.0 }
+    if input.pressed(keys, "sc_right") { dx = 1.0 }
+    if input.pressed(keys, "sc_up") { dz = -1.0 }
+    if input.pressed(keys, "sc_down") { dz = 1.0 }
+    if (dx != 0.0 || dz != 0.0) && v.sel_kind >= 0 {
+        pad = battle.step_pad(f, v.cur_x, v.cur_z, dx, dz)
+        if pad >= 0 {
+            v.cur_x = battle.pad_at(f, pad).x
+            v.cur_z = battle.pad_at(f, pad).z
+            v.cur_on = true
+            ui_sound(v, "tick")
+        }
+    }
+    if input.pressed(keys, "sc_enter") && v.sel_kind >= 0 && v.cur_on { place(v, f) }
+    if input.pressed(keys, "sc_click") {
+        card = panels.hit_card(e, mxp, myp)
+        pw = panels.hit_power(e, mxp, myp)
+        if card >= 0 {
+            choose(v, f, card)
+        } else if pw >= 0 {
+            _u = battle.use_power(f, pw)
+        } else if v.cur_on {
+            near = battle.post_near(f, v.cur_x, v.cur_z, 1.6)
+            if near != null && (v.sel_kind < 0 || battle.snap_pad(f, v.cur_x, v.cur_z) < 0) {
+                v.sel_post = near as ptr
+                v.sel_kind = 0 - 1
+                ui_sound(v, "tick")
+            } else if v.sel_kind >= 0 {
+                place(v, f)
+            } else {
+                v.sel_post = null
+            }
+        }
+    }
+    if input.pressed(keys, "sc_back") || input.pressed(keys, "sc_escape") {
+        v.sel_kind = 0 - 1
+        v.sel_post = null
+    }
+    if input.pressed(keys, "sc_space") { _w = battle.call_early(f) }
+    if input.pressed(keys, "sc_tidal") { _t = battle.use_power(f, 0) }
+    if input.pressed(keys, "sc_mend") { _m = battle.use_power(f, 1) }
+    if input.pressed(keys, "sc_speed") {
+        if v.speed > 1.5 { v.speed = 1.0 } else { v.speed = 2.0 }
+        ui_sound(v, "tick")
+        juice.toast(v.juice as *KitJuice, "SPEED ${num.round(v.speed)}x", 1.0)
+    }
+    sp = v.sel_post as *Post
+    if input.pressed(keys, "sc_upgrade") && sp != null { _g = battle.upgrade(f, sp) }
+    if input.pressed(keys, "sc_sell") && sp != null {
+        _s = battle.sell(f, sp)
+        v.sel_post = null
+    }
+    if input.pressed(keys, "sc_zoom_in") { rig.nudge_zoom(v.rig as *Rig, -0.12) }
+    if input.pressed(keys, "sc_zoom_out") { rig.nudge_zoom(v.rig as *Rig, 0.12) }
+    sc = input.scroll(keys)
+    if sc > 0.0 { rig.nudge_zoom(v.rig as *Rig, -0.09) }
+    if sc < 0.0 { rig.nudge_zoom(v.rig as *Rig, 0.09) }
+}
+
+choose(v: *View, f: *Fight, kind: int) {
+    if !battle.tower_open(f, kind) {
+        ui_sound(v, "nope")
+        juice.banner(v.juice as *KitJuice, "UNLOCKS ON BEACH ${tables.tower_from(kind) + 1}", "")
+        return
+    }
+    if v.sel_kind == kind { v.sel_kind = 0 - 1 } else { v.sel_kind = kind }
+    v.sel_post = null
+    ui_sound(v, "tick")
+}
+
+place(v: *View, f: *Fight) {
+    p = battle.build(f, v.sel_kind, v.cur_x, v.cur_z)
+    if p == null { return }
+    if f.shells < (battle.cost(f, v.sel_kind) as float) {
+        juice.toast(v.juice as *KitJuice, "${tables.tower_at(p.kind).name} BUILT", 1.6)
+        v.sel_kind = 0 - 1
+    }
+}
+
+restart(v: *View) {
+    f = v.fight as *Fight
+    if f.endless { begin(v, 0, true) } else { begin(v, f.beach, false) }
+}
+
+to_board(v: *View) {
+    f = v.fight as *Fight
+    if !f.endless { v.sel_beach = f.beach } else { v.sel_beach = tables.beach_count() }
+    idle(v)
+    v.mode = BOARD
+}
+
+// The beach over: its pearls and records banked, the end card up.
+finish(v: *View) {
+    f = v.fight as *Fight
+    if !v.banked {
+        v.banked = true
+        kp = v.keep as *Keep
+        v.pearls_won = battle.pearls(f)
+        v.record = keep.bank(kp, f.beach, f.endless, f.surge, f.won, battle.stars(f), battle.score(f), battle.goals_met(f), f.wave + 1, v.pearls_won)
+        if !demo_running(v) || debug.saving() { _s = keep.save(kp) }
+    }
+    v.mode = END
+}
+
+end_frame(v: *View, e: *Engine, keys: *Input, dt: float) {
+    f = v.fight as *Fight
+    battle.step(f, dt)
+    show(v, e, dt, rig.END)
+    panels.end_card(e, f, v.keep as *Keep, v.pearls_won, v.record, v.t)
+    chrome.overlays(v.chrome as *KitChrome, e)
+    has_next = f.won && !f.endless && f.beach + 1 < tables.beach_count()
+    if input.pressed(keys, "sc_enter") || input.pressed(keys, "sc_space") {
+        if has_next {
+            begin(v, f.beach + 1, false)
+        } else {
+            restart(v)
+        }
+    } else if input.pressed(keys, "sc_restart") {
+        restart(v)
+    } else if input.pressed(keys, "sc_board") || input.pressed(keys, "sc_escape") {
+        to_board(v)
+    }
 }
