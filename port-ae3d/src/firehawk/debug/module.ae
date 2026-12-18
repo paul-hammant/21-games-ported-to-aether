@@ -1,0 +1,101 @@
+// firehawk.debug: the debug starts, the original's #all, #lvlN, #bot,
+// #win, #lose and window.__firehawk hooks as environment variables:
+//
+//     FIREHAWK_LEVEL=n      mission n (1 to 23) at once, no menu (#lvlN)
+//     FIREHAWK_ALL=1        every mission open (#all)
+//     FIREHAWK_DEMO=n       a scripted demo (firehawk.demos); FIREHAWK_NEEDS=1 prints what it wants
+//     FIREHAWK_BOT=1        the autopilot flies (#bot)
+//     FIREHAWK_SCREEN=name  open on: title select pause win lose down
+//     FIREHAWK_WARP=k       the craft over blaze k, 7 m up (__firehawk.warp)
+//     FIREHAWK_SPRAY=1      the water held on (__firehawk.spray)
+//     FIREHAWK_OD=1         the overdrive meter full (__firehawk.od); =2 spent at once
+//     FIREHAWK_HEAT=h       every opening blaze at heat h
+//     FIREHAWK_TIME=s       the clock at s seconds
+//     FIREHAWK_AIRSHIP=1    an airship launched (__firehawk.airship)
+//     FIREHAWK_DRONE=n      n drones launched (__firehawk.drone)
+//     FIREHAWK_WAVE=n       the siege at wave n
+//     FIREHAWK_POS=x,y,z    the craft there; FIREHAWK_YAW=degrees
+//     FIREHAWK_GOD=1        nothing hurts the airframe
+//     FIREHAWK_STILL=1      the blazes neither grow nor spread (a portrait)
+//     FIREHAWK_SKIN=k       the livery
+//     FIREHAWK_SAVE=path    a save file even for a hidden run
+//     FIREHAWK_LOG=1        print what happens
+//   the look: FIREHAWK_EXPOSURE, _KEY, _FILL, _BLOOM, _BLOOM_AT, _SSAO, _GRADE, _SHADOWS
+
+import std.os
+import std.string
+import ae3d.core
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire)
+import firehawk.raiders
+import firehawk.flight
+
+extern atof(s: string) -> float
+
+on(name: string) -> bool { return core.env_int(name, 0) != 0 }
+
+text(name: string) -> string {
+    v = os.getenv(name)
+    if v == null { return "" }
+    return v
+}
+
+// The sortie as the variables want it, after a launch.
+apply(s: *Sortie) {
+    s.god = on("FIREHAWK_GOD")
+    s.still = on("FIREHAWK_STILL")
+    h = core.env_float("FIREHAWK_HEAT", -1.0)
+    if h >= 0.0 {
+        k = 0
+        while k < sortie.fire_count(s) {
+            sortie.fire_at(s, k).heat = h
+            k = k + 1
+        }
+    }
+    tm = core.env_float("FIREHAWK_TIME", -1.0)
+    if tm > 0.0 { s.time_left = tm }
+    w = core.env_int("FIREHAWK_WARP", -1)
+    if w >= 0 { warp(s, w) }
+    pos = text("FIREHAWK_POS")
+    if pos != "" {
+        parts = string.split_to_seq(pos, ",")
+        if string.seq_length(parts) >= 3 {
+            s.x = atof(string.seq_head(parts))
+            rest = string.seq_tail(parts)
+            s.y = atof(string.seq_head(rest))
+            s.z = atof(string.seq_head(string.seq_tail(rest)))
+        }
+    }
+    yd = core.env_float("FIREHAWK_YAW", -999.0)
+    if yd > -998.0 { s.yaw = yd * 3.14159265 / 180.0 }
+    od = core.env_int("FIREHAWK_OD", 0)
+    if od > 0 { s.od = sortie.OD_MAX }
+    if od > 1 { _o = flight.overdrive(s) }
+    if on("FIREHAWK_AIRSHIP") {
+        s.ship_left = 1
+        if s.ship_left < 1 { s.ship_left = 1 }
+        s.ship_wanted = true
+        raiders.spawn_ship(s)
+    }
+    dn = core.env_int("FIREHAWK_DRONE", 0)
+    k = 0
+    while k < dn {
+        raiders.spawn_drone(s)
+        k = k + 1
+    }
+    wv = core.env_int("FIREHAWK_WAVE", 0)
+    while s.endless && s.wave < wv { sortie.next_wave(s) }
+}
+
+// The craft over blaze k, 7 m up, still.
+warp(s: *Sortie, k: int) {
+    if k < 0 || k >= sortie.fire_count(s) { return }
+    f = sortie.fire_at(s, k)
+    s.x = f.x
+    s.y = f.y + 7.0
+    s.z = f.z
+    s.vx = 0.0
+    s.vy = 0.0
+    s.vz = 0.0
+    s.yaw_rate = 0.0
+}

@@ -1,0 +1,400 @@
+// firehawk.fx: the water and everything thrown into the air. The jet (the
+// core verb): streaked drops leaving the nozzle at 20 to 30 m/s and fanning
+// as they fall, thrown forward by the craft's speed, a slower low-pressure
+// skirt, a ring of spray where it lands and steam off a blaze; the reticle
+// on the surface below (dim blue out of range, bright mint when a blaze is
+// under you) and the drop line. The rotor's downwash kicking dust off a
+// roof when low. Shockwave rings. Every named burst the rules call for
+// (steam, soot, embers, debris, dust, flames, the chem plant's green fire,
+// confetti, splash, the bucket's load, sparks) on kit.sparks. The smoke
+// banks as drifting puffs, the rain, ash drifting past the lens.
+//
+//     x = fx.fx_new(e)
+//     fx.hear(x, juice)            // this frame's bursts and rings
+//     fx.frame(x, s, cam, dt)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.particles
+import ae3d.particles (Emitter)
+import ae3d.weather
+import ae3d.weather (Weather)
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.shapes
+import firehawk.sortie
+import firehawk.sortie (Sortie, Bank)
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.stamp
+import firehawk.stamp (Stamp)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const RINGS = 24
+
+struct Ring {
+    x: float
+    y: float
+    z: float
+    size: float
+    hex: int
+    age: float
+    life: float
+}
+
+struct Fx {
+    e: ptr
+    sparks: ptr             // *KitSparks
+    jet: ptr                // *Emitter: the stream
+    skirt: ptr              // *Emitter: the low-pressure skirt
+    impact: ptr             // *Emitter: spray thrown out where it lands
+    wash: ptr               // *Emitter: the downwash's dust
+    ash: ptr                // *Emitter: ash and embers drifting past
+    reticle: ptr            // *Stamp
+    rings: ptr              // *Stamp
+    puffs: ptr              // *Stamp: the smoke banks' puffs
+    line: ptr               // *Stamp: the drop line
+    ring_list: ptr          // list of *Ring
+    weather: ptr            // *Weather
+    rain_on: bool
+    ret_a: float
+    steam_acc: float
+    storm_acc: float
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+fx_new(e: *Engine) -> *Fx {
+    x = heap.new(Fx)
+    x.e = e as ptr
+    x.ring_list = list.new()
+    s = sparks.new()
+    kinds(s, e)
+    x.sparks = s as ptr
+    jet = particles.emitter(e, 1400)
+    particles.set_direction(jet, core.vec3(0.0, -1.0, 0.0), 0.10)
+    particles.set_speed(jet, 20.0, 30.0)
+    particles.set_lifetime(jet, 0.5, 1.0)
+    particles.set_gravity(jet, core.vec3(0.0, -9.8, 0.0))
+    particles.set_size(jet, 0.4, 0.22)
+    particles.set_color(jet, 0.30, 0.52, 0.95)
+    particles.set_blend(jet, core.BLEND_ADD)
+    particles.set_glow(jet, 1.001)
+    _j0 = particles.add_color_key(jet, 0.0, 0.30, 0.52, 0.95, 0.9)
+    _j1 = particles.add_color_key(jet, 1.0, 0.20, 0.36, 0.70, 0.3)
+    particles.set_stretch(jet, 0.035)
+    particles.set_rate(jet, 0.0)
+    particles.set_area(jet, 0.42)
+    x.jet = jet as ptr
+    sk = particles.emitter(e, 400)
+    particles.set_direction(sk, core.vec3(0.0, -1.0, 0.0), 0.45)
+    particles.set_speed(sk, 7.0, 14.0)
+    particles.set_lifetime(sk, 0.35, 0.5)
+    particles.set_gravity(sk, core.vec3(0.0, -9.8, 0.0))
+    particles.set_size(sk, 0.7, 1.0)
+    particles.set_color(sk, 0.34, 0.52, 0.78)
+    particles.set_blend(sk, core.BLEND_ADD)
+    particles.set_glow(sk, 1.0)
+    particles.set_rate(sk, 0.0)
+    x.skirt = sk as ptr
+    im = particles.emitter(e, 600)
+    particles.set_direction(im, core.vec3(0.0, 1.0, 0.0), 1.25)
+    particles.set_speed(im, 4.0, 12.0)
+    particles.set_lifetime(im, 0.3, 0.5)
+    particles.set_gravity(im, core.vec3(0.0, -14.0, 0.0))
+    particles.set_size(im, 0.45, 0.2)
+    particles.set_color(im, 0.46, 0.68, 0.95)
+    particles.set_blend(im, core.BLEND_ADD)
+    particles.set_glow(im, 1.0)
+    particles.set_stretch(im, 0.03)
+    particles.set_rate(im, 0.0)
+    x.impact = im as ptr
+    w = particles.emitter(e, 400)
+    particles.set_direction(w, core.vec3(0.0, 1.0, 0.0), 1.45)
+    particles.set_speed(w, 3.2, 6.6)
+    particles.set_lifetime(w, 0.5, 0.9)
+    particles.set_gravity(w, core.vec3(0.0, 0.4, 0.0))
+    particles.set_drag(w, 1.2)
+    particles.set_size(w, 0.35, 0.9)
+    particles.set_color(w, 0.30, 0.26, 0.22)
+    particles.set_blend(w, core.BLEND_ALPHA)
+    _w0 = particles.add_color_key(w, 0.0, 0.30, 0.26, 0.22, 0.6)
+    _w1 = particles.add_color_key(w, 1.0, 0.30, 0.26, 0.22, 0.0)
+    particles.set_rate(w, 0.0)
+    x.wash = w as ptr
+    ash = particles.emitter(e, 300)
+    particles.set_direction(ash, core.vec3(0.0, -1.0, 0.0), 0.6)
+    particles.set_speed(ash, 0.5, 1.6)
+    particles.set_lifetime(ash, 3.5, 7.0)
+    particles.set_gravity(ash, core.vec3(0.0, -0.2, 0.0))
+    particles.set_size(ash, 0.07, 0.04)
+    particles.set_heat(ash, 1900.0)
+    particles.set_glow(ash, 2.4)
+    particles.set_area(ash, 52.0)
+    particles.set_rate(ash, 12.0)
+    x.ash = ash as ptr
+    x.reticle = stamp.stamp(e, stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://ring"), 1.0, core.BLEND_ADD), 2, "reticle") as ptr
+    x.rings = stamp.stamp(e, stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://ring"), 1.0, core.BLEND_ADD), RINGS, "shockwaves") as ptr
+    pf = stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://puff"), 1.0, core.BLEND_ALPHA)
+    core.model_set_exposure(pf, 1.0)
+    x.puffs = stamp.stamp(e, pf, 48, "smoke banks") as ptr
+    ln = stamp.glowing(shapes.frustum(0.5, 0.5, 1.0, 8), 1.0, core.BLEND_ADD)
+    x.line = stamp.stamp(e, ln, 2, "drop line") as ptr
+    x.weather = weather.weather_new(e) as ptr
+    return x
+}
+
+// The named bursts the rules ask for.
+kinds(s: *KitSparks, e: *Engine) {
+    sparks.kind(s, e, "steam", 500) { colour(0xc8d0da) size(0.6, 1.8) speed(2.0, 6.0) life(0.6, 1.2) fall(-2.0) cone(75.0) spread(1.6) drag(1.4) }
+    sparks.kind(s, e, "soot", 400) { colour(0x2a2624) size(1.6, 3.4) speed(1.5, 4.5) life(1.4, 2.6) fall(-1.5) cone(70.0) spread(1.4) drag(1.0) }
+    sparks.kind(s, e, "embers", 600) { colour(0xff8a20) size(0.30, 0.08) speed(3.0, 9.0) life(0.8, 1.8) fall(3.0) cone(80.0) spread(0.6) glow(3.0) drag(0.6) }
+    sparks.kind(s, e, "debris", 500) { colour(0x3a3028) size(0.6, 0.4) speed(4.0, 12.0) life(1.2, 2.4) fall(14.0) cone(75.0) spread(1.0) drag(0.3) }
+    sparks.kind(s, e, "dust", 500) { colour(0x5a5048) size(3.0, 6.5) speed(4.0, 15.0) life(2.0, 3.6) fall(-0.6) cone(88.0) spread(6.0) drag(1.2) }
+    sparks.kind(s, e, "flames", 500) { colour(0xff9a30) size(1.6, 0.5) speed(4.0, 14.0) life(0.5, 1.1) fall(-2.0) cone(80.0) spread(1.0) glow(3.2) drag(0.9) }
+    sparks.kind(s, e, "chem", 300) { colour(0xb8ff2e) size(1.8, 0.5) speed(4.0, 18.0) life(0.6, 1.2) fall(-1.0) cone(85.0) spread(1.0) glow(3.2) drag(0.9) }
+    sparks.kind(s, e, "confetti", 400) { colour(0xffd040) size(0.34, 0.30) speed(2.0, 6.0) life(1.2, 1.8) fall(6.0) cone(70.0) spread(1.0) glow(1.6) drag(0.8) }
+    sparks.kind(s, e, "splash", 600) { colour(0x8ab8f0) size(0.5, 0.25) speed(5.0, 14.0) life(0.35, 0.7) fall(14.0) cone(85.0) spread(1.2) glow(1.2) drag(0.4) }
+    sparks.kind(s, e, "load", 400) { colour(0x9cc8ff) size(1.4, 0.8) speed(12.0, 24.0) life(0.4, 0.9) fall(20.0) cone(170.0) spread(3.0) glow(1.1) drag(0.2) }
+    sparks.kind(s, e, "wash", 200) { colour(0x433c36) size(0.35, 0.8) speed(3.0, 7.0) life(0.4, 0.7) fall(1.5) cone(95.0) spread(2.6) drag(1.4) }
+    sparks.kind(s, e, "sparks", 120) { colour(0xffc070) size(0.3, 0.05) speed(2.0, 6.0) life(0.25, 0.5) fall(8.0) cone(85.0) spread(0.3) glow(2.6) drag(1.0) }
+}
+
+// This frame's bursts thrown, rings started.
+hear(x: *Fx, j: *KitJuice) {
+    s = x.sparks as *KitSparks
+    k = 0
+    while k < juice.count(j) {
+        ev = juice.event(j, k)
+        if ev.kind == juice.BURST {
+            if ev.text == "ring" {
+                ring(x, ev.x, ev.y, ev.z, ev.amount, ev.tone)
+            } else {
+                n = ev.amount as int
+                _t = sparks.throw(s, ev.text, ev.x, ev.y, ev.z, n)
+            }
+        }
+        k = k + 1
+    }
+}
+
+ring(x: *Fx, px: float, py: float, pz: float, size: float, hex: int) {
+    r = null as *Ring
+    if list.size(x.ring_list) < RINGS {
+        r = heap.new(Ring)
+        list.add_raw(x.ring_list, r as ptr)
+    } else {
+        // the oldest gives way
+        k = 0
+        best = -1.0
+        while k < list.size(x.ring_list) {
+            q = list.get_raw(x.ring_list, k) as *Ring
+            if q.age / q.life > best {
+                best = q.age / q.life
+                r = q
+            }
+            k = k + 1
+        }
+    }
+    r.x = px
+    r.y = py
+    r.z = pz
+    r.size = size
+    r.hex = hex
+    r.age = 0.0
+    r.life = 0.35 + size * 0.018
+}
+
+// The rain on or off for a mission.
+weather_for(x: *Fx, m: *Mission) {
+    w = x.weather as *Weather
+    if m.rain {
+        weather.weather_set(w, weather.RAIN, 0.8)
+        x.rain_on = true
+    } else if x.rain_on {
+        weather.weather_set(w, weather.CLEAR, 0.0)
+        x.rain_on = false
+    }
+}
+
+frame(x: *Fx, s: *Sortie, cam: *Camera, dt: float) {
+    jet(x, s, dt)
+    downwash(x, s)
+    rings(x, dt)
+    banks(x, s, cam)
+    // ash drifting past the lens, embers on the storm's wind
+    ash = x.ash as *Emitter
+    particles.set_position(ash, core.vec3(s.x, s.y + 10.0, s.z))
+    particles.set_gravity(ash, core.vec3(s.wind_x * 0.7, -0.2, s.wind_z * 0.7))
+    if s.storm_t > 0.0 { particles.set_rate(ash, 90.0) } else { particles.set_rate(ash, 12.0) }
+}
+
+// The stream from the belly to whatever is under it.
+jet(x: *Fx, s: *Sortie, dt: float) {
+    jet = x.jet as *Emitter
+    sk = x.skirt as *Emitter
+    im = x.impact as *Emitter
+    top = s.y - 1.2
+    len = top - s.srf
+    if len < 0.5 { len = 0.5 }
+    od = s.od_t > 0.0
+    if s.spraying && s.state == sortie.PLAY {
+        bend = len * 0.055
+        if bend > 1.1 { bend = 1.1 }
+        bx = s.vx * 0.055 * bend
+        bz = s.vz * 0.055 * bend
+        particles.set_position(jet, core.vec3(s.x + bx * 0.5, top - 0.3, s.z + bz * 0.5))
+        dx = s.vx * 0.30 + bx * 1.4
+        dz = s.vz * 0.30 + bz * 1.4
+        particles.set_direction(jet, core.v3_normalize(core.vec3(dx / 25.0, -1.0, dz / 25.0)), 0.10)
+        // each drop falls as far as the surface
+        life = len / 21.0
+        particles.set_lifetime(jet, life * 0.9, life * 1.1)
+        rate = 600.0
+        if od { rate = 900.0 }
+        particles.set_rate(jet, rate * s.jet_press)
+        w = 0.40
+        if od { w = 0.55 }
+        particles.set_size(jet, w, w * 0.6)
+        particles.set_position(sk, core.vec3(s.x + bx, top - len * 0.55, s.z + bz))
+        particles.set_rate(sk, 160.0 * s.jet_press)
+        particles.set_position(im, core.vec3(s.x + bx * 0.35, s.srf + 0.15, s.z + bz * 0.35))
+        particles.set_rate(im, 160.0 * s.jet_press)
+        // steam off a blaze under the water
+        x.steam_acc = x.steam_acc + dt
+        if s.work >= 0 && x.steam_acc > 0.08 {
+            x.steam_acc = 0.0
+            f = sortie.fire_at(s, s.work)
+            _t = sparks.throw(x.sparks as *KitSparks, "steam", f.x, f.y + 0.7, f.z, 3)
+        }
+    } else {
+        particles.set_rate(jet, 0.0)
+        particles.set_rate(sk, 0.0)
+        particles.set_rate(im, 0.0)
+    }
+    // the reticle and the drop line
+    ret = x.reticle as *Stamp
+    stamp.reset(ret)
+    if s.state == sortie.PLAY {
+        want = 0.34
+        if s.in_range { want = 0.85 }
+        x.ret_a = x.ret_a + (want - x.ret_a) * eased(dt, 8.0)
+        size = 6.6 * 0.85
+        hex = 0x9ab4d8
+        if s.in_range {
+            size = 8.6 * (1.0 + 0.06 * sin(s.t * 10.0))
+            hex = 0x8ff0d0
+        }
+        spin = s.t * 0.18
+        if s.in_range { spin = s.t * 0.5 }
+        stamp.flat(ret, s.x, s.srf + 0.14, s.z, size, hex, x.ret_a, spin)
+    }
+    stamp.close(ret)
+    ln = x.line as *Stamp
+    stamp.reset(ln)
+    if s.state == sortie.PLAY && core.env_int("FIREHAWK_NOLINE", 0) == 0 {
+        a = 0.014
+        wdt = 0.35
+        lh = 0x8fa8c4
+        if s.in_range {
+            a = 0.055
+            wdt = 0.6
+            lh = 0x9fe8ff
+        }
+        stamp.put_hex(ln, core.vec3(s.x, top - len * 0.5, s.z), core.vec3(wdt, len, wdt), stamp.upq(0.0), lh, a)
+    }
+    stamp.close(ln)
+}
+
+eased(dt: float, rate: float) -> float {
+    k = dt * rate
+    if k > 1.0 { return 1.0 }
+    return k
+}
+
+// Low over a roof, the rotor's downwash blows dust out of a ring under it.
+downwash(x: *Fx, s: *Sortie) {
+    w = x.wash as *Emitter
+    ag = 1.0 - (s.y - s.srf - 1.6) / 22.0
+    if ag < 0.0 { ag = 0.0 }
+    if ag > 0.35 && s.state == sortie.PLAY {
+        particles.set_position(w, core.vec3(s.x, s.srf + 0.4, s.z))
+        particles.set_area(w, 2.6)
+        particles.set_rate(w, ag * 46.0)
+    } else {
+        particles.set_rate(w, 0.0)
+    }
+}
+
+rings(x: *Fx, dt: float) {
+    st = x.rings as *Stamp
+    stamp.reset(st)
+    k = 0
+    while k < list.size(x.ring_list) {
+        r = list.get_raw(x.ring_list, k) as *Ring
+        if r.age < r.life {
+            r.age = r.age + dt
+            q = r.age / r.life
+            if q > 1.0 { q = 1.0 }
+            e = 1.0 - (1.0 - q) * (1.0 - q) * (1.0 - q)
+            a = (1.0 - q) * (1.0 - q) * 0.95
+            stamp.flat(st, r.x, r.y, r.z, (0.6 + e * r.size) * 2.0, r.hex, a, 0.0)
+        }
+        k = k + 1
+    }
+    stamp.close(st)
+}
+
+// Each smoke bank: six big puffs turned to the camera, fading as the camera
+// closes in so flying into one is a veil, not a wall.
+banks(x: *Fx, s: *Sortie, cam: *Camera) {
+    st = x.puffs as *Stamp
+    stamp.reset(st)
+    cp = cam.position
+    k = 0
+    while k < list.size(s.banks) {
+        b = sortie.bank_at(s, k)
+        dx = b.x - cp.x
+        dy = b.y - cp.y
+        dz = b.z - cp.z
+        cd = sqrt(dx * dx + dy * dy + dz * dz)
+        a = 0.50 * smooth(b.r * 0.55, b.r * 1.9, cd)
+        yaw = atan2(cp.x - b.x, cp.z - b.z)
+        q = core.quat_mul(core.quat_rotate(yaw, core.vec3(0.0, 1.0, 0.0)), core.quat_rotate(1.5707963, core.vec3(1.0, 0.0, 0.0)))
+        j = 0
+        while j < 6 {
+            h1 = frac(sin(b.seed * 13.1 + (j as float) * 7.7) * 4375.5)
+            h2 = frac(sin(b.seed * 3.7 + (j as float) * 19.3) * 4375.5)
+            h3 = frac(sin(b.seed * 9.1 + (j as float) * 3.1) * 4375.5)
+            sz = b.r * (0.9 + h1 * 0.8)
+            px = b.x + (h2 - 0.5) * b.r
+            py = b.y + (h3 - 0.5) * b.r * 0.5
+            pz = b.z + (h1 - 0.5) * b.r
+            // close up the bank is the HUD's veil, not a wall of puffs
+            if a > 0.2 { stamp.put(st, core.vec3(px, py, pz), core.vec3(sz, 1.0, sz * 0.8), q, lin(0x4a423c, 16), lin(0x4a423c, 8), lin(0x4a423c, 0)) }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    stamp.close(st)
+}
+
+frac(v: float) -> float { return v - floor(v) }
+
+smooth(a: float, b: float, v: float) -> float {
+    t = (v - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+extern floor(x: float) -> float

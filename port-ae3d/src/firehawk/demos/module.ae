@@ -1,0 +1,244 @@
+// firehawk.demos: what FIREHAWK_DEMO=n does, as one table. A demo starts
+// the program with some debug variables (firehawk.debug), may hand the
+// craft to the autopilot for a while, holds the sticks (forward, back,
+// left, right, up, down, spray) between given seconds, and presses keys
+// (bucket, overdrive, pause, retry) at given seconds. It says how many
+// frames it wants for a shot: demo.sh asks with FIREHAWK_NEEDS=1, which
+// prints "<frames> VAR=value ...". Its words are printed when it starts, so
+// the table is its own documentation.
+//
+//     plan = demos.plan(4)
+//     demos.sticks(plan, sticks, seconds)     // the holds and presses due
+
+import std.list
+import std.string
+import std.os
+import firehawk.sortie
+import firehawk.sortie (Sticks)
+
+const NEVER = 0.0 - 1.0
+
+struct Hold {
+    from: float
+    to: float
+    what: string
+}
+
+struct Press {
+    at: float
+    what: string
+    done: bool
+}
+
+struct DemoPlan {
+    number: int
+    words: string
+    frames: int
+    env: ptr                // list of "VAR=value" strings
+    holds: ptr              // list of *Hold
+    presses: ptr            // list of *Press
+    bot_from: float
+    bot_until: float
+    count: int              // demos in the table
+}
+
+demos(number: int) -> *DemoPlan {
+    p = heap.new(DemoPlan)
+    p.number = number
+    p.words = ""
+    p.frames = 240
+    p.env = list.new()
+    p.holds = list.new()
+    p.presses = list.new()
+    p.bot_from = NEVER
+    p.bot_until = NEVER
+    return p
+}
+
+// Demo `n`: its block fills the plan when it is the chosen one.
+demo(_ctx: @into ptr, n: int, words: string) -> ptr {
+    p = _ctx as *DemoPlan
+    if p == null { return null }
+    if n > p.count { p.count = n }
+    if p.number != n { return null }
+    p.words = string.copy(words)
+    return p as ptr
+}
+
+frames(_ctx: ptr, n: int) { if _ctx != null { (_ctx as *DemoPlan).frames = n } }
+
+// A debug variable the demo starts with.
+starts(_ctx: ptr, var_is: string) {
+    if _ctx == null { return }
+    list.add((_ctx as *DemoPlan).env, string.copy(var_is))
+}
+
+on_mission(_ctx: ptr, n: int) { starts(_ctx, "FIREHAWK_LEVEL=${n}") }
+
+flies_itself(_ctx: ptr, from: float, until: float) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    p.bot_from = from
+    p.bot_until = until
+}
+
+hold(_ctx: ptr, from: float, to: float, what: string) {
+    if _ctx == null { return }
+    h = heap.new(Hold)
+    h.from = from
+    h.to = to
+    h.what = string.copy(what)
+    list.add_raw((_ctx as *DemoPlan).holds, h as ptr)
+}
+
+press(_ctx: ptr, at: float, what: string) {
+    if _ctx == null { return }
+    x = heap.new(Press)
+    x.at = at
+    x.what = string.copy(what)
+    list.add_raw((_ctx as *DemoPlan).presses, x as ptr)
+}
+
+// "<frames> VAR=value ..." for demo.sh.
+needs(p: *DemoPlan) -> string {
+    s = "${p.frames}"
+    k = 0
+    while k < list.size(p.env) {
+        v, _e = list.get_string(p.env, k)
+        s = "${s} ${v}"
+        k = k + 1
+    }
+    return s
+}
+
+// The demo's variables set in this process (for a run started by hand).
+export_env(p: *DemoPlan) {
+    k = 0
+    while k < list.size(p.env) {
+        v, _e = list.get_string(p.env, k)
+        at = string.index_of(v, "=")
+        if at > 0 {
+            name = string.substring(v, 0, at)
+            value = string.substring(v, at + 1, string.length(v))
+            _s = os.setenv(name, value)
+        }
+        k = k + 1
+    }
+}
+
+bot_on(p: *DemoPlan, t: float) -> bool { return p.bot_from >= 0.0 && t >= p.bot_from && t < p.bot_until }
+
+// The holds due at `t` written over the sticks; the presses due made.
+// Answers a press that is not a stick's ("pause", "retry", "next", "menu"), or "".
+sticks(p: *DemoPlan, st: *Sticks, t: float) -> string {
+    k = 0
+    while k < list.size(p.holds) {
+        h = list.get_raw(p.holds, k) as *Hold
+        if t >= h.from && t < h.to {
+            match h.what {
+                "forward" -> { st.thrust = 1.0 }
+                "back" -> { st.thrust = -1.0 }
+                "left" -> { st.turn = 1.0 }
+                "right" -> { st.turn = -1.0 }
+                "up" -> { st.lift = 1.0 }
+                "down" -> { st.lift = -1.0 }
+                "spray" -> { st.spray = true }
+                _ -> { }
+            }
+        }
+        k = k + 1
+    }
+    other = ""
+    k = 0
+    while k < list.size(p.presses) {
+        x = list.get_raw(p.presses, k) as *Press
+        if !x.done && t >= x.at {
+            x.done = true
+            match x.what {
+                "bucket" -> { st.bucket = true }
+                "overdrive" -> { st.overdrive = true }
+                _ -> { other = x.what }
+            }
+        }
+        k = k + 1
+    }
+    return other
+}
+
+// The table.
+plan(number: int) -> *DemoPlan {
+    return demos(number) {
+        demo(1, "the title over the attract orbit round a burning tower") {
+            starts("FIREHAWK_SCREEN=title") frames(200)
+        }
+        demo(2, "mission 1 from the launch: the autopilot flies to the first blaze and puts it out") {
+            on_mission(1) flies_itself(0.0, 999.0) frames(900)
+        }
+        demo(3, "mission 1 by hand: forward to the first blaze, a turn, climb and sink") {
+            on_mission(1) hold(0.3, 2.6, "forward") hold(2.6, 3.4, "right") hold(3.4, 4.2, "up") frames(300)
+        }
+        demo(4, "over a blaze with the water held: the jet, the reticle, steam, the soak") {
+            on_mission(1) starts("FIREHAWK_WARP=0") hold(0.2, 9.0, "spray") frames(150)
+        }
+        demo(5, "the bucket dropped over a cluster on Bucket Brigade") {
+            on_mission(15) starts("FIREHAWK_WARP=0") starts("FIREHAWK_GOD=1") press(1.0, "bucket") frames(100)
+        }
+        demo(6, "overdrive spent over a blaze: the wide cyan column") {
+            on_mission(7) starts("FIREHAWK_WARP=1") starts("FIREHAWK_OD=1") press(0.5, "overdrive") hold(0.6, 9.0, "spray") frames(120)
+        }
+        demo(7, "a blaze at full heat brings its tower down: rubble, a building lost") {
+            on_mission(3) starts("FIREHAWK_HEAT=0.995") starts("FIREHAWK_GOD=1") frames(260)
+        }
+        demo(8, "the water tender: diving low over it, the tank refilling") {
+            on_mission(5) starts("FIREHAWK_GOD=1") starts("FIREHAWK_TENDER=1") frames(120)
+        }
+        demo(9, "burning cars in the street (Ember Rain), smoke banks drifting") {
+            on_mission(9) flies_itself(0.0, 999.0) frames(600)
+        }
+        demo(10, "a winch rescue on Highrise Rescue") {
+            on_mission(10) starts("FIREHAWK_CIV=0") frames(200)
+        }
+        demo(11, "a gas cylinder cooking on Chemical Block") {
+            on_mission(11) starts("FIREHAWK_WARP=0") starts("FIREHAWK_HEAT=0.6") starts("FIREHAWK_GOD=1") frames(200)
+        }
+        demo(12, "an ember storm over the city (Ember Storm)") {
+            on_mission(12) starts("FIREHAWK_TIME=130") starts("FIREHAWK_GOD=1") frames(200)
+        }
+        demo(13, "the chem plant's green countdown (Chemical Ridge)") {
+            on_mission(16) starts("FIREHAWK_WARP=0") frames(160)
+        }
+        demo(14, "igniter drones hunting the craft (Swarm Alert)") {
+            on_mission(17) starts("FIREHAWK_DRONE=2") starts("FIREHAWK_GOD=1") frames(240)
+        }
+        demo(15, "the burning airship over the roofline (Air Alert)") {
+            on_mission(21) starts("FIREHAWK_AIRSHIP=1") starts("FIREHAWK_GOD=1") frames(260)
+        }
+        demo(16, "rain on Storm Watch, the autopilot at work") {
+            on_mission(6) flies_itself(0.0, 999.0) frames(600)
+        }
+        demo(17, "the last stand's night: Hellfire, the searchlight") {
+            on_mission(20) flies_itself(0.0, 999.0) frames(400)
+        }
+        demo(18, "the endless siege at wave 6: airships and drones inbound") {
+            on_mission(23) starts("FIREHAWK_WAVE=6") starts("FIREHAWK_GOD=1") frames(300)
+        }
+        demo(19, "mission 1 won: CITY SAVED, the rank, the stars") {
+            on_mission(1) starts("FIREHAWK_SCREEN=win") frames(200)
+        }
+        demo(20, "mission failed: three towers lost") {
+            on_mission(4) starts("FIREHAWK_SCREEN=lose") frames(200)
+        }
+        demo(21, "the mission select, every mission open") {
+            starts("FIREHAWK_SCREEN=select") starts("FIREHAWK_ALL=1") frames(120)
+        }
+        demo(22, "paused over Dusk Alarm") {
+            on_mission(4) press(1.0, "pause") frames(120)
+        }
+        demo(23, "Sunset Rooftops flown end to end by the autopilot, four steps a frame") {
+            on_mission(1) flies_itself(0.0, 9999.0) starts("FIREHAWK_FAST=4") frames(1700)
+        }
+        demo(24, "firefighter down: the airframe gone") {
+            on_mission(2) starts("FIREHAWK_SCREEN=down") frames(200)
+        }
+    }
+}

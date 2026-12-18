@@ -1,26 +1,56 @@
 // firehawk.view: the game on the engine. Each frame: the keys (or the
-// autopilot, or a demo) into the sticks, the sortie stepped, what it said
-// shown and played, the city, the helicopter, the fires, the water and the
-// camera drawn, the HUD and the screens over them.
+// autopilot, or a demo's plan) into the sticks, the sortie stepped (its
+// hit-stop slowing the clock), what it said shown and played (popups and
+// banners to the HUD, sounds, bursts and rings), the city, the blazes, the
+// water, the props and the helicopter drawn, the chase camera set (shaken),
+// the HUD and the screens over it all. The screens follow the sortie: the
+// title over the attract orbit, the mission select, play, pause, and the
+// end card over the after-action orbit.
 
 import std.list
 import std.os
 import ae3d.core
 import ae3d.engine
+import ae3d.input
+import ae3d.input (Input)
+import ae3d.platform
 import kit.juice
+import kit.juice (KitJuice, KitEvent)
 import firehawk.missions
 import firehawk.missions (Mission, Palette)
 import firehawk.city
 import firehawk.sortie
-import firehawk.sortie (Sortie, Sticks)
+import firehawk.sortie (Sortie, Sticks, Fire)
 import firehawk.tick
+import firehawk.flight
+import firehawk.autopilot
 import firehawk.town
 import firehawk.town (Town)
 import firehawk.mood
 import firehawk.mood (Mood)
+import firehawk.heli
+import firehawk.heli (Heli)
+import firehawk.lens
+import firehawk.lens (Lens)
+import firehawk.flamefx
+import firehawk.flamefx (FlameFx)
+import firehawk.fx
+import firehawk.fx (Fx)
+import firehawk.props
+import firehawk.props (Props)
+import firehawk.debug
+import firehawk.demos
+import firehawk.demos (DemoPlan)
 
 extern sin(x: float) -> float
 extern cos(x: float) -> float
+extern tan(x: float) -> float
+extern atan(x: float) -> float
+
+// the screens
+const TITLE = 0
+const SELECT = 1
+const FLY = 2
 
 struct View {
     e: ptr
@@ -28,8 +58,24 @@ struct View {
     st: ptr                 // *Sticks
     town: ptr               // *Town
     mood: ptr               // *Mood
+    heli: ptr               // *Heli
+    lens: ptr               // *Lens
+    flames: ptr             // *FlameFx
+    fx: ptr                 // *Fx
+    props: ptr              // *Props
+    plan: ptr               // *DemoPlan or null
+    screen: int
     built_for: int          // the mission whose city is drawn
-    t: float
+    t: float                // seconds since the start
+    play_t: float           // seconds since the launch
+    bot: bool
+    fast: int
+    log: bool
+    end_x: float            // where the sortie ended (the after-action orbit)
+    end_y: float
+    end_z: float
+    hero: int               // the attract shot's blaze
+    shake_x: float
 }
 
 view(e: *Engine) -> *View {
@@ -39,33 +85,266 @@ view(e: *Engine) -> *View {
     cam = engine.engine_camera(e)
     core.camera_set_near(cam, 0.3)
     core.camera_set_far(cam, 1800.0)
+    bind(engine.engine_input(e))
     v.s = sortie.sortie_new(20261218) as ptr
     v.st = tick.sticks_new() as ptr
     v.town = town.town_new(e) as ptr
     v.mood = mood.mood_new(e) as ptr
-    level = core.env_int("FIREHAWK_LEVEL", 1)
-    sortie.launch(v.s as *Sortie, level - 1)
+    v.heli = heli.heli_new(e) as ptr
+    v.lens = lens.lens_new() as ptr
+    v.flames = flamefx.flamefx_new(e) as ptr
+    v.fx = fx.fx_new(e) as ptr
+    v.props = props.props_new(e) as ptr
+    v.log = debug.on("FIREHAWK_LOG")
+    v.bot = debug.on("FIREHAWK_BOT")
+    v.fast = core.env_int("FIREHAWK_FAST", 1)
+    if v.fast < 1 { v.fast = 1 }
+    dn = core.env_int("FIREHAWK_DEMO", 0)
+    if dn > 0 {
+        v.plan = demos.plan(dn) as ptr
+        println("firehawk demo ${dn}: ${(v.plan as *DemoPlan).words}")
+    }
+    heli.livery(v.heli as *Heli, core.env_int("FIREHAWK_SKIN", 0))
+    level = core.env_int("FIREHAWK_LEVEL", 0)
+    if level > 0 {
+        launch(v, level - 1)
+    } else {
+        // the menu's backdrop: mission 1's city, its hottest blaze the hero
+        s = sortie_of(v)
+        sortie.launch(s, 0)
+        s.state = sortie.MENU
+        juice.clear(sortie.fx(s))
+        v.screen = TITLE
+        v.hero = hottest(s)
+    }
     return v
 }
 
 sortie_of(v: *View) -> *Sortie { return v.s as *Sortie }
 
-frame(v: *View, e: *Engine, dt: float) {
+bind(keys: *Input) {
+    input.bind_key(keys, "fh_fwd", platform.KEY_W)
+    input.bind_key(keys, "fh_fwd", platform.KEY_UP)
+    input.bind_key(keys, "fh_back", platform.KEY_S)
+    input.bind_key(keys, "fh_back", platform.KEY_DOWN)
+    input.bind_key(keys, "fh_left", platform.KEY_A)
+    input.bind_key(keys, "fh_left", platform.KEY_LEFT)
+    input.bind_key(keys, "fh_right", platform.KEY_D)
+    input.bind_key(keys, "fh_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "fh_up", platform.KEY_SPACE)
+    input.bind_key(keys, "fh_down", platform.KEY_LEFT_SHIFT)
+    input.bind_key(keys, "fh_down", platform.KEY_RIGHT_SHIFT)
+    input.bind_key(keys, "fh_down", platform.KEY_C)
+    input.bind_key(keys, "fh_spray", platform.KEY_F)
+    input.bind_key(keys, "fh_spray", platform.KEY_J)
+    input.bind_mouse(keys, "fh_spray", platform.MOUSE_LEFT)
+    input.bind_key(keys, "fh_bucket", platform.KEY_G)
+    input.bind_mouse(keys, "fh_bucket", platform.MOUSE_RIGHT)
+    input.bind_key(keys, "fh_od", platform.KEY_Q)
+    input.bind_key(keys, "fh_esc", platform.KEY_ESCAPE)
+    input.bind_key(keys, "fh_retry", platform.KEY_R)
+    input.bind_key(keys, "fh_mute", platform.KEY_M)
+    input.bind_key(keys, "fh_enter", platform.KEY_ENTER)
+    input.bind_key(keys, "fh_next", platform.KEY_N)
+}
+
+hottest(s: *Sortie) -> int {
+    best = -1
+    bh = -1.0
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if f.kind == sortie.ROOF && f.heat > bh {
+            bh = f.heat
+            best = k
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// Mission i begun: the city, the craft, the camera.
+launch(v: *View, i: int) {
     s = sortie_of(v)
+    sortie.launch(s, i)
+    debug.apply(s)
+    if core.env_int("FIREHAWK_TENDER", 0) != 0 {
+        s.x = s.tender_x + 1.0
+        s.z = s.tender_z
+        s.y = 7.0
+        s.tank = 12.0
+    }
+    ci = core.env_int("FIREHAWK_CIV", -1)
+    if ci >= 0 && ci < sortie.civ_count(s) {
+        c = sortie.civ_at(s, ci)
+        s.x = c.x
+        s.z = c.z + 1.0
+        s.y = c.y + 6.0
+    }
+    v.screen = FLY
+    v.play_t = 0.0
+    lens.snap(v.lens as *Lens, s)
+    (v.lens as *Lens).blend = 0.0
+    flamefx.clear(v.flames as *FlameFx)
+    props.clear(v.props as *Props)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+frame(v: *View, e: *Engine, dt0: float) {
+    dt = dt0
+    if dt > 0.05 { dt = 0.05 }
     v.t = v.t + dt
+    s = sortie_of(v)
     if v.built_for != s.level {
         v.built_for = s.level
         m = sortie.mission(s)
         p = missions.palette(m.pal)
-        mood.apply(v.mood as *Mood, e, p)
         town.build(v.town as *Town, sortie.town(s), p)
+        fx.weather_for(v.fx as *Fx, m)
+        mood.apply(v.mood as *Mood, e, p)
+        flamefx.clear(v.flames as *FlameFx)
+        props.clear(v.props as *Props)
     }
-    town.frame(v.town as *Town, s, dt)
+    keys = engine.engine_input(e)
+    st = v.st as *Sticks
+    k = 0
+    while k < v.fast {
+        step(v, keys, dt)
+        k = k + 1
+    }
+    draw(v, e, dt)
+}
+
+// One step of the sortie (several a frame in a fast demo).
+step(v: *View, keys: *Input, dt: float) {
+    s = sortie_of(v)
+    st = v.st as *Sticks
+    if v.screen != FLY {
+        tick.release(st)
+        return
+    }
+    tick.release(st)
+    if s.state == sortie.PLAY {
+        v.play_t = v.play_t + dt
+        sticks_from_keys(st, keys)
+        other = ""
+        if v.plan != null {
+            p = v.plan as *DemoPlan
+            other = demos.sticks(p, st, v.play_t)
+            if demos.bot_on(p, v.play_t) { autopilot.drive(s, st) }
+        }
+        if v.bot { autopilot.drive(s, st) }
+        if core.env_int("FIREHAWK_SPRAY", 0) != 0 { st.spray = true }
+        if other == "pause" || input.pressed(keys, "fh_esc") {
+            tick.toggle_pause(s)
+            return
+        }
+        if input.pressed(keys, "fh_retry") {
+            launch(v, s.level)
+            return
+        }
+        sdt = juice.scaled(sortie.fx(s), dt)
+        tick.frame(s, st, sdt)
+        if s.state == sortie.END {
+            v.end_x = s.x
+            v.end_y = s.y
+            v.end_z = s.z
+            (v.lens as *Lens).blend = 0.0
+        }
+    } else if s.state == sortie.PAUSE {
+        if input.pressed(keys, "fh_esc") { tick.toggle_pause(s) }
+        if input.pressed(keys, "fh_retry") { launch(v, s.level) }
+    }
+}
+
+sticks_from_keys(st: *Sticks, keys: *Input) {
+    if input.held(keys, "fh_fwd") { st.thrust = st.thrust + 1.0 }
+    if input.held(keys, "fh_back") { st.thrust = st.thrust - 1.0 }
+    // the yaw grows toward the left of the chase lens: D turns right, so less yaw
+    if input.held(keys, "fh_left") { st.turn = st.turn + 1.0 }
+    if input.held(keys, "fh_right") { st.turn = st.turn - 1.0 }
+    if input.held(keys, "fh_up") { st.lift = st.lift + 1.0 }
+    if input.held(keys, "fh_down") { st.lift = st.lift - 1.0 }
+    if input.held(keys, "fh_spray") { st.spray = true }
+    if input.pressed(keys, "fh_bucket") { st.bucket = true }
+    if input.pressed(keys, "fh_od") { st.overdrive = true }
+}
+
+// Vertical degrees (three.js's) as the engine's horizontal ones, at 16:9.
+horizontal(vfov: float) -> float {
+    t = tan(vfov * 3.14159265 / 360.0) * 16.0 / 9.0
+    return atan(t) * 360.0 / 3.14159265
+}
+
+draw(v: *View, e: *Engine, dt: float) {
+    s = sortie_of(v)
+    j = sortie.fx(s)
+    l = v.lens as *Lens
+    h = v.heli as *Heli
     cam = engine.engine_camera(e)
-    fx = sin(s.yaw)
-    fz = cos(s.yaw)
-    core.camera_set_position(cam, core.vec3(s.x - fx * 30.0, s.y + 13.0, s.z - fz * 30.0))
-    core.camera_look_at(cam, core.vec3(s.x + fx * 6.0, s.y - 2.0, s.z + fz * 6.0))
-    core.camera_set_fov(cam, 70.0)
-    juice.clear(sortie.fx(s))
+    fx.hear(v.fx as *Fx, j)
+    town.frame(v.town as *Town, s, dt)
+    flamefx.frame(v.flames as *FlameFx, s, dt)
+    props.frame(v.props as *Props, s, dt)
+    if v.screen == FLY && (s.state == sortie.PLAY || s.state == sortie.PAUSE) {
+        if s.state == sortie.PLAY { lens.chase(l, s, v.st as *Sticks, dt) }
+        heli.show(h, true)
+        heli.pose(h, s.x, s.y + sin(s.bob * 2.1) * 0.09, s.z, s.yaw, 0.0 - s.pitch, s.bank, v.t, dt)
+    } else if v.screen == FLY {
+        // the after-action orbit round where it ended
+        lens.aftermath(l, s, v.end_x, v.end_y, v.end_z, dt)
+        if s.result == sortie.DOWNED {
+            heli.show(h, false)
+        } else {
+            heli.pose(h, s.x, v.end_y + sin(v.t * 4.0) * 0.25, s.z, s.yaw, 0.0, 0.0, v.t, dt)
+        }
+    } else {
+        // the attract shot round the hero blaze
+        fx_x = 0.0
+        fx_y = 14.0
+        fx_z = 0.0
+        if v.hero >= 0 && v.hero < sortie.fire_count(s) {
+            f = sortie.fire_at(s, v.hero)
+            fx_x = f.x
+            fx_y = f.y
+            fx_z = f.z
+            f.heat = 0.85
+        }
+        hx, hy, hz, hyaw = lens.attract(l, fx_x, fx_y, fx_z, v.t)
+        s.x = hx
+        s.y = hy
+        s.z = hz
+        heli.pose(h, hx, hy, hz, hyaw, -0.04, 0.05, v.t, dt)
+    }
+    fx.frame(v.fx as *Fx, s, cam, dt)
+    mood.smoke(v.mood as *Mood, e, s.smoke_veil)
+    // the camera, shaken
+    sway = juice.sway(j)
+    juice.settle(j, dt)
+    ox = 0.0
+    oy = 0.0
+    oz = 0.0
+    if sway > 0.0 {
+        ox = (sin(v.t * 71.0) * 0.5) * sway
+        oy = (sin(v.t * 53.0 + 1.0) * 0.5) * sway
+        oz = (sin(v.t * 61.0 + 2.0) * 0.5) * sway
+    }
+    core.camera_set_position(cam, core.vec3(l.x + ox, l.y + oy, l.z + oz))
+    core.camera_look_at(cam, core.vec3(l.lx, l.ly, l.lz))
+    core.camera_set_fov(cam, l.fov)
+    core.camera_set_roll(cam, l.roll)
+    if v.log { log_frame(v, j) }
+    juice.clear(j)
+}
+
+log_frame(v: *View, j: *KitJuice) {
+    k = 0
+    while k < juice.count(j) {
+        ev = juice.event(j, k)
+        if ev.kind == juice.POPUP || ev.kind == juice.BANNER || ev.kind == juice.TOAST {
+            println("${v.t} ${ev.text} ${ev.sub}")
+        }
+        k = k + 1
+    }
 }

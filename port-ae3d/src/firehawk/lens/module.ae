@@ -1,0 +1,309 @@
+// firehawk.lens: the chase camera, R26's one rig: a damped yaw behind the
+// craft, a boom 25 m back and 7 m up a little to the side (longer and
+// higher with speed, closer and higher while working a blaze, pulled back
+// for an airship), the point framed led along the velocity and leaned
+// toward the nearest blaze, one occlusion march back along the boom so a
+// tower never hides the craft, a field of view that widens with speed and
+// overdrive, a roll with the bank; then the menu's attract orbit round a
+// burning tower and the after-action orbit round the craft. Pure numbers
+// (a suite steps it); firehawk.view puts it on the engine's camera.
+//
+//     l = lens.lens_new()
+//     lens.snap(l, s)              // a launch: where the chase settles
+//     lens.chase(l, s, sticks, dt)
+//     l.x l.y l.z  l.lx l.ly l.lz  l.fov l.roll
+
+import std.list
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks, Fire, Ship)
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265358979323846
+
+struct Lens {
+    yaw: float
+    x: float                // where the camera is
+    y: float
+    z: float
+    ax: float               // the aim point, damped
+    ay: float
+    az: float
+    lx: float               // the look point
+    ly: float
+    lz: float
+    fov: float              // degrees, vertical
+    roll: float
+    orbit: float            // the attract / after-action orbit's angle
+    blend: float
+}
+
+lens_new() -> *Lens {
+    l = heap.new(Lens)
+    l.fov = 58.0
+    return l
+}
+
+ang_diff(a: float) -> float {
+    d = a
+    while d > PI { d = d - PI * 2.0 }
+    while d < 0.0 - PI { d = d + PI * 2.0 }
+    return d
+}
+
+eased(dt: float, rate: float) -> float {
+    k = dt * rate
+    if k > 1.0 { return 1.0 }
+    return k
+}
+
+// A launch: the camera starts where the chase settles, so second one
+// already looks like the game.
+snap(l: *Lens, s: *Sortie) {
+    l.yaw = s.yaw
+    l.x = s.x - sin(s.yaw) * 30.0
+    l.y = s.y + 13.0
+    l.z = s.z - cos(s.yaw) * 30.0
+    l.ax = s.x + sin(s.yaw) * 6.0
+    l.ay = s.y - 0.4
+    l.az = s.z + cos(s.yaw) * 6.0
+    l.lx = l.ax
+    l.ly = l.ay
+    l.lz = l.az
+    l.fov = 58.0
+    l.roll = 0.0
+}
+
+// Is the point inside a standing tower (with a margin)?
+blocked(c: *City, px: float, py: float, pz: float) -> bool {
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if !b.burned && px > b.x - b.hw - 1.2 && px < b.x + b.hw + 1.2 && pz > b.z - b.hd - 1.2 && pz < b.z + b.hd + 1.2 && py < b.h + 1.5 { return true }
+        k = k + 1
+    }
+    return false
+}
+
+chase(l: *Lens, s: *Sortie, st: *Sticks, dt: float) {
+    c = sortie.town(s)
+    l.yaw = l.yaw + ang_diff(s.yaw - l.yaw) * eased(dt, 6.5)
+    cfx = sin(l.yaw)
+    cfz = cos(l.yaw)
+    spd = s.speed
+    hover = 1.0 - spd / 5.0
+    if hover < 0.0 { hover = 0.0 }
+    work = hover * 0.55
+    if s.spraying { work = 1.0 }
+    // the point framed: the craft, led along its velocity, leaned to the blaze
+    lead = spd * 0.5
+    if lead > 8.0 { lead = 8.0 }
+    lead_x = 0.0
+    lead_z = 0.0
+    if spd > 0.5 {
+        lead_x = s.vx / spd * lead
+        lead_z = s.vz / spd * lead
+    }
+    aim_x = s.x + cfx * 4.0 + lead_x
+    aim_z = s.z + cfz * 4.0 + lead_z
+    aim_w = 0.0
+    aim_fy = s.y - 5.0
+    if s.best >= 0 && s.best < sortie.fire_count(s) {
+        f = sortie.fire_at(s, s.best)
+        fd = sortie.dist_to(s, f.x, f.z)
+        if !f.out && fd < 70.0 {
+            aim_w = 0.60 * (1.0 - fd / 70.0)
+            if fd < 30.0 { aim_w = aim_w + 0.22 }
+            if aim_w > 0.55 { aim_w = 0.55 }
+            aim_x = aim_x + (f.x - aim_x) * aim_w
+            aim_z = aim_z + (f.z - aim_z) * aim_w
+            lift = fd * 0.09
+            if lift > 8.0 { lift = 8.0 }
+            aim_fy = f.y + 3.0 + lift
+            gap = s.y - aim_fy
+            if gap > 10.0 {
+                k = 1.0 - (gap - 10.0) / 12.0
+                if k < 0.35 { k = 0.35 }
+                aim_w = aim_w * k
+                aim_fy = s.y - 10.0
+            }
+        }
+    }
+    // an airship near: pull back so the craft and the envelope share the shot
+    air = 0.0
+    air_y = 0.0
+    bd = 1.0e9
+    k = 0
+    while k < list.size(s.ships) {
+        p = sortie.ship_at(s, k)
+        if !p.dead {
+            d = sortie.dist_to(s, p.x, p.z)
+            if d < bd {
+                bd = d
+                if d < 56.0 {
+                    air = (56.0 - d) / 30.0
+                    if air > 1.0 { air = 1.0 }
+                    aim_x = aim_x + (p.x - aim_x) * 0.35 * air
+                    aim_z = aim_z + (p.z - aim_z) * 0.35 * air
+                    air_y = p.y
+                }
+            }
+        }
+        k = k + 1
+    }
+    aim_y = (s.y - 2.2) * (1.0 - aim_w) + aim_fy * aim_w
+    if air > 0.0 { aim_y = aim_y + (air_y + 6.0 - aim_y) * 0.45 * air }
+    sp1 = spd * 0.40
+    if sp1 > 5.0 { sp1 = 5.0 }
+    sp2 = spd * 0.14
+    if sp2 > 2.0 { sp2 = 2.0 }
+    dist = 25.0 + sp1 - work * 3.5 + air * 9.0
+    hgt = 7.0 + sp2 + work * 3.0 + air * 4.0
+    side = 3.2 + work * 4.5
+    tx = aim_x - cfx * dist - cfz * side
+    ty = aim_y + hgt
+    tz = aim_z - cfz * dist + cfx * side
+    // occlusion: march back from the craft until the sight line is clear
+    ax = s.x
+    ay = s.y + 1.2
+    az = s.z
+    hit = 1.0
+    st2 = 14
+    while st2 >= 2 {
+        fr = (st2 as float) / 14.0
+        if !blocked(c, ax + (tx - ax) * fr, ay + (ty - ay) * fr, az + (tz - az) * fr) {
+            hit = fr
+            st2 = 0
+        }
+        st2 = st2 - 1
+    }
+    if hit < 1.0 {
+        tx = ax + (tx - ax) * hit
+        ty = ay + (ty - ay) * hit + 1.2
+        tz = az + (tz - az) * hit
+    }
+    if ty < 2.2 { ty = 2.2 }
+    sp3 = spd * 0.55
+    if sp3 > 9.0 { sp3 = 9.0 }
+    fov_t = 58.0 + sp3
+    if s.spraying { fov_t = fov_t + 1.5 }
+    if s.od_t > 0.0 { fov_t = fov_t + 4.0 }
+    l.fov = l.fov + (fov_t - l.fov) * eased(dt, 4.0)
+    rate = 7.5
+    if st.turn != 0.0 { rate = rate + 4.0 }
+    if st.thrust != 0.0 { rate = rate + 3.0 }
+    k2 = eased(dt, rate)
+    l.x = l.x + (tx - l.x) * k2
+    l.y = l.y + (ty - l.y) * k2
+    l.z = l.z + (tz - l.z) * k2
+    k3 = eased(dt, 7.0)
+    l.ax = l.ax + (aim_x + cfx * 2.0 - l.ax) * k3
+    l.ay = l.ay + (aim_y + 1.8 - l.ay) * k3
+    l.az = l.az + (aim_z + cfz * 2.0 - l.az) * k3
+    k4 = eased(dt, 9.0)
+    l.lx = l.lx + (l.ax - l.lx) * k4
+    l.ly = l.ly + (l.ay - l.ly) * k4
+    l.lz = l.lz + (l.az - l.lz) * k4
+    anchor(l, s)
+    l.roll = 0.0 - s.bank * 0.16 - s.yaw_rate * 0.02
+}
+
+// The soft anchor: the craft kept inside a box in the middle of the frame
+// (17 % either side, 16 % under to 20 % over the middle): the look point
+// moved by what it strays out of it.
+anchor(l: *Lens, s: *Sortie) {
+    fx = l.lx - l.x
+    fy = l.ly - l.y
+    fz = l.lz - l.z
+    fl = sqrt(fx * fx + fy * fy + fz * fz)
+    if fl < 0.001 { return }
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    // right = forward x up, up' = right x forward
+    rx = 0.0 - fz
+    rz = fx
+    rl = sqrt(rx * rx + rz * rz)
+    if rl < 0.001 { return }
+    rx = rx / rl
+    rz = rz / rl
+    ux = 0.0 - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy
+    hx = s.x - l.x
+    hy = s.y - l.y
+    hz = s.z - l.z
+    depth = hx * fx + hy * fy + hz * fz
+    if depth < 1.0 { return }
+    th = sin(l.fov * PI / 360.0) / cos(l.fov * PI / 360.0)
+    half_h = th * depth
+    half_w = half_h * 16.0 / 9.0
+    nx = (hx * rx + hz * rz) / half_w
+    ny = (hx * ux + hy * uy + hz * uz) / half_h
+    ex = 0.0
+    ey = 0.0
+    if nx > 0.17 { ex = nx - 0.17 } else if nx < -0.17 { ex = nx + 0.17 }
+    if ny > 0.20 { ey = ny - 0.20 } else if ny < -0.16 { ey = ny + 0.16 }
+    if ex == 0.0 && ey == 0.0 { return }
+    sx = ex * half_w * (fl / depth)
+    sy = ey * half_h * (fl / depth)
+    l.lx = l.lx + rx * sx + ux * sy
+    l.ly = l.ly + uy * sy
+    l.lz = l.lz + rz * sx + uz * sy
+}
+
+// The after-action shot: out of the chase into a slow orbit round where the
+// sortie ended, keeping the angle it started from.
+aftermath(l: *Lens, s: *Sortie, cx: float, cy: float, cz: float, dt: float) {
+    c = sortie.town(s)
+    if l.blend == 0.0 { l.orbit = atan2(l.z - cz, l.x - cx) }
+    l.blend = l.blend + dt * 0.45
+    if l.blend > 1.0 { l.blend = 1.0 }
+    l.orbit = l.orbit + dt * 0.042
+    r = c.half * 0.72 + 30.0
+    h = c.half * 0.36 + 30.0
+    tx = cx + cos(l.orbit) * r
+    tz = cz + sin(l.orbit) * r
+    k = eased(dt, 0.9 + l.blend * 1.5)
+    l.x = l.x + (tx - l.x) * k
+    l.y = l.y + (h - l.y) * k
+    l.z = l.z + (tz - l.z) * k
+    l.lx = cx
+    l.ly = cy + 7.0
+    l.lz = cz
+    l.fov = l.fov + (60.0 - l.fov) * eased(dt, 3.0)
+    l.roll = 0.0
+}
+
+// The menu's attract shot: a slow sway round one burning tower, the craft
+// hovering between the camera and the heat. Answers where the craft goes.
+attract(l: *Lens, fx: float, fy: float, fz: float, t: float) -> (float, float, float, float) {
+    mt = t * 0.10
+    ma = -0.9 + sin(mt * 0.5) * 0.30
+    mr = 30.0 + sin(mt * 0.7) * 2.0
+    l.x = fx + cos(ma) * mr
+    l.y = fy + 9.0 + sin(mt * 0.8) * 0.9
+    l.z = fz + sin(ma) * mr
+    mdx = fx - l.x
+    mdz = fz - l.z
+    ml = sqrt(mdx * mdx + mdz * mdz)
+    mdx = mdx / ml
+    mdz = mdz / ml
+    rtx = 0.0 - mdz
+    rtz = mdx
+    l.lx = fx - rtx * 12.0
+    l.ly = fy + 1.0
+    l.lz = fz - rtz * 12.0
+    l.fov = 60.0
+    l.roll = 0.0
+    hx = l.x + mdx * 20.0 - rtx * 9.5
+    hz = l.z + mdz * 20.0 - rtz * 9.5
+    hy = fy - 5.0 + sin(mt * 1.6) * 0.35
+    return hx, hy, hz, atan2(fx - hx, fz - hz)
+}

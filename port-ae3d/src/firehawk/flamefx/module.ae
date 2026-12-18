@@ -1,0 +1,262 @@
+// firehawk.flamefx: every blaze drawn with the engine's own fire
+// (ae3d.particles' set_fire: tongues simulated by ae3d.flames and played
+// over each particle's life, glowing as a black body) and its smoke
+// (set_smoke), where the original stacked nine shader materials a blaze
+// (flame card, hot core, smoke shell, plume, roof glow, scorch, beam, burn
+// shell, soot shell). A blaze's flames grow with its heat and shrink as it
+// is soaked; its smoke climbs into a column that leans with the wind; a
+// warm pool lights the roof under it; a scorch is left where it burned hot;
+// the six hottest near the craft cast real light (the original's pool of
+// six). A blaze put out stops feeding and its smoke thins away; a wet dark
+// patch stays on the roof.
+//
+//     ff = flamefx.flamefx_new(e)
+//     flamefx.frame(ff, s, dt)
+//     flamefx.clear(ff)               // a new mission
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.particles
+import ae3d.particles (Emitter)
+import kit.shapes
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire)
+import firehawk.stamp
+import firehawk.stamp (Stamp)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+
+const LIGHTS = 6
+
+struct Blaze {
+    fire: ptr               // *Fire
+    flames: ptr             // *Emitter
+    smoke: ptr              // *Emitter
+    since_out: float
+    gone: bool
+}
+
+struct FlameFx {
+    e: ptr
+    blazes: ptr             // list of *Blaze
+    lights: ptr             // *Light[LIGHTS]
+    glows: ptr              // *Stamp: warm pools on the roofs (added)
+    scorch: ptr             // *Stamp: burn marks and wet patches (mixed)
+    columns: ptr            // *Stamp: the faint column of light over a blaze (added)
+    seed: int
+}
+
+flamefx_new(e: *Engine) -> *FlameFx {
+    ff = heap.new(FlameFx)
+    ff.e = e as ptr
+    ff.blazes = list.new()
+    ff.lights = calloc(LIGHTS, 8)
+    k = 0
+    while k < LIGHTS {
+        l = core.light_point(core.vec3(0.0, -100.0, 0.0), core.vec3(1.0, 0.48, 0.18), 0.0, 26.0)
+        engine.engine_add_light(e, l)
+        (ff.lights as ptr[])[k] = l as ptr
+        k = k + 1
+    }
+    ff.glows = stamp.stamp(e, stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://soft"), 1.0, core.BLEND_ADD), 64, "roof glows") as ptr
+    sc = stamp.glowing(stamp.textured(loader.quad(1.0, 1.0), "firehawk://scorch"), 1.0, core.BLEND_ALPHA)
+    core.model_set_exposure(sc, 1.0)
+    ff.scorch = stamp.stamp(e, sc, 96, "scorches") as ptr
+    col = stamp.glowing(shapes.frustum_open(0.7, 1.2, 1.0, 14), 1.0, core.BLEND_ADD)
+    core.model_set_double_sided(col, true)
+    ff.columns = stamp.stamp(e, col, 64, "fire columns") as ptr
+    return ff
+}
+
+blaze_at(ff: *FlameFx, k: int) -> *Blaze { return list.get_raw(ff.blazes, k) as *Blaze }
+
+// Every blaze's emitters gone (a new mission).
+clear(ff: *FlameFx) {
+    k = 0
+    while k < list.size(ff.blazes) {
+        b = blaze_at(ff, k)
+        drop_blaze(b)
+        heap.free(b)
+        k = k + 1
+    }
+    list.clear(ff.blazes)
+}
+
+drop_blaze(b: *Blaze) {
+    if b.flames != null { particles.emitter_free(b.flames as *Emitter) }
+    if b.smoke != null { particles.emitter_free(b.smoke as *Emitter) }
+    b.flames = null
+    b.smoke = null
+}
+
+known(ff: *FlameFx, f: *Fire) -> bool {
+    k = 0
+    while k < list.size(ff.blazes) {
+        if blaze_at(ff, k).fire == f as ptr { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// A new blaze's flames and smoke.
+light_up(ff: *FlameFx, f: *Fire) {
+    e = ff.e as *Engine
+    b = heap.new(Blaze)
+    b.fire = f as ptr
+    ff.seed = ff.seed + 1
+    fl = particles.emitter(e, 160)
+    particles.set_position(fl, core.vec3(f.x, f.y + 0.2, f.z))
+    particles.set_direction(fl, core.vec3(0.0, 1.0, 0.0), 0.18)
+    particles.set_speed(fl, 2.0, 4.5)
+    particles.set_lifetime(fl, 0.55, 0.95)
+    particles.set_gravity(fl, core.vec3(0.0, 1.2, 0.0))
+    particles.set_fire(fl, 2100.0)
+    particles.set_glow(fl, 2.6)
+    _a = particles.add_color_key(fl, 0.0, 1.0, 1.0, 1.0, 1.0)
+    _b = particles.add_color_key(fl, 0.7, 0.85, 1.0, 1.0, 0.85)
+    _c = particles.add_color_key(fl, 1.0, 0.65, 1.0, 1.0, 0.0)
+    particles.set_seed(fl, (ff.seed * 7919) as long)
+    b.flames = fl as ptr
+    sm = particles.emitter(e, 140)
+    particles.set_position(sm, core.vec3(f.x, f.y + 2.0, f.z))
+    particles.set_direction(sm, core.vec3(0.0, 1.0, 0.0), 0.22)
+    particles.set_speed(sm, 4.0, 7.0)
+    particles.set_lifetime(sm, 5.5, 8.5)
+    particles.set_drag(sm, 0.12)
+    particles.set_smoke(sm)
+    particles.set_color(sm, 0.13, 0.115, 0.11)
+    _d = particles.add_color_key(sm, 0.0, 0.30, 0.20, 0.14, 0.0)
+    _e = particles.add_color_key(sm, 0.12, 0.20, 0.17, 0.15, 0.85)
+    _f = particles.add_color_key(sm, 0.6, 0.13, 0.125, 0.12, 0.55)
+    _g = particles.add_color_key(sm, 1.0, 0.16, 0.16, 0.17, 0.0)
+    particles.set_spin(sm, -0.3, 0.3)
+    particles.set_seed(sm, (ff.seed * 104729) as long)
+    b.smoke = sm as ptr
+    list.add_raw(ff.blazes, b as ptr)
+}
+
+frame(ff: *FlameFx, s: *Sortie, dt: float) {
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out && !known(ff, f) { light_up(ff, f) }
+        k = k + 1
+    }
+    glows = ff.glows as *Stamp
+    scorch = ff.scorch as *Stamp
+    cols = ff.columns as *Stamp
+    stamp.reset(glows)
+    stamp.reset(scorch)
+    stamp.reset(cols)
+    // the blazes' own look
+    k = list.size(ff.blazes) - 1
+    while k >= 0 {
+        b = blaze_at(ff, k)
+        f = b.fire as *Fire
+        feed(b, f, s, dt)
+        if b.gone {
+            drop_blaze(b)
+            list.remove(ff.blazes, k)
+            heap.free(b)
+        }
+        k = k - 1
+    }
+    // the marks on the roofs: scorched where it burned hot, wet where it was put out
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        wk = 1.0
+        if f.kind == sortie.WRECK { wk = 0.45 }
+        if f.scorched || f.lost { stamp.flat(scorch, f.x, f.y + 0.07, f.z, 8.0 * wk, 0xffffff, 1.0, f.seed) }
+        if f.out && !f.lost {
+            stamp.flat(scorch, f.x, f.y + 0.09, f.z, 10.0 * wk, 0x2a3a50, 0.75, f.seed + 1.0)
+        }
+        if !f.out {
+            live = 1.0 - f.prog
+            flick = 0.85 + 0.15 * sin(s.t * 13.0 + f.seed * 3.0)
+            g = (3.4 + f.heat * 3.6) * (0.4 + 0.6 * live) * flick * wk
+            hex = 0xff7a2e
+            if f.heat > 0.72 { hex = 0xff4a18 }
+            stamp.flat(glows, f.x, f.y + 0.3, f.z, g * 2.0, hex, (0.22 + f.heat * 0.30) * live, f.seed)
+            if f.kind == sortie.ROOF {
+                o = (0.022 + 0.028 * fabs(sin(s.t * 1.7 + f.seed))) * live * (0.5 + f.heat) * 0.2
+                stamp.put_hex(cols, core.vec3(f.x, f.y + 30.0, f.z), core.vec3(2.0, 60.0, 2.0), stamp.upq(0.0), 0xff8a40, o)
+            }
+        }
+        k = k + 1
+    }
+    stamp.close(glows)
+    stamp.close(scorch)
+    stamp.close(cols)
+    lights(ff, s)
+}
+
+// A blaze's flames and smoke for its heat and soak this frame.
+feed(b: *Blaze, f: *Fire, s: *Sortie, dt: float) {
+    fl = b.flames as *Emitter
+    sm = b.smoke as *Emitter
+    if f.out {
+        b.since_out = b.since_out + dt
+        particles.set_rate(fl, 0.0)
+        particles.set_rate(sm, 0.0)
+        if b.since_out > 9.0 { b.gone = true }
+        return
+    }
+    live = 1.0 - f.prog
+    wk = 1.0
+    if f.kind == sortie.WRECK { wk = 0.40 }
+    h = f.heat
+    r = (1.0 + h * 2.4) * wk
+    particles.set_area(fl, r)
+    particles.set_rate(fl, (30.0 + h * 80.0) * live * wk + 6.0)
+    // a blaze is taller than it is wide and never wider than its roof (R11/R16)
+    sz = ((4.2 + h * 5.4) * (0.5 + 0.5 * live) + 0.8) * (0.45 + 0.55 * wk)
+    particles.set_size(fl, sz, sz * 0.55)
+    particles.set_speed(fl, 3.0 + h * 3.0, 6.0 + h * 4.0)
+    particles.set_gravity(fl, core.vec3(s.wind_x * 0.3, 1.2, s.wind_z * 0.3))
+    particles.set_rate(sm, (9.0 + h * 16.0) * live * wk + 2.0)
+    particles.set_area(sm, 1.2 * wk + h)
+    st = (2.2 + h * 1.8) * wk + 0.8
+    particles.set_size(sm, st, st * 3.2)
+    particles.set_gravity(sm, core.vec3(s.wind_x * 0.42, 0.25, s.wind_z * 0.42))
+    particles.set_position(sm, core.vec3(f.x, f.y + 1.6 + h * 2.0, f.z))
+}
+
+// The six hottest blazes within 90 m of the craft light their roofs.
+lights(ff: *FlameFx, s: *Sortie) {
+    used = 0
+    taken = calloc(sortie.fire_count(s) + 1, 4) as int[]
+    while used < LIGHTS {
+        best = -1
+        bh = -1.0
+        k = 0
+        while k < sortie.fire_count(s) {
+            f = sortie.fire_at(s, k)
+            if taken[k] == 0 && !f.out && fabs(f.x - s.x) < 90.0 && fabs(f.z - s.z) < 90.0 && f.heat > bh {
+                bh = f.heat
+                best = k
+            }
+            k = k + 1
+        }
+        l = (ff.lights as ptr[])[used] as *Light
+        if best < 0 {
+            l.intensity = 0.0
+            l.position = core.vec3(0.0, -100.0, 0.0)
+        } else {
+            taken[best] = 1
+            f = sortie.fire_at(s, best)
+            l.position = core.vec3(f.x, f.y + 2.0, f.z)
+            l.intensity = (6.0 + f.heat * 30.0) * (1.0 - f.prog) * (0.82 + 0.22 * sin(s.t * 13.0 + (used as float) * 2.1))
+        }
+        used = used + 1
+    }
+    free(taken as ptr)
+}
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
