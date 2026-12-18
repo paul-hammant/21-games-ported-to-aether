@@ -73,7 +73,9 @@ device's sums to `surf.swell`'s.
    fragment shader; the OpenGL lit hooks are the slow path ENGINE_GAPS has had since
    Amberwick). The shader was cut by half for this (an arithmetic hash for the sine one, two
    octaves of noise for three, the face, back-of-wave and open-sea terms only where they
-   show). `coverage.sh` not run.
+   show). `coverage.sh surf suites` and `report`: the suites run 97.3 % of the lines they
+   compile (src/surf and the kit it uses; the least run are the lens's air, tube and wipeout
+   cuts and the dome's night). The demo pass (`coverage.sh surf game`) was not run.
 
 Demos worth a look: 3 (a 360 off the lip), 5 (a barrel), 6 (the close-out), 9 (gates),
 12 (Moonlight Reef, a 180 in the air), 14 (the hunter), 15 (a kicker's 360, paid double),
@@ -109,6 +111,11 @@ lens's clamp) were each answered with a new case and killed.
 - Hunter Reef has no jellies: the original's table named them `jelly`, which its spawner never
   read.
 - PRO's line says "hazards x1.35" (what the code did), not the original's "x1.7".
+- The results panel's Next reads "-" and does nothing after a loss (ae3d.menu cannot hide a
+  button; the original hid it).
+- The water hands the lit pass a normal facing the eye: its light is its own, and the
+  engine's sky reflection at a grazing look (which turned Cliff Break's sea red under its
+  orange sky) is held to its least.
 
 ## Not in the port (against the original)
 
@@ -127,15 +134,16 @@ lens's clamp) were each answered with a new case and killed.
 
 No person has played it or listened to it. Real keyboard input only through injected keys.
 Frame rate not measured on the hooked ocean (hidden runs are a fixed 60 Hz tick).
-`coverage.sh` not run. The pilot loses its boards on the harder beaches; balance of the
+The pilot loses its boards on the harder beaches; balance of the
 later beaches is the original's numbers, not tested play. The score economy: a pilot ride of
 Turtle Cove scores about 69,000 against a 9,800 target (the multipliers of the round-29
 pockets and zone stack on the round-20 targets in the original too).
 
 ## Kit wishes
 
-- `surf.figs` is Neon's `neon.figs` again (figures of solids stamped into shared pools):
-  now two games want it in the kit; this one adds a funnel, a fin and a fat ring.
+- `surf.figs` is Neon's `neon.figs` again (figures of solids stamped into shared pools),
+  written before `kit.figs` landed; this one adds a funnel, a fin and a fat ring, which the
+  kit's could take. Moving to `kit.figs` is left for the lead's next pass.
 - A lit-hook "strip shaped on the device" helper: Neon's road and this wave both lay a
   strip once and shape it in a vertex hook, both needing bounds widened by loose vertices and
   (this one) chunks under the cluster cut's 8,192 triangles.
