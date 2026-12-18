@@ -32,8 +32,14 @@ const MOST = 170            // blocks a city has at the most (135 is the origina
 const PADS = 81
 const TREES = 80
 
+// the facade's window grids: bays across a side by floors up (the original
+// gave every block its own uv repeat, R8; here the nearest of these)
+const BAYS = 4              // 2 .. 5 bays
+const FLOORS = 6            // 3, 4, 6, 8, 11, 15 floors
+
 struct Skyline {
-    facade: ptr             // *KitPool, each a block's part
+    facades: ptr            // ptr[BAYS * FLOORS]: *KitPool, a grid each
+    which: ptr              // int[MOST]: the grid a block was laid in, -1 none
     roof: ptr
     podium: ptr
     shop: ptr
@@ -72,6 +78,68 @@ clamp_byte(v: float) -> int {
 
 pool_of(e: *Engine, name: string, mesh: *Model, most: int) -> *KitPool { return parts.pool(e, name, mesh, most) }
 
+extern calloc(count: int, size: int) -> ptr
+
+floors_of(k: int) -> int {
+    match k {
+        0 -> { return 3 }
+        1 -> { return 4 }
+        2 -> { return 6 }
+        3 -> { return 8 }
+        4 -> { return 11 }
+        _ -> { return 15 }
+    }
+}
+
+// A unit block standing on its middle whose four sides repeat the facade
+// tile `across` times and `up` times (its top a plain square under the roof).
+facade_mesh(across: float, up: float) -> *Model {
+    m = core.model_new()
+    h = 0.5
+    side(m, core.vec3(0.0 - h, 0.0 - h, h), core.vec3(h, 0.0 - h, h), core.vec3(h, h, h), core.vec3(0.0 - h, h, h), across, up)
+    side(m, core.vec3(h, 0.0 - h, h), core.vec3(h, 0.0 - h, 0.0 - h), core.vec3(h, h, 0.0 - h), core.vec3(h, h, h), across, up)
+    side(m, core.vec3(h, 0.0 - h, 0.0 - h), core.vec3(0.0 - h, 0.0 - h, 0.0 - h), core.vec3(0.0 - h, h, 0.0 - h), core.vec3(h, h, 0.0 - h), across, up)
+    side(m, core.vec3(0.0 - h, 0.0 - h, 0.0 - h), core.vec3(0.0 - h, 0.0 - h, h), core.vec3(0.0 - h, h, h), core.vec3(0.0 - h, h, 0.0 - h), across, up)
+    side(m, core.vec3(0.0 - h, h, h), core.vec3(h, h, h), core.vec3(h, h, 0.0 - h), core.vec3(0.0 - h, h, 0.0 - h), 0.05, 0.05)
+    return shapes.done(m)
+}
+
+// A face a, b, c, d anticlockwise from outside, a at the foot's left.
+side(m: *Model, a: Vec3, b: Vec3, c: Vec3, d: Vec3, across: float, up: float) {
+    n = core.v3_normalize(core.v3_cross(core.v3_sub(b, a), core.v3_sub(d, a)))
+    base = core.mesh_vertex_count(m.mesh)
+    core.mesh_push_vertex(m.mesh, a, 0.0, up, n)
+    core.mesh_push_vertex(m.mesh, b, across, up, n)
+    core.mesh_push_vertex(m.mesh, c, across, 0.0, n)
+    core.mesh_push_vertex(m.mesh, d, 0.0, 0.0, n)
+    core.mesh_push_triangle(m.mesh, base, base + 1, base + 2)
+    core.mesh_push_triangle(m.mesh, base, base + 2, base + 3)
+}
+
+// The grid nearest a block's own (bays 2.4 to 4.6 m, floors 2.9 to 4.8 m, R8).
+grid_of(b: *Block) -> int {
+    bw = 2.4 + b.r * 2.2
+    fh = 2.9 + world.fmod1(b.r * 7.31) * 1.9
+    u = ((b.w / bw) + 0.5) as int
+    if u < 2 { u = 2 }
+    if u > 5 { u = 5 }
+    v = b.h / fh
+    best = 0
+    bd = 1.0e9
+    k = 0
+    while k < FLOORS {
+        d = world.absf((floors_of(k) as float) - v)
+        if d < bd {
+            bd = d
+            best = k
+        }
+        k = k + 1
+    }
+    return (u - 2) * FLOORS + best
+}
+
+facade_pool(s: *Skyline, k: int) -> *KitPool { return (s.facades as ptr[])[k] as *KitPool }
+
 build(e: *Engine) -> *Skyline {
     art.common()
     s = heap.new(Skyline)
@@ -80,11 +148,22 @@ build(e: *Engine) -> *Skyline {
     plaza(e)
     hedge(e)
     // the blocks' solids
-    fac = loader.cube(1.0)
-    s.facade = pool_of(e, "Facades", fac, MOST) as ptr
-    core.model_set_texture(fac, art.FACADE)
-    core.model_set_triplanar(fac, 3.4)
-    core.model_set_pbr(fac, 0.05, 0.7)
+    s.facades = calloc(BAYS * FLOORS, 8)
+    s.which = calloc(MOST, 4)
+    k = 0
+    while k < BAYS * FLOORS {
+        fac = facade_mesh((2 + k / FLOORS) as float, floors_of(k % FLOORS) as float)
+        p = pool_of(e, "Facades ${k}", fac, MOST)
+        core.model_set_texture(fac, art.FACADE)
+        core.model_set_pbr(fac, 0.05, 0.7)
+        (s.facades as ptr[])[k] = p as ptr
+        k = k + 1
+    }
+    k = 0
+    while k < MOST {
+        (s.which as int[])[k] = -1
+        k = k + 1
+    }
     s.roof = pool_of(e, "Roof caps", loader.cube(1.0), MOST) as ptr
     s.podium = pool_of(e, "Podiums", loader.cube(1.0), MOST) as ptr
     shop = loader.cube(1.0)
@@ -318,24 +397,22 @@ lay(s: *Skyline, w: *Run, e: *Engine) {
         k = k + 1
     }
     // the facade's glass by the sky: amber at dusk; the windows lit after dark
-    fac = parts.pool_mesh(s.facade as *KitPool)
-    if c.sky == cities.SUNNY {
-        core.model_set_texture(fac, art.FACADE)
-        core.model_set_emissive_map(fac, "")
-        core.model_set_emissive(fac, 0.0, 0.0, 0.0, 0.0)
-    } else {
-        core.model_set_texture(fac, art.FACADE_DUSK)
-        if c.sky == cities.NIGHT {
-            core.model_set_texture(fac, art.FACADE)
-            core.model_set_emissive_map(fac, art.WINDOWS)
-            core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.62)
-        } else {
-            core.model_set_emissive_map(fac, art.WINDOWS_WARM)
-            core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.3)
-        }
+    f = 0
+    while f < BAYS * FLOORS {
+        facade_sky(parts.pool_mesh(facade_pool(s, f)), c.sky)
+        f = f + 1
+    }
+    k = 0
+    while k < MOST {
+        old = (s.which as int[])[k]
+        if old >= 0 { parts.drop(facade_pool(s, old), k) }
+        (s.which as int[])[k] = -1
+        if k < s.count { (s.which as int[])[k] = grid_of(world.block(w, k)) }
+        k = k + 1
     }
     // the lamps stand at every sky; their heads glow after dark
     lp = s.lamps as *KitPool
+
     hd = s.heads as *KitPool
     i = 0
     a = 0
@@ -368,6 +445,22 @@ lay(s: *Skyline, w: *Run, e: *Engine) {
     }
 }
 
+facade_sky(fac: *Model, sky: int) {
+    if sky == cities.SUNNY {
+        core.model_set_texture(fac, art.FACADE)
+        core.model_set_emissive_map(fac, "")
+        core.model_set_emissive(fac, 0.0, 0.0, 0.0, 0.0)
+    } else if sky == cities.NIGHT {
+        core.model_set_texture(fac, art.FACADE)
+        core.model_set_emissive_map(fac, art.WINDOWS)
+        core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.62)
+    } else {
+        core.model_set_texture(fac, art.FACADE_DUSK)
+        core.model_set_emissive_map(fac, art.WINDOWS_WARM)
+        core.model_set_emissive(fac, 1.0, 1.0, 1.0, 0.3)
+    }
+}
+
 is_park(w: *Run, x: float, z: float) -> bool {
     k = 0
     while k < list.size(w.parks) {
@@ -392,7 +485,8 @@ tree(s: *Skyline, w: *Run, k: int) {
 }
 
 hide_block(s: *Skyline, k: int) {
-    parts.drop(s.facade as *KitPool, k)
+    old = (s.which as int[])[k]
+    if old >= 0 { parts.drop(facade_pool(s, old), k) }
     parts.drop(s.roof as *KitPool, k)
     parts.drop(s.podium as *KitPool, k)
     parts.drop(s.shop as *KitPool, k)
@@ -438,10 +532,11 @@ draw_block(s: *Skyline, w: *Run, b: *Block) {
     hex = mix_hex(col, col, 0.0, jit)
     if b.flash > 0.0 && b.alive { hex = mix_hex(hex, 0xffffff, world.minf(1.0, b.flash) * 0.75, 1.0) }
     up = core.quat_apply(q, core.vec3(0.0, hh / 2.0, 0.0))
+    fp = facade_pool(s, (s.which as int[])[k])
     if vis {
-        parts.put(s.facade as *KitPool, k, core.vec3(b.x + up.x, up.y, b.z + up.z), core.vec3(b.w * rw, hh, b.d * rw), q, hex)
+        parts.put(fp, k, core.vec3(b.x + up.x, up.y, b.z + up.z), core.vec3(b.w * rw, hh, b.d * rw), q, hex)
     } else {
-        parts.drop(s.facade as *KitPool, k)
+        parts.drop(fp, k)
     }
     // the roof cap: R17 a little of the facade's hue, dropped hard in value
     if sh > 0.2 && vis {

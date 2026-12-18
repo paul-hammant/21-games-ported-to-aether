@@ -1,0 +1,774 @@
+// kaiju.troops: the army and the street life drawn, every unit through a
+// few shared instanced solids (the original built a THREE.Group of meshes a
+// unit). Each kind of unit is described once as a kit.parts model with no
+// engine (its parts and groups kept as numbers): the tank and its turret,
+// the gunship and its rotors, the jet, the artillery silo and its dish and
+// hatch, the Mecha-Gorilla and its legs, the hunter drone and its ring,
+// the war blimp and its props, the War Hauler and its missile rack and
+// cupola. A frame lays every live unit's parts into the shared pools, its
+// groups turned as its mind has them, its colours flashed white when hit
+// or burnt dark when dead; what is not used is dropped. The Subterra worms
+// (a curve of segments rising out of the street), the traffic, the crowd
+// and what the army fires are laid directly.
+//
+//     t = troops.troops(e)
+//     troops.draw(t, w, time)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool, KitModel, KitPart, KitGroup)
+import kaiju.world
+import kaiju.world (Run, Brute, Tank, Heli, Jet, Silo, Mech, Drone, Blimp, Worm, Hauler, Shell, Missile, Car, Civ)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const PI = 3.14159265358979
+
+// the shared solids
+const P_BOX = 0
+const P_CYL = 1
+const P_CONE = 2
+const P_BALL = 3
+const P_RBOX = 4
+const P_GLOW = 5            // a ball of light: lamps, beacons, eyes, a core
+const P_ICO = 6
+const P_TORUS = 7
+const P_CAPSULE = 8
+const P_CARTOP = 9
+const POOLS = 10
+
+struct Troops {
+    pools: ptr              // ptr[POOLS]: *KitPool
+    used: ptr               // int[POOLS]: this frame's
+    most: ptr               // int[POOLS]
+    markers: ptr            // ptr[POOLS]: the marker meshes the plans name
+    tank: ptr               // *KitModel plans, never drawn themselves
+    heli: ptr
+    jet: ptr
+    silo: ptr
+    mech: ptr
+    drone: ptr
+    blimp: ptr
+    hauler: ptr
+    // a part's tint this unit
+    flash: float
+    dark: float
+}
+
+var g_markers: ptr = null
+
+marker(k: int) -> *Model { return (g_markers as ptr[])[k] as *Model }
+
+// ── The plans ──────────────────────────────────────────────────────────
+
+// The marker meshes: empty models standing for the shared solids in a plan.
+markers() {
+    if g_markers != null { return }
+    g_markers = calloc(POOLS, 8)
+    k = 0
+    while k < POOLS {
+        (g_markers as ptr[])[k] = core.model_new() as ptr
+        k = k + 1
+    }
+}
+
+rb(k: int) -> *Model { return marker(k) }
+
+tank_plan() -> *KitModel {
+    return parts.model(null, "Tank") {
+        shape(rb(P_RBOX), 0.0, 1.35, 0.0, 4.6, 1.9, 6.6, 0x62734a)
+        shape(rb(P_RBOX), -1.9, 0.75, 0.0, 1.3, 1.5, 7.0, 0x2e3326)
+        shape(rb(P_RBOX), 1.9, 0.75, 0.0, 1.3, 1.5, 7.0, 0x2e3326)
+        group("turret", 0.0, 2.7, 0.0) {
+            shape(shapes_frustum(), 0.0, 0.0, 0.0, 2.9, 1.3, 2.9, 0x62734a)
+            cyl_z(0.0, 0.15, 2.3, 0.26, 3.8, 0x2e3326)
+            shape(rb(P_GLOW), 0.0, 0.9, -0.6, 0.56, 0.56, 0.56, 0x66ddff)
+        }
+    }
+}
+
+shapes_frustum() -> *Model { return marker(P_CYL) }
+
+heli_plan() -> *KitModel {
+    return parts.model(null, "Gunship") {
+        shape(rb(P_RBOX), 0.0, 0.0, 0.0, 2.8, 2.5, 5.2, 0x46566e)
+        box(0.0, 0.0, -4.2, 0.5, 0.5, 4.4, 0x46566e)
+        box(0.0, 0.9, -6.0, 0.3, 1.6, 1.0, 0x46566e)
+        shape(rb(P_GLOW), 0.0, -1.5, 0.0, 0.68, 0.68, 0.68, 0xff2222)
+        group("rotor", 0.0, 1.9, 0.0) {
+            box(0.0, 0.0, 0.0, 10.0, 0.14, 0.8, 0x1c1c22)
+            box(0.0, 0.0, 0.0, 0.8, 0.14, 10.0, 0x1c1c22)
+        }
+    }
+}
+
+jet_plan() -> *KitModel {
+    return parts.model(null, "Jet") {
+        cone_turned(0.0, 0.0, 0.0, 1.3, 8.5, 0xb9c2d2, PI / 2.0, 0.0, 0.0)
+        box(0.0, 0.0, -0.4, 9.0, 0.3, 2.6, 0xb9c2d2)
+        box(0.0, 1.2, -3.4, 0.3, 2.2, 1.6, 0xe8484a)
+        cyl_z(-2.2, -0.2, -1.2, 0.65, 2.6, 0xe8484a)
+        cyl_z(2.2, -0.2, -1.2, 0.65, 2.6, 0xe8484a)
+        shape(rb(P_GLOW), 0.0, 0.0, -4.4, 1.7, 1.7, 1.7, 0xffb347)
+    }
+}
+
+silo_plan() -> *KitModel {
+    return parts.model(null, "Silo") {
+        cyl(0.0, 0.75, 0.0, 5.8, 1.5, 0xb9b3a4)
+        cyl(0.0, 6.4, 0.0, 2.4, 11.0, 0x77808f)
+        shape(rb(P_TORUS), 0.0, 10.4, 0.0, 2.4, 2.4, 2.4, 0x5a6b46)
+        cyl(4.2, 1.7, 0.0, 0.25, 3.4, 0x77808f)
+        shape(rb(P_RBOX), -4.4, 1.6, -4.4, 1.1, 3.2, 1.1, 0x5a6b46)
+        shape(rb(P_RBOX), 4.4, 1.6, 4.4, 1.1, 3.2, 1.1, 0x5a6b46)
+        shape(rb(P_GLOW), 0.0, 12.6, 0.0, 0.8, 0.8, 0.8, 0xff4444)
+        group("dish", 4.2, 3.4, 0.0) {
+            ball(0.0, 0.0, 0.0, 1.7, 0xd8dce6)
+        }
+    }
+}
+
+mech_plan() -> *KitModel {
+    return parts.model(null, "Mecha-Gorilla") {
+        shape(rb(P_RBOX), 0.0, 15.0, 0.0, 9.0, 7.0, 7.0, 0x76839a)
+        shape(rb(P_RBOX), 0.0, 15.5, 3.6, 6.4, 3.4, 2.2, 0xe04a38)
+        shape(rb(P_RBOX), 0.0, 20.0, 0.6, 4.4, 3.0, 4.0, 0x39435a)
+        shape(rb(P_GLOW), 0.0, 20.2, 2.6, 3.6, 0.9, 0.6, 0x66e8ff)
+        side = -1.0
+        while side <= 1.0 {
+            shape(rb(P_RBOX), side * 5.6, 17.6, 0.0, 2.6, 2.6, 5.0, 0x76839a)
+            cyl_z(side * 5.6 - 0.45, 16.8, 2.6, 0.42, 4.4, 0x39435a)
+            cyl_z(side * 5.6 + 0.45, 18.4, 2.6, 0.42, 4.4, 0x39435a)
+            shape(rb(P_RBOX), side * 5.4, 20.4, 0.0, 3.2, 3.2, 3.2, 0xe04a38)
+            side = side + 2.0
+        }
+        group("leg0", -3.2, 12.0, 0.0) {
+            shape(rb(P_RBOX), 0.0, -3.0, 0.0, 2.6, 6.0, 2.8, 0x76839a)
+            shape(rb(P_RBOX), 0.0, -8.7, 0.0, 2.2, 5.4, 2.4, 0x39435a)
+            shape(rb(P_RBOX), 0.0, -11.6, 0.7, 3.2, 1.4, 4.6, 0xe04a38)
+        }
+        group("leg1", 3.2, 12.0, 0.0) {
+            shape(rb(P_RBOX), 0.0, -3.0, 0.0, 2.6, 6.0, 2.8, 0x76839a)
+            shape(rb(P_RBOX), 0.0, -8.7, 0.0, 2.2, 5.4, 2.4, 0x39435a)
+            shape(rb(P_RBOX), 0.0, -11.6, 0.7, 3.2, 1.4, 4.6, 0xe04a38)
+        }
+    }
+}
+
+drone_plan() -> *KitModel {
+    return parts.model(null, "Hunter drone") {
+        shape(rb(P_ICO), 0.0, 0.0, 0.0, 1.85, 1.85, 1.85, 0x515d72)
+        shape(rb(P_GLOW), 0.0, 0.1, 1.45, 1.24, 1.24, 1.24, 0xff3355)
+        cyl_z(-2.35, -0.25, 0.5, 0.4, 2.6, 0x1e2530)
+        cyl_z(2.35, -0.25, 0.5, 0.4, 2.6, 0x1e2530)
+        shape(rb(P_GLOW), -2.35, -0.25, 1.85, 0.56, 0.56, 0.56, 0x7ff0ff)
+        shape(rb(P_GLOW), 2.35, -0.25, 1.85, 0.56, 0.56, 0.56, 0x7ff0ff)
+        group("ring", 0.0, 0.0, 0.0) {
+            shape(rb(P_TORUS), 0.0, 0.0, 0.0, 2.45, 2.45, 2.45, 0x1e2530)
+        }
+    }
+}
+
+blimp_plan() -> *KitModel {
+    return parts.model(null, "War blimp") {
+        // R13: a dark gunmetal envelope with red bands, readable on every sky
+        blob(0.0, 0.0, 0.0, 5.6, 5.6, 15.1, 0x4c5460)
+        shape_turned(rb(P_TORUS), 0.0, 0.0, -7.0, 5.5, 5.5, 5.5, 0xd23a2c, PI / 2.0, 0.0, 0.0)
+        shape_turned(rb(P_TORUS), 0.0, 0.0, 2.0, 5.5, 5.5, 5.5, 0xd23a2c, PI / 2.0, 0.0, 0.0)
+        shape_turned(rb(P_TORUS), 0.0, 0.0, 10.0, 5.5, 5.5, 5.5, 0xd23a2c, PI / 2.0, 0.0, 0.0)
+        cone_turned(0.0, 0.0, 15.6, 2.6, 5.5, 0xd23a2c, PI / 2.0, 0.0, 0.0)
+        k = 0
+        while k < 4 {
+            box_turned(0.0, 0.0, -13.2, 0.35, 3.0, 3.4, 0xd23a2c, 0.0, 0.0, (k as float) * PI / 2.0 + PI / 4.0)
+            k = k + 1
+        }
+        shape(rb(P_RBOX), 0.0, -5.6, 0.0, 3.2, 2.2, 7.4, 0x272d38)
+        shape(rb(P_GLOW), 0.0, -5.4, 0.0, 3.34, 0.7, 5.6, 0xffd98a)
+        cyl_z(-4.6, -3.2, -1.5, 1.0, 3.2, 0x272d38)
+        cyl_z(4.6, -3.2, -1.5, 1.0, 3.2, 0x272d38)
+        shape(rb(P_GLOW), 0.0, 5.2, 0.0, 1.2, 1.2, 1.2, 0xff2222)
+        group("prop0", -4.6, -3.2, 0.4) {
+            box(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38)
+            box_turned(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38, 0.0, 0.0, PI / 3.0)
+            box_turned(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38, 0.0, 0.0, PI * 2.0 / 3.0)
+        }
+        group("prop1", 4.6, -3.2, 0.4) {
+            box(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38)
+            box_turned(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38, 0.0, 0.0, PI / 3.0)
+            box_turned(0.0, 0.0, 0.0, 0.35, 2.6, 0.12, 0x272d38, 0.0, 0.0, PI * 2.0 / 3.0)
+        }
+    }
+}
+
+hauler_plan() -> *KitModel {
+    return parts.model(null, "War Hauler") {
+        // R23: a lighter olive hull, warm grey steel, legible at 90 m
+        side = -1.0
+        while side <= 1.0 {
+            shape(rb(P_RBOX), side * 6.0, 1.8, 0.0, 3.4, 3.6, 25.0, 0x3c4234)
+            k = 0
+            while k < 6 {
+                cyl_x(side * 6.0, 1.7, -10.0 + (k as float) * 4.0, 1.25, 3.7, 0xa8b0bd)
+                k = k + 1
+            }
+            shape(rb(P_RBOX), side * 6.9, 6.4, -0.5, 2.6, 2.2, 18.0, 0x9aa07c)
+            cyl(side * 3.2, 11.0, -9.4, 0.7, 6.4, 0x2b2f26)
+            side = side + 2.0
+        }
+        shape(rb(P_RBOX), 0.0, 5.0, 0.0, 12.2, 4.6, 22.0, 0x9aa07c)
+        shape_turned(rb(P_RBOX), 0.0, 5.4, 11.4, 11.0, 3.0, 5.0, 0x9aa07c, -0.36, 0.0, 0.0)
+        shape(rb(P_RBOX), 0.0, 8.6, -2.0, 8.4, 3.0, 9.0, 0x9aa07c)
+        shape(rb(P_RBOX), 0.0, 9.9, 5.4, 6.0, 1.2, 5.0, 0x3c4234)
+        cyl(-4.6, 11.4, -7.0, 0.3, 6.0, 0xa8b0bd)
+        ball(-4.6, 14.4, -7.0, 1.5, 0xa8b0bd)
+        shape(rb(P_GLOW), 4.6, 11.0, -7.0, 1.1, 1.1, 1.1, 0xff2222)
+        // R24: the raised command cupola with its mast and blink
+        cyl(0.0, 11.6, 4.2, 2.4, 2.4, 0x9aa07c)
+        shape(rb(P_GLOW), 0.0, 12.6, 4.2, 4.1, 0.9, 4.1, 0x2c4a72)
+        cyl(0.0, 16.2, 4.2, 0.18, 7.0, 0xa8b0bd)
+        shape(rb(P_GLOW), 0.0, 19.8, 4.2, 0.84, 0.84, 0.84, 0xffcc33)
+        group("rack", 0.0, 10.4, -2.0) {
+            shape(rb(P_RBOX), 0.0, 0.0, 0.0, 7.4, 1.5, 6.4, 0xd97a2e)
+            r = 0
+            while r < 3 {
+                c = 0
+                while c < 4 {
+                    cyl_turned(-2.7 + (c as float) * 1.8, 1.35, -1.9 + (r as float) * 1.7, 0.78, 4.4, 0xa8b0bd, -0.62, 0.0, 0.0)
+                    shape(rb(P_GLOW), -2.7 + (c as float) * 1.8, 2.4, -0.4 + (r as float) * 1.7, 1.6, 1.6, 1.6, 0xff5533)
+                    c = c + 1
+                }
+                r = r + 1
+            }
+        }
+    }
+}
+
+// ── Built ──────────────────────────────────────────────────────────────
+
+mesh_for(k: int) -> *Model {
+    match k {
+        0 -> { return loader.cube(1.0) }
+        1 -> { return shapes.frustum(0.5, 0.5, 1.0, 12) }
+        2 -> { return shapes.cone(0.5, 1.0, 10) }
+        3 -> { return loader.sphere(0.5, 12, 9) }
+        4 -> { return shapes.rounded_box(1.0, 1.0, 1.0, 0.18, 2) }
+        5 -> { return loader.sphere(0.5, 10, 8) }
+        6 -> { return shapes.icosahedron(1.0) }
+        7 -> { return shapes.torus(1.0, 0.16, 18, 6) }
+        8 -> { return shapes.rounded_box(1.0, 1.0, 1.0, 0.45, 3) }
+        _ -> { return shapes.rounded_box(1.0, 1.0, 1.0, 0.3, 2) }
+    }
+}
+
+troops(e: *Engine) -> *Troops {
+    markers()
+    t = heap.new(Troops)
+    t.pools = calloc(POOLS, 8)
+    t.used = calloc(POOLS, 4)
+    t.most = calloc(POOLS, 4)
+    most = t.most as int[]
+    most[P_BOX] = 900
+    most[P_CYL] = 900
+    most[P_CONE] = 160
+    most[P_BALL] = 700
+    most[P_RBOX] = 1100
+    most[P_GLOW] = 700
+    most[P_ICO] = 60
+    most[P_TORUS] = 240
+    most[P_CAPSULE] = 200
+    most[P_CARTOP] = 60
+    k = 0
+    while k < POOLS {
+        mesh = mesh_for(k)
+        p = parts.pool(e, "Troops ${k}", mesh, most[k])
+        core.model_set_pbr(mesh, 0.25, 0.55)
+        (t.pools as ptr[])[k] = p as ptr
+        k = k + 1
+    }
+    // the lights of the army: lamps, beacons, eyes; colour of their own
+    core.model_set_exposure(parts.pool_mesh((t.pools as ptr[])[P_GLOW] as *KitPool), 20.0)
+    t.tank = tank_plan() as ptr
+    t.heli = heli_plan() as ptr
+    t.jet = jet_plan() as ptr
+    t.silo = silo_plan() as ptr
+    t.mech = mech_plan() as ptr
+    t.drone = drone_plan() as ptr
+    t.blimp = blimp_plan() as ptr
+    t.hauler = hauler_plan() as ptr
+    return t
+}
+
+pool_at(t: *Troops, k: int) -> *KitPool { return (t.pools as ptr[])[k] as *KitPool }
+
+// The shared pool a plan's part kind stands for.
+pool_kind(m: *KitModel, kind: int) -> int {
+    if kind < parts.KINDS {
+        match kind {
+            0 -> { return P_BOX }
+            1 -> { return P_CYL }
+            2 -> { return P_CONE }
+            _ -> { return P_BALL }
+        }
+    }
+    mesh = (m.meshes as ptr[])[kind]
+    k = 0
+    while k < POOLS {
+        if (g_markers as ptr[])[k] == mesh { return k }
+        k = k + 1
+    }
+    return P_BOX
+}
+
+// One solid into its pool this frame, in an sRGB hex tinted by the unit's flash or burn.
+lay(t: *Troops, k: int, at: Vec3, size: Vec3, q: Quat, hex: int) {
+    used = t.used as int[]
+    if used[k] >= (t.most as int[])[k] { return }
+    r = parts.channel(hex, 16)
+    g = parts.channel(hex, 8)
+    b = parts.channel(hex, 0)
+    if t.flash > 0.0 {
+        r = r + (1.0 - r) * t.flash
+        g = g + (1.0 - g) * t.flash
+        b = b + (1.0 - b) * t.flash
+    }
+    if t.dark > 0.0 && k != P_GLOW {
+        d = 1.0 - t.dark * 0.8
+        r = r * d
+        g = g * d
+        b = b * d
+    }
+    p = pool_at(t, k)
+    parts.move(p, used[k], at, size, q)
+    parts.tint(p, used[k], r, g, b)
+    used[k] = used[k] + 1
+}
+
+// A plan laid at `at`, turned `facing`, its first three groups turned by g0..g2.
+lay_plan(t: *Troops, m: *KitModel, at: Vec3, facing: Quat, scale: float, g0: Quat, g1: Quat, g2: Quat, g3: Quat) {
+    k = 0
+    while k < list.size(m.parts) {
+        p = list.get_raw(m.parts, k) as *KitPart
+        local = p.pos
+        q = p.q
+        if p.group >= 0 {
+            g = list.get_raw(m.groups, p.group) as *KitGroup
+            gq = g3
+            if p.group == 0 { gq = g0 }
+            if p.group == 1 { gq = g1 }
+            if p.group == 2 { gq = g2 }
+            local = core.v3_add(g.pivot, core.quat_apply(gq, p.pos))
+            q = core.quat_mul(gq, p.q)
+        }
+        size = core.v3_mul(p.size, scale)
+        kind = pool_kind(m, p.kind)
+        hex = (byte_back(p.r) << 16) | (byte_back(p.g) << 8) | byte_back(p.b)
+        lay(t, kind, core.v3_add(at, core.quat_apply(facing, core.v3_mul(local, scale))), size, core.quat_mul(facing, q), hex)
+        k = k + 1
+    }
+}
+
+// A linear channel back to its sRGB byte (the plan keeps them linear).
+byte_back(v: float) -> int {
+    s = pow(world.clampf(v, 0.0, 1.0), 1.0 / 2.2)
+    return (s * 255.0 + 0.5) as int
+}
+
+yaw_q(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+rest_q() -> Quat { return parts.upright() }
+
+// ── A frame ────────────────────────────────────────────────────────────
+
+draw(t: *Troops, w: *Run, time: float) {
+    used = t.used as int[]
+    k = 0
+    while k < POOLS {
+        used[k] = 0
+        k = k + 1
+    }
+    tanks(t, w, time)
+    helis(t, w, time)
+    jets(t, w, time)
+    silos(t, w, time)
+    mech(t, w, time)
+    drones(t, w, time)
+    blimps(t, w, time)
+    haulers(t, w, time)
+    worms(t, w, time)
+    shots(t, w, time)
+    streets(t, w, time)
+    t.flash = 0.0
+    t.dark = 0.0
+    k = 0
+    while k < POOLS {
+        parts.drop_from(pool_at(t, k), used[k])
+        k = k + 1
+    }
+}
+
+tanks(t: *Troops, w: *Run, time: float) {
+    m = t.tank as *KitModel
+    k = 0
+    while k < list.size(w.tanks) {
+        u = list.get_raw(w.tanks, k) as *Tank
+        if !u.dead {
+            t.flash = 0.0
+            t.dark = 0.0
+            y = 0.0
+            if u.wob > 0.0 { y = sin(time * 40.0) * 0.15 }
+            lay_plan(t, m, core.vec3(u.x, y, u.z), yaw_q(u.yaw), 1.0, yaw_q(u.tur - u.yaw), rest_q(), rest_q(), rest_q())
+            // the laser while it aims
+            if u.mode == world.TK_AIM { laser(t, u.x, 3.2, u.z, u.lx, 1.5, u.lz, time) }
+        }
+        k = k + 1
+    }
+    t.flash = 0.0
+}
+
+// A thin red beam from a gun to where it will land.
+laser(t: *Troops, x: float, y: float, z: float, tx: float, ty: float, tz: float, time: float) {
+    dx = tx - x
+    dy = ty - y
+    dz = tz - z
+    l = world.maxf(0.01, sqrt3(dx, dy, dz))
+    mid = core.vec3((x + tx) * 0.5, (y + ty) * 0.5, (z + tz) * 0.5)
+    q = along(dx / l, dy / l, dz / l)
+    pulse = 0.35 + 0.4 * world.absf(sin(time * 18.0))
+    t.flash = 0.0
+    lay(t, P_GLOW, mid, core.vec3(0.32, l, 0.32), q, hex_scale(0xff2b2b, pulse + 0.4))
+}
+
+extern sqrt(x: float) -> float
+sqrt3(x: float, y: float, z: float) -> float { return sqrt(x * x + y * y + z * z) }
+
+// The turn taking +y to (x, y, z).
+along(x: float, y: float, z: float) -> Quat {
+    up = core.vec3(0.0, 1.0, 0.0)
+    d = core.vec3(x, y, z)
+    c = core.v3_cross(up, d)
+    cl = sqrt3(c.x, c.y, c.z)
+    dot = y
+    if cl < 0.0001 {
+        if dot > 0.0 { return parts.upright() }
+        return core.quat_rotate(PI, core.vec3(1.0, 0.0, 0.0))
+    }
+    ang = atan2(cl, dot)
+    return core.quat_rotate(ang, core.vec3(c.x / cl, c.y / cl, c.z / cl))
+}
+
+hex_scale(hex: int, k: float) -> int {
+    r = world.clampf((((hex >> 16) & 255) as float) * k, 0.0, 255.0) as int
+    g = world.clampf((((hex >> 8) & 255) as float) * k, 0.0, 255.0) as int
+    b = world.clampf(((hex & 255) as float) * k, 0.0, 255.0) as int
+    return (r << 16) | (g << 8) | b
+}
+
+helis(t: *Troops, w: *Run, time: float) {
+    m = t.heli as *KitModel
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        t.dark = 0.0
+        if h.dead { t.dark = 1.0 }
+        facing = core.quat_mul(yaw_q(h.yaw), parts.euler(h.pitch, 0.0, h.roll))
+        lay_plan(t, m, core.vec3(h.x, h.y, h.z), facing, 1.0, yaw_q(h.rotor), rest_q(), rest_q(), rest_q())
+        k = k + 1
+    }
+    t.dark = 0.0
+}
+
+jets(t: *Troops, w: *Run, time: float) {
+    m = t.jet as *KitModel
+    k = 0
+    while k < list.size(w.jets) {
+        j = list.get_raw(w.jets, k) as *Jet
+        if j.state != world.JET_WAIT {
+            facing = core.quat_mul(yaw_q(j.yaw), parts.euler(0.0, 0.0, sin(time * 3.0) * 0.05))
+            lay_plan(t, m, core.vec3(j.x, j.y, j.z), facing, 1.0, rest_q(), rest_q(), rest_q(), rest_q())
+        }
+        k = k + 1
+    }
+}
+
+silos(t: *Troops, w: *Run, time: float) {
+    m = t.silo as *KitModel
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead {
+            x = s.x
+            if s.wob > 0.0 { x = x + sin(time * 44.0) * s.wob * 0.3 }
+            lay_plan(t, m, core.vec3(x, 0.0, s.z), parts.upright(), 1.0, yaw_q(s.dish), rest_q(), rest_q(), rest_q())
+            // the hatch lifts as it is about to fire
+            lay(t, P_CYL, core.vec3(x, s.hatch, s.z), core.vec3(4.6, 0.5, 4.6), rest_q(), 0x2b3340)
+        }
+        k = k + 1
+    }
+}
+
+mech(t: *Troops, w: *Run, time: float) {
+    if w.mech == null { return }
+    u = w.mech as *Mech
+    if u.gone { return }
+    m = t.mech as *KitModel
+    t.dark = 0.0
+    if u.dead { t.dark = 0.8 }
+    t.flash = 0.0
+    if u.wob > 0.6 && !u.dead { t.flash = (u.wob - 0.6) * 0.6 }
+    y = u.sink
+    if u.wob > 0.0 && !u.dead { y = y + sin(time * 40.0) * 0.2 }
+    facing = core.quat_mul(yaw_q(u.yaw), parts.euler(0.0, 0.0, u.tilt))
+    core_k = 0.9
+    pulse = 6.0
+    if u.phase2 {
+        core_k = 1.25
+        pulse = 14.0
+    }
+    cs = core_k + sin(time * pulse) * 0.16
+    a = sin(u.walk) * 0.42
+    b = sin(u.walk + PI) * 0.42
+    if u.stomp_pose > 0.0 {
+        a = -0.9 * u.stomp_pose + a * (1.0 - u.stomp_pose)
+        b = -0.9 * u.stomp_pose + b * (1.0 - u.stomp_pose)
+    }
+    // the core's scale rides on its group: a turn cannot scale, so its part is laid by hand
+    lay_plan(t, m, core.vec3(u.x, y, u.z), facing, 1.0, core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(b, core.vec3(1.0, 0.0, 0.0)), rest_q(), rest_q())
+    hot = 0xff5a3c
+    if u.phase2 { hot = 0xff2a1e }
+    lay(t, P_GLOW, core.v3_add(core.vec3(u.x, y, u.z), core.quat_apply(facing, core.vec3(0.0, 14.0, 4.7))), core.vec3(3.0 * cs, 3.0 * cs, 3.0 * cs), facing, hot)
+    t.flash = 0.0
+    t.dark = 0.0
+}
+
+drones(t: *Troops, w: *Run, time: float) {
+    m = t.drone as *KitModel
+    p = world.brute(w)
+    k = 0
+    while k < list.size(w.drones) {
+        d = list.get_raw(w.drones, k) as *Drone
+        t.dark = 0.0
+        t.flash = 0.0
+        if d.dead { t.dark = 1.0 }
+        if d.flash > 0.0 && !d.dead { t.flash = world.minf(0.7, d.flash) }
+        x = d.x
+        if d.wob > 0.0 && !d.dead { x = x + sin(time * 46.0) * d.wob * 0.5 }
+        facing = yaw_q(atan2(p.x - d.x, p.z - d.z))
+        if d.dead { facing = core.quat_mul(facing, parts.euler(sin(d.spin * 2.0) * 0.4, 0.0, d.spin)) }
+        ring = core.quat_mul(core.quat_rotate(PI / 2.0, core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(time * 24.0, core.vec3(0.0, 1.0, 0.0)))
+        lay_plan(t, m, core.vec3(x, d.y, d.z), facing, 1.0, ring, rest_q(), rest_q(), rest_q())
+        k = k + 1
+    }
+    t.dark = 0.0
+    t.flash = 0.0
+}
+
+blimps(t: *Troops, w: *Run, time: float) {
+    m = t.blimp as *KitModel
+    k = 0
+    while k < list.size(w.blimps) {
+        b = list.get_raw(w.blimps, k) as *Blimp
+        t.dark = 0.0
+        if b.dead { t.dark = 0.9 }
+        x = b.x
+        if b.wob > 0.0 && !b.dead { x = x + sin(time * 30.0) * b.wob * 0.6 }
+        facing = core.quat_mul(yaw_q(b.yaw), parts.euler(b.pitch, 0.0, b.roll))
+        spin = 26.0
+        if b.dead { spin = 4.0 }
+        pr = core.quat_rotate(time * spin, core.vec3(0.0, 0.0, 1.0))
+        // the envelope: a ball stretched 2.7 along its length (both of the plan's balls)
+        at = core.vec3(x, b.y, b.z)
+        lay_plan(t, m, at, facing, 1.0, pr, pr, rest_q(), rest_q())
+        k = k + 1
+    }
+    t.dark = 0.0
+}
+
+haulers(t: *Troops, w: *Run, time: float) {
+    m = t.hauler as *KitModel
+    k = 0
+    while k < list.size(w.haulers) {
+        c = list.get_raw(w.haulers, k) as *Hauler
+        if c.dead_t > 0.0 || !c.dead {
+            t.dark = 0.0
+            if c.dead { t.dark = 0.85 }
+            t.flash = 0.0
+            if c.flash > 0.0 && !c.dead { t.flash = c.flash * 0.5 }
+            facing = core.quat_mul(yaw_q(c.yaw), parts.euler(c.tip, 0.0, sin(time * 3.1) * 0.012 + c.wob * 0.05))
+            // R23: built at 0.72 so it fits the avenue it rolls along
+            lay_plan(t, m, core.vec3(c.x, c.sink, c.z), facing, 0.72, yaw_q(c.rack), rest_q(), rest_q(), rest_q())
+        }
+        k = k + 1
+    }
+    t.dark = 0.0
+    t.flash = 0.0
+}
+
+// The worms: a curve of segments rising out of the street, the head
+// punching up to its height, the body arching back into the hole.
+worms(t: *Troops, w: *Run, time: float) {
+    k = 0
+    while k < list.size(w.worms) {
+        o = list.get_raw(w.worms, k) as *Worm
+        if o.rise > 0.02 {
+            hull = 0x6b533c
+            plate = 0xd9c6a2
+            jaw = 0xc25c26
+            eye = 0xffe14a
+            if o.boss {
+                hull = 0x5a3a72
+                plate = 0xd8a6ff
+                jaw = 0xe05ac0
+                eye = 0xff3ca0
+            }
+            t.flash = 0.0
+            if o.wob > 0.6 && !o.dead { t.flash = (o.wob - 0.6) * 0.5 }
+            facing = yaw_q(o.yaw)
+            x0 = o.x
+            if o.wob > 0.0 { x0 = x0 + sin(time * 44.0) * o.wob * 0.5 }
+            origin = core.vec3(x0, 0.0, o.z)
+            wig = sin(time * 3.4 + o.ph)
+            hs = (0.42 + 0.95) * o.sc
+            s = 0
+            while s < 10 {
+                kk = 1.0 - (s as float) / 11.4
+                r = (0.42 + kk * 0.95) * o.sc
+                kf = 1.0 - (s as float) / 10.0
+                y = o.rise * (o.tall + (s as float) * hs * 0.5 - (s as float) * o.seg_gap * 1.02) - (1.0 - o.rise) * 17.0
+                bend = (s * s) as float * 0.013 * o.rise
+                lx = sin(time * 4.2 + (s as float) * 0.7 + o.ph) * o.rise * (1.2 + (s as float) * 0.5) * o.sc * 0.35
+                lz = 0.0 - bend * o.seg_gap * 4.0 - (s as float) * o.seg_gap * o.rise * 0.45 - hs * 0.3
+                if y > 0.0 - r {
+                    at = core.v3_add(origin, core.quat_apply(facing, core.vec3(lx, y, lz)))
+                    q = core.quat_mul(facing, parts.euler(-0.14 * o.rise + sin(time * 3.0 + (s as float) * 0.5) * 0.12, wig * 0.35 * kf, sin(time * 3.6 + (s as float) * 0.5) * 0.3 * kf))
+                    col = hull
+                    if s % 2 == 1 { col = plate }
+                    lay(t, P_BALL, at, core.vec3(r * 2.0, r * 2.0, r * 2.0), q, col)
+                    if s >= 1 && s < 9 {
+                        collar = core.v3_add(at, core.quat_apply(q, core.vec3(0.0, 0.0 - r * 0.3, 0.0)))
+                        lay(t, P_TORUS, collar, core.vec3(r * 0.9, r * 0.9, r * 0.9), q, 0x2e2418)
+                    }
+                    if s == 0 {
+                        // the head: a jaw ring, mandibles, two eyes
+                        jq = core.quat_mul(q, core.quat_rotate(PI / 2.0, core.vec3(1.0, 0.0, 0.0)))
+                        lay(t, P_TORUS, core.v3_add(at, core.quat_apply(q, core.vec3(0.0, 0.0, r * 0.5))), core.vec3(r * 0.8, r * 0.8, r * 0.8), jq, jaw)
+                        side = -1.0
+                        while side <= 1.0 {
+                            mq = core.quat_mul(q, parts.euler(1.1, 0.0, 0.0 - side * 0.5))
+                            lay(t, P_CONE, core.v3_add(at, core.quat_apply(q, core.vec3(side * r * 0.62, r * 0.2, r * 1.0))), core.vec3(r * 0.52, r * 1.5, r * 0.52), mq, jaw)
+                            lay(t, P_GLOW, core.v3_add(at, core.quat_apply(q, core.vec3(side * r * 0.5, r * 0.45, r * 0.62))), core.vec3(r * 0.48, r * 0.48, r * 0.48), q, eye)
+                            side = side + 2.0
+                        }
+                    }
+                }
+                s = s + 1
+            }
+        }
+        k = k + 1
+    }
+    t.flash = 0.0
+}
+
+// What the army fires: shells, bombs, silo and barrage shells, bolts, missiles.
+shots(t: *Troops, w: *Run, time: float) {
+    k = 0
+    while k < list.size(w.shells) {
+        s = list.get_raw(w.shells, k) as *Shell
+        at = core.vec3(s.x, s.y, s.z)
+        if s.kind == world.SH_SHELL {
+            lay(t, P_BALL, at, core.vec3(1.1, 1.1, 1.1), rest_q(), 0x2a2a2a)
+        } else if s.kind == world.SH_BOLT {
+            lay(t, P_GLOW, at, core.vec3(1.3, 1.3, 1.3), rest_q(), 0xff5577)
+        } else if s.kind == world.SH_BOMB || s.kind == world.SH_BOMBLET {
+            lay(t, P_BALL, at, core.vec3(1.8, 1.8, 1.8), rest_q(), 0x33373f)
+        } else {
+            l = world.maxf(0.01, sqrt3(s.vx, s.vy, s.vz))
+            q = along(s.vx / l, s.vy / l, s.vz / l)
+            lay(t, P_CAPSULE, at, core.vec3(1.4, 3.6, 1.4), q, 0x8d949f)
+            lay(t, P_GLOW, core.v3_add(at, core.vec3(s.vx / l * 1.9, s.vy / l * 1.9, s.vz / l * 1.9)), core.vec3(1.4, 1.4, 1.4), q, 0xff6a2a)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.missiles) {
+        m = list.get_raw(w.missiles, k) as *Missile
+        q = along(m.dx, m.dy, m.dz)
+        at = core.vec3(m.x, m.y, m.z)
+        lay(t, P_CYL, at, core.vec3(0.5, 1.8, 0.5), q, 0xe8e8ee)
+        lay(t, P_GLOW, core.v3_add(at, core.vec3(m.dx * 1.1, m.dy * 1.1, m.dz * 1.1)), core.vec3(0.6, 0.6, 0.6), q, 0xff5522)
+        k = k + 1
+    }
+}
+
+// The traffic (a rounded body and a glass top) and the crowd (a capsule
+// body and a round head), the shirts and the skins in their colours.
+streets(t: *Troops, w: *Run, time: float) {
+    k = 0
+    while k < list.size(w.cars_l) {
+        c = world.car_at(w, k)
+        x = world.car_x(c)
+        z = world.car_z(c)
+        yaw = 0.0
+        if c.horiz {
+            if c.dir > 0.0 { yaw = PI / 2.0 } else { yaw = 0.0 - PI / 2.0 }
+        } else if c.dir < 0.0 {
+            yaw = PI
+        }
+        if c.dead {
+            q = parts.euler(0.0, yaw + c.spin * 1.4, 0.12)
+            lay(t, P_CARTOP, core.vec3(x, 0.28, z), core.vec3(2.3, 0.22, 4.4), q, c.hex)
+            lay(t, P_CARTOP, core.vec3(x, 0.42, z), core.vec3(2.0, 0.2, 2.2), q, 0x2b3550)
+        } else {
+            q = yaw_q(yaw)
+            lay(t, P_CARTOP, core.vec3(x, 0.68, z), core.vec3(2.3, 1.35, 4.4), q, c.hex)
+            lay(t, P_CARTOP, core.vec3(x, 1.32, z), core.vec3(2.0, 1.0, 2.2), q, 0x2b3550)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.civs) {
+        v = world.civ_at(w, k)
+        x = world.civ_x(v)
+        z = world.civ_z(v)
+        q = parts.euler(v.tilt, v.yaw, v.roll)
+        y = 1.15 + v.bob
+        hy = 2.62 + v.bob
+        if v.down > 0.0 {
+            y = 0.62
+            hy = 0.95
+        }
+        lay(t, P_CAPSULE, core.vec3(x, y, z), core.vec3(1.1, 2.25, 1.1), q, shirt(v.shirt))
+        lay(t, P_BALL, core.vec3(x + sin(v.yaw) * 0.12, hy, z + cos(v.yaw) * 0.12), core.vec3(1.04, 1.04, 1.04), q, skin_tone(v.skin))
+        k = k + 1
+    }
+}
+
+shirt(k: int) -> int {
+    match k {
+        0 -> { return 0xe85a5a }
+        1 -> { return 0x4a8de8 }
+        2 -> { return 0xf2c94c }
+        3 -> { return 0xf3f3f3 }
+        4 -> { return 0x59b96a }
+        5 -> { return 0xb06ee0 }
+        6 -> { return 0x37485e }
+        7 -> { return 0xff8f4d }
+        8 -> { return 0x35c8c0 }
+        _ -> { return 0xe87ab0 }
+    }
+}
+
+skin_tone(k: int) -> int {
+    match k {
+        0 -> { return 0xf0c9a0 }
+        1 -> { return 0xdcae80 }
+        2 -> { return 0xb07c52 }
+        _ -> { return 0x7d5637 }
+    }
+}
