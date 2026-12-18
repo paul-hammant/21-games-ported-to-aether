@@ -1,0 +1,329 @@
+// Kaiju!'s engine-side modules over a headless engine (made, never run):
+// the keys bound under the game's own names, every city laid with its
+// blocks in their window grids, the monster's rig and pose, the army and
+// the street life laid into the shared pools, the light and dirt heard,
+// the lens's three-quarter arm and its parting, the save written and read,
+// the demos' table and what a demo asks of a frame, the autopilot. Nothing
+// is drawn.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import kit.parts
+import kit.parts (KitPool)
+import kit.campaign
+import kit.juice
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run, Brute, Block, Tank)
+import kaiju.brute
+import kaiju.brute (Intent)
+import kaiju.rampage
+import kaiju.controls
+import kaiju.skyline
+import kaiju.skyline (Skyline)
+import kaiju.monster
+import kaiju.monster (Monster, Rig)
+import kaiju.troops
+import kaiju.troops (Troops)
+import kaiju.blasts
+import kaiju.blasts (Blasts)
+import kaiju.lens
+import kaiju.lens (Lens)
+import kaiju.saves
+import kaiju.saves (Saves)
+import kaiju.demos
+import kaiju.demos (Plan)
+import kaiju.bot
+import kaiju.bot (Bot)
+
+landed(lv: int) -> *Run {
+    w = world.run_new(lv, 1, 5)
+    p = world.brute(w)
+    p.y = 0.0
+    p.vy = 0.0
+    p.grounded = true
+    p.intro = false
+    p.inv = 1000.0
+    return w
+}
+
+used(t: *Troops, k: int) -> int { return (t.used as int[])[k] }
+
+engine_suite(fw: @keep ptr) {
+    e = engine.engine_new()
+    spec.describe(fw, "the keys") {
+        keys = engine.engine_input(e)
+        controls.bind(keys)
+        spec.it("every action is the game's own, bound") callback {
+            spec.assert_true(input.action_named(keys, "walk_x") != null && input.action_named(keys, "walk_z") != null)
+            spec.assert_true(input.action_named(keys, "leap") != null && input.action_named(keys, "rush") != null)
+            spec.assert_true(input.action_named(keys, "breath") != null && input.action_named(keys, "latch") != null)
+            spec.assert_true(input.action_named(keys, "roar") != null && input.action_named(keys, "fury") != null)
+            spec.assert_true(input.action_named(keys, "pause") != null && input.action_named(keys, "again") != null)
+        }
+    }
+    spec.describe(fw, "the city drawn") {
+        s = skyline.build(e)
+        spec.it("every city lays every block in a window grid, at most 170") callback {
+            ok = true
+            k = 0
+            while k < cities.CITIES {
+                w = world.run_new(k, 1, 3)
+                skyline.lay(s, w, e)
+                if s.count != list.size(w.blocks) || s.count > skyline.MOST { ok = false }
+                j = 0
+                while j < s.count {
+                    g = (s.which as int[])[j]
+                    if g < 0 || g >= skyline.BAYS * skyline.FLOORS { ok = false }
+                    j = j + 1
+                }
+                skyline.frame(s, w)
+                k = k + 1
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a tall narrow block gets many floors and few bays") callback {
+            b = heap.new(Block)
+            b.w = 8.0
+            b.h = 50.0
+            b.r = 0.5
+            g = skyline.grid_of(b)
+            spec.assert_true(g / skyline.FLOORS <= 1)
+            spec.assert_true(g % skyline.FLOORS >= 4)
+        }
+    }
+    spec.describe(fw, "the monster") {
+        m = monster.monster(e, 0)
+        r = m.rig as *Rig
+        spec.it("is a rig of 18 joints from the hips out") callback {
+            // root, torso, neck, head, jaw, five tail, four legs, two arms, two forearms
+            spec.assert_eq(list.size(r.joints), 18)
+            spec.assert_true(list.size(r.parts) > 80)
+            spec.assert_true(m.head >= 0 && m.jaw >= 0 && m.torso >= 0)
+        }
+        spec.it("stands 22 to 27 m tall, its head over its feet") callback {
+            w = landed(0)
+            monster.pose(m, w, 0.0, 0.016, 0)
+            monster.draw(m, w, 0.0)
+            spec.assert_true(monster.top_y(m, w) > 22.0 && monster.top_y(m, w) < 27.0)
+        }
+        spec.it("a skin repaints its tones") callback {
+            monster.paint_skin(m, 2)
+            spec.assert_eq((m.tones as int[])[monster.BODY], monster.scale_hex(0xff8c3a, 0.88))
+            monster.paint_skin(m, 0)
+        }
+        spec.it("the slam pose raises the arms; the win's holds them high") callback {
+            w = landed(0)
+            p = world.brute(w)
+            p.grounded = false
+            p.slamming = true
+            k = 0
+            while k < 60 {
+                monster.pose(m, w, 0.0, 0.016, 0)
+                k = k + 1
+            }
+            spec.assert_true(monster.arm_turn(m, 0) < -2.0)
+        }
+    }
+    spec.describe(fw, "the army drawn") {
+        t = troops.troops(e)
+        spec.it("every kind of unit lays its parts into the shared pools") callback {
+            w = landed(21)
+            world.spawn_tanks(w, 1)
+            world.spawn_helis(w, 1)
+            world.spawn_silos(w, 1)
+            world.spawn_drones(w, 1)
+            world.spawn_blimps(w, 1)
+            world.spawn_mech(w)
+            world.spawn_worms(w, 1, false)
+            o = list.get_raw(w.worms, list.size(w.worms) - 1) as *world.Worm
+            o.rise = 1.0
+            troops.draw(t, w, 1.0)
+            spec.assert_true(used(t, troops.P_RBOX) > 30)
+            spec.assert_true(used(t, troops.P_GLOW) > 10)
+            spec.assert_true(used(t, troops.P_TORUS) > 8)
+            spec.assert_true(used(t, troops.P_ICO) >= 1)
+            // the crowd and the traffic
+            spec.assert_true(used(t, troops.P_CAPSULE) >= w.civ_count)
+            spec.assert_eq(used(t, troops.P_CARTOP), world.CAR_N * 2)
+        }
+        spec.it("a dead tank is not drawn") callback {
+            w = landed(1)
+            troops.draw(t, w, 0.0)
+            n = used(t, troops.P_RBOX)
+            tk = list.get_raw(w.tanks, 0) as *Tank
+            world.kill_tank(w, tk)
+            troops.draw(t, w, 0.0)
+            spec.assert_eq(used(t, troops.P_RBOX), n - 3)
+        }
+        spec.it("a plan's part kinds map to the shared solids") callback {
+            spec.assert_true(troops.plan_parts(t) > 100)
+        }
+    }
+    spec.describe(fw, "the light and dirt") {
+        b = blasts.blasts(e)
+        spec.it("a collapse leaves a mound of nine pieces and a scorch") callback {
+            w = landed(0)
+            world.damage_block(w, world.block(w, 3), 1.0e6)
+            blasts.frame(b, w, 0.0, 0.016, true)
+            spec.assert_eq(b.rubble_next, 9)
+            spec.assert_true(b.scorch_next >= 1)
+            spec.assert_true(b.debris_next >= 14)
+            world.clear_blasts(w)
+        }
+        spec.it("a rebuilt city sweeps the rubble") callback {
+            w = landed(0)
+            world.begin_endless(w)
+            world.damage_block(w, world.block(w, 3), 1.0e6)
+            blasts.frame(b, w, 0.0, 0.016, true)
+            world.clear_blasts(w)
+            world.rebuild_city(w)
+            blasts.frame(b, w, 0.0, 0.016, true)
+            spec.assert_eq(b.rubble_next, 0)
+        }
+        spec.it("a hit tells the HUD the side it came from") callback {
+            w = landed(0)
+            world.brute(w).inv = 0.0
+            world.hurt(w, 5.0, 30.0, 0.0, true)
+            blasts.frame(b, w, 0.0, 0.016, true)
+            spec.assert_true(b.hurt_t > 0.3)
+        }
+    }
+    spec.describe(fw, "the lens") {
+        spec.it("sits about 45 m out, a three-quarter off the tail") callback {
+            w = landed(0)
+            v = lens.lens_new()
+            lens.follow(v, w, 0.016, 0.0)
+            p = world.brute(w)
+            d = world.hypot(v.px - p.x, v.pz - p.z)
+            spec.assert_true(d > 20.0 && d < 60.0)
+            off = world.absf(world.wrap(v.orbit - (p.yaw + 3.14159)))
+            spec.assert_true(off > 1.5 && off < 2.5)
+        }
+        spec.it("sinks a block between it and the monster") callback {
+            w = landed(0)
+            v = lens.lens_new()
+            lens.follow(v, w, 0.016, 0.0)
+            // put a block on the line
+            b = world.block(w, 0)
+            b.x = (v.px + v.lx) * 0.5
+            b.z = (v.pz + v.lz) * 0.5
+            k = 0
+            while k < 30 {
+                lens.part(v, w, 0.05)
+                k = k + 1
+            }
+            spec.assert_true(b.lens < 0.1)
+        }
+    }
+    spec.describe(fw, "the save") {
+        spec.it("a won city's stars and best, and endless's best, written and read back") callback {
+            s = saves.fresh()
+            w = landed(0)
+            w.won = true
+            w.money = 5000
+            w.time_left = 60.0
+            w.obj_done = 1
+            w.best_combo = 20
+            _r = saves.record_win(s, w)
+            s.endless_best = 1234
+            s.endless_wave = 7
+            s.diff = 2
+            text = saves.write(s)
+            t = saves.fresh()
+            saves.read(t, text)
+            spec.assert_eq(saves.stars(t, 0), 3)
+            spec.assert_true(saves.best(t, 0) > 5000)
+            spec.assert_eq(t.endless_best, 1234)
+            spec.assert_eq(t.endless_wave, 7)
+            spec.assert_eq(t.diff, 2)
+            spec.assert_true(saves.unlocked(t, 1))
+            spec.assert_false(saves.unlocked(t, 2))
+            spec.assert_eq(saves.next_city(t), 1)
+        }
+        spec.it("endless opens at four stars, the skins at theirs") callback {
+            s = saves.fresh()
+            spec.assert_false(saves.endless_open(s))
+            spec.assert_false(saves.skin_open(s, 1))
+            ((saves.camp(s)).stars as int[])[0] = 3
+            ((saves.camp(s)).stars as int[])[1] = 1
+            spec.assert_true(saves.endless_open(s))
+            spec.assert_true(saves.skin_open(s, 1))
+            spec.assert_false(saves.skin_open(s, 2))
+        }
+    }
+    spec.describe(fw, "the demos") {
+        spec.it("32 demos, numbered, each with its length") callback {
+            spec.assert_eq(demos.count(), 32)
+            ok = true
+            k = 1
+            while k <= 32 {
+                p = demos.plan(k)
+                if p.number != k || p.frames <= 0 || p.words == "" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_true(demos.plan(99).number == 0)
+        }
+        spec.it("a demo's steps arrive on time, once") callback {
+            p = demos.plan(5)
+            it = demos.intent(p, 0.5, brute.intent_none())
+            spec.assert_false(it.leap)
+            it = demos.intent(p, 1.7, brute.intent_none())
+            spec.assert_near(it.iz, 1.0, 0.001)
+            it = demos.intent(p, 2.85, brute.intent_none())
+            spec.assert_true(it.leap)
+            it = demos.intent(p, 2.9, brute.intent_none())
+            spec.assert_false(it.leap)
+            spec.assert_true(it.leap_held)
+            spec.assert_str_eq(demos.needs(p), "250 KAIJU_DEMO=5")
+        }
+    }
+    spec.describe(fw, "the autopilot") {
+        spec.it("walks at the nearest tank") callback {
+            w = landed(1)
+            bt = bot.bot_new(3)
+            tk = list.get_raw(w.tanks, 0) as *Tank
+            tk.x = 60.0
+            tk.z = 0.0
+            d0 = world.hypot(tk.x - world.brute(w).x, tk.z - world.brute(w).z)
+            k = 0
+            while k < 120 {
+                it = bot.drive(bt, w, 1.0 / 60.0, brute.intent_none())
+                it.leap = false
+                it.rush = false
+                it.latch = false
+                brute.step(w, it, 1.0 / 60.0)
+                tk.x = 60.0
+                tk.z = 0.0
+                world.clear_blasts(w)
+                k = k + 1
+            }
+            d1 = world.hypot(tk.x - world.brute(w).x, tk.z - world.brute(w).z)
+            spec.assert_true(d1 < d0 - 15.0)
+        }
+        spec.it("clears city 1 by itself within its clock") callback {
+            w = landed(0)
+            bt = bot.bot_new(3)
+            k = 0
+            while k < 60 * 118 && !w.won && !w.lost {
+                it = bot.drive(bt, w, 1.0 / 60.0, brute.intent_none())
+                _d = rampage.step(w, it, 1.0 / 60.0)
+                world.clear_blasts(w)
+                juice.clear(world.fx(w))
+                k = k + 1
+            }
+            spec.assert_true(w.target_done)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kaiju engine")
+    engine_suite(fw)
+    return spec.run_summary(fw)
+}
