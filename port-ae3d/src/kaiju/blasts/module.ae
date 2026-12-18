@@ -1,0 +1,625 @@
+// kaiju.blasts: the light and dirt of what happens, from the frame's
+// kaiju.world blasts. Dust, grit, smoke, steam and sparks on the engine's
+// particles (kit.sparks; R26: grit, not fog); the shockwave rings that
+// roll out across the street (R22: normal-blended so they read in daylight,
+// faded a step at a time); the debris that flies and tumbles and settles;
+// the persistent rubble mounds a collapse leaves (R14: dark, covering the
+// footprint); the scorches; the threat marks on the street; the barrage's
+// hatched danger plates; the ATOMIC BREATH itself (R25/R26: a solid blue
+// tapered sheath, a hot white core inside it, a faint halo, a muzzle ring at
+// the mouth, a hot tip where it lands); FURY's heat ring.
+//
+//     b = blasts.blasts(e)
+//     blasts.frame(b, w, monster_mouth, time, dt)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import kit.parts
+import kit.parts (KitPool)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.rng
+import kit.rng (KitRng)
+import kaiju.world
+import kaiju.world (Run, Blast, Brute, Breath, Mark, Barrage)
+import kaiju.art
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const PI = 3.14159265358979
+const RINGS = 28
+const FADES = 4
+const DEBRIS = 420
+const RUBBLE = 460
+const SCORCHES = 90
+
+struct Ring {
+    t: float                // 1 to 0
+    x: float
+    z: float
+    r: float
+    spd: float
+    hex: int
+}
+
+struct Chunk {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    sx: float
+    rx: float
+    ry: float
+    spin: float
+    life: float
+    hex: int
+    on: bool
+}
+
+struct Blasts {
+    sparks: ptr             // *KitSparks
+    rings: ptr              // list of RINGS *Ring
+    ring_next: int
+    ring_pools: ptr         // ptr[FADES]: *KitPool, a fade each
+    debris: ptr             // list of *Chunk
+    debris_pool: ptr
+    debris_next: int
+    rubble: ptr             // *KitPool
+    rubble_next: int
+    scorch: ptr             // *KitPool
+    scorch_next: int
+    marks: ptr              // *KitPool
+    zones: ptr              // *KitPool: the barrage's plates
+    zone_rims: ptr          // *KitPool
+    sheath: ptr             // *Model: the breath
+    core_m: ptr
+    halo: ptr
+    tip: ptr
+    muzzle: ptr
+    heat: ptr               // *Model: fury's ring
+    rng: ptr
+    shock: float            // the screen shock now, for the HUD
+    shock_scale: float
+    flash: float
+    hurt_from: float        // the side a hit came from, an angle on the screen; NaN none
+    hurt_t: float
+}
+
+pool(e: *Engine, name: string, mesh: *Model, most: int) -> *KitPool { return parts.pool(e, name, mesh, most) }
+
+blasts(e: *Engine) -> *Blasts {
+    art.common()
+    b = heap.new(Blasts)
+    b.rng = rng.seeded(97) as ptr
+    s = sparks.new()
+    b.sparks = s as ptr
+    // R26: puffs 1.8-3.6, grit not fog
+    sparks.kind(s, e, "dust", 2400) {
+        colour(0xb3a694)
+        size(1.6, 3.2)
+        speed(1.0, 5.0)
+        life(0.6, 1.2)
+        fall(-0.6)
+        cone(80.0)
+        spread(1.5)
+        drag(1.4)
+    }
+    sparks.kind(s, e, "pale", 1200) {
+        colour(0xdcd2bf)
+        size(1.4, 2.8)
+        speed(1.0, 4.0)
+        life(0.6, 1.1)
+        fall(-0.8)
+        cone(80.0)
+        spread(1.2)
+        drag(1.6)
+    }
+    sparks.kind(s, e, "smoke", 900) {
+        colour(0x3a332e)
+        size(1.6, 4.2)
+        speed(2.0, 4.5)
+        life(1.2, 2.2)
+        fall(-1.0)
+        cone(25.0)
+        spread(1.2)
+        drag(0.8)
+    }
+    sparks.kind(s, e, "steam", 600) {
+        colour(0xeef6ff)
+        size(1.8, 5.0)
+        speed(6.0, 12.0)
+        life(0.9, 1.5)
+        fall(1.2)
+        cone(18.0)
+        spread(2.5)
+        drag(0.6)
+    }
+    sparks.kind(s, e, "grit", 1600) {
+        colour(0x8a7d68)
+        size(1.4, 2.6)
+        speed(6.0, 16.0)
+        life(1.1, 2.2)
+        fall(1.9)
+        cone(88.0)
+        spread(1.0)
+        drag(1.9)
+    }
+    sparks.kind(s, e, "spark", 2000) {
+        colour(0xffb347)
+        size(0.34, 0.08)
+        speed(3.0, 10.0)
+        life(0.3, 0.7)
+        fall(12.0)
+        cone(75.0)
+        spread(0.6)
+        glow(3.0)
+    }
+    sparks.kind(s, e, "ice", 800) {
+        colour(0x9fe8ff)
+        size(0.34, 0.08)
+        speed(3.0, 10.0)
+        life(0.3, 0.7)
+        fall(10.0)
+        cone(75.0)
+        spread(0.6)
+        glow(3.0)
+    }
+    sparks.kind(s, e, "blood", 400) {
+        colour(0xb84242)
+        size(1.2, 2.4)
+        speed(2.0, 7.0)
+        life(0.5, 0.9)
+        fall(2.0)
+        cone(80.0)
+        spread(1.0)
+        drag(1.4)
+    }
+    // the rings, a pool a fade
+    b.rings = list.new()
+    k = 0
+    while k < RINGS {
+        list.add_raw(b.rings, heap.new(Ring) as ptr)
+        k = k + 1
+    }
+    b.ring_pools = calloc(FADES, 8)
+    k = 0
+    while k < FADES {
+        m = shapes.ring(0.82, 1.0, 44)
+        p = pool(e, "Rings ${k}", m, RINGS)
+        core.model_set_exposure(m, 14.0)
+        core.model_set_blend(m, core.BLEND_ALPHA)
+        core.material_set_blend(core.model_material_at(m, 0), core.BLEND_ALPHA)
+        core.model_set_alpha(m, 0.85 - (k as float) * 0.22)
+        core.model_set_casts_shadow(m, false)
+        (b.ring_pools as ptr[])[k] = p as ptr
+        k = k + 1
+    }
+    b.debris = list.new()
+    k = 0
+    while k < DEBRIS {
+        list.add_raw(b.debris, heap.new(Chunk) as ptr)
+        k = k + 1
+    }
+    dm = loader.cube(1.0)
+    b.debris_pool = pool(e, "Debris", dm, DEBRIS) as ptr
+    core.model_set_pbr(dm, 0.0, 0.9)
+    rm = shapes.icosahedron(1.0)
+    b.rubble = pool(e, "Rubble", rm, RUBBLE) as ptr
+    core.model_set_pbr(rm, 0.0, 1.0)
+    sm = shapes.slab(1.0, 1.0, 1.0, 1.0)
+    core.model_set_texture(sm, art.SCORCH)
+    core.model_set_blend(sm, core.BLEND_ALPHA)
+    core.model_set_alpha(sm, 0.85)
+    core.model_set_casts_shadow(sm, false)
+    b.scorch = pool(e, "Scorches", sm, SCORCHES) as ptr
+    mk = shapes.ring(0.72, 1.0, 28)
+    core.model_set_exposure(mk, 14.0)
+    core.model_set_blend(mk, core.BLEND_ALPHA)
+    core.material_set_blend(core.model_material_at(mk, 0), core.BLEND_ALPHA)
+    core.model_set_alpha(mk, 0.7)
+    core.model_set_casts_shadow(mk, false)
+    b.marks = pool(e, "Marks", mk, world.MARKS) as ptr
+    zd = shapes.disc(1.0, 36)
+    core.model_set_texture(zd, art.HAZARD)
+    core.model_set_blend(zd, core.BLEND_ALPHA)
+    core.model_set_alpha(zd, 0.9)
+    core.model_set_casts_shadow(zd, false)
+    b.zones = pool(e, "Barrage zones", zd, 3) as ptr
+    zr = shapes.ring(0.88, 1.0, 44)
+    core.model_set_exposure(zr, 16.0)
+    core.model_set_casts_shadow(zr, false)
+    b.zone_rims = pool(e, "Barrage rims", zr, 3) as ptr
+    // R26: the beam. A solid saturated sheath (normal blending: reads on any sky),
+    // a hot core, a faint halo; tapered: narrow at the mouth, wide where it lands
+    b.sheath = beam_part(e, "Breath sheath", 1.0, 0.40, 0x1668ff, 0, 1.0) as ptr
+    b.core_m = beam_part(e, "Breath core", 0.46, 0.15, 0xbfeeff, 1, 1.0) as ptr
+    b.halo = beam_part(e, "Breath halo", 1.16, 0.60, 0x0a34d8, 2, 0.13) as ptr
+    tip = loader.sphere(1.0, 12, 10)
+    glowing(tip, 0xd8fbff, 0.8)
+    if e != null { engine.engine_add_model(e, tip) }
+    b.tip = tip as ptr
+    mz = shapes.torus(1.0, 0.17, 20, 8)
+    glowing(mz, 0xbdf6ff, 0.8)
+    if e != null { engine.engine_add_model(e, mz) }
+    b.muzzle = mz as ptr
+    ht = shapes.torus(1.0, 0.075, 48, 8)
+    glowing(ht, 0xffb040, 0.85)
+    if e != null { engine.engine_add_model(e, ht) }
+    b.heat = ht as ptr
+    hide_model(tip)
+    hide_model(mz)
+    hide_model(ht)
+    hide_model(b.sheath as *Model)
+    hide_model(b.core_m as *Model)
+    hide_model(b.halo as *Model)
+    b.hurt_t = 0.0
+    return b
+}
+
+// A light of its own colour, see-through by `alpha`.
+glowing(m: *Model, hex: int, alpha: float) {
+    core.model_matte(m, parts.channel(hex, 16), parts.channel(hex, 8), parts.channel(hex, 0))
+    core.model_set_exposure(m, 16.0)
+    core.model_set_blend(m, core.BLEND_ADD)
+    core.material_set_blend(core.model_material_at(m, 0), core.BLEND_ADD)
+    core.model_set_alpha(m, alpha)
+    core.model_set_casts_shadow(m, false)
+}
+
+// One layer of the breath: an open tapered tube along +y (a unit long).
+// kind 0 the sheath (lit by nothing, solid), 1 the core, 2 the halo.
+beam_part(e: *Engine, name: string, far: float, near: float, hex: int, kind: int, alpha: float) -> *Model {
+    m = shapes.frustum_open(far, near, 1.0, 24)
+    core.model_set_name(m, name)
+    if kind == 0 {
+        core.model_matte(m, parts.channel(hex, 16), parts.channel(hex, 8), parts.channel(hex, 0))
+        core.model_set_exposure(m, 13.0)
+        core.model_set_casts_shadow(m, false)
+    } else {
+        glowing(m, hex, alpha)
+    }
+    if e != null { engine.engine_add_model(e, m) }
+    return m
+}
+
+hide_model(m: *Model) { core.model_set_transform(m, core.vec3(0.0, -500.0, 0.0), parts.upright(), core.vec3(0.001, 0.001, 0.001)) }
+
+// The turn taking +y to the unit (x, y, z).
+along(x: float, y: float, z: float) -> Quat {
+    c = core.v3_cross(core.vec3(0.0, 1.0, 0.0), core.vec3(x, y, z))
+    cl = sqrt(c.x * c.x + c.y * c.y + c.z * c.z)
+    if cl < 0.0001 {
+        if y > 0.0 { return parts.upright() }
+        return core.quat_rotate(PI, core.vec3(1.0, 0.0, 0.0))
+    }
+    return core.quat_rotate(atan2(cl, y), core.vec3(c.x / cl, c.y / cl, c.z / cl))
+}
+
+rnd(b: *Blasts, lo: float, hi: float) -> float { return rng.between(b.rng as *KitRng, lo, hi) }
+
+// The dust kind nearest a colour asked for.
+dust_kind(hex: int) -> string {
+    r = ((hex >> 16) & 255) as float
+    g = ((hex >> 8) & 255) as float
+    bl = (hex & 255) as float
+    l = (r + g + bl) / 3.0
+    if r > g * 1.6 && r > 150.0 { return "blood" }
+    if l < 80.0 { return "smoke" }
+    if bl > r && l > 200.0 { return "steam" }
+    if l > 185.0 { return "pale" }
+    return "dust"
+}
+
+spark_kind(hex: int) -> string {
+    r = ((hex >> 16) & 255) as float
+    bl = (hex & 255) as float
+    if bl > r { return "ice" }
+    return "spark"
+}
+
+// A new city: the old one's rubble, scorches, debris and rings swept.
+clear_all(b: *Blasts) {
+    parts.drop_from(b.rubble as *KitPool, 0)
+    parts.drop_from(b.scorch as *KitPool, 0)
+    parts.drop_from(b.debris_pool as *KitPool, 0)
+    b.rubble_next = 0
+    b.scorch_next = 0
+    k = 0
+    while k < DEBRIS {
+        (list.get_raw(b.debris, k) as *Chunk).on = false
+        k = k + 1
+    }
+    k = 0
+    while k < RINGS {
+        (list.get_raw(b.rings, k) as *Ring).t = 0.0
+        k = k + 1
+    }
+    b.shock = 0.0
+    b.flash = 0.0
+    b.hurt_t = 0.0
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+hear(b: *Blasts, w: *Run) {
+    s = b.sparks as *KitSparks
+    k = 0
+    while k < world.blast_count(w) {
+        e = world.blast_at(w, k)
+        n = e.n
+        if e.kind == world.B_RING {
+            r = list.get_raw(b.rings, b.ring_next % RINGS) as *Ring
+            b.ring_next = b.ring_next + 1
+            r.t = 1.0
+            r.x = e.x
+            r.z = e.z
+            r.r = e.a
+            r.spd = e.b
+            r.hex = e.hex
+        } else if e.kind == world.B_SCORCH {
+            parts.put(b.scorch as *KitPool, b.scorch_next % SCORCHES, core.vec3(e.x, 0.6 + ((b.scorch_next % 7) as float) * 0.004, e.z), core.vec3(e.a * 2.0, 1.0, e.a * 2.0), core.quat_rotate(rnd(b, 0.0, 6.28), core.vec3(0.0, 1.0, 0.0)), 0xffffff)
+            b.scorch_next = b.scorch_next + 1
+        } else if e.kind == world.B_RUBBLE {
+            if e.y < 0.0 {
+                parts.drop_from(b.rubble as *KitPool, 0)
+                parts.drop_from(b.scorch as *KitPool, 0)
+                b.rubble_next = 0
+                b.scorch_next = 0
+            } else {
+                rubble(b, e.x, e.z, e.a, e.b, e.hex)
+            }
+        } else if e.kind == world.B_DEBRIS {
+            debris(b, e.x, e.y, e.z, n, e.hex, e.a, e.b)
+        } else if e.kind == world.B_DUST {
+            if n > 0 { _d = sparks.throw(s, dust_kind(e.hex), e.x, e.y, e.z, n) }
+        } else if e.kind == world.B_SPARK {
+            if n > 0 { _p = sparks.throw(s, spark_kind(e.hex), e.x, e.y, e.z, n) }
+        } else if e.kind == world.B_STEAM {
+            _st = sparks.throw(s, "steam", e.x, e.y, e.z, n)
+        } else if e.kind == world.B_GROUND {
+            // R21: dust thrown out on a circle round the place, not buried at its middle
+            j = 0
+            per = n / 8
+            if per < 1 { per = 1 }
+            while j < 8 {
+                a = (j as float) / 8.0 * 6.283 + rnd(b, -0.3, 0.3)
+                _g = sparks.throw(s, "grit", e.x + cos(a) * e.a, 1.0, e.z + sin(a) * e.a, per)
+                j = j + 1
+            }
+        } else if e.kind == world.B_SHOCK {
+            if e.y > 0.5 {
+                // a hit: the side it came from
+                b.hurt_t = 0.42
+                b.hurt_from = atan2(e.x - w.cam_x, e.z - w.cam_z)
+            } else {
+                b.shock = 0.6
+                b.shock_scale = e.a
+            }
+        } else if e.kind == world.B_FLASH {
+            if e.a > b.flash { b.flash = e.a }
+        }
+        k = k + 1
+    }
+}
+
+// R14: a mound over the whole footprint, a flat slab tinted toward the old
+// block, eight chunks about it.
+rubble(b: *Blasts, x: float, z: float, wd: float, dp: float, hex: int) {
+    p = b.rubble as *KitPool
+    slab = mix(hex, 0x8b8b90, 0.82, rnd(b, 0.4, 0.52))
+    parts.put(p, b.rubble_next % RUBBLE, core.vec3(x, 0.3, z), core.vec3(wd * 0.47, 0.6, dp * 0.47), parts.euler(0.0, rnd(b, 0.0, 6.28), 0.0), slab)
+    b.rubble_next = b.rubble_next + 1
+    k = 0
+    while k < 8 {
+        a = (k as float) / 8.0 * 6.283 + rnd(b, -0.4, 0.4)
+        rr = rnd(b, 0.15, 0.48)
+        s = rnd(b, 0.9, 2.3)
+        col = mix(hex, 0x8b8b90, rnd(b, 0.55, 0.75), rnd(b, 0.55, 0.85))
+        q = parts.euler(rnd(b, -0.35, 0.35), rnd(b, 0.0, 6.28), rnd(b, -0.35, 0.35))
+        parts.put(p, b.rubble_next % RUBBLE, core.vec3(x + cos(a) * wd * rr, s * 0.34, z + sin(a) * dp * rr), core.vec3(s * rnd(b, 1.0, 1.5), s * rnd(b, 0.45, 0.8), s * rnd(b, 1.0, 1.5)), q, col)
+        b.rubble_next = b.rubble_next + 1
+        k = k + 1
+    }
+}
+
+mix(a: int, c: int, t: float, k: float) -> int {
+    r = (((a >> 16) & 255) as float * (1.0 - t) + ((c >> 16) & 255) as float * t) * k
+    g = (((a >> 8) & 255) as float * (1.0 - t) + ((c >> 8) & 255) as float * t) * k
+    bb = ((a & 255) as float * (1.0 - t) + (c & 255) as float * t) * k
+    return (to_byte(r) << 16) | (to_byte(g) << 8) | to_byte(bb)
+}
+
+to_byte(v: float) -> int {
+    i = (v + 0.5) as int
+    if i < 0 { return 0 }
+    if i > 255 { return 255 }
+    return i
+}
+
+debris(b: *Blasts, x: float, y: float, z: float, n: int, hex: int, spd: float, up: float) {
+    k = 0
+    while k < n {
+        c = list.get_raw(b.debris, b.debris_next % DEBRIS) as *Chunk
+        b.debris_next = b.debris_next + 1
+        a = rnd(b, 0.0, 6.28)
+        s = rnd(b, 0.3, 1.0) * spd
+        c.x = x
+        c.y = y
+        c.z = z
+        c.vx = cos(a) * s
+        c.vz = sin(a) * s
+        c.vy = rnd(b, 4.0, 10.0) + up * rnd(b, 0.4, 1.0)
+        c.sx = rnd(b, 0.5, 1.6)
+        c.rx = rnd(b, 0.0, 6.28)
+        c.ry = rnd(b, 0.0, 6.28)
+        c.spin = rnd(b, -8.0, 8.0)
+        c.life = rnd(b, 4.0, 7.0)
+        c.hex = mix(hex, 0x8b8b90, 0.35, rnd(b, 0.7, 1.0))
+        c.on = true
+        k = k + 1
+    }
+}
+
+frame(b: *Blasts, w: *Run, time: float, dt: float, playing: bool) {
+    hear(b, w)
+    // rings: each in the pool of its fade
+    used = calloc(FADES, 4) as int[]
+    k = 0
+    while k < RINGS {
+        r = list.get_raw(b.rings, k) as *Ring
+        if r.t > 0.0 {
+            r.t = r.t - dt * r.spd
+            q = 1.0 - world.maxf(0.0, r.t)
+            fade = ((1.0 - world.maxf(0.0, r.t)) * (FADES as float)) as int
+            if fade >= FADES { fade = FADES - 1 }
+            if r.t > 0.0 {
+                s = 1.0 + q * r.r
+                p = (b.ring_pools as ptr[])[fade] as *KitPool
+                parts.put(p, used[fade], core.vec3(r.x, 0.7, r.z), core.vec3(s, 1.0, s), parts.upright(), r.hex)
+                used[fade] = used[fade] + 1
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < FADES {
+        parts.drop_from((b.ring_pools as ptr[])[k] as *KitPool, used[k])
+        k = k + 1
+    }
+    free(used as ptr)
+    // debris: flies, tumbles, bounces, settles, then sinks away
+    dp = b.debris_pool as *KitPool
+    step = dt
+    if !playing { step = 0.0 }
+    k = 0
+    while k < DEBRIS {
+        c = list.get_raw(b.debris, k) as *Chunk
+        if c.on {
+            c.life = c.life - step
+            if c.y > 0.3 || c.vy > 0.0 {
+                c.vy = c.vy - 30.0 * step
+                c.x = c.x + c.vx * step
+                c.y = c.y + c.vy * step
+                c.z = c.z + c.vz * step
+                c.rx = c.rx + c.spin * step
+                c.ry = c.ry + c.spin * 0.7 * step
+                if c.y <= 0.3 {
+                    c.y = 0.3
+                    c.vy = 0.0 - c.vy * 0.25
+                    c.vx = c.vx * 0.5
+                    c.vz = c.vz * 0.5
+                    if c.vy < 1.5 { c.vy = 0.0 }
+                }
+            }
+            sz = c.sx * world.clampf(c.life, 0.0, 1.0)
+            if c.life <= 0.0 {
+                c.on = false
+                parts.drop(dp, k)
+            } else {
+                parts.put(dp, k, core.vec3(c.x, c.y, c.z), core.vec3(sz, sz * 0.7, sz), parts.euler(c.rx, c.ry, 0.0), c.hex)
+            }
+        }
+        k = k + 1
+    }
+    marks(b, w)
+    zones(b, w, time)
+    beam(b, w, time)
+    heat(b, w, time)
+    b.shock = world.maxf(0.0, b.shock - dt)
+    b.flash = world.maxf(0.0, b.flash - dt * 2.5)
+    b.hurt_t = world.maxf(0.0, b.hurt_t - dt)
+}
+
+extern free(p: ptr)
+
+marks(b: *Blasts, w: *Run) {
+    p = b.marks as *KitPool
+    k = 0
+    while k < world.MARKS {
+        m = world.mark_at(w, k)
+        if m.on {
+            parts.put(p, k, core.vec3(m.x, 0.66, m.z), core.vec3(m.scale, 1.0, m.scale), parts.upright(), m.hex)
+        } else {
+            parts.drop(p, k)
+        }
+        k = k + 1
+    }
+}
+
+// R18: the barrage zone: a hatched plate growing as its clock runs, a pulsing rim.
+zones(b: *Blasts, w: *Run, time: float) {
+    zp = b.zones as *KitPool
+    rp = b.zone_rims as *KitPool
+    k = 0
+    while k < 3 {
+        parts.drop(zp, k)
+        parts.drop(rp, k)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.barrages) {
+        z = list.get_raw(w.barrages, k) as *Barrage
+        q = 1.0 - z.t / z.t0
+        s = z.r * (0.55 + 0.45 * q)
+        parts.put(zp, z.zone, core.vec3(z.x, 0.7, z.z), core.vec3(s, 1.0, s), core.quat_rotate(time * 0.6, core.vec3(0.0, 1.0, 0.0)), 0xffffff)
+        pulse = 0.55 + 0.45 * world.absf(sin(z.t * 11.0))
+        parts.put(rp, z.zone, core.vec3(z.x, 0.72, z.z), core.vec3(s, 1.0, s), parts.upright(), mix(0xff4422, 0x000000, 1.0 - pulse, 1.0))
+        k = k + 1
+    }
+}
+
+// The breath, from the mouth to where it lands.
+beam(b: *Blasts, w: *Run, time: float) {
+    br = world.breath(w)
+    p = world.brute(w)
+    if !br.on {
+        hide_model(b.sheath as *Model)
+        hide_model(b.core_m as *Model)
+        hide_model(b.halo as *Model)
+        hide_model(b.tip as *Model)
+        hide_model(b.muzzle as *Model)
+        return
+    }
+    mx = p.x + sin(p.yaw) * 8.6
+    my = p.y + 18.3
+    mz = p.z + cos(p.yaw) * 8.6
+    dx = br.ix - mx
+    dy = br.iy - my
+    dz = br.iz - mz
+    len = world.maxf(1.0, sqrt(dx * dx + dy * dy + dz * dz))
+    q = along(dx / len, dy / len, dz / len)
+    mid = core.vec3((mx + br.ix) * 0.5, (my + br.iy) * 0.5, (mz + br.iz) * 0.5)
+    wob = 0.94 + sin(time * 40.0) * 0.06
+    r0 = 6.2 * wob * 0.62
+    core.model_set_transform(b.sheath as *Model, mid, q, core.vec3(r0, len, r0))
+    core.model_set_transform(b.core_m as *Model, mid, q, core.vec3(r0 * 1.0, len * 1.002, r0 * 1.0))
+    core.model_set_transform(b.halo as *Model, mid, q, core.vec3(r0 * 1.30, len * 1.005, r0 * 1.30))
+    tr = 3.0
+    if br.hits > 0 { tr = 5.2 }
+    tr = tr + sin(time * 25.0) * 0.6
+    core.model_set_transform(b.tip as *Model, core.vec3(br.ix, br.iy, br.iz), parts.upright(), core.vec3(tr, tr, tr))
+    ms = r0 * 0.5 + sin(time * 31.0) * 0.3
+    core.model_set_transform(b.muzzle as *Model, core.vec3(mx, my, mz), q, core.vec3(ms, ms, ms))
+}
+
+// FURY: a heat ring rolling out across the street from the feet.
+heat(b: *Blasts, w: *Run, time: float) {
+    if w.fury_t <= 0.0 {
+        hide_model(b.heat as *Model)
+        return
+    }
+    p = world.brute(w)
+    f = time * 1.6 - ((time * 1.6) as int) as float
+    s = 11.0 * (1.0 + f * 0.55)
+    core.model_set_transform(b.heat as *Model, core.vec3(p.x, 0.9, p.z), parts.upright(), core.vec3(s, s, s))
+    core.model_set_alpha(b.heat as *Model, 0.85 * (1.0 - f))
+}

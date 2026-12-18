@@ -1,17 +1,22 @@
 // kaiju.game: the frame. The run (kaiju.world and its rules), the city,
 // the monster, the army and the street life drawn, the light and dirt of
 // what happens, the lens, the HUD and the screens, the save and the sound,
-// joined; and what the keys, the autopilot or a demo asked for.
+// joined; and what the keys, the autopilot or a demo asked for. The flow is
+// the original's: the title over the menu diorama (R25: one click plays
+// the next city), the city select, a city (R26's drop-in first), its end
+// card (stars, or the army won), the pause card; ENDLESS RAMPAGE.
 
 import std.list
+import std.string
 import ae3d.core
 import ae3d.engine
 import ae3d.input
 import kit.juice
 import kit.juice (KitJuice)
+import kit.campaign (KitRecord)
 import kaiju.cities
 import kaiju.world
-import kaiju.world (Run, Brute, Breath, Fire)
+import kaiju.world (Run, Brute, Breath, Fire, Tank, Heli, Jet, Silo, Mech, Drone, Blimp, Worm, Hauler)
 import kaiju.brute
 import kaiju.brute (Intent)
 import kaiju.rampage
@@ -28,6 +33,29 @@ import kaiju.bot
 import kaiju.bot (Bot)
 import kaiju.troops
 import kaiju.troops (Troops)
+import kaiju.blasts
+import kaiju.blasts (Blasts)
+import kaiju.panels
+import kaiju.panels (Panels)
+import kaiju.menus
+import kaiju.menus (Menus)
+import kaiju.saves
+import kaiju.saves (Saves)
+import kaiju.noises
+import kaiju.noises (Noises)
+import kaiju.debug
+import kaiju.debug (Setup)
+import kaiju.demos
+import kaiju.demos (Plan)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const S_TITLE = 0
+const S_SELECT = 1
+const S_PLAY = 2
+const S_END = 3
+const S_PAUSE = 4
 
 struct Game {
     engine: ptr
@@ -38,25 +66,63 @@ struct Game {
     lens: ptr               // *Lens
     bot: ptr                // *Bot
     army: ptr               // *Troops
+    fx: ptr                 // *Blasts
+    hud: ptr                // *Panels
+    menus: ptr              // *Menus
+    saves: ptr              // *Saves
+    noises: ptr             // *Noises
+    plan: ptr               // *Plan
+    setup: Setup
+    screen: int
     level: int
     real: float
     time: float
+    play_t: float           // seconds into the run, for a demo's steps
     scripted: bool
     autopilot: bool
     seed: int
     log: bool
+    ended: bool
+    skin: int
 }
 
 game_new() -> *Game {
     g = heap.new(Game)
-    g.level = core.env_int("KAIJU_LEVEL", 1) - 1
-    if g.level < 0 { g.level = 0 }
-    if g.level >= cities.CITIES { g.level = cities.CITIES - 1 }
+    g.level = debug.level()
     g.scripted = core.env_int("AE3D_FRAMES", 0) > 0
     g.autopilot = core.env_int("KAIJU_BOT", 0) != 0
-    g.seed = core.env_int("KAIJU_SEED", 1)
-    g.log = core.env_int("KAIJU_LOG", 0) != 0
+    g.seed = debug.seed()
+    g.log = debug.log()
+    g.setup = debug.from_env()
+    p = demos.plan(debug.demo())
+    g.plan = p as ptr
+    if p.number > 0 {
+        if p.level > 0 { g.level = p.level - 1 }
+        if p.bot { g.autopilot = true }
+        s = p.setup
+        if s.units != "" { g.setup.units = s.units }
+        if s.god { g.setup.god = true }
+        if s.fury { g.setup.fury = true }
+        if s.endless { g.setup.endless = true }
+        if s.charge >= 0.0 { g.setup.charge = s.charge }
+        if s.squash > 0 { g.setup.squash = s.squash }
+        if s.barrage { g.setup.barrage = true }
+        if s.still { g.setup.still = true }
+        if s.hp >= 0.0 { g.setup.hp = s.hp }
+        if s.has_yaw {
+            g.setup.has_yaw = true
+            g.setup.yaw = s.yaw
+        }
+    }
     return g
+}
+
+// The demo's "<frames> ENV=value" when asked (demo.sh); true: stop here.
+needs(g: *Game) -> bool {
+    p = g.plan as *Plan
+    if core.env_int("KAIJU_NEEDS", 0) == 0 || p.number == 0 { return false }
+    println(demos.needs(p))
+    return true
 }
 
 setup(g: *Game, e: *Engine) {
@@ -67,24 +133,264 @@ setup(g: *Game, e: *Engine) {
 }
 
 start(g: *Game, e: *Engine) {
+    sv = saves.load()
+    g.saves = sv as ptr
+    if core.env_int("KAIJU_DIFF", -1) >= 0 { sv.diff = core.env_int("KAIJU_DIFF", 1) }
+    g.skin = saves.skin(sv)
+    if core.env_int("KAIJU_SKIN", -1) >= 0 { g.skin = core.env_int("KAIJU_SKIN", 0) }
     g.mood = mood.mood(e) as ptr
     g.sky = skyline.build(e) as ptr
-    g.beast = monster.monster(e, core.env_int("KAIJU_SKIN", 0)) as ptr
+    g.beast = monster.monster(e, g.skin) as ptr
     g.lens = lens.lens_new() as ptr
-    g.army = troops.troops(e) as ptr
     g.bot = bot.bot_new(g.seed * 13 + 1) as ptr
-    begin(g, e, g.level)
+    g.army = troops.troops(e) as ptr
+    g.fx = blasts.blasts(e) as ptr
+    g.hud = panels.panels() as ptr
+    g.menus = menus.menus(e, sv) as ptr
+    g.noises = noises.noises(e) as ptr
+    p = g.plan as *Plan
+    if p.number > 0 { println("kaiju: demo ${p.number}: ${p.words}") }
+    first = debug.screen()
+    if p.screen != "" { first = p.screen }
+    hand = !g.scripted && core.env_int("KAIJU_LEVEL", 0) == 0 && p.number == 0 && !g.setup.endless
+    if first == "" && hand { first = "title" }
+    if first == "title" || first == "select" {
+        diorama(g, e)
+        if first == "select" {
+            menus.open_select(g.menus as *Menus, e)
+            g.screen = S_SELECT
+        }
+        return
+    }
+    begin(g, e, g.level, g.setup.endless)
+    w = g.run as *Run
+    if first == "win" {
+        k = 0
+        while k < list.size(w.objectives) {
+            o = world.objective_at(w, k)
+            o.prog = o.n
+            o.done = true
+            k = k + 1
+        }
+        w.obj_done = list.size(w.objectives)
+        w.best_combo = 21
+        w.time_left = w.time_left * 0.5
+        brute_land(w)
+        world.win(w, "CITY FLATTENED!")
+        w.end_t = 2.0
+    }
+    if first == "lose" {
+        brute_land(w)
+        p2 = world.brute(w)
+        p2.inv = 0.0
+        world.hurt(w, 500.0, p2.x + 5.0, p2.z, true)
+        w.end_t = 2.0
+    }
+    if first == "pause" {
+        brute_land(w)
+        pause(g, e)
+    }
 }
 
-begin(g: *Game, e: *Engine, lv: int) {
-    w = world.run_new(lv, 1, g.seed * 7919 + lv)
+brute_land(w: *Run) {
+    p = world.brute(w)
+    p.y = 0.0
+    p.vy = 0.0
+    p.grounded = true
+    p.intro = false
+}
+
+// The menus' diorama: the next city behind the title, the monster standing
+// in its plaza, the lens orbiting (R20).
+diorama(g: *Game, e: *Engine) {
+    sv = g.saves as *Saves
+    lv = saves.next_city(sv)
+    w = world.run_new(lv, sv.diff, g.seed * 7919 + lv)
     g.run = w as ptr
-    g.level = lv
+    brute_land(w)
+    lay_run(g, e, w)
+    g.screen = S_TITLE
+    menus.open_title(g.menus as *Menus, e)
+}
+
+lay_run(g: *Game, e: *Engine, w: *Run) {
     c = world.city(w)
     mood.sky(g.mood as *Mood, e, c.sky)
     skyline.lay(g.sky as *Skyline, w, e)
     (g.lens as *Lens).snap = true
-    if g.log { println("kaiju: city ${lv + 1} ${c.name}: ${w.total} blocks, target ${w.target}, ${w.time_left} s") }
+    blasts.clear_all(g.fx as *Blasts)
+    panels.reset(g.hud as *Panels)
+}
+
+// City lv (or ENDLESS) from its first second.
+begin(g: *Game, e: *Engine, lv: int, endless: bool) {
+    sv = g.saves as *Saves
+    w = world.run_new(lv, sv.diff, g.seed * 7919 + lv)
+    if endless { world.begin_endless(w) }
+    g.run = w as ptr
+    g.level = lv
+    g.ended = false
+    g.play_t = 0.0
+    if g.skin != saves.skin(sv) && !g.scripted {
+        g.skin = saves.skin(sv)
+        monster.paint_skin(g.beast as *Monster, g.skin)
+    }
+    lay_run(g, e, w)
+    apply(g, w)
+    menus.close_all(g.menus as *Menus, e)
+    g.screen = S_PLAY
+    c = world.city(w)
+    if g.log { println("kaiju: city ${lv + 1} ${c.name}: ${w.total} blocks, target ${w.target}, ${w.time_left} s, endless ${w.endless}") }
+}
+
+// What a debug start or a demo set up.
+apply(g: *Game, w: *Run) {
+    s = g.setup
+    p = world.brute(w)
+    b = world.breath(w)
+    if s.pos {
+        p.x = s.x
+        p.z = s.z
+    }
+    if s.has_yaw {
+        p.yaw = s.yaw
+        w.cam_yaw = s.yaw
+        w.cam_target = s.yaw
+    }
+    if s.hp >= 0.0 { p.hp = s.hp }
+    if s.charge >= 0.0 { b.charge = s.charge }
+    if s.rage >= 0.0 { w.rage = s.rage }
+    if s.fury {
+        w.rage = 100.0
+        _f = world.start_fury(w)
+    }
+    if s.breath {
+        b.charge = 100.0
+        b.on = true
+        b.latch = true
+    }
+    if s.wave > 0 { world.spawn_wave(w, s.wave - 1) }
+    if s.barrage {
+        w.barrage_every = 12.0
+        w.barrage_t = 0.5
+    }
+    if s.squash > 0 { squash(w, s.squash) }
+    if s.units != "" { place_units(w, s.units) }
+}
+
+// DBG.squash: the n blocks nearest the monster flattened.
+squash(w: *Run, n: int) {
+    p = world.brute(w)
+    k = 0
+    while k < n {
+        best = -1
+        bd = 1.0e9
+        j = 0
+        while j < list.size(w.blocks) {
+            b = world.block(w, j)
+            d = world.hypot(b.x - p.x, b.z - p.z)
+            if b.alive && d < bd {
+                bd = d
+                best = j
+            }
+            j = j + 1
+        }
+        if best >= 0 { world.damage_block(w, world.block(w, best), 1.0e6) }
+        k = k + 1
+    }
+}
+
+// The DBG warps: units put where the lens will see them.
+place_units(w: *Run, names: string) {
+    p = world.brute(w)
+    fx = sin(p.yaw)
+    fz = cos(p.yaw)
+    ps = string.split(names, ",")
+    k = 0
+    while k < string.array_size(ps) {
+        nm = string.array_get(ps, k)
+        side = ((k % 3) as float - 1.0) * 16.0
+        match nm {
+            "tank" -> {
+                world.spawn_tanks(w, 1)
+                t = list.get_raw(w.tanks, list.size(w.tanks) - 1) as *Tank
+                t.x = p.x + fx * 38.0 + fz * side
+                t.z = p.z + fz * 38.0 - fx * side
+                t.cool = 0.5
+            }
+            "heli" -> {
+                world.spawn_helis(w, 1)
+                h = list.get_raw(w.helis, list.size(w.helis) - 1) as *Heli
+                h.x = p.x + fx * 30.0 + fz * side
+                h.z = p.z + fz * 30.0 - fx * side
+                h.cool = 1.0
+            }
+            "jet" -> {
+                world.spawn_jets(w, 1)
+                j = list.get_raw(w.jets, list.size(w.jets) - 1) as *Jet
+                j.cool = 0.01
+            }
+            "silo" -> {
+                world.spawn_silos(w, 1)
+                s = list.get_raw(w.silos, list.size(w.silos) - 1) as *Silo
+                s.x = p.x + fx * 48.0 + fz * side
+                s.z = p.z + fz * 48.0 - fx * side
+                world.move_mark(s.mark, s.x, s.z)
+                s.cool = 1.5
+            }
+            "drone" -> {
+                world.spawn_drones(w, 1)
+                d = list.get_raw(w.drones, list.size(w.drones) - 1) as *Drone
+                d.x = p.x + fx * 26.0 + fz * side
+                d.z = p.z + fz * 26.0 - fx * side
+                d.cool = 1.0
+                w.drone_gate = 0.0
+            }
+            "blimp" -> {
+                world.spawn_blimps(w, 1)
+                b = list.get_raw(w.blimps, list.size(w.blimps) - 1) as *Blimp
+                b.x = p.x + 10.0
+                b.z = p.z + 6.0
+                b.ang = world.atan2_(b.z - p.z, b.x - p.x)
+                b.cool = 1.5
+            }
+            "worm" -> {
+                world.spawn_worms(w, 1, false)
+                o = list.get_raw(w.worms, list.size(w.worms) - 1) as *Worm
+                o.x = p.x + fx * 30.0 + fz * side
+                o.z = p.z + fz * 30.0 - fx * side
+            }
+            "titan" -> {
+                world.spawn_worms(w, 1, true)
+                o = list.get_raw(w.worms, list.size(w.worms) - 1) as *Worm
+                o.x = p.x + fx * 45.0
+                o.z = p.z + fz * 45.0
+            }
+            "mech" -> {
+                world.spawn_mech(w)
+                m = w.mech as *Mech
+                m.x = p.x + fx * 50.0 + fz * side
+                m.z = p.z + fz * 50.0 - fx * side
+                w.mech_at = -1.0
+            }
+            "hauler" -> {
+                world.spawn_haulers(w, 1)
+                c = list.get_raw(w.haulers, list.size(w.haulers) - 1) as *Hauler
+                c.x = p.x + fx * 62.0
+                c.z = p.z + fz * 62.0
+                c.yaw = p.yaw + 3.14159
+                c.cool = 2.0
+            }
+            _ -> { }
+        }
+        k = k + 1
+    }
+    string.array_free(ps)
+}
+
+pause(g: *Game, e: *Engine) {
+    g.screen = S_PAUSE
+    menus.open_pause(g.menus as *Menus, e, g.run as *Run)
 }
 
 asked(g: *Game, e: *Engine, rdt: float) -> Intent {
@@ -103,6 +409,7 @@ asked(g: *Game, e: *Engine, rdt: float) -> Intent {
         it.fury = input.pressed(keys, "fury")
     }
     if g.autopilot { it = bot.drive(g.bot as *Bot, g.run as *Run, rdt, it) }
+    it = demos.intent(g.plan as *Plan, g.play_t, it)
     return it
 }
 
@@ -110,35 +417,211 @@ frame(g: *Game, e: *Engine, delta: float) {
     rdt = delta
     if rdt > 0.05 { rdt = 0.05 }
     g.real = g.real + rdt
+    if !chosen(g, e) { return }
+    keys = engine.engine_input(e)
+    if !g.scripted {
+        if input.pressed(keys, "mute") {
+            ns = g.noises as *Noises
+            ns.muted = !ns.muted
+        }
+        if g.screen == S_PLAY && input.pressed(keys, "pause") {
+            pause(g, e)
+        } else if g.screen == S_PAUSE && input.pressed(keys, "pause") {
+            menus.close_all(g.menus as *Menus, e)
+            g.screen = S_PLAY
+        }
+        if (g.screen == S_END || g.screen == S_PAUSE || g.screen == S_PLAY) && input.pressed(keys, "again") { (g.menus as *Menus).want = menus.WANT_RETRY }
+        if input.pressed(keys, "enter") {
+            mn = g.menus as *Menus
+            if g.screen == S_TITLE || g.screen == S_SELECT {
+                mn.want = menus.WANT_CITY
+                mn.want_city = saves.next_city(g.saves as *Saves)
+            }
+            if g.screen == S_PAUSE { mn.want = menus.WANT_RESUME }
+            if g.screen == S_END {
+                w0 = g.run as *Run
+                if w0.won && !w0.endless && w0.lv < cities.CITIES - 1 { mn.want = menus.WANT_NEXT } else { mn.want = menus.WANT_RETRY }
+            }
+        }
+        if (g.menus as *Menus).want != menus.WANT_NONE {
+            if !chosen_now(g, e) { return }
+        }
+    }
     w = g.run as *Run
-    it = asked(g, e, rdt)
-    dt = rampage.step(w, it, rdt)
+    playing = g.screen == S_PLAY
+    dt = rdt
+    hold(g, w)
+    if playing && !w.won && !w.lost {
+        it = asked(g, e, rdt)
+        g.play_t = g.play_t + rdt
+        dt = rampage.step(w, it, rdt)
+    } else if g.screen == S_PAUSE {
+        dt = 0.0
+    } else if playing {
+        // the run has ended: the city keeps breathing until the card
+        dt = rampage.step(w, brute.intent_none(), rdt)
+    } else {
+        dt = rampage.idle(w, rdt)
+    }
     g.time = g.time + dt
+    ended(g, e, w)
     j = world.fx(w)
     v = g.lens as *Lens
-    lens.follow(v, w, rdt, juice.sway(j))
-    lens.apply(v, engine.engine_camera(e))
     m = g.beast as *Monster
-    monster.pose(m, w, g.time, dt, 0)
+    ending = 0
+    if g.screen == S_END {
+        ending = -1
+        if w.won { ending = 1 }
+    }
+    if g.screen == S_TITLE || g.screen == S_SELECT || g.screen == S_END {
+        lens.orbit(v, w, rdt, ending)
+    } else if g.screen == S_PLAY {
+        lens.follow(v, w, rdt, juice.sway(j))
+    }
+    lens.apply(v, engine.engine_camera(e))
+    monster.pose(m, w, g.time, rdt, ending)
     monster.draw(m, w, g.time)
     skyline.frame(g.sky as *Skyline, w)
     troops.draw(g.army as *Troops, w, g.time)
+    b = g.fx as *Blasts
+    blasts.frame(b, w, g.time, dt, g.screen != S_PAUSE)
     p = world.brute(w)
-    fx = 0.0
-    fz = 0.0
+    fxx = 0.0
+    fzz = 0.0
     nf = list.size(w.fires)
     if nf > 0 {
         f = list.get_raw(w.fires, ((g.time * 3.0) as int) % nf) as *Fire
-        fx = f.x
-        fz = f.z
+        fxx = f.x
+        fzz = f.z
     }
-    mood.frame(g.mood as *Mood, p.x, p.y, p.z, v.px, v.pz, fx, fz, nf, g.time, false)
+    mood.frame(g.mood as *Mood, p.x, p.y, p.z, v.px, v.pz, fxx, fzz, nf, g.time, g.screen != S_PLAY)
+    noises.frame(g.noises as *Noises, j, w, g.screen == S_PLAY && !w.won && !w.lost, rdt)
+    hp = g.hud as *Panels
+    panels.take(hp, j)
+    if g.screen == S_PLAY || g.screen == S_PAUSE { panels.draw(hp, e, w, b, rdt) }
     juice.settle(j, rdt)
     if g.log && ((g.real * 0.5) as int) != (((g.real - rdt) * 0.5) as int) {
-        println("  t=${g.real} kaiju ${p.x},${p.z} hp ${p.hp} flattened ${w.destroyed}/${w.target} money ${w.money} combo ${w.combo} time ${w.time_left} won ${w.won} lost ${w.lost}")
+        println("  t=${g.real} kaiju ${p.x},${p.z} hp ${p.hp} flattened ${w.destroyed}/${w.target} money ${w.money} combo ${w.combo} rage ${w.rage} charge ${world.breath(w).charge} time ${w.time_left} wave ${w.wave} end ${w.end_wave} army ${world.alive_tanks(w)}t ${world.alive_helis(w)}h ${world.alive_drones(w)}d ${world.alive_silos(w)}s screen ${g.screen}")
     }
     world.clear_blasts(w)
     juice.clear(j)
+}
+
+// The setup's standing orders, every frame: untouchable, the army still.
+hold(g: *Game, w: *Run) {
+    s = g.setup
+    p = world.brute(w)
+    if s.god {
+        p.inv = 1.0
+        if p.hp < 60.0 { p.hp = 60.0 }
+    }
+    if s.still {
+        w.fire_gate = 1.0e9
+        w.drone_gate = 1.0e9
+        k = 0
+        while k < list.size(w.worms) {
+            o = list.get_raw(w.worms, k) as *Worm
+            o.rise = 1.0
+            o.st = world.W_REAR
+            o.t = 0.0
+            k = k + 1
+        }
+    }
+}
+
+// The run's end, recorded once: the save told, the card up.
+ended(g: *Game, e: *Engine, w: *Run) {
+    if g.ended || g.screen != S_PLAY { return }
+    if !w.won && !w.lost { return }
+    wait = 0.9
+    if w.won { wait = 1.2 }
+    if w.end_t < wait { return }
+    g.ended = true
+    sv = g.saves as *Saves
+    prev = saves.best(sv, w.lv)
+    r = KitRecord { new_best: false, new_spare: false, beat_by: 0.0, stars_before: saves.total_stars(sv), stars_after: saves.total_stars(sv) }
+    eb = false
+    if w.endless {
+        eb = saves.record_endless(sv, w)
+    } else if w.won {
+        r = saves.record_win(sv, w)
+        t = rampage.tally(w)
+        ns = g.noises as *Noises
+        noises.play(ns, "win", 1.0)
+        k = 0
+        while k < t.stars {
+            noises.play(ns, "star", k as float)
+            k = k + 1
+        }
+    }
+    _s = saves.save(sv)
+    g.screen = S_END
+    menus.open_end(g.menus as *Menus, e, w, r, prev, eb)
+    if g.log {
+        t2 = rampage.tally(w)
+        println("kaiju: city ${w.lv + 1} ends: won ${w.won} stars ${t2.stars} score ${t2.score} money ${w.money} flattened ${w.destroyed}/${w.target} goals ${w.obj_done} wave ${w.end_wave} time ${w.time_left}")
+    }
+}
+
+// What the screens asked for; false when the frame should stop here.
+chosen(g: *Game, e: *Engine) -> bool {
+    menus.update(g.menus as *Menus, e)
+    return chosen_now(g, e)
+}
+
+chosen_now(g: *Game, e: *Engine) -> bool {
+    mn = g.menus as *Menus
+    want = mn.want
+    mn.want = menus.WANT_NONE
+    if menus.top_is(mn, e, 1) && g.screen == S_TITLE { g.screen = S_SELECT }
+    if menus.top_is(mn, e, 0) && g.screen == S_SELECT { g.screen = S_TITLE }
+    w = g.run as *Run
+    match want {
+        menus.WANT_CITY -> {
+            begin(g, e, mn.want_city, false)
+            return false
+        }
+        menus.WANT_ENDLESS -> {
+            begin(g, e, 0, true)
+            return false
+        }
+        menus.WANT_NEXT -> {
+            nx = w.lv + 1
+            if nx >= cities.CITIES {
+                diorama(g, e)
+                menus.open_select(mn, e)
+                g.screen = S_SELECT
+            } else {
+                begin(g, e, nx, false)
+            }
+            return false
+        }
+        menus.WANT_RETRY -> {
+            begin(g, e, w.lv, w.endless)
+            return false
+        }
+        menus.WANT_RESUME -> {
+            menus.close_all(mn, e)
+            g.screen = S_PLAY
+        }
+        menus.WANT_SELECT -> {
+            diorama(g, e)
+            menus.open_select(mn, e)
+            g.screen = S_SELECT
+            return false
+        }
+        menus.WANT_TITLE -> {
+            diorama(g, e)
+            return false
+        }
+        menus.WANT_QUIT -> {
+            _q = saves.save(g.saves as *Saves)
+            engine.engine_stop(e)
+            return false
+        }
+        _ -> { }
+    }
+    return true
 }
 
 finish(g: *Game, e: *Engine) {

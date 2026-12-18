@@ -1,0 +1,222 @@
+// kaiju.demos: scripted demos that play parts of the game without a
+// keyboard (KAIJU_DEMO=n), a table built in a block. Each names its city,
+// what is set up (units spawned by the monster, the monster untouchable,
+// fury or the breath on, endless), whether the autopilot plays, the screen
+// it opens on, its length, and timed actions (a walk, a leap and a slam, a
+// rush, the breath, a roar, fury). `demo.sh` and `coverage.sh` ask
+// KAIJU_NEEDS=1 for "<frames> ENV=value ...".
+//
+//     demo(5, "leap, then SLAM a corner") {
+//         city(1)  frames(300)
+//         walk(0.2, 1.4, 0.0, 1.0)     // from 0.2 s for 1.4 s: W
+//         leap(1.7)  slam(2.2)
+//     }
+
+import std.list
+import std.string
+import kaiju.world
+import kaiju.world (Run)
+import kaiju.brute
+import kaiju.brute (Intent)
+import kaiju.debug
+import kaiju.debug (Setup)
+
+const A_WALK = 1
+const A_LEAP = 2
+const A_RUSH = 3
+const A_BREATH = 4          // latched on, or off again
+const A_ROAR = 5
+const A_FURY = 6
+const A_HOLD = 7            // Space held (a higher leap)
+
+struct Step {
+    t: float
+    what: int
+    dur: float
+    ix: float
+    iz: float
+}
+
+struct Plan {
+    number: int
+    words: string
+    level: int              // 1-based; 0 the environment's
+    frames: int
+    bot: bool
+    screen: string
+    setup: Setup
+    steps: ptr              // list of *Step
+    fired: ptr              // list: the steps done (by index)
+}
+
+table_new() -> ptr { return list.new() }
+
+demo(_ctx: @into ptr, number: int, words: string) -> ptr {
+    p = heap.new(Plan)
+    p.number = number
+    p.words = words
+    p.frames = 600
+    p.screen = ""
+    p.setup = debug.setup_none()
+    p.steps = list.new()
+    list.add_raw(_ctx, p as ptr)
+    return p as ptr
+}
+
+
+city(_ctx: ptr, n: int) { (_ctx as *Plan).level = n }
+frames(_ctx: ptr, n: int) { (_ctx as *Plan).frames = n }
+bot(_ctx: ptr) { (_ctx as *Plan).bot = true }
+screen(_ctx: ptr, s: string) { (_ctx as *Plan).screen = s }
+units(_ctx: ptr, s: string) { (_ctx as *Plan).setup.units = s }
+god(_ctx: ptr) { (_ctx as *Plan).setup.god = true }
+fury(_ctx: ptr) { (_ctx as *Plan).setup.fury = true }
+endless(_ctx: ptr) { (_ctx as *Plan).setup.endless = true }
+charge(_ctx: ptr, v: float) { (_ctx as *Plan).setup.charge = v }
+squash(_ctx: ptr, n: int) { (_ctx as *Plan).setup.squash = n }
+barrage(_ctx: ptr) { (_ctx as *Plan).setup.barrage = true }
+still(_ctx: ptr) { (_ctx as *Plan).setup.still = true }
+hp(_ctx: ptr, v: float) { (_ctx as *Plan).setup.hp = v }
+facing(_ctx: ptr, yaw: float) {
+    p = (_ctx as *Plan)
+    p.setup.has_yaw = true
+    p.setup.yaw = yaw
+}
+
+step(_ctx: ptr, t: float, what: int, dur: float, ix: float, iz: float) {
+    s = heap.new(Step)
+    s.t = t
+    s.what = what
+    s.dur = dur
+    s.ix = ix
+    s.iz = iz
+    list.add_raw((_ctx as *Plan).steps, s as ptr)
+}
+
+walk(_ctx: ptr, t: float, dur: float, ix: float, iz: float) { step(_ctx, t, A_WALK, dur, ix, iz) }
+leap(_ctx: ptr, t: float) { step(_ctx, t, A_LEAP, 0.0, 0.0, 0.0) }
+slam(_ctx: ptr, t: float) { step(_ctx, t, A_LEAP, 0.0, 0.0, 0.0) }
+hold(_ctx: ptr, t: float, dur: float) { step(_ctx, t, A_HOLD, dur, 0.0, 0.0) }
+rush(_ctx: ptr, t: float) { step(_ctx, t, A_RUSH, 0.0, 0.0, 0.0) }
+breathe(_ctx: ptr, t: float) { step(_ctx, t, A_BREATH, 0.0, 0.0, 0.0) }
+roar(_ctx: ptr, t: float) { step(_ctx, t, A_ROAR, 0.0, 0.0, 0.0) }
+unleash(_ctx: ptr, t: float) { step(_ctx, t, A_FURY, 0.0, 0.0, 0.0) }
+
+book() -> ptr { return table_new() }
+
+var g_book: ptr = null
+
+build() -> ptr {
+    b = book() {
+        demo(1, "city 1 rampaged by the autopilot to its end") { city(1) bot() frames(4200) }
+        demo(2, "the drop-in: a 40 m monster lands in the plaza") { city(1) frames(70) }
+        demo(3, "lumber and trample: walking into the blocks") { city(1) god() walk(1.6, 6.0, 0.0, 1.0) walk(4.0, 1.5, 1.0, 1.0) frames(560) }
+        demo(4, "TRAMPLE RUSH through a block") { city(1) god() walk(1.6, 3.0, 0.0, 1.0) rush(2.2) frames(240) }
+        demo(5, "leap, held higher, then SLAM a corner") { city(1) god() walk(1.6, 2.0, 0.0, 1.0) leap(2.8) hold(2.8, 0.4) slam(3.4) frames(250) }
+        demo(6, "the ATOMIC BREATH auto-aimed down a street") { city(1) god() charge(100.0) breathe(1.8) frames(260) }
+        demo(7, "the ROAR flattens the crowd and the traffic") { city(14) god() walk(1.6, 1.0, 0.0, 1.0) roar(2.4) frames(200) }
+        demo(8, "KAIJU FURY: the meter full, E") { city(1) god() fury() walk(2.0, 5.0, 0.0, 1.0) frames(420) }
+        demo(9, "tanks paint the monster and fire") { city(2) god() units("tank,tank") frames(420) }
+        demo(10, "gunships circle and loose missiles") { city(3) god() units("heli,heli") frames(480) }
+        demo(11, "a jet swings round and dive-bombs") { city(3) god() units("jet") frames(560) }
+        demo(12, "an artillery silo marks the spot") { city(4) god() units("silo") frames(480) }
+        demo(13, "BOSS: the Mecha-Gorilla walks in") { city(9) god() units("mech") frames(600) }
+        demo(14, "hunter drones orbit and fire bursts") { city(12) god() units("drone,drone,drone") frames(600) }
+        demo(15, "a market day: the crowd panics") { city(14) god() walk(1.6, 5.0, 0.0, 1.0) frames(480) }
+        demo(16, "a war blimp drops a cluster bomb; a SKY SLAM") { city(15) god() units("blimp") leap(3.0) hold(3.0, 0.4) frames(420) }
+        demo(17, "an off-map barrage marks a zone and shells it") { city(15) god() barrage() frames(380) }
+        demo(18, "a Subterra worm rears and slams") { city(17) god() units("worm") frames(300) }
+        demo(19, "BOSS: the Subterra Titan") { city(19) god() units("titan") frames(360) }
+        demo(20, "a War Hauler fires its salvo") { city(20) god() units("hauler") frames(520) }
+        demo(21, "a dusk raid by the autopilot") { city(5) god() bot() frames(1500) }
+        demo(22, "Neon Night: the windows lit, by the autopilot") { city(7) god() bot() frames(1500) }
+        demo(23, "ENDLESS RAMPAGE: the first waves") { city(1) endless() god() bot() frames(2400) }
+        demo(24, "the title over the menu diorama") { city(1) screen("title") frames(240) }
+        demo(25, "the city select") { city(1) screen("select") frames(120) }
+        demo(26, "the pause card") { city(4) screen("pause") frames(160) }
+        demo(27, "a city won: the end card") { city(1) squash(60) screen("win") frames(260) }
+        demo(28, "a city lost: the army won") { city(8) screen("lose") frames(260) }
+        demo(29, "the last city, Iron Tide, by the autopilot") { city(22) god() bot() frames(2400) }
+        demo(30, "BLITZ: a mutator's clock and pay") { city(7) god() bot() frames(600) }
+        demo(31, "the rubble a block leaves: twenty flattened near") { city(1) squash(20) frames(260) }
+        demo(32, "a portrait of the army") { city(22) god() still() units("tank,heli,silo,drone,blimp,mech,hauler,worm") frames(120) }
+    }
+    return b
+}
+
+table() -> ptr {
+    if g_book == null { g_book = build() }
+    return g_book
+}
+
+count() -> int { return list.size(table()) }
+
+// Demo n, or an empty plan (number 0) for none.
+plan(n: int) -> *Plan {
+    t = table()
+    k = 0
+    while k < list.size(t) {
+        p = list.get_raw(t, k) as *Plan
+        if p.number == n {
+            p.fired = list.new()
+            return p
+        }
+        k = k + 1
+    }
+    p = heap.new(Plan)
+    p.screen = ""
+    p.words = ""
+    p.setup = debug.setup_none()
+    p.steps = list.new()
+    p.fired = list.new()
+    return p
+}
+
+// What the plan asks of a frame at `t` seconds into the run.
+intent(p: *Plan, t: float, it: Intent) -> Intent {
+    o = it
+    k = 0
+    while k < list.size(p.steps) {
+        s = list.get_raw(p.steps, k) as *Step
+        if s.what == A_WALK && t >= s.t && t < s.t + s.dur {
+            o.ix = s.ix
+            o.iz = s.iz
+        } else if s.what == A_HOLD && t >= s.t && t < s.t + s.dur {
+            o.leap_held = true
+        } else if t >= s.t && !done(p, k) {
+            mark_done(p, k)
+            if s.what == A_LEAP {
+                o.leap = true
+                o.leap_held = true
+            }
+            if s.what == A_RUSH { o.rush = true }
+            if s.what == A_BREATH { o.latch = true }
+            if s.what == A_ROAR { o.roar = true }
+            if s.what == A_FURY { o.fury = true }
+        }
+        k = k + 1
+    }
+    return o
+}
+
+struct Done {
+    k: int
+}
+
+done(p: *Plan, k: int) -> bool {
+    i = 0
+    while i < list.size(p.fired) {
+        if (list.get_raw(p.fired, i) as *Done).k == k { return true }
+        i = i + 1
+    }
+    return false
+}
+
+mark_done(p: *Plan, k: int) {
+    d = heap.new(Done)
+    d.k = k
+    list.add_raw(p.fired, d as ptr)
+}
+
+// "<frames> KAIJU_DEMO=n" for demo.sh and coverage.sh.
+needs(p: *Plan) -> string { return "${p.frames} KAIJU_DEMO=${p.number}" }

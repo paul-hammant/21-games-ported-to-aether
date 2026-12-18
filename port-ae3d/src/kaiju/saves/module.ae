@@ -1,0 +1,127 @@
+// kaiju.saves: the save (the original's localStorage 'kaiju_save2'): each
+// city's stars and best score, the furthest city open, the skin, and a
+// line of the game's own after kit.campaign's: the endless best and its
+// wave, the difficulty, the sound. KAIJU_SAVE names the file
+// (build/kaiju.save played by hand; none on a scripted run, so a shot
+// never writes one).
+//
+//     s = saves.load()
+//     saves.record_win(s, w)        // stars, best, the next city open
+//     saves.record_endless(s, w)
+//     saves.save(s)
+
+import std.fs
+import std.os
+import std.string
+import ae3d.core
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run)
+import kaiju.rampage
+import kaiju.rampage (Tally)
+
+struct Saves {
+    camp: ptr               // *KitCampaign
+    path: string
+    endless_best: int
+    endless_wave: int
+    diff: int               // 0 casual, 1 kaiju, 2 nightmare
+    sound: bool
+    all: bool               // KAIJU_ALL: everything open (#all)
+}
+
+save_path() -> string {
+    p = os.getenv("KAIJU_SAVE")
+    if p != null && p != "" { return p }
+    if core.env_int("AE3D_FRAMES", 0) > 0 { return "" }
+    return "build/kaiju.save"
+}
+
+fresh() -> *Saves {
+    s = heap.new(Saves)
+    s.camp = campaign.fresh("kaiju", cities.CITIES) as ptr
+    s.path = ""
+    s.diff = 1
+    s.sound = true
+    return s
+}
+
+load() -> *Saves {
+    s = fresh()
+    s.path = save_path()
+    s.all = core.env_int("KAIJU_ALL", 0) != 0
+    if s.path != "" {
+        text, err = fs.read(s.path)
+        if err == "" { read(s, text) }
+    }
+    return s
+}
+
+camp(s: *Saves) -> *KitCampaign { return s.camp as *KitCampaign }
+
+read(s: *Saves, text: string) {
+    _ok = campaign.read(camp(s), text)
+    lines = string.split(text, "\n")
+    k = 0
+    while k < string.array_size(lines) {
+        row = string.split(string.array_get(lines, k), " ")
+        if string.array_size(row) >= 5 && string.array_get(row, 0) == "endless" {
+            s.endless_best = campaign.number(row, 1)
+            s.endless_wave = campaign.number(row, 2)
+            s.diff = campaign.number(row, 3)
+            if s.diff < 0 || s.diff > 2 { s.diff = 1 }
+            s.sound = campaign.number(row, 4) != 0
+        }
+        string.array_free(row)
+        k = k + 1
+    }
+    string.array_free(lines)
+}
+
+write(s: *Saves) -> string {
+    snd = 0
+    if s.sound { snd = 1 }
+    return "${campaign.write(camp(s))}endless ${s.endless_best} ${s.endless_wave} ${s.diff} ${snd}\n"
+}
+
+save(s: *Saves) -> bool {
+    if s.path == "" { return false }
+    return fs.write(s.path, write(s)) == ""
+}
+
+stars(s: *Saves, i: int) -> int { return campaign.stars(camp(s), i) }
+best(s: *Saves, i: int) -> int { return campaign.best(camp(s), i) }
+total_stars(s: *Saves) -> int { return campaign.total_stars(camp(s)) }
+unlocked(s: *Saves, i: int) -> bool { return campaign.unlocked(camp(s), i, s.all) }
+skin(s: *Saves) -> int { return camp(s).skin }
+
+// R25 ONE CLICK TO PLAY: the next city not yet cleared.
+next_city(s: *Saves) -> int { return campaign.first_playable(camp(s), s.all) }
+
+// R14: endless opens at four stars.
+endless_open(s: *Saves) -> bool { return s.all || total_stars(s) >= cities.ENDLESS_NEED }
+
+skin_open(s: *Saves, k: int) -> bool { return s.all || total_stars(s) >= cities.skin_at(k).need }
+
+set_skin(s: *Saves, k: int) {
+    if skin_open(s, k) { camp(s).skin = k }
+}
+
+// A won city: its stars and best kept, the next opened.
+record_win(s: *Saves, w: *Run) -> KitRecord {
+    t = rampage.tally(w)
+    return campaign.record(camp(s), w.lv, t.stars, t.score, w.time_left, w.obj_done)
+}
+
+// An endless run over: its best score and wave kept (true: a new best).
+record_endless(s: *Saves, w: *Run) -> bool {
+    better = false
+    if w.money > s.endless_best {
+        s.endless_best = w.money
+        better = true
+    }
+    if w.end_wave > s.endless_wave { s.endless_wave = w.end_wave }
+    return better
+}

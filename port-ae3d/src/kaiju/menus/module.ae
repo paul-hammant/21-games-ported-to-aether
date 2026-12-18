@@ -1,0 +1,501 @@
+// kaiju.menus: the screens, as the engine's menus (ae3d.menu) on toy-box
+// glass. The title over the menu diorama (R25 ONE CLICK TO PLAY: the big
+// button drops you in the next city you have not cleared and names it;
+// R20's rank and what the next star buys; the monster's skin cards and the
+// difficulty as choices); the city select (22 cities and ENDLESS RAMPAGE at
+// the head of the list: each its sky, line, target and clock, its goals,
+// its mutator, its stars and best, a lock); the pause card; the end card
+// (a win's stars, destruction value, the share flattened, the best chain,
+// the time left, the furies, the goals, NEW BEST; a loss's how far and a
+// tip; endless's wave and medal).
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.menu
+import ae3d.menu (Menu, Scroll, MenuStack, Theme)
+import kit.campaign (KitRecord)
+import kaiju.cities
+import kaiju.cities (City, Goal, Mutator, Skin)
+import kaiju.world
+import kaiju.world (Run, Brute, Objective)
+import kaiju.rampage
+import kaiju.rampage (Tally)
+import kaiju.saves
+import kaiju.saves (Saves)
+
+const WANT_NONE = 0
+const WANT_CITY = 1         // want_city
+const WANT_ENDLESS = 2
+const WANT_RETRY = 3
+const WANT_NEXT = 4
+const WANT_RESUME = 5
+const WANT_SELECT = 6
+const WANT_TITLE = 7
+const WANT_QUIT = 8
+
+struct Id {
+    id: int
+}
+
+struct Menus {
+    saves: ptr              // *Saves
+    title: ptr
+    t_play: int
+    t_levels: int
+    t_endless: int
+    t_skin: int
+    t_diff: int
+    t_rank: int
+    t_next: int
+    t_quit: int
+    select: ptr
+    s_list: ptr
+    s_head: int
+    s_back: int
+    s_go: int
+    end: ptr
+    e_title: int
+    e_stars: int
+    e_lines: ptr
+    e_next: int
+    e_retry: int
+    e_select: int
+    pause: ptr
+    p_lines: ptr
+    p_resume: int
+    p_retry: int
+    p_select: int
+    p_quit: int
+    want: int
+    want_city: int
+}
+
+toy_theme() -> Theme {
+    return Theme {
+        dim_screen: hud.rgba(0.02, 0.03, 0.08, 0.45),
+        panel: hud.rgba(0.07, 0.09, 0.16, 0.92),
+        panel_line: hud.rgba(1.0, 0.85, 0.29, 1.0),
+        face: hud.rgba(0.95, 0.45, 0.10, 1.0),
+        face_hover: hud.rgba(1.0, 0.60, 0.20, 1.0),
+        face_down: hud.rgba(0.70, 0.30, 0.06, 1.0),
+        text: hud.rgba(1.0, 0.98, 0.92, 1.0),
+        text_dim: hud.rgba(0.72, 0.78, 0.88, 1.0),
+        accent: hud.rgba(1.0, 0.85, 0.29, 1.0),
+        field: hud.rgba(0.03, 0.04, 0.08, 1.0)
+    }
+}
+
+ink() -> Vec4 { return hud.rgba(1.0, 0.98, 0.92, 1.0) }
+dim() -> Vec4 { return hud.rgba(0.72, 0.78, 0.88, 1.0) }
+gold() -> Vec4 { return hud.rgba(1.0, 0.85, 0.29, 1.0) }
+green() -> Vec4 { return hud.rgba(0.49, 1.0, 0.54, 1.0) }
+violet() -> Vec4 { return hud.rgba(0.85, 0.62, 1.0, 1.0) }
+
+sky_colour(sky: int) -> Vec4 {
+    if sky == cities.DUSK { return hud.rgba(1.0, 0.54, 0.29, 1.0) }
+    if sky == cities.NIGHT { return hud.rgba(0.5, 0.85, 1.0, 1.0) }
+    return hud.rgba(1.0, 0.85, 0.29, 1.0)
+}
+
+stars_text(n: int) -> string {
+    match n {
+        1 -> { return "* - -" }
+        2 -> { return "* * -" }
+        3 -> { return "* * *" }
+        _ -> { return "- - -" }
+    }
+}
+
+// ── The city rows ──────────────────────────────────────────────────────
+
+goals_line(c: *City) -> string {
+    s = ""
+    k = 0
+    while k < cities.goal_count(c) {
+        g = cities.goal_at(c, k)
+        if s != "" { s = "${s} + " }
+        s = "${s}${cities.goal_short(g.kind)}"
+        if g.n > 1 { s = "${s} x${g.n}" }
+        k = k + 1
+    }
+    return s
+}
+
+army_line(c: *City) -> string {
+    s = ""
+    if c.tanks > 0 { s = "${s}${c.tanks} tank  " }
+    if c.silos > 0 { s = "${s}${c.silos} silo  " }
+    if c.jets > 0 { s = "${s}${c.jets} jet  " }
+    if c.helis > 0 { s = "${s}${c.helis} heli  " }
+    if c.drones > 0 { s = "${s}${c.drones} drone  " }
+    if c.blimps > 0 { s = "${s}${c.blimps} blimp  " }
+    if c.worms > 0 { s = "${s}${c.worms} worm  " }
+    if c.carriers > 0 { s = "${s}${c.carriers} hauler  " }
+    if c.mech > 0 { s = "${s}BOSS  " }
+    if c.titan > 0 { s = "${s}TITAN  " }
+    if c.barrage > 0.0 { s = "${s}BARRAGE" }
+    return s
+}
+
+draw_city_row(context: ptr, o: *Hud, row: int, x: float, y: float, w: float, h: float, state: int) {
+    m = context as *Menus
+    sv = m.saves as *Saves
+    s = hud.px(o, 1.0)
+    face = hud.rgba(0.10, 0.13, 0.22, 1.0)
+    if (state & menu.ROW_HOVERED) != 0 { face = hud.rgba(0.18, 0.22, 0.36, 1.0) }
+    hud.round_rect(o, x, y, w, h, 6.0 * s, face)
+    if (state & menu.ROW_SELECTED) != 0 && (state & menu.ROW_FOCUSED) != 0 { hud.rect_outline(o, x, y, w, h, 1.0 * s, gold()) }
+    if row == 0 {
+        // R14: the endless tile at the head of the list
+        open = saves.endless_open(sv)
+        hud.round_rect(o, x, y, 5.0 * s, h, 2.0 * s, hud.rgba(1.0, 0.48, 0.18, 1.0))
+        nc = ink()
+        if !open { nc = dim() }
+        _a = hud.text(o, x + 16.0 * s, y + 6.0 * s, 17.0 * s, "ENDLESS RAMPAGE", nc)
+        line = "Waves that never stop, a city that rebuilds"
+        if !open { line = "LOCKED - ${cities.ENDLESS_NEED} stars to unlock" }
+        _b = hud.text(o, x + 16.0 * s, y + 30.0 * s, 13.0 * s, line, dim())
+        md = cities.medal(sv.endless_wave)
+        best = "no run yet"
+        if sv.endless_best > 0 { best = "best \$${sv.endless_best} - wave ${sv.endless_wave}" }
+        if md != "" { best = "${best} - ${md}" }
+        _c = hud.text_box(o, x, y + 8.0 * s, w - 16.0 * s, 14.0 * s, best, gold(), hud.ALIGN_RIGHT)
+        return
+    }
+    i = row - 1
+    c = cities.at(i)
+    open = saves.unlocked(sv, i)
+    hud.round_rect(o, x, y, 5.0 * s, h, 2.0 * s, sky_colour(c.sky))
+    nc = ink()
+    if !open { nc = dim() }
+    name = "${i + 1}. ${c.name}"
+    if !open { name = "${name}  (locked)" }
+    _d = hud.text(o, x + 16.0 * s, y + 5.0 * s, 16.0 * s, name, nc)
+    tgt = (c.target * 100.0 + 0.5) as int
+    _e = hud.text(o, x + 16.0 * s, y + 26.0 * s, 13.0 * s, "${c.blurb} - flatten ${tgt}% in ${c.time as int}s", dim())
+    line = "GOALS: ${goals_line(c)}"
+    if c.mut != "" {
+        mu = cities.mutator_of(c.mut)
+        line = "${line}   MUTATOR: ${mu.name}"
+    }
+    _f = hud.text(o, x + 16.0 * s, y + 44.0 * s, 13.0 * s, line, green())
+    _g = hud.text_box(o, x, y + 5.0 * s, w - 16.0 * s, 17.0 * s, stars_text(saves.stars(sv, i)), gold(), hud.ALIGN_RIGHT)
+    b = saves.best(sv, i)
+    if b > 0 { _h = hud.text_box(o, x, y + 28.0 * s, w - 16.0 * s, 13.0 * s, "best \$${b}", gold(), hud.ALIGN_RIGHT) }
+}
+
+// ── Building them ──────────────────────────────────────────────────────
+
+lines(m: *Menu, n: int, y0: float, step: float, w: float) -> ptr {
+    out = list.new()
+    k = 0
+    while k < n {
+        idv = heap.new(Id)
+        idv.id = menu.label(m, "", hud.CENTRE, 0.0, y0 + (k as float) * step, w, step)
+        list.add_raw(out, idv as ptr)
+        k = k + 1
+    }
+    return out
+}
+
+line_id(l: ptr, k: int) -> int { return (list.get_raw(l, k) as *Id).id }
+
+set_lines(m: *Menu, l: ptr, words: ptr) {
+    k = 0
+    while k < list.size(l) {
+        t = ""
+        if k < list.size(words) {
+            got, _e = list.get_string(words, k)
+            t = got
+        }
+        menu.set_label(m, line_id(l, k), t)
+        k = k + 1
+    }
+}
+
+skin_names() -> string {
+    s = ""
+    k = 0
+    while k < cities.skin_count() {
+        sk = cities.skin_at(k)
+        if k > 0 { s = "${s}|" }
+        s = "${s}${sk.name}"
+        k = k + 1
+    }
+    return s
+}
+
+menus(e: *Engine, sv: *Saves) -> *Menus {
+    m = heap.new(Menus)
+    m.saves = sv as ptr
+    menu.set_theme(engine.engine_menus(e), toy_theme())
+
+    t = menu.menu_new("title")
+    menu.set_closable(t, false)
+    menu.set_panel(t, hud.CENTRE, 0.0, 200.0, 660.0, 300.0)
+    _t1 = menu.label(t, "KAIJU!  TOY CITY RAMPAGE", hud.CENTRE, 0.0, 74.0, 620.0, 44.0)
+    m.t_rank = menu.label(t, "", hud.CENTRE, 0.0, 108.0, 620.0, 25.0)
+    m.t_next = menu.label(t, "", hud.CENTRE, 0.0, 130.0, 620.0, 25.0)
+    m.t_play = menu.button(t, "", hud.CENTRE, 0.0, 172.0, 420.0, 48.0)
+    m.t_levels = menu.button(t, "LEVELS", hud.CENTRE, -140.0, 228.0, 130.0, 36.0)
+    m.t_endless = menu.button(t, "ENDLESS", hud.CENTRE, 0.0, 228.0, 130.0, 36.0)
+    m.t_quit = menu.button(t, "Quit", hud.CENTRE, 140.0, 228.0, 130.0, 36.0)
+    m.t_skin = menu.choice(t, "Monster", hud.CENTRE, -150.0, 274.0, 280.0, 30.0, skin_names(), saves.skin(sv))
+    m.t_diff = menu.choice(t, "Difficulty", hud.CENTRE, 150.0, 274.0, 280.0, 30.0, "CASUAL|KAIJU|NIGHTMARE", sv.diff)
+    _t2 = menu.label(t, "WASD lumber - SHIFT rush - SPACE leap, again to SLAM - F breath - Q roar - E fury", hud.CENTRE, 0.0, 312.0, 640.0, 24.0)
+    m.title = t as ptr
+
+    s = menu.menu_new("cities")
+    menu.set_panel(s, hud.CENTRE, 0.0, 0.0, 760.0, 660.0)
+    _s0 = menu.label(s, "CHOOSE A CITY TO FLATTEN", hud.CENTRE, 0.0, -300.0, 720.0, 34.0)
+    m.s_head = menu.label(s, "", hud.CENTRE, 0.0, -268.0, 720.0, 22.0)
+    m.s_list = menu.scroll_list(s, hud.CENTRE, 0.0, 8.0, 720.0, 520.0) {
+        rows(cities.CITIES + 1, 66.0)
+        gap(3.0)
+        draw_rows(draw_city_row, m as ptr)
+        scrollbar(6.0)
+        smooth(14.0)
+        start_row(1)
+    } as ptr
+    m.s_go = menu.button(s, "", hud.CENTRE, -130.0, 294.0, 360.0, 40.0)
+    m.s_back = menu.button(s, "Back", hud.CENTRE, 210.0, 294.0, 160.0, 40.0)
+    m.select = s as ptr
+
+    d = menu.menu_new("the end")
+    menu.set_closable(d, false)
+    menu.set_panel(d, hud.CENTRE, 0.0, 0.0, 640.0, 470.0)
+    m.e_title = menu.label(d, "", hud.CENTRE, 0.0, -196.0, 600.0, 44.0)
+    m.e_stars = menu.label(d, "", hud.CENTRE, 0.0, -152.0, 600.0, 36.0)
+    m.e_lines = lines(d, 9, -110.0, 24.0, 600.0)
+    m.e_next = menu.button(d, "", hud.CENTRE, -190.0, 196.0, 220.0, 40.0)
+    m.e_retry = menu.button(d, "Retry", hud.CENTRE, 40.0, 196.0, 160.0, 40.0)
+    m.e_select = menu.button(d, "Levels", hud.CENTRE, 220.0, 196.0, 140.0, 40.0)
+    m.end = d as ptr
+
+    p = menu.menu_new("paused")
+    menu.set_panel(p, hud.CENTRE, 0.0, 0.0, 560.0, 420.0)
+    _p0 = menu.label(p, "PAUSED", hud.CENTRE, 0.0, -180.0, 520.0, 34.0)
+    m.p_lines = lines(p, 7, -136.0, 24.0, 520.0)
+    m.p_resume = menu.button(p, "Resume", hud.CENTRE, -180.0, 156.0, 160.0, 38.0)
+    m.p_retry = menu.button(p, "Restart", hud.CENTRE, 0.0, 156.0, 160.0, 38.0)
+    m.p_select = menu.button(p, "Levels", hud.CENTRE, 180.0, 156.0, 160.0, 38.0)
+    m.p_quit = menu.button(p, "Quit", hud.CENTRE, 0.0, 108.0, 160.0, 32.0)
+    m.pause = p as ptr
+    return m
+}
+
+// ── Opening them ───────────────────────────────────────────────────────
+
+close_all(m: *Menus, e: *Engine) {
+    st = engine.engine_menus(e)
+    while menu.is_open(st) { _m = menu.pop(st) }
+}
+
+is_open(e: *Engine) -> bool { return menu.is_open(engine.engine_menus(e)) }
+
+open_title(m: *Menus, e: *Engine) {
+    close_all(m, e)
+    sv = m.saves as *Saves
+    t = m.title as *Menu
+    st = saves.total_stars(sv)
+    cleared = 0
+    k = 0
+    while k < cities.CITIES {
+        if saves.stars(sv, k) > 0 { cleared = cleared + 1 }
+        k = k + 1
+    }
+    head = "${cities.rank(st)}  -  ${st} / ${cities.CITIES * 3} stars  -  ${cleared} / ${cities.CITIES} cities"
+    md = cities.medal(sv.endless_wave)
+    if md != "" { head = "${head}  -  endless ${md}" }
+    menu.set_label(t, m.t_rank, head)
+    nxt = ""
+    to_rank = cities.to_next_rank(st)
+    if to_rank > 0 { nxt = "${to_rank} more stars to ${cities.rank(st + to_rank)}" } else { nxt = "MAX RANK" }
+    k = 0
+    while k < cities.skin_count() {
+        if !saves.skin_open(sv, k) {
+            nxt = "${nxt}  -  ${cities.skin_at(k).need - st} stars to the ${cities.skin_at(k).name} skin"
+            k = cities.skin_count()
+        }
+        k = k + 1
+    }
+    if !saves.endless_open(sv) { nxt = "${nxt}  -  ${cities.ENDLESS_NEED - st} to ENDLESS" }
+    menu.set_label(t, m.t_next, nxt)
+    i = saves.next_city(sv)
+    menu.set_label(t, m.t_play, "RAMPAGE CITY ${i + 1} - ${string.to_upper(cities.at(i).name)}")
+    menu.push(engine.engine_menus(e), t)
+    menu.set_focus(t, m.t_play)
+}
+
+open_select(m: *Menus, e: *Engine) {
+    close_all(m, e)
+    sv = m.saves as *Saves
+    s = m.select as *Menu
+    i = saves.next_city(sv)
+    menu.set_label(s, m.s_head, "${saves.total_stars(sv)} / ${cities.CITIES * 3} stars  -  ${cities.rank(saves.total_stars(sv))}")
+    menu.set_label(s, m.s_go, "PLAY CITY ${i + 1} - ${cities.at(i).name}")
+    menu.push(engine.engine_menus(e), s)
+    menu.set_focus(s, m.s_go)
+}
+
+// The card at a run's end.
+open_end(m: *Menus, e: *Engine, w: *Run, r: KitRecord, prev_best: int, endless_best: bool) {
+    close_all(m, e)
+    d = m.end as *Menu
+    sv = m.saves as *Saves
+    t = rampage.tally(w)
+    c = world.city(w)
+    p = world.brute(w)
+    ws = list.new()
+    goals = ""
+    k = 0
+    while k < list.size(w.objectives) {
+        o = world.objective_at(w, k)
+        mark = "x"
+        if o.done { mark = "v" }
+        goals = "${goals}${mark} ${cities.goal_short(o.kind)} ${world.mini(o.prog, o.n)}/${o.n}   "
+        k = k + 1
+    }
+    if w.endless {
+        menu.set_label(d, m.e_title, "RAMPAGE OVER")
+        menu.set_label(d, m.e_stars, "WAVE ${w.end_wave}")
+        _a = list.add(ws, "WRECKAGE SCORE \$${w.money}")
+        _b = list.add(ws, "WAVES SURVIVED ${w.end_wave}   -   CITIES REBUILT ${w.rebuilds}")
+        _c = list.add(ws, "BEST CHAIN x${world.max_int(1, w.best_combo)}")
+        md = cities.medal(w.end_wave)
+        if md != "" { _d = list.add(ws, "MEDAL: ${md}") }
+        if endless_best { _e = list.add(ws, "NEW BEST RUN") } else { _f = list.add(ws, "best \$${sv.endless_best} - wave ${sv.endless_wave}") }
+        _g = list.add(ws, "")
+        _h = list.add(ws, "Tip: FURY heals nothing - save it for the wave that corners you,")
+        _i = list.add(ws, "and keep SHIFT for the run away.")
+        menu.set_label(d, m.e_next, "")
+        menu.set_label(d, m.e_retry, "RUN IT AGAIN")
+    } else if w.won {
+        if t.all_goals { menu.set_label(d, m.e_title, "PERFECT RAMPAGE!") } else { menu.set_label(d, m.e_title, "CITY FLATTENED!") }
+        menu.set_label(d, m.e_stars, stars_text(t.stars))
+        _j = list.add(ws, "DESTRUCTION VALUE \$${t.score}")
+        _k = list.add(ws, "CITY FLATTENED ${t.flattened}%   -   BEST CHAIN x${world.max_int(1, w.best_combo)}")
+        _l = list.add(ws, "TIME LEFT ${t.left}s   -   FURIES UNLEASHED ${w.fury_n}")
+        _m = list.add(ws, "GOALS ${w.obj_done}/${list.size(w.objectives)}   ${goals}")
+        if r.new_best {
+            if prev_best > 0 { _n = list.add(ws, "NEW BEST SCORE - was \$${prev_best}") } else { _o = list.add(ws, "NEW BEST SCORE - first clear") }
+        } else {
+            _q = list.add(ws, "\$${w.money} wrecked + \$${t.bonus} bonuses - best \$${prev_best}")
+        }
+        _s = list.add(ws, "${c.name} - ${(c.target * 100.0 + 0.5) as int}% target reached with ${t.left}s to spare")
+        k = 0
+        while k < cities.skin_count() {
+            if campaign_earned(r, cities.skin_at(k).need) { _u = list.add(ws, "UNLOCKED: the ${cities.skin_at(k).name} skin") }
+            k = k + 1
+        }
+        if w.lv < cities.CITIES - 1 { menu.set_label(d, m.e_next, "NEXT: ${cities.at(w.lv + 1).name}") } else { menu.set_label(d, m.e_next, "ALL LEVELS DONE!") }
+        menu.set_label(d, m.e_retry, "Retry")
+    } else {
+        if p.hp <= 0.0 { menu.set_label(d, m.e_title, "THE ARMY WON...") } else { menu.set_label(d, m.e_title, "TIME UP!") }
+        menu.set_label(d, m.e_stars, "- - -")
+        _v = list.add(ws, "TARGET REACHED ${t.of_target}%   -   GOALS ${w.obj_done}/${list.size(w.objectives)}")
+        _w = list.add(ws, "BEST CHAIN x${world.max_int(1, w.best_combo)}   -   WRECKAGE \$${w.money}")
+        _x = list.add(ws, goals)
+        _y = list.add(ws, "")
+        _z = list.add(ws, "Tip: SHIFT rushes you straight through a block, and a slam")
+        _aa = list.add(ws, "where three buildings meet takes the whole corner.")
+        menu.set_label(d, m.e_next, "")
+        menu.set_label(d, m.e_retry, "Retry")
+    }
+    set_lines(d, m.e_lines, ws)
+    list.free(ws)
+    menu.push(engine.engine_menus(e), d)
+    if w.won && !w.endless && w.lv < cities.CITIES - 1 { menu.set_focus(d, m.e_next) } else { menu.set_focus(d, m.e_retry) }
+}
+
+campaign_earned(r: KitRecord, price: int) -> bool { return price > r.stars_before && price <= r.stars_after }
+
+open_pause(m: *Menus, e: *Engine, w: *Run) {
+    st = engine.engine_menus(e)
+    if menu.is_open(st) { return }
+    p = m.pause as *Menu
+    c = world.city(w)
+    ws = list.new()
+    if w.endless {
+        _a = list.add(ws, "ENDLESS RAMPAGE - wave ${w.end_wave}")
+    } else {
+        _b = list.add(ws, "${w.lv + 1}. ${c.name}")
+        _c = list.add(ws, c.blurb)
+        _d = list.add(ws, "flattened ${w.destroyed}/${w.target}   -   \$${w.money}   -   ${world.ceil_int(w.time_left)}s left")
+    }
+    k = 0
+    while k < list.size(w.objectives) {
+        o = world.objective_at(w, k)
+        mark = "-"
+        if o.done { mark = "v" }
+        _e = list.add(ws, "${mark}  ${cities.goal_words(o.kind)}  ${world.mini(o.prog, o.n)}/${o.n}")
+        k = k + 1
+    }
+    set_lines(p, m.p_lines, ws)
+    list.free(ws)
+    menu.push(st, p)
+    menu.set_focus(p, m.p_resume)
+}
+
+clicked(st: *MenuStack, m: *Menu, id: int) -> bool { return menu.top(st) == m && menu.activated(m, id) }
+
+// The frame's clicks: what the screens want.
+update(m: *Menus, e: *Engine) {
+    st = engine.engine_menus(e)
+    sv = m.saves as *Saves
+    m.want = WANT_NONE
+    t = m.title as *Menu
+    if menu.top(st) == t {
+        sk = menu.choice_index(t, m.t_skin)
+        if sk != saves.skin(sv) {
+            saves.set_skin(sv, sk)
+            if saves.skin(sv) != sk { menu.set_value(t, m.t_skin, saves.skin(sv) as float) }
+        }
+        sv.diff = menu.choice_index(t, m.t_diff)
+    }
+    if clicked(st, t, m.t_play) {
+        m.want = WANT_CITY
+        m.want_city = saves.next_city(sv)
+    }
+    if clicked(st, t, m.t_levels) { open_select(m, e) }
+    if clicked(st, t, m.t_endless) && saves.endless_open(sv) { m.want = WANT_ENDLESS }
+    if clicked(st, t, m.t_quit) { m.want = WANT_QUIT }
+    s = m.select as *Menu
+    if clicked(st, s, m.s_go) {
+        m.want = WANT_CITY
+        m.want_city = saves.next_city(sv)
+    }
+    if clicked(st, s, m.s_back) { open_title(m, e) }
+    if menu.top(st) == s {
+        picked = menu.picked(m.s_list as *Scroll)
+        if picked == 0 && saves.endless_open(sv) { m.want = WANT_ENDLESS }
+        if picked > 0 && saves.unlocked(sv, picked - 1) {
+            m.want = WANT_CITY
+            m.want_city = picked - 1
+        }
+    }
+    d = m.end as *Menu
+    if clicked(st, d, m.e_next) { m.want = WANT_NEXT }
+    if clicked(st, d, m.e_retry) { m.want = WANT_RETRY }
+    if clicked(st, d, m.e_select) { m.want = WANT_SELECT }
+    p = m.pause as *Menu
+    if clicked(st, p, m.p_resume) { m.want = WANT_RESUME }
+    if clicked(st, p, m.p_retry) { m.want = WANT_RETRY }
+    if clicked(st, p, m.p_select) { m.want = WANT_SELECT }
+    if clicked(st, p, m.p_quit) { m.want = WANT_QUIT }
+}
+
+top_is(m: *Menus, e: *Engine, which: int) -> bool {
+    st = engine.engine_menus(e)
+    q = m.title
+    match which {
+        1 -> { q = m.select }
+        2 -> { q = m.end }
+        3 -> { q = m.pause }
+        _ -> { }
+    }
+    return (menu.top(st) as ptr) == q
+}

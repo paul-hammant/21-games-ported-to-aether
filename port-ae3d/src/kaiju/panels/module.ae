@@ -1,0 +1,642 @@
+// kaiju.panels: the HUD, drawn with ae3d.hudvg (the original's DOM chips,
+// R15's slimming, R16's furniture): top left the city's plaque, its name,
+// the bonus goals with their ticks and counts and the mutator's line
+// (R19); top middle the flatten bar (the share of the target) and the
+// clock; top right the minimap (R17's instrument frame: the city's blocks,
+// the army's units, the monster's arrow, the goal); the money and the chain
+// chip; bottom left the vitals card (hide, stamina for the rush, the
+// breath's charge, the roar's chip); bottom middle the RAMPAGE meter and
+// FURY's burn, R24's call-to-action pill when it is full, R26's slam plate
+// in the air; the boss bars (the mech, the titan; R24's hauler bar); the
+// alert chip; the banner and the message line; the floating money and
+// words; the off-screen threat arrows with keep-out boxes (R26); R21's red
+// damage arc from the side a hit came from; the screen shock ring; the
+// white flash; FURY's heat at the frame's edges; the low-health pulse.
+//
+//     c = panels.panels()
+//     panels.take(c, fx)
+//     panels.draw(c, e, w, b, dt)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import ae3d.platform
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kaiju.cities
+import kaiju.cities (City, Mutator)
+import kaiju.world
+import kaiju.world (Run, Brute, Breath, Objective, Block, Tank, Heli, Silo, Drone, Blimp, Worm, Hauler, Mech)
+import kaiju.blasts
+import kaiju.blasts (Blasts)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern floor(x: float) -> float
+
+struct Word {
+    text: string
+    x: float
+    y: float
+    z: float
+    big: bool
+    t: float
+}
+
+struct Panels {
+    words: ptr              // list of *Word
+    banner: string
+    banner_sub: string
+    banner_t: float
+    msg: string
+    msg_t: float
+    msg_dur: float
+    clock: float
+    on: bool
+}
+
+panels() -> *Panels {
+    c = heap.new(Panels)
+    c.words = list.new()
+    c.banner = ""
+    c.banner_sub = ""
+    c.msg = ""
+    c.banner_t = 99.0
+    c.msg_t = 99.0
+    c.on = core.env_int("KAIJU_HUD", 1) != 0
+    return c
+}
+
+reset(c: *Panels) {
+    k = 0
+    while k < list.size(c.words) {
+        heap.free(list.get_raw(c.words, k) as *Word)
+        k = k + 1
+    }
+    list.clear(c.words)
+    c.banner_t = 99.0
+    c.msg_t = 99.0
+}
+
+// The frame's banners, messages and floating words.
+take(c: *Panels, fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BANNER {
+            c.banner = string.copy(ev.text)
+            c.banner_sub = string.copy(ev.sub)
+            c.banner_t = 0.0
+        } else if ev.kind == juice.TOAST {
+            c.msg = string.copy(ev.text)
+            c.msg_t = 0.0
+            c.msg_dur = ev.amount
+        } else if ev.kind == juice.POPUP {
+            w = heap.new(Word)
+            w.text = string.copy(ev.text)
+            w.x = ev.x
+            w.y = ev.y
+            w.z = ev.z
+            w.big = ev.tone == juice.GOOD
+            // R8: a hard cap; a small one gives way to a big one
+            if list.size(c.words) > 16 {
+                heap.free(list.get_raw(c.words, 0) as *Word)
+                list.remove(c.words, 0)
+            }
+            list.add_raw(c.words, w as ptr)
+        }
+        k = k + 1
+    }
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+ink(a: float) -> Vec4 { return hud.rgba(1.0, 0.98, 0.92, a) }
+dim(a: float) -> Vec4 { return hud.rgba(0.78, 0.82, 0.90, a) }
+gold(a: float) -> Vec4 { return hud.rgba(1.0, 0.85, 0.29, a) }
+glass(a: float) -> Vec4 { return hud.rgba(0.06, 0.08, 0.14, a) }
+rim(a: float) -> Vec4 { return hud.rgba(1.0, 1.0, 1.0, a) }
+green(a: float) -> Vec4 { return hud.rgba(0.49, 1.0, 0.54, a) }
+red(a: float) -> Vec4 { return hud.rgba(1.0, 0.33, 0.30, a) }
+cyan(a: float) -> Vec4 { return hud.rgba(0.42, 0.86, 1.0, a) }
+orange(a: float) -> Vec4 { return hud.rgba(1.0, 0.55, 0.18, a) }
+
+fade(t: float, dur: float) -> float {
+    if t < 0.12 { return t / 0.12 }
+    if t > dur - 0.4 { return world.maxf(0.0, (dur - t) / 0.4) }
+    return 1.0
+}
+
+cash(v: int) -> string {
+    s = "${v}"
+    if v >= 1000000 {
+        return "\$${v / 1000000},${pad3((v / 1000) % 1000)},${pad3(v % 1000)}"
+    }
+    if v >= 1000 { return "\$${v / 1000},${pad3(v % 1000)}" }
+    return "\$${s}"
+}
+
+pad3(v: int) -> string {
+    if v < 10 { return "00${v}" }
+    if v < 100 { return "0${v}" }
+    return "${v}"
+}
+
+clock_text(t: float) -> string {
+    s = world.ceil_int(world.maxf(0.0, t))
+    sec = s % 60
+    if sec < 10 { return "${s / 60}:0${sec}" }
+    return "${s / 60}:${sec}"
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+draw(c: *Panels, e: *Engine, w: *Run, b: *Blasts, dt: float) {
+    c.clock = c.clock + dt
+    c.banner_t = c.banner_t + dt
+    c.msg_t = c.msg_t + dt
+    k = list.size(c.words) - 1
+    while k >= 0 {
+        wd = list.get_raw(c.words, k) as *Word
+        wd.t = wd.t + dt
+        if wd.t > 1.1 {
+            heap.free(wd)
+            list.remove(c.words, k)
+        }
+        k = k - 1
+    }
+    if !c.on { return }
+    ui = engine.engine_hud(e)
+    sk = hud.scale(ui)
+    win = engine.engine_window(e)
+    fbw = platform.window_fb_width(win)
+    fbh = platform.window_fb_height(win)
+    sw = (fbw as float) / sk
+    sh = (fbh as float) / sk
+    cam = engine.engine_camera(e)
+    p = world.brute(w)
+    br = world.breath(w)
+    city = world.city(w)
+    title = "${w.lv + 1}. ${city.name}"
+    if w.endless { title = "ENDLESS RAMPAGE" }
+    flat_k = world.clampf((w.destroyed as float) / world.maxf(1.0, w.target as float), 0.0, 1.0)
+    time_lbl = "TIME"
+    if w.endless { time_lbl = "NEXT WAVE" }
+    low_time = !w.endless && w.time_left < 15.0
+    banner_a = 0.0
+    if c.banner_t < 2.2 { banner_a = fade(c.banner_t, 2.2) }
+    msg_a = 0.0
+    if c.msg_t < c.msg_dur { msg_a = fade(c.msg_t, c.msg_dur) }
+    hp_k = world.clampf(p.hp / 100.0, 0.0, 1.0)
+    st_k = world.clampf(p.stam / 100.0, 0.0, 1.0)
+    ch_k = world.clampf(br.charge / 100.0, 0.0, 1.0)
+    rage_k = world.clampf(w.rage / 100.0, 0.0, 1.0)
+    fury = w.fury_t > 0.0
+    full = w.rage >= 100.0 && !fury
+    airborne = !p.grounded && !p.slamming && !p.dead
+    slam_k = world.clampf(p.air_time / 0.5, 0.0, 1.0)
+    nobj = list.size(w.objectives)
+    mut = w.mut as *Mutator
+    plaque_h = 52.0 + 24.0 * (nobj as float)
+    if mut != null { plaque_h = plaque_h + 24.0 }
+    boss_k = -1.0
+    boss_name = ""
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        boss_k = world.clampf(m.hp / m.max_hp, 0.0, 1.0)
+        boss_name = "MECHA-GORILLA MK.II"
+        if m.phase2 { boss_name = "MECHA-GORILLA MK.II - OVERDRIVE" }
+    }
+    wk = 0
+    while wk < list.size(w.worms) {
+        o = list.get_raw(w.worms, wk) as *Worm
+        if o.boss && !o.dead && o.st != world.W_BURROW {
+            boss_k = world.clampf(o.hp / o.max_hp, 0.0, 1.0)
+            boss_name = "SUBTERRA TITAN"
+        }
+        wk = wk + 1
+    }
+    // R24: the nearest hauler within 132 m has a bar of its own
+    haul_k = -1.0
+    haul_d = 1.0e9
+    hk = 0
+    while hk < list.size(w.haulers) {
+        hl = list.get_raw(w.haulers, hk) as *Hauler
+        if !hl.dead {
+            d = world.hypot(hl.x - p.x, hl.z - p.z)
+            if d < haul_d {
+                haul_d = d
+                haul_k = world.clampf(hl.hp / hl.max_hp, 0.0, 1.0)
+            }
+        }
+        hk = hk + 1
+    }
+    if haul_d > 132.0 { haul_k = -1.0 }
+    shock_a = 0.0
+    if b.shock > 0.0 { shock_a = b.shock / 0.6 }
+    hudvg.draw(ui) {
+        group() {
+            scale(sk, sk)
+            // FURY's heat at the edges; the low-health pulse; a hit's flash
+            if fury {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(120.0, hud.rgba(1.0, 0.42, 0.08, 0.32 + 0.08 * sin(c.clock * 8.0)))
+                    feather(200.0)
+                }
+            }
+            if p.hp < 38.0 && !p.dead {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                    stroke(90.0, hud.rgba(0.7, 0.04, 0.04, 0.22 + 0.14 * sin(c.clock * 7.0)))
+                    feather(150.0)
+                }
+            }
+            if b.flash > 0.01 { panel(0.0, 0.0, sw, sh) { fill(hud.rgba(1.0, 1.0, 1.0, world.minf(0.6, b.flash))) } }
+            // R21: the red arc from where a hit came
+            if b.hurt_t > 0.0 {
+                a = b.hurt_from - (world.atan2_(w.cam_x - p.x, w.cam_z - p.z) + 3.14159)
+                ax = sw * 0.5 - sin(a) * sh * 0.36
+                ay = sh * 0.5 - cos(a) * sh * 0.36
+                circle(ax, ay, 46.0) {
+                    fill(hud.rgba(1.0, 0.1, 0.05, 0.0))
+                    stroke(10.0, red(b.hurt_t / 0.42 * 0.9))
+                }
+            }
+            // R21: a screen-space shock ring that reads on any sky
+            if shock_a > 0.01 {
+                r = (1.0 - shock_a) * sh * 0.45 * b.shock_scale + 30.0
+                circle(sw * 0.5, sh * 0.55, r) {
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.0))
+                    stroke(8.0 * shock_a + 2.0, hud.rgba(1.0, 0.95, 0.8, shock_a * 0.7))
+                }
+            }
+            // the city's plaque and its goals, top left
+            panel(16.0, 16.0, 380.0, plaque_h) {
+                radius(10.0)
+                fill(glass(0.66))
+                stroke(1.0, rim(0.22))
+                text(14.0, 10.0, 18.0, title) { colour(gold(1.0)) }
+                ok = 0
+                while ok < nobj {
+                    ob = world.objective_at(w, ok)
+                    oy = 40.0 + (ok as float) * 24.0
+                    words = cities.goal_words(ob.kind)
+                    if ob.n > 1 { words = "${words}  ${world.mini(ob.prog, ob.n)}/${ob.n}" }
+                    if ob.done {
+                        circle(24.0, oy + 8.0, 7.0) { fill(green(1.0)) }
+                        text(38.0, oy, 14.5, words) { colour(green(1.0)) }
+                    } else {
+                        circle(24.0, oy + 8.0, 7.0) {
+                            fill(hud.rgba(0.0, 0.0, 0.0, 0.3))
+                            stroke(2.0, ink(0.8))
+                        }
+                        text(38.0, oy, 14.5, words) { colour(ink(0.95)) }
+                    }
+                    ok = ok + 1
+                }
+                if mut != null {
+                    text(14.0, 40.0 + (nobj as float) * 24.0, 14.5, "MUTATOR: ${mut.name}") { colour(hud.rgba(0.85, 0.62, 1.0, 1.0)) }
+                }
+            }
+            // the flatten bar and the clock, top middle
+            panel(sw * 0.5 - 190.0, 16.0, 380.0, 62.0) {
+                radius(10.0)
+                fill(glass(0.66))
+                stroke(1.0, rim(0.22))
+                if w.endless {
+                    text(14.0, 9.0, 14.5, "WAVE ${w.end_wave}   -   CITIES REBUILT ${w.rebuilds}") { colour(ink(0.95)) }
+                } else {
+                    pct = (flat_k * 100.0 + 0.5) as int
+                    text(14.0, 9.0, 14.5, "FLATTENED ${w.destroyed} / ${w.target}") { colour(ink(0.95)) }
+                    text(252.0, 9.0, 14.5, "${pct}%") { right() colour(gold(1.0)) }
+                    panel(14.0, 32.0, 240.0, 14.0) {
+                        radius(7.0)
+                        fill(hud.rgba(0.0, 0.0, 0.0, 0.5))
+                    }
+                    panel(14.0, 32.0, 240.0 * flat_k, 14.0) {
+                        radius(7.0)
+                        if w.target_done { fill(green(1.0)) } else { fill(orange(1.0)) }
+                    }
+                }
+                text(318.0, 8.0, 14.5, time_lbl) { centre() colour(dim(1.0)) }
+                tc = ink(1.0)
+                if low_time && sin(c.clock * 10.0) > 0.0 { tc = red(1.0) }
+                text(318.0, 24.0, 26.0, clock_text(w.time_left)) { centre() colour(tc) }
+            }
+            // money and the chain, under the minimap
+            text(sw - 20.0, 204.0, 28.0, cash(w.money)) { right() colour(gold(1.0)) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+            if w.combo >= 2 {
+                pc = ((world.combo_mul(w) - 1.0) * 100.0 + 0.5) as int
+                panel(sw - 180.0, 240.0, 160.0, 40.0) {
+                    radius(20.0)
+                    fill(hud.rgba(0.95, 0.45, 0.1, 0.88))
+                    text(16.0, 8.0, 21.0, "x${w.combo}") { colour(ink(1.0)) }
+                    text(146.0, 12.0, 14.0, "+${pc}% \$") { right() colour(ink(1.0)) }
+                }
+            }
+            if w.alert > 0 && !w.endless {
+                text(sw * 0.5, 86.0, 14.5, "ALERT LEVEL ${w.alert}   -   WAVE ${w.wave}/${world.wave_count(w)}") { centre() colour(red(0.9)) outline(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+            }
+            // the vitals card, bottom left
+            panel(16.0, sh - 128.0, 300.0, 112.0) {
+                radius(10.0)
+                fill(glass(0.66))
+                stroke(1.0, rim(0.22))
+                text(14.0, 9.0, 14.5, "HIDE") { colour(dim(1.0)) }
+                panel(84.0, 11.0, 200.0, 12.0) {
+                    radius(6.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.5))
+                }
+                panel(84.0, 11.0, 200.0 * hp_k, 12.0) {
+                    radius(6.0)
+                    if hp_k < 0.38 { fill(red(1.0)) } else { fill(green(1.0)) }
+                }
+                text(14.0, 33.0, 14.5, "RUSH") { colour(dim(1.0)) }
+                panel(84.0, 35.0, 200.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.5))
+                }
+                panel(84.0, 35.0, 200.0 * st_k, 10.0) {
+                    radius(5.0)
+                    if p.stam >= world.DASH_COST { fill(hud.rgba(1.0, 0.9, 0.55, 1.0)) } else { fill(hud.rgba(0.55, 0.5, 0.4, 1.0)) }
+                }
+                text(14.0, 55.0, 14.5, "BREATH") { colour(dim(1.0)) }
+                panel(84.0, 57.0, 200.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.5))
+                }
+                panel(84.0, 57.0, 200.0 * ch_k, 10.0) {
+                    radius(5.0)
+                    if br.on { fill(hud.rgba(0.75, 0.95, 1.0, 1.0)) } else { fill(cyan(1.0)) }
+                }
+                if br.roar_cd > 0.0 {
+                    text(14.0, 80.0, 14.0, "ROAR  Q   ${world.ceil_int(br.roar_cd)}s") { colour(dim(0.9)) }
+                } else {
+                    text(14.0, 80.0, 14.0, "ROAR  Q   READY") { colour(gold(1.0)) }
+                }
+                text(286.0, 80.0, 14.0, "F BREATH") { right() colour(cyan(0.9)) }
+            }
+            // the RAMPAGE meter, FURY's burn, bottom middle
+            panel(sw * 0.5 - 170.0, sh - 56.0, 340.0, 40.0) {
+                radius(10.0)
+                fill(glass(0.66))
+                stroke(1.0, rim(0.22))
+                lbl = "RAMPAGE ${(rage_k * 100.0 + 0.5) as int}%"
+                if fury { lbl = "FURY ${world.ceil_int(w.fury_t)}s" }
+                text(14.0, 11.0, 14.0, lbl) { colour(gold(1.0)) }
+                panel(150.0, 15.0, 176.0, 12.0) {
+                    radius(6.0)
+                    fill(hud.rgba(0.0, 0.0, 0.0, 0.5))
+                }
+                panel(150.0, 15.0, 176.0 * rage_k, 12.0) {
+                    radius(6.0)
+                    if fury || full { fill(hud.rgba(1.0, 0.42 + 0.2 * sin(c.clock * 12.0), 0.08, 1.0)) } else { fill(hud.rgba(0.95, 0.66, 0.2, 1.0)) }
+                }
+            }
+            // R24: the call to action when FURY is there for the taking
+            if full {
+                panel(sw * 0.5 - 150.0, sh - 104.0, 300.0, 36.0) {
+                    radius(18.0)
+                    fill(hud.rgba(1.0, 0.45, 0.05, 0.75 + 0.2 * sin(c.clock * 9.0)))
+                    text(150.0, 8.0, 18.0, "PRESS E - KAIJU FURY") { centre() colour(ink(1.0)) }
+                }
+            }
+            // R26: the slam plate, the charge filling behind its words
+            if airborne && !full {
+                panel(sw * 0.5 - 118.0, sh - 104.0, 236.0, 30.0) {
+                    radius(15.0)
+                    fill(hud.rgba(0.2, 0.06, 0.02, 0.75))
+                    panel(0.0, 0.0, 236.0 * slam_k, 30.0) {
+                        radius(15.0)
+                        fill(hud.rgba(1.0, 0.45, 0.2, 0.9))
+                    }
+                    text(118.0, 6.0, 15.0, "SPACE = SLAM DOWN") { centre() colour(ink(1.0)) }
+                }
+            }
+            // the boss's bar
+            if boss_k >= 0.0 {
+                panel(sw * 0.5 - 260.0, 100.0, 520.0, 42.0) {
+                    radius(8.0)
+                    fill(glass(0.8))
+                    stroke(1.0, red(0.6))
+                    text(260.0, 5.0, 14.5, boss_name) { centre() colour(red(1.0)) }
+                    panel(14.0, 26.0, 492.0, 9.0) {
+                        radius(4.5)
+                        fill(hud.rgba(0.0, 0.0, 0.0, 0.7))
+                    }
+                    panel(14.0, 26.0, 492.0 * boss_k, 9.0) {
+                        radius(4.5)
+                        fill(hud.rgba(0.95, 0.22, 0.2, 1.0))
+                    }
+                }
+            }
+            if haul_k >= 0.0 {
+                by = 100.0
+                if boss_k >= 0.0 { by = 148.0 }
+                panel(sw * 0.5 - 200.0, by, 400.0, 36.0) {
+                    radius(8.0)
+                    fill(glass(0.8))
+                    stroke(1.0, orange(0.6))
+                    text(200.0, 4.0, 14.5, "WAR HAULER - ${(haul_d + 0.5) as int} M") { centre() colour(orange(1.0)) }
+                    panel(12.0, 23.0, 376.0, 7.0) {
+                        radius(3.5)
+                        fill(hud.rgba(0.0, 0.0, 0.0, 0.7))
+                    }
+                    panel(12.0, 23.0, 376.0 * haul_k, 7.0) {
+                        radius(3.5)
+                        fill(orange(1.0))
+                    }
+                }
+            }
+            // the banner and the message line
+            if banner_a > 0.01 {
+                text(sw * 0.5, sh * 0.24, 40.0, c.banner) { centre() colour(gold(banner_a)) outline(3.0, hud.rgba(0.0, 0.0, 0.0, banner_a * 0.6)) }
+                if c.banner_sub != "" { text(sw * 0.5, sh * 0.24 + 50.0, 16.0, string.to_upper(c.banner_sub)) { centre() colour(ink(banner_a * 0.9)) outline(2.0, hud.rgba(0.0, 0.0, 0.0, banner_a * 0.5)) } }
+            }
+            if msg_a > 0.01 {
+                mw = hud.measure_width(ui, c.msg, 17.0 * sk) / sk + 44.0
+                panel(sw * 0.5 - mw * 0.5, sh * 0.34, mw, 34.0) {
+                    radius(17.0)
+                    fill(glass(0.6 * msg_a))
+                    text(mw * 0.5, 7.0, 17.0, c.msg) { centre() colour(ink(msg_a)) }
+                }
+            }
+            // the floating words: R26 big ones lifted above the head, not thrown sideways
+            fk = 0
+            while fk < list.size(c.words) {
+                wd = list.get_raw(c.words, fk) as *Word
+                sp = core.camera_world_to_screen(cam, core.vec3(wd.x, wd.y + (1.1 - (1.1 - wd.t)) * 6.0, wd.z), fbw, fbh)
+                if sp.w > 0.01 {
+                    a = world.minf(1.0, (1.1 - wd.t) * 2.0)
+                    size = 15.0
+                    col = gold(a)
+                    if wd.big {
+                        size = 24.0
+                        col = ink(a)
+                    }
+                    wx = world.clampf(sp.x / sk, 60.0, sw - 60.0)
+                    wy = world.clampf(sp.y / sk, 150.0, sh - 150.0)
+                    text(wx, wy, size, wd.text) { centre() colour(col) outline(2.0, hud.rgba(0.0, 0.0, 0.0, a * 0.75)) }
+                }
+                fk = fk + 1
+            }
+        }
+    }
+    minimap(ui, sk, sw, w, c.clock)
+    arrows(ui, sk, sw, sh, cam, fbw, fbh, w)
+}
+
+// R17: the instrument-frame minimap, 170 points across, north up, the city
+// a grid of its blocks; the army in red, the monster's arrow in gold.
+minimap(ui: *Hud, sk: float, sw: float, w: *Run, clock: float) {
+    size = 170.0
+    x0 = sw - size - 18.0
+    y0 = 16.0
+    p = world.brute(w)
+    sc = size / (world.CITY * 2.0 + 20.0)
+    hudvg.draw(ui) {
+        group() {
+            scale(sk, sk)
+            panel(x0 - 4.0, y0 - 4.0, size + 8.0, size + 8.0) {
+                radius(12.0)
+                fill(hud.rgba(0.05, 0.07, 0.12, 0.8))
+                stroke(2.0, hud.rgba(0.8, 0.85, 0.95, 0.5))
+            }
+            k = 0
+            while k < list.size(w.blocks) {
+                b = world.block(w, k)
+                bx = x0 + size * 0.5 + b.x * sc
+                by = y0 + size * 0.5 + b.z * sc
+                if b.alive {
+                    panel(bx - b.w * sc * 0.5, by - b.d * sc * 0.5, b.w * sc, b.d * sc) { fill(hud.rgba(0.72, 0.76, 0.86, 0.85)) }
+                } else {
+                    panel(bx - b.w * sc * 0.4, by - b.d * sc * 0.4, b.w * sc * 0.8, b.d * sc * 0.8) { fill(hud.rgba(0.35, 0.3, 0.26, 0.7)) }
+                }
+                k = k + 1
+            }
+            k = 0
+            while k < list.size(w.tanks) {
+                t = list.get_raw(w.tanks, k) as *Tank
+                if !t.dead { circle(x0 + size * 0.5 + t.x * sc, y0 + size * 0.5 + t.z * sc, 3.0) { fill(red(1.0)) } }
+                k = k + 1
+            }
+            k = 0
+            while k < list.size(w.silos) {
+                s = list.get_raw(w.silos, k) as *Silo
+                if !s.dead { circle(x0 + size * 0.5 + s.x * sc, y0 + size * 0.5 + s.z * sc, 4.0) { fill(orange(1.0)) } }
+                k = k + 1
+            }
+            k = 0
+            while k < list.size(w.helis) {
+                h = list.get_raw(w.helis, k) as *Heli
+                if !h.dead { circle(x0 + size * 0.5 + h.x * sc, y0 + size * 0.5 + h.z * sc, 2.5) { fill(hud.rgba(1.0, 0.6, 0.6, 1.0)) } }
+                k = k + 1
+            }
+            k = 0
+            while k < list.size(w.haulers) {
+                c = list.get_raw(w.haulers, k) as *Hauler
+                if !c.dead { circle(x0 + size * 0.5 + c.x * sc, y0 + size * 0.5 + c.z * sc, 5.0) { fill(orange(1.0)) } }
+                k = k + 1
+            }
+            k = 0
+            while k < list.size(w.worms) {
+                o = list.get_raw(w.worms, k) as *Worm
+                if !o.dead { circle(x0 + size * 0.5 + o.x * sc, y0 + size * 0.5 + o.z * sc, 3.5) { fill(hud.rgba(0.85, 0.55, 1.0, 1.0)) } }
+                k = k + 1
+            }
+            if world.mech_alive(w) {
+                m = w.mech as *Mech
+                circle(x0 + size * 0.5 + m.x * sc, y0 + size * 0.5 + m.z * sc, 5.5) { fill(red(1.0)) }
+            }
+            px = x0 + size * 0.5 + p.x * sc
+            py = y0 + size * 0.5 + p.z * sc
+            fx = sin(p.yaw)
+            fz = cos(p.yaw)
+            polygon() {
+                point(px + fx * 8.0, py + fz * 8.0)
+                point(px - fz * 5.0 - fx * 4.0, py + fx * 5.0 - fz * 4.0)
+                point(px + fz * 5.0 - fx * 4.0, py - fx * 5.0 - fz * 4.0)
+                fill(gold(1.0))
+            }
+        }
+    }
+}
+
+// R14/R26: threat arrows at the frame's edge for what is shooting from off
+// screen, kept out of the HUD's boxes.
+arrows(ui: *Hud, sk: float, sw: float, sh: float, cam: *Camera, fbw: int, fbh: int, w: *Run) {
+    p = world.brute(w)
+    if p.dead || w.won || w.lost { return }
+    hudvg.draw(ui) {
+        group() {
+            scale(sk, sk)
+            k = 0
+            n = list.size(w.tanks) + list.size(w.silos) + list.size(w.haulers) + 1
+            while k < n {
+                x = 0.0
+                z = 0.0
+                live = false
+                hot = false
+                if k < list.size(w.tanks) {
+                    t = list.get_raw(w.tanks, k) as *Tank
+                    live = !t.dead
+                    x = t.x
+                    z = t.z
+                    hot = t.mode == world.TK_AIM
+                } else if k < list.size(w.tanks) + list.size(w.silos) {
+                    s = list.get_raw(w.silos, k - list.size(w.tanks)) as *Silo
+                    live = !s.dead
+                    x = s.x
+                    z = s.z
+                    hot = s.cool < 1.2
+                } else if k < n - 1 {
+                    c = list.get_raw(w.haulers, k - list.size(w.tanks) - list.size(w.silos)) as *Hauler
+                    live = !c.dead
+                    x = c.x
+                    z = c.z
+                } else if world.mech_alive(w) {
+                    m = w.mech as *Mech
+                    live = true
+                    x = m.x
+                    z = m.z
+                    hot = true
+                }
+                if live {
+                    sp = core.camera_world_to_screen(cam, core.vec3(x, 3.0, z), fbw, fbh)
+                    qx = sp.x / sk
+                    qy = sp.y / sk
+                    off = sp.w <= 0.01 || qx < 0.0 || qx > sw || qy < 0.0 || qy > sh
+                    if off {
+                        ang = atan2(qx - sw * 0.5, qy - sh * 0.5)
+                        if sp.w <= 0.01 { ang = ang + 3.14159 }
+                        ex = sw * 0.5 + sin(ang) * (sw * 0.5 - 40.0)
+                        ey = sh * 0.5 + cos(ang) * (sh * 0.5 - 40.0)
+                        ex = world.clampf(ex, 30.0, sw - 30.0)
+                        ey = world.clampf(ey, 30.0, sh - 30.0)
+                        // keep-out boxes: the plaque, the minimap, the vitals, the meter
+                        if ex < 420.0 && ey < 200.0 { ey = 210.0 }
+                        if ex > sw - 220.0 && ey < 290.0 { ey = 300.0 }
+                        if ex < 330.0 && ey > sh - 150.0 { ex = 340.0 }
+                        col = hud.rgba(1.0, 0.5, 0.3, 0.85)
+                        if hot { col = hud.rgba(1.0, 0.15, 0.1, 1.0) }
+                        dx = sin(ang)
+                        dy = cos(ang)
+                        polygon() {
+                            point(ex + dx * 14.0, ey + dy * 14.0)
+                            point(ex - dy * 9.0 - dx * 6.0, ey + dx * 9.0 - dy * 6.0)
+                            point(ex + dy * 9.0 - dx * 6.0, ey - dx * 9.0 - dy * 6.0)
+                            fill(col)
+                            stroke(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6))
+                        }
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+}
