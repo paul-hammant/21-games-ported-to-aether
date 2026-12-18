@@ -19,6 +19,7 @@ Run `./run_tests.sh balloon`. Mutated and seen to fail: gate pay, inflame doubli
 - Stars cap at three (the original's `1 + bounties` reached four); the all-bounties bonus needs all three.
 - Canyons 18 and 19 (hand-laid openers) continue into their beat mix after the lesson.
 - The ink outline is an ink slab behind each stone (outline API is Vulkan-only).
+- The lens is the original's 46 degrees, passed straight to the engine (vertical); the balloon is big in frame because the original's envelope is 7.4 m across against a 26 m corridor.
 - The sky is the engine's hour sky, not the painted gradients; the grade is the engine's.
 - Particle colours: one kind per colour.
 

@@ -264,7 +264,6 @@ it because it sets a shore.
 
 ## Ember Winds (balloon)
 
-- `core.camera_set_fov` is the horizontal angle; a game written to a vertical angle (three.js's 46 degrees) frames about twice too close until converted (`balloon.rig.horizontal`). Worth saying in the camera's doc comment.
 - No `model_set_visible`: a single model (the balloon's envelope) is hidden by scaling it to nothing (`balloon.craft.vanish`).
 - `core.model_set_outline` is Vulkan-only and marks eight models a frame, so the original's ink outline on every lethal stone is an ink-coloured slab behind each one instead (`balloon.stage.stone`).
 - kit.sparks kinds take one colour each; a multicoloured burst (the original's per-particle palettes) is several kinds.
