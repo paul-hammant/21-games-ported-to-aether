@@ -1,25 +1,52 @@
 // surf.ride, surf.things and surf.game: the rules, a rule at a time, from
-// the original's numbers. Pure: no window, no engine.
+// the original's numbers; and whole rides by the pilot. Pure: no window, no
+// engine.
 
 import std.spec
+import std.list
 import kit.num
 import kit.juice
 import kit.juice (KitJuice)
 import surf.swell
 import surf.beaches
-import surf.beaches (Beach)
+import surf.beaches (Beach, Section)
 import surf.game
-import surf.game (Ride, Thing, Controls)
+import surf.game (Ride, Thing, Controls, Leg, Barrel)
 import surf.things
 import surf.ride
+import surf.pilot
+import surf.pilot (Pilot)
 
 extern fabs(x: float) -> float
 
-fresh(i: int) -> *Ride {
-    return ride.open(beaches.get(i), juice.new(), 7, false, 0)
+fresh(i: int) -> *Ride { return ride.open(beaches.get(i), juice.new(), 7, false, 0) }
+
+// A ride with nothing on the wave and nothing coming (each rule alone).
+bare(i: int) -> *Ride {
+    r = fresh(i)
+    k = 0
+    while k < game.thing_count(r) {
+        game.thing_at(r, k).on = false
+        k = k + 1
+    }
+    k = 0
+    while k < game.KINDS {
+        game.set_acc(r, k, -1000.0)
+        k = k + 1
+    }
+    r.pocket_cd = 1000.0
+    r.set_cd = 1000.0
+    r.inv = 0.0
+    r.shells_left = 0
+    r.gates_left = 0
+    r.pearls_left = 0
+    list.clear(r.barrels)
+    return r
 }
 
 keys() -> *Controls { return heap.new(Controls) }
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
 
 // `seconds` of a ride at 60 frames a second with the keys as they are.
 run_for(r: *Ride, k: *Controls, seconds: float) {
@@ -32,12 +59,30 @@ run_for(r: *Ride, k: *Controls, seconds: float) {
     }
 }
 
-rules(fw: @keep ptr) {
+// The pilot rides beach `i` until the ride ends (or `limit` seconds).
+piloted(i: int, limit: float) -> *Ride {
+    r = fresh(i)
+    p = pilot.pilot()
+    k = keys()
+    n = (limit * 60.0) as int
+    f = 0
+    while f < n && r.mode == game.PLAY {
+        pilot.fly(p, r, k, 1.0 / 60.0)
+        ride.frame(r, k, 1.0 / 60.0)
+        juice.clear(game.fx_of(r))
+        f = f + 1
+    }
+    return r
+}
+
+said(r: *Ride, kind: int, words: string) -> int { return juice.heard(game.fx_of(r), kind, words) }
+
+rider(fw: @keep ptr) {
     spec.describe(fw, "a ride begun") {
         spec.it("starts high on the face at three quarters of the beach's speed, with its boards") callback {
             r = fresh(0)
-            spec.assert_true(fabs(r.fp - 0.68) < 0.0001)
-            spec.assert_true(fabs(r.spd - 19.0 * 0.75) < 0.0001)
+            spec.assert_true(near(r.fp, 0.68, 0.0001))
+            spec.assert_true(near(r.spd, 19.0 * 0.75, 0.0001))
             spec.assert_eq(r.lives, 3)
             spec.assert_eq(game.whole(r), 0)
             spec.assert_true(game.leg_count(r) >= 4)
@@ -48,10 +93,638 @@ rules(fw: @keep ptr) {
             spec.assert_true(game.live(r, game.SHELL) >= 12)
         }
     }
+    spec.describe(fw, "the rider") {
+        spec.it("carves up the face with A and down it with D, about a tenth of the face a second") callback {
+            r = bare(0)
+            r.fp = 0.5
+            k = keys()
+            k.up = true
+            k.left = true
+            run_for(r, k, 1.0)
+            spec.assert_true(r.fp > 0.58 && r.fp < 0.66)
+            k.left = false
+            k.right = true
+            run_for(r, k, 1.0)
+            spec.assert_true(r.fp < 0.56)
+        }
+        spec.it("pumps (W) to more speed than it rides at without") callback {
+            a = bare(0)
+            b = bare(0)
+            ka = keys()
+            kb = keys()
+            ka.up = true
+            run_for(a, ka, 4.0)
+            run_for(b, kb, 4.0)
+            spec.assert_true(a.spd > b.spd + 1.0)
+        }
+        spec.it("riding the trough slow lets the close-out climb the face and take the board") callback {
+            r = bare(0)
+            r.fp = 0.2
+            k = keys()
+            k.right = true
+            run_for(r, k, 6.0)
+            spec.assert_true(r.wall_fp > 0.2)
+            spec.assert_true(r.lives < 3)
+            spec.assert_str_eq(r.reason, "the wave closed out on you")
+        }
+        spec.it("launches off the lip with Space: 8.4 + a fifth of the speed + the height on the face") callback {
+            r = bare(0)
+            r.fp = 0.8
+            r.spd = 20.0
+            things.launch(r)
+            spec.assert_true(r.air)
+            spec.assert_true(near(r.vy, 8.4 + 4.0 + 0.56 * 7.6, 0.001))
+        }
+        spec.it("will not launch from low on the face (under 0.30)") callback {
+            r = bare(0)
+            r.fp = 0.25
+            k = keys()
+            k.up = true
+            k.jump = true
+            run_for(r, k, 0.1)
+            spec.assert_true(!r.air)
+            r.fp = 0.6
+            k.jump = false
+            run_for(r, k, 0.05)
+            k.jump = true
+            run_for(r, k, 0.05)
+            spec.assert_true(r.air)
+        }
+        spec.it("comes down under twenty-one metres a second squared and lands") callback {
+            r = bare(0)
+            r.fp = 0.8
+            things.launch(r)
+            k = keys()
+            k.up = true
+            run_for(r, k, 3.0)
+            spec.assert_true(!r.air)
+        }
+    }
+    spec.describe(fw, "tricks") {
+        spec.it("names and pays a half spin, a full spin, a flip, an invert, a grab") callback {
+            r = bare(0)
+            r.spin = 3.14159
+            spec.assert_str_eq(ride.trick_name(r), "180 SPIN")
+            spec.assert_eq(ride.trick_points(r), 265)
+            r.spin = 6.28318
+            spec.assert_str_eq(ride.trick_name(r), "360 SPIN")
+            spec.assert_eq(ride.trick_points(r), 380)
+            spec.assert_eq(ride.trick_level(r), 1)
+            r.spin = 0.0
+            r.flip = 6.28318
+            spec.assert_str_eq(ride.trick_name(r), "FRONTFLIP")
+            spec.assert_eq(ride.trick_points(r), 340)
+            r.flip = -6.28318
+            spec.assert_str_eq(ride.trick_name(r), "BACKFLIP")
+            r.spin = 3.14159
+            spec.assert_str_eq(ride.trick_name(r), "INVERT 360")
+            spec.assert_eq(ride.trick_points(r), 740)
+            r.grab = 1.0
+            spec.assert_str_eq(ride.trick_name(r), "MADNESS INVERT 360")
+            spec.assert_eq(ride.trick_points(r), 930)
+            r.spin = 0.0
+            r.flip = 0.0
+            spec.assert_str_eq(ride.trick_name(r), "INDY GRAB")
+            spec.assert_eq(ride.trick_points(r), 120)
+        }
+        spec.it("pays a clean 360 at 0.8 of its points times the combo, and lifts the combo") callback {
+            r = bare(0)
+            r.fp = 0.4
+            r.air = true
+            r.spin = 6.28318
+            r.combo = 2
+            r.y = game.wave_y(r, r.fp)
+            ride.land(r)
+            spec.assert_eq(r.tricks, 1)
+            spec.assert_eq(r.combo, 3)
+            spec.assert_eq(game.whole(r), game.pts(380.0 * 0.8 * 2.0 * game.emul(r)))
+            spec.assert_eq(said(r, juice.BANNER, "360 SPIN"), 1)
+        }
+        spec.it("pays double for air off a reef kicker") callback {
+            a = bare(0)
+            b = bare(0)
+            a.air = true
+            b.air = true
+            a.spin = 6.28318
+            b.spin = 6.28318
+            b.ramp_t = 1.0
+            a.fp = 0.4
+            b.fp = 0.4
+            ride.land(a)
+            ride.land(b)
+            spec.assert_true(game.whole(b) >= 2 * game.whole(a) - 1)
+            spec.assert_true(game.whole(a) > 0)
+        }
+        spec.it("a crooked landing is SKETCHY once (combo and speed gone), a board the second time") callback {
+            r = bare(0)
+            r.air = true
+            r.spin = 3.14159 + 1.4
+            r.combo = 4
+            r.spd = 20.0
+            ride.land(r)
+            spec.assert_eq(r.lives, 3)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(near(r.spd, 12.4, 0.001))
+            spec.assert_true(r.bailed)
+            r.air = true
+            r.spin = 3.14159 + 1.4
+            ride.land(r)
+            spec.assert_eq(r.lives, 2)
+        }
+        spec.it("a wild landing takes the board at once") callback {
+            r = bare(0)
+            r.air = true
+            r.spin = 3.14159 + 0.5
+            r.spinv = 11.0
+            ride.land(r)
+            spec.assert_eq(r.lives, 2)
+            spec.assert_str_eq(r.reason, "you landed crooked")
+        }
+        spec.it("a second trick inside 7.5 s chains, and a straight landing high on the face stomps") callback {
+            r = bare(0)
+            r.fp = 0.8
+            r.air = true
+            r.spin = 3.14159
+            r.chain_t = 3.0
+            ride.land(r)
+            spec.assert_eq(r.chain, 2)
+            spec.assert_eq(r.stomps, 1)
+        }
+    }
+}
+
+wipe(fw: @keep ptr) {
+    spec.describe(fw, "boards") {
+        spec.it("a wipeout takes a board, the combo, and throws the rider for 2.3 s") callback {
+            r = bare(0)
+            r.combo = 4
+            game.wipe_out(r, "rock")
+            spec.assert_eq(r.lives, 2)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(near(r.wipe, 2.3, 0.0001))
+            game.wipe_out(r, "rock")
+            spec.assert_eq(r.lives, 2)
+        }
+        spec.it("nothing takes a board while the rider is invulnerable after one") callback {
+            r = bare(0)
+            r.inv = 1.0
+            game.wipe_out(r, "rock")
+            spec.assert_eq(r.lives, 3)
+        }
+        spec.it("the last board gone ends the ride, lost") callback {
+            r = bare(0)
+            r.lives = 1
+            game.wipe_out(r, "rock")
+            k = keys()
+            run_for(r, k, 3.0)
+            spec.assert_eq(r.mode, game.OVER)
+            spec.assert_true(!r.won)
+            spec.assert_str_eq(r.reason, "out of wipeouts")
+        }
+        spec.it("reaching the sand ends the ride, won") callback {
+            r = bare(0)
+            r.dist = 1149.5
+            k = keys()
+            k.up = true
+            run_for(r, k, 0.2)
+            spec.assert_eq(r.mode, game.OVER)
+            spec.assert_true(r.won)
+        }
+    }
+    spec.describe(fw, "stars") {
+        spec.it("one for the beach, one for its goals, one for the three-star score; PRO adds one") callback {
+            r = bare(0)
+            spec.assert_eq(ride.stars_for(r, true), 1)
+            spec.assert_eq(ride.stars_for(r, false), 0)
+            r.score = 40000.0
+            r.tricks = 2
+            r.tubes = 1
+            spec.assert_eq(ride.stars_for(r, true), 3)
+            r.tubes = 0
+            spec.assert_eq(ride.stars_for(r, true), 2)
+            r.pro = true
+            spec.assert_eq(ride.stars_for(r, true), 3)
+        }
+        spec.it("the endless wave stars by score alone: a quarter, 54 % and all of its three-star score") callback {
+            r = bare(beaches.ENDLESS)
+            t3 = beaches.get(beaches.ENDLESS).star3 as float
+            r.score = t3 * 0.26
+            spec.assert_eq(ride.stars_for(r, false), 1)
+            r.score = t3 * 0.55
+            spec.assert_eq(ride.stars_for(r, false), 2)
+            r.score = t3
+            spec.assert_eq(ride.stars_for(r, false), 3)
+        }
+        spec.it("grades the ride S to D, and coaches the weakest part") callback {
+            spec.assert_str_eq(ride.grade_letter(0.96), "S")
+            spec.assert_str_eq(ride.grade_letter(0.81), "A")
+            spec.assert_str_eq(ride.grade_letter(0.7), "B")
+            spec.assert_str_eq(ride.grade_letter(0.5), "C")
+            spec.assert_str_eq(ride.grade_letter(0.2), "D")
+            r = bare(0)
+            spec.assert_true(ride.grade_share(r) < 0.1)
+            spec.assert_true(ride.coaching(r) != "")
+            r.score = 2000.0
+            spec.assert_str_eq(ride.short_of(r), "7,800 points short of the target")
+        }
+    }
+}
+
+meetings(fw: @keep ptr) {
+    spec.describe(fw, "things on the wave") {
+        spec.it("a shell picked up pays 60 times the combo and lifts it") callback {
+            r = bare(0)
+            o = things.put(r, game.SHELL, 1.0, r.fp)
+            o.lift = 0.7
+            o.y = r.y + 0.7
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_eq(r.shells_got, 1)
+            spec.assert_eq(r.combo, 2)
+            spec.assert_eq(game.whole(r), game.pts(60.0 * game.emul(r)))
+        }
+        spec.it("a rock met is a wipeout; shaved past it is a close call") callback {
+            r = bare(0)
+            o = things.put(r, game.ROCK, 1.0, r.fp)
+            o.r = 1.5
+            o.y = r.y
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 2)
+            spec.assert_str_eq(r.reason, "rock")
+            q = bare(0)
+            q.spd = 20.0
+            o2 = things.put(q, game.ROCK, 1.0, q.fp)
+            o2.r = 1.5
+            o2.x = game.surfer_x(q) + 2.5
+            o2.y = q.y
+            things.hits(q, 1.0 / 60.0)
+            spec.assert_eq(q.lives, 3)
+            spec.assert_eq(q.near_misses, 1)
+            spec.assert_eq(game.whole(q), game.pts(80.0 * game.emul(q)))
+        }
+        spec.it("kelp tangles (speed, combo, fever) and a second bed inside nine seconds takes the board") callback {
+            r = bare(8)
+            r.spd = 20.0
+            r.combo = 3
+            r.t = 20.0
+            o = things.put(r, game.KELP, 1.0, r.fp)
+            o.y = r.y
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_true(r.tangle > 0.0)
+            spec.assert_eq(r.combo, 1)
+            spec.assert_true(near(r.spd, 12.4, 0.001))
+            spec.assert_eq(r.lives, 3)
+            r.tangle = 0.0
+            r.t = 25.0
+            o2 = things.put(r, game.KELP, 1.0, r.fp)
+            o2.y = r.y
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 2)
+        }
+        spec.it("the close-out takes the board in its band; out of it pays only if it owned your half") callback {
+            r = bare(13)
+            r.fp = 0.7
+            o = things.put(r, game.SURGE, 1.0, 0.9)
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 2)
+            q = bare(13)
+            q.fp = 0.2
+            o2 = things.put(q, game.SURGE, 1.0, 0.9)
+            things.hits(q, 1.0 / 60.0)
+            spec.assert_eq(q.lives, 3)
+            spec.assert_eq(q.surges, 0)
+            o2.on = true
+            o2.nm = false
+            o2.cov = true
+            things.hits(q, 1.0 / 60.0)
+            spec.assert_eq(q.surges, 1)
+        }
+        spec.it("flying clears the close-out, and pays the air dodge") callback {
+            r = bare(13)
+            r.fp = 0.7
+            r.air = true
+            r.y = game.wave_y(r, 0.7) + 2.0
+            o = things.put(r, game.SURGE, 1.0, 0.9)
+            o.cov = true
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 3)
+            spec.assert_eq(r.surges, 1)
+            spec.assert_eq(game.whole(r), game.pts(420.0 * game.emul(r)))
+        }
+        spec.it("threads a ribbon gate within 1.9 m, a line of three, and a miss breaks the line") callback {
+            r = bare(7)
+            k = 0
+            while k < 3 {
+                o = things.put(r, game.GATE, 1.0, r.fp)
+                o.y = r.y + 0.75 + 2.35
+                things.gates(r)
+                k = k + 1
+            }
+            spec.assert_eq(r.gates, 3)
+            spec.assert_eq(r.gate_streak, 3)
+            o2 = things.put(r, game.GATE, 1.0, 0.1)
+            things.gates(r)
+            spec.assert_eq(r.gate_streak, 0)
+            spec.assert_eq(r.gates, 3)
+        }
+        spec.it("a reef kicker throws the rider higher than the lip does, and opens the double window") callback {
+            r = bare(17)
+            r.fp = 0.4
+            r.spd = 20.0
+            o = things.put(r, game.RAMP, 1.0, 0.4)
+            o.y = r.y
+            things.hits(r, 1.0 / 60.0)
+            spec.assert_true(r.air)
+            spec.assert_true(r.vy >= 11.5 + 20.0 * 0.24 - 0.001)
+            spec.assert_true(near(r.ramp_t, 2.6, 0.0001))
+            spec.assert_eq(r.ramps, 1)
+        }
+        spec.it("a pearl starts PEARL RUSH: ten seconds, the fever full, points tripled") callback {
+            r = bare(11)
+            o = things.put(r, game.PEARL, 1.0, r.fp)
+            o.y = r.y + 0.7
+            things.pearls(r, 1.0 / 60.0)
+            spec.assert_eq(r.pearls_got, 1)
+            spec.assert_true(near(r.pearl_t, 10.0, 0.0001))
+            spec.assert_true(r.fever_t > 0.0)
+            k = keys()
+            k.up = true
+            run_for(r, k, 0.1)
+            spec.assert_true(r.mul >= game.cur(r).mul * 3.0 * 2.0 - 0.001)
+        }
+        spec.it("a dolphin breaching under the rider pays its launch") callback {
+            r = bare(8)
+            o = things.put(r, game.DOLPHIN, 0.5, r.fp)
+            o.jt = o.jump + 0.9
+            o.y = r.y - 2.0
+            things.gates(r)
+            spec.assert_eq(r.dolphins, 1)
+            spec.assert_eq(game.whole(r), game.pts(240.0 * game.emul(r)))
+        }
+    }
+    spec.describe(fw, "zones and fields") {
+        spec.it("the rip drags the rider down the face, and holding him three seconds takes the board") callback {
+            r = bare(11)
+            r.fp = 0.9
+            o = things.put(r, game.RIP, 0.0, 0.5)
+            o.len = 500.0
+            k = keys()
+            run_for(r, k, 1.0)
+            spec.assert_true(r.fp < 0.75)
+            spec.assert_true(r.rip_in != null)
+            run_for(r, k, 2.5)
+            spec.assert_true(r.lives < 3)
+        }
+        spec.it("out of a rip after three quarters of a second pays the escape") callback {
+            r = bare(11)
+            r.rip_in = game.thing_at(r, 0) as ptr
+            r.rip_hold = 0.8
+            r.combo = 2
+            things.rips(r, 1.0 / 60.0)
+            spec.assert_eq(r.rips_escaped, 1)
+            spec.assert_eq(game.whole(r), game.pts(700.0 * 2.0 * game.emul(r)))
+        }
+        spec.it("the waterspout pulls the line toward its own, takes the board inside 2.7 m, pays a pass") callback {
+            r = bare(20)
+            r.fp = 0.5
+            o = things.put(r, game.SPOUT, 10.0, 0.8)
+            o.dfp = 0.0
+            before = r.fpv
+            things.spouts(r, 1.0 / 60.0)
+            spec.assert_true(r.fpv > before)
+            spec.assert_true(r.spout_pull > 0.0)
+            o.z = 0.5
+            o.x = game.surfer_x(r) + 1.0
+            things.spouts(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 2)
+            q = bare(20)
+            o2 = things.put(q, game.SPOUT, -3.5, 0.8)
+            things.spouts(q, 1.0 / 60.0)
+            spec.assert_eq(q.spouts, 1)
+            spec.assert_eq(game.whole(q), game.pts(150.0 * q.mul))
+        }
+        spec.it("the hunter's lead opens with speed; out past 52 m it gives up and pays") callback {
+            r = bare(16)
+            o = things.put(r, game.HUNTER, 30.0, r.fp)
+            r.spd = beaches.get(16).speed + 4.0
+            things.hunters(r, 0.5)
+            spec.assert_true(o.lead > 30.0)
+            o.lead = 51.9
+            things.hunters(r, 0.1)
+            spec.assert_true(o.gone)
+            spec.assert_eq(r.hunters, 1)
+        }
+        spec.it("the hunter close on the rider's line takes the board") callback {
+            r = bare(16)
+            o = things.put(r, game.HUNTER, 3.0, r.fp)
+            o.lead = 2.0
+            r.spd = beaches.get(16).speed - 5.0
+            things.hunters(r, 1.0 / 60.0)
+            spec.assert_eq(r.lives, 2)
+            spec.assert_str_eq(r.reason, "the hunter caught your line")
+        }
+        spec.it("a gust of the gale pushes the line up or down the face") callback {
+            r = bare(15)
+            r.gust_t = 100.0
+            things.wind(r, 1.0 / 60.0)
+            spec.assert_true(fabs(r.wind) > 0.2)
+            q = bare(0)
+            things.wind(q, 1.0)
+            spec.assert_true(q.wind == 0.0)
+        }
+        spec.it("a pocket ridden through fills the flow; five in a row is THE ZONE") callback {
+            r = bare(0)
+            k = 0
+            while k < 5 {
+                o = things.put(r, game.POCKET, 0.5, r.fp)
+                things.pockets(r, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_eq(r.pockets, 5)
+            spec.assert_eq(r.flow_streak, 5)
+            spec.assert_true(r.zone_t > 0.0)
+        }
+        spec.it("a pocket missed breaks the streak") callback {
+            r = bare(0)
+            r.flow_streak = 3
+            o = things.put(r, game.POCKET, -1.5, 0.1)
+            r.fp = 0.9
+            things.pockets(r, 1.0 / 60.0)
+            spec.assert_eq(r.flow_streak, 0)
+        }
+    }
+    spec.describe(fw, "the air and the barrel") {
+        spec.it("a launch lays a chain of hoops along the jump; threading all pays the gauntlet") callback {
+            r = bare(19)
+            r.fp = 0.8
+            r.spd = 22.0
+            things.launch(r)
+            spec.assert_eq(game.live(r, game.HOOP), 4)
+            k = 0
+            while k < game.thing_count(r) {
+                o = game.thing_at(r, k)
+                if o.on && o.kind == game.HOOP {
+                    o.z = 0.5
+                    o.x = game.surfer_x(r)
+                    o.y = r.y + 0.75
+                }
+                k = k + 1
+            }
+            things.hoops(r, 1.0 / 60.0)
+            spec.assert_eq(r.hoops, 4)
+            spec.assert_eq(game.chain_count(r), 0)
+            spec.assert_true(game.whole(r) > game.pts((200.0 + 480.0) * r.mul))
+        }
+        spec.it("every hoop of a chain is on the arc the rider will fly") callback {
+            r = bare(19)
+            r.fp = 0.8
+            r.spd = 22.0
+            things.launch(r)
+            vy = r.vy
+            y0 = r.y + 1.1
+            k = 0
+            while k < game.thing_count(r) {
+                o = game.thing_at(r, k)
+                if o.on && o.kind == game.HOOP {
+                    t = o.z / 22.0
+                    spec.assert_true(near(o.y, y0 + vy * t - 10.5 * t * t, 0.01))
+                }
+                k = k + 1
+            }
+        }
+        spec.it("ducks into a barrel riding high with S, and pays the barrel on the way out") callback {
+            r = bare(4)
+            r.fp = 0.85
+            things.put_barrel(r, 0.0)
+            game.barrel_at(r, 0).len = 400.0
+            k = keys()
+            k.down = true
+            run_for(r, k, 0.2)
+            spec.assert_true(r.tube)
+            spec.assert_eq(r.tubes, 1)
+            k.down = false
+            run_for(r, k, 1.0)
+            spec.assert_true(!r.tube)
+            spec.assert_true(game.whole(r) > 250)
+        }
+        spec.it("riding the very top of a barrel without S, the lip clips you") callback {
+            r = bare(4)
+            r.fp = 0.96
+            r.lives = 2
+            things.put_barrel(r, 0.0)
+            game.barrel_at(r, 0).len = 400.0
+            k = keys()
+            k.left = true
+            run_for(r, k, 0.1)
+            spec.assert_true(r.clip_cd > 0.0)
+            spec.assert_eq(r.combo, 1)
+        }
+    }
+    spec.describe(fw, "the swell's rhythm") {
+        spec.it("a set wave rolls in: double points and a line of shells") callback {
+            r = bare(0)
+            r.set_cd = 0.01
+            k = keys()
+            k.up = true
+            run_for(r, k, 0.1)
+            spec.assert_true(r.set_on)
+            spec.assert_true(r.mul >= game.cur(r).mul * 2.0 - 0.001)
+            spec.assert_true(game.live(r, game.SHELL) > 0)
+        }
+        spec.it("the last set: the final 18 % of a beach pays double") callback {
+            r = bare(0)
+            r.dist = 1150.0 * 0.83
+            k = keys()
+            k.up = true
+            run_for(r, k, 0.1)
+            spec.assert_true(r.last_set)
+            spec.assert_true(r.mul >= game.cur(r).mul * 2.0 - 0.001)
+        }
+        spec.it("FEVER: a full meter is nine seconds of double points") callback {
+            r = bare(0)
+            game.add_fever(r, 200.0)
+            spec.assert_true(near(r.fever_t, 9.0, 0.0001))
+            k = keys()
+            k.up = true
+            run_for(r, k, 0.1)
+            spec.assert_true(r.mul >= game.cur(r).mul * 2.0 - 0.001)
+        }
+        spec.it("a close-out 34 m out opens the read window: half a second at 0.45") callback {
+            r = bare(13)
+            o = things.put(r, game.SURGE, 30.0, 0.9)
+            things.read_window(r, 1.0 / 60.0)
+            spec.assert_true(near(r.time_scale, 0.45, 0.0001))
+            spec.assert_true(r.slow_cd > 5.0)
+        }
+    }
+}
+
+layout(fw: @keep ptr) {
+    spec.describe(fw, "the run's sections and the spawner") {
+        spec.it("opens on the warm-up and ends on the sprint, one rhythm for each mechanic between") callback {
+            r = fresh(12)
+            spec.assert_str_eq(game.sec_of(game.leg_at(r, 0)).id, "warm")
+            spec.assert_str_eq(game.sec_of(game.leg_at(r, game.leg_count(r) - 1)).id, "sprint")
+            spec.assert_eq(game.leg_count(r), 2 + 10)
+            spec.assert_true(near(game.leg_at(r, game.leg_count(r) - 1).d1, 2400.0, 0.01))
+        }
+        spec.it("Barrel Jam is jam after jam") callback {
+            r = fresh(14)
+            spec.assert_eq(game.leg_count(r), 7)
+            spec.assert_str_eq(game.sec_of(game.leg_at(r, 1)).id, "jam")
+            spec.assert_str_eq(game.sec_of(game.leg_at(r, 5)).id, "jam")
+        }
+        spec.it("the endless wave has fourteen sections and cycles them") callback {
+            r = fresh(beaches.ENDLESS)
+            spec.assert_eq(game.leg_count(r), 14)
+            u = num.most(240.0, game.leg_at(r, 0).d1)
+            spec.assert_eq(things.leg_at_dist(r, u * 15.5), 1)
+        }
+        spec.it("a section's objective met pays 650 (to x3) and counts") callback {
+            r = bare(0)
+            l = game.leg_at(r, 0)
+            r.shells_got = l.base + l.need
+            things.check_section(r)
+            spec.assert_true(l.cleared)
+            spec.assert_eq(r.sec_bonus, 1)
+            spec.assert_eq(game.whole(r), game.pts(650.0 * num.least(r.mul, 3.0)))
+        }
+        spec.it("spaces a beach's hazards by its own numbers, closer as the ride goes on") callback {
+            r = fresh(0)
+            g0 = things.gap(r, game.ROCK)
+            spec.assert_true(near(g0, 105.0 / 2.0 / (0.55 * 0.5), 0.01))
+            r.dist = 1150.0
+            spec.assert_true(things.gap(r, game.ROCK) < g0)
+            spec.assert_true(things.gap(r, game.SHARK) > 100000.0)
+        }
+        spec.it("the same seed lays the same ride") callback {
+            a = piloted(2, 20.0)
+            b = piloted(2, 20.0)
+            spec.assert_eq(game.whole(a), game.whole(b))
+            spec.assert_true(near(a.fp, b.fp, 0.000001))
+        }
+    }
+    spec.describe(fw, "whole rides") {
+        spec.it("the pilot rides Turtle Cove to the sand") callback {
+            r = piloted(0, 120.0)
+            spec.assert_eq(r.mode, game.OVER)
+            spec.assert_true(r.won)
+            spec.assert_true(r.tricks >= 1)
+            spec.assert_true(ride.stars_for(r, true) >= 1)
+        }
+        spec.it("the pilot rides the endless wave until its boards run out, scoring") callback {
+            r = piloted(beaches.ENDLESS, 90.0)
+            spec.assert_true(r.dist > 600.0)
+            spec.assert_eq(r.mode, game.OVER)
+            spec.assert_true(game.whole(r) > 0)
+        }
+    }
 }
 
 main() {
     fw = spec.init()
-    rules(fw)
+    rider(fw)
+    wipe(fw)
+    meetings(fw)
+    layout(fw)
     return spec.run_summary(fw)
 }
