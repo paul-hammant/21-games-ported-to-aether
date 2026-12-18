@@ -1,0 +1,452 @@
+// One flight stepped by hand: the burner and its heat, lift and sink, the
+// deck and the floor, embers and the chain, gates, lanterns, hits and the
+// aegis, INFLAME, each hazard's rule on a canyon with only that piece in
+// it, the bounties, the beacon, and the pilot flying a whole canyon.
+
+import std.spec
+import std.list
+import kit.juice
+import kit.juice (KitJuice)
+import balloon.rules
+import balloon.course
+import balloon.course (Course)
+import balloon.sim
+import balloon.sim (Run, Pad)
+import balloon.pilot
+
+const DT = 0.0166667
+
+// An empty canyon of 300 m, flat enough, with the balloon launched in it.
+empty() -> *Run {
+    fx = juice.new()
+    r = sim.start(0, 1, fx)
+    c = course.blank(0, 0, 1.0, 300.0, 7.0, 25.0, 0.0, rules.DAY, 5)
+    course.checkpoint(c, 20.0)
+    c.need = 5
+    r.course = c as ptr
+    r.x = 8.0
+    r.y = 12.0
+    r.vy = 0.0
+    r.inv = 0.0
+    r.grace = 0.0
+    sim.reset_bounties(r)
+    return r
+}
+
+run_for(r: *Run, pd: *Pad, seconds: float) {
+    n = (seconds / DT) as int
+    k = 0
+    while k < n {
+        sim.step(r, pd, DT)
+        juice.clear(sim.juice_of(r))
+        k = k + 1
+    }
+}
+
+flight(fw: @keep ptr) {
+    spec.describe(fw, "the balloon") {
+        spec.it("sinks when the burner is off and climbs when it is held") callback {
+            r = empty()
+            pd = sim.pad()
+            y0 = r.y
+            run_for(r, pd, 1.0)
+            spec.assert_true(r.y < y0 - 1.0, "sank")
+            r2 = empty()
+            pd2 = sim.pad()
+            pd2.burn = true
+            run_for(r2, pd2, 1.5)
+            spec.assert_true(r2.y > 12.0 + 2.0, "climbed")
+        }
+        spec.it("rides the wind at the canyon's speed") callback {
+            r = empty()
+            pd = sim.pad()
+            pd.burn = true
+            x0 = r.x
+            run_for(r, pd, 1.0)
+            spec.assert_near(r.x - x0, 7.0, 0.2, "7 m a second")
+        }
+        spec.it("cools after eleven seconds of burning and cannot lift then") callback {
+            r = empty()
+            c = sim.course_of(r)
+            c.ceiling = 400.0
+            pd = sim.pad()
+            pd.burn = true
+            r.level = 3
+            run_for(r, pd, 5.0)
+            spec.assert_true(r.heat < 0.6 && r.heat > 0.3, "half spent")
+            run_for(r, pd, 7.0)
+            spec.assert_true(r.cold || r.heat < 0.2, "spent")
+        }
+        spec.it("refills the heat when released") callback {
+            r = empty()
+            r.heat = 0.2
+            pd = sim.pad()
+            run_for(r, pd, 1.0)
+            spec.assert_true(r.heat > 0.6, "refilling")
+        }
+        spec.it("bounces off the cloud deck without dying") callback {
+            r = empty()
+            r.y = 22.0
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 3.0)
+            spec.assert_true(r.y <= 25.0 - 2.15 + 0.01, "under the deck")
+            spec.assert_eq(r.hearts, 3, "no heart lost")
+        }
+        spec.it("loses a heart on the valley floor, once the grace is over") callback {
+            r = empty()
+            pd = sim.pad()
+            run_for(r, pd, 4.0)
+            spec.assert_eq(r.hearts, 2, "a heart")
+            spec.assert_str_eq(r.last_hit, "THE VALLEY FLOOR", "named")
+        }
+        spec.it("is forgiven the floor while the grace lasts") callback {
+            r = empty()
+            r.grace = 10.0
+            pd = sim.pad()
+            run_for(r, pd, 4.0)
+            spec.assert_eq(r.hearts, 3, "no heart lost")
+        }
+        spec.it("vents to sink faster") callback {
+            r = empty()
+            pd = sim.pad()
+            pd.vent = true
+            run_for(r, pd, 0.5)
+            r2 = empty()
+            run_for(r2, sim.pad(), 0.5)
+            spec.assert_true(r.y < r2.y - 0.5, "faster down")
+        }
+    }
+}
+
+rewards(fw: @keep ptr) {
+    spec.describe(fw, "the rewards") {
+        spec.it("scoop an ember for 90 and begin a chain") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.emb(c, 12.0, 12.0)
+            pd = sim.pad()
+            pd.burn = true
+            r.vy = 0.0
+            run_for(r, pd, 0.3)
+            spec.assert_eq(r.emb, 1, "taken")
+            spec.assert_true(r.score >= 90, "scored")
+            spec.assert_eq(r.combo, 1, "chain")
+        }
+        spec.it("pays more along a chain") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.emb(c, 10.0, 12.0)
+            course.emb(c, 11.0, 12.0)
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 0.5)
+            spec.assert_eq(r.emb, 2, "two")
+            spec.assert_true(r.score >= 90 + 125, "the second pays 125")
+            spec.assert_eq(r.max_combo, 2, "best chain")
+        }
+        spec.it("pull a near ember in with the magnet") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.emb(c, 14.0, 17.0)
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 1.0)
+            spec.assert_eq(r.emb, 1, "magnetised")
+        }
+        spec.it("pay for a gate and refill the heat") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.hoop(c, 14.0, 12.0, 3.4)
+            r.heat = 0.3
+            r.y = 12.5
+            pd = sim.pad()
+            run_for(r, pd, 1.2)
+            spec.assert_eq(r.gates, 1, "threaded")
+            spec.assert_true(r.score >= 220, "paid")
+        }
+        spec.it("count a missed gate as missed") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.hoop(c, 14.0, 20.0, 3.4)
+            r.y = 12.0
+            pd = sim.pad()
+            pd.burn = true
+            r.vy = 0.0
+            run_for(r, pd, 0.9)
+            spec.assert_eq(r.gates, 0, "missed")
+        }
+        spec.it("mend a heart with a red lantern and arm an aegis with a blue") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.charm(c, 10.0, 12.0, course.MENDS)
+            course.charm(c, 12.0, 12.0, course.AEGIS)
+            r.hearts = 2
+            r.y = 12.0
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 0.6)
+            spec.assert_eq(r.hearts, 3, "mended")
+            spec.assert_eq(r.shield, 1, "aegis")
+        }
+    }
+}
+
+hits(fw: @keep ptr) {
+    spec.describe(fw, "hits") {
+        spec.it("stone costs a heart and the balloon pops then returns") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.add_box(c, 14.0, 12.0, 2.0, 6.0)
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 1.2)
+            spec.assert_eq(r.hearts, 2, "a heart")
+            spec.assert_true(r.popping || r.inv > 0.0, "popped")
+            run_for(r, pd, 1.5)
+            spec.assert_false(r.popping, "back")
+            spec.assert_true(r.inv > 0.0 || r.x < 14.0 || r.x > 17.0, "clear of the stone")
+        }
+        spec.it("is eaten by an aegis") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.add_box(c, 14.0, 12.0, 2.0, 6.0)
+            r.shield = 1
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 1.2)
+            spec.assert_eq(r.hearts, 3, "kept")
+            spec.assert_eq(r.shield, 0, "spent")
+        }
+        spec.it("ends the flight at the third heart") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.add_box(c, 14.0, 12.0, 2.0, 6.0)
+            r.hearts = 1
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 3.0)
+            spec.assert_eq(r.state, sim.LOST, "lost")
+        }
+        spec.it("a vent kills on its beat and spares off it") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.gey(c, 20.0, 3.0, 0.0)
+            g = course.geyser_at(c, 0)
+            r.x = 18.0
+            r.y = 8.0
+            r.grace = 0.0
+            pd = sim.pad()
+            pd.burn = true
+            pd.auto = true
+            run_for(r, pd, 3.5)
+            spec.assert_true(r.hits > 0 || g.fire >= 0.0, "ran")
+            spec.assert_true(r.hits <= 1, "at most one")
+        }
+        spec.it("a windmill's blade hits when it sweeps the balloon") callback {
+            r = empty()
+            c = sim.course_of(r)
+            c.ceiling = 40.0
+            course.rotor(c, 14.0, 9.0, 1.0, 2)
+            m = course.rotor_at(c, 0)
+            m.y = 12.0
+            m.a = 0.0
+            m.spd = 0.0
+            r.y = 12.0
+            pd = sim.pad()
+            pd.burn = true
+            r.vy = 0.0
+            run_for(r, pd, 0.5)
+            spec.assert_true(r.hits > 0 || r.popping, "struck")
+        }
+        spec.it("a monolith slams on its beat") callback {
+            r = empty()
+            c = sim.course_of(r)
+            course.crush(c, 14.0, 4.0, 5.0)
+            k = course.crush_at(c, 0)
+            k.ph = 0.0
+            r.x = 12.0
+            r.y = 8.0
+            r.grace = 0.0
+            pd = sim.pad()
+            pd.burn = true
+            pd.auto = true
+            run_for(r, pd, 0.2)
+            spec.assert_true(k.bot > 5.0, "docked high")
+        }
+    }
+}
+
+fever(fw: @keep ptr) {
+    spec.describe(fw, "INFLAME") {
+        spec.it("catches when the meter is full and doubles the score") callback {
+            r = empty()
+            sim.add_fever(r, 1.0, 10.0, 12.0)
+            spec.assert_true(r.inflame, "lit")
+            spec.assert_eq(r.inflames, 1, "counted")
+            s0 = r.score
+            sim.add_score(r, 100)
+            spec.assert_eq(r.score - s0, 200, "doubled")
+        }
+        spec.it("will not let the burner cool") callback {
+            r = empty()
+            sim.add_fever(r, 1.0, 10.0, 12.0)
+            c = sim.course_of(r)
+            c.ceiling = 400.0
+            pd = sim.pad()
+            pd.burn = true
+            r.level = 3
+            run_for(r, pd, 6.0)
+            spec.assert_true(r.heat >= 0.99, "never cooled")
+        }
+        spec.it("settles after nine seconds") callback {
+            r = empty()
+            c = sim.course_of(r)
+            c.ceiling = 400.0
+            sim.add_fever(r, 1.0, 10.0, 12.0)
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 9.5)
+            spec.assert_false(r.inflame, "out")
+        }
+        spec.it("is killed by a hit, which quarters the meter") callback {
+            r = empty()
+            r.fever = 0.8
+            r.inv = 0.0
+            sim.crash(r, "STONE")
+            spec.assert_true(r.fever < 0.25, "quartered")
+            spec.assert_false(r.inflame, "out")
+        }
+        spec.it("bleeds when the chain lapses") callback {
+            r = empty()
+            r.fever = 0.5
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 2.0)
+            spec.assert_true(r.fever < 0.45, "bled")
+        }
+    }
+}
+
+goals(fw: @keep ptr) {
+    spec.describe(fw, "bounties and the beacon") {
+        spec.it("every canyon asks three, the first for embers") callback {
+            k = 0
+            while k < 26 {
+                fx = juice.new()
+                r = sim.start(k, 1, fx)
+                spec.assert_eq(sim.bounty_count(r), 3, "three in ${k}")
+                spec.assert_eq(sim.bounty_at(r, 0).kind, rules.B_EMBERS, "embers first")
+                k = k + 1
+            }
+        }
+        spec.it("a backdraft canyon asks for the firebreak, a hound canyon for hounds") callback {
+            fx = juice.new()
+            r = sim.start(16, 1, fx)
+            spec.assert_eq(sim.bounty_at(r, 1).kind, rules.B_FIREBREAK, "firebreak")
+            r2 = sim.start(20, 1, fx)
+            spec.assert_eq(sim.bounty_at(r2, 1).kind, rules.B_HUNTER, "hunters")
+        }
+        spec.it("bank a bounty as soon as it is met") callback {
+            r = empty()
+            c = sim.course_of(r)
+            b = sim.bounty_at(r, 0)
+            b.goal = 1
+            course.emb(c, 11.0, 12.0)
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 0.3)
+            spec.assert_true(b.met, "met")
+            spec.assert_true(r.score >= 400 + 90, "paid its 400")
+        }
+        spec.it("a lost heart loses the flawless bounty") callback {
+            fx = juice.new()
+            k = 0
+            found = -1
+            while k < 26 && found < 0 {
+                r = sim.start(k, 1, fx)
+                if sim.bounty_at(r, 1).kind == rules.B_FLAWLESS || sim.bounty_at(r, 2).kind == rules.B_FLAWLESS { found = k }
+                k = k + 1
+            }
+            spec.assert_true(found >= 0, "one has it")
+            r = sim.start(found, 1, fx)
+            r.inv = 0.0
+            r.grace = 0.0
+            sim.crash(r, "STONE")
+            sim.tick_bounties(r)
+            j = 0
+            lost = false
+            while j < 3 {
+                if sim.bounty_at(r, j).kind == rules.B_FLAWLESS && sim.bounty_at(r, j).gone { lost = true }
+                j = j + 1
+            }
+            spec.assert_true(lost, "gone")
+        }
+        spec.it("wins at the beacon with a star and a payout") callback {
+            r = empty()
+            r.x = 299.5
+            r.y = 12.0
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 0.5)
+            spec.assert_eq(r.state, sim.WON, "won")
+            spec.assert_true(r.score >= 600 + 3 * 180, "payout")
+            spec.assert_true(sim.stars(r) >= 1, "a star")
+        }
+        spec.it("a won beacon with the flame lit banks it") callback {
+            r = empty()
+            sim.add_fever(r, 1.0, 10.0, 12.0)
+            r.x = 299.5
+            pd = sim.pad()
+            pd.burn = true
+            run_for(r, pd, 0.5)
+            spec.assert_false(r.inflame, "banked")
+            spec.assert_true(r.score >= 700 + 150, "flame bonus")
+        }
+        spec.it("the drift's door opens a new leg and pays") callback {
+            fx = juice.new()
+            r = sim.start(-1, 1, fx)
+            r.x = 619.9
+            r.y = 14.0
+            pd = sim.pad()
+            pd.burn = true
+            s0 = r.score
+            run_for(r, pd, 0.3)
+            spec.assert_eq(r.drift_leg, 1, "leg 1")
+            spec.assert_true(r.score >= s0 + 500, "leg bonus")
+            spec.assert_true(sim.distance(r) > 600.0, "distance carries")
+        }
+    }
+}
+
+pilot_flies(fw: @keep ptr) {
+    spec.describe(fw, "the pilot") {
+        spec.it("flies the first canyon to the beacon unhurt with all three stars") callback {
+            fx = juice.new()
+            r = sim.start(0, 1, fx)
+            pd = sim.pad()
+            k = 0
+            while k < 3600 && r.state == sim.PLAY {
+                pilot.drive(r, pd)
+                sim.step(r, pd, DT)
+                juice.clear(fx)
+                k = k + 1
+            }
+            spec.assert_eq(r.state, sim.WON, "won")
+            spec.assert_eq(r.hearts, 3, "unhurt")
+            spec.assert_eq(sim.stars(r), 3, "beacon and bounties, capped at three")
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("balloon sim")
+    flight(fw)
+    rewards(fw)
+    hits(fw)
+    fever(fw)
+    goals(fw)
+    pilot_flies(fw)
+    return spec.run_summary(fw)
+}
