@@ -1,0 +1,315 @@
+// Firehawk over a headless engine (engine_new, never run): the city drawn,
+// a tower burned and its roof gone, the blazes' emitters made and let go,
+// the props pooled, the chase lens, the logbook, the liveries, the demos'
+// table, the art. No window.
+//
+//     ./run_tests.sh firehawk
+
+import std.spec
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.picture
+import kit.juice
+import kit.parts
+import kit.parts (KitModel)
+import kit.campaign
+import firehawk.missions
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks, Fire)
+import firehawk.tick
+import firehawk.town
+import firehawk.town (Town)
+import firehawk.stamp
+import firehawk.stamp (Stamp)
+import firehawk.flamefx
+import firehawk.flamefx (FlameFx)
+import firehawk.props
+import firehawk.props (Props)
+import firehawk.lens
+import firehawk.lens (Lens)
+import firehawk.heli
+import firehawk.heli (Heli)
+import firehawk.logbook
+import firehawk.logbook (Logbook)
+import firehawk.demos
+import firehawk.demos (DemoPlan)
+import firehawk.art
+import firehawk.heavens
+
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+
+var g_e: ptr = null
+
+eng() -> *Engine {
+    if g_e == null { g_e = engine.engine_new() as ptr }
+    return g_e as *Engine
+}
+
+fresh(i: int) -> *Sortie {
+    s = sortie.sortie_new(7)
+    sortie.launch(s, i)
+    juice.clear(sortie.fx(s))
+    return s
+}
+
+drawing(fw: @keep ptr) {
+    spec.describe(fw, "the city drawn") {
+        spec.it("a tower model for every building, standing on its lot") callback {
+            s = fresh(4)
+            t = town.town_new(eng())
+            town.build(t, sortie.town(s), missions.palette("blue"))
+            c = sortie.town(s)
+            spec.assert_eq(t.n, city.bldg_count(c))
+            k = 0
+            while k < t.n {
+                m = town.tower_at(t, k)
+                b = city.bldg_at(c, k)
+                spec.assert_true(fabs(m.position.x - b.x) < 0.001 && fabs(m.position.z - b.z) < 0.001)
+                spec.assert_true(fabs(m.position.y - 0.34) < 0.001)
+                k = k + 1
+            }
+        }
+        spec.it("a roof (and its parapet) for every standing tower; a fallen one's goes") callback {
+            s = fresh(4)
+            t = town.town_new(eng())
+            c = sortie.town(s)
+            town.build(t, c, missions.palette("blue"))
+            before = stamp.count(t.roofs as *Stamp)
+            spec.assert_true(before >= city.bldg_count(c))
+            sortie.burns(s, sortie.fire_at(s, 0), true)
+            town.frame(t, s, 0.016)
+            spec.assert_true(stamp.count(t.roofs as *Stamp) < before)
+            spec.assert_eq(stamp.count(t.rubble as *Stamp), 16)
+        }
+        spec.it("a fallen tower slumps over 1.9 s to a fifth or less of its height, then goes") callback {
+            s = fresh(4)
+            t = town.town_new(eng())
+            c = sortie.town(s)
+            town.build(t, c, missions.palette("blue"))
+            f = sortie.fire_at(s, 0)
+            sortie.burns(s, f, true)
+            m = town.tower_at(t, f.bi)
+            town.frame(t, s, 0.016)
+            spec.assert_true(m.scale.y > 0.9)
+            st = tick.sticks_new()
+            s.y = 50.0
+            k = 0
+            while k < 60 {
+                tick.frame(s, st, 1.0 / 60.0)
+                town.frame(t, s, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(m.scale.y < 0.7)
+            k = 0
+            while k < 70 {
+                tick.frame(s, st, 1.0 / 60.0)
+                town.frame(t, s, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(m.scale.y < 0.001)
+        }
+        spec.it("the moving traffic stays on the street lines") callback {
+            s = fresh(0)
+            t = town.town_new(eng())
+            town.build(t, sortie.town(s), missions.palette("sunset"))
+            spec.assert_true(list.size(t.cars) > 10)
+            town.frame(t, s, 1.0)
+            spec.assert_eq(stamp.count(t.bodies as *Stamp), t.parked + list.size(t.cars))
+        }
+    }
+    spec.describe(fw, "the blazes, the props") {
+        spec.it("a blaze gets its flames and smoke; put out, they are let go after it thins") callback {
+            s = fresh(0)
+            ff = flamefx.flamefx_new(eng())
+            flamefx.frame(ff, s, 0.016)
+            spec.assert_eq(list.size(ff.blazes), sortie.fire_count(s))
+            sortie.douse(s, sortie.fire_at(s, 0))
+            k = 0
+            while k < 600 {
+                flamefx.frame(ff, s, 0.016)
+                k = k + 1
+            }
+            spec.assert_eq(list.size(ff.blazes), sortie.fire_count(s) - 1)
+        }
+        spec.it("a scorch where a blaze burned hot, a wet patch where one was put out") callback {
+            s = fresh(0)
+            ff = flamefx.flamefx_new(eng())
+            sortie.fire_at(s, 0).scorched = true
+            sortie.douse(s, sortie.fire_at(s, 1))
+            flamefx.frame(ff, s, 0.016)
+            spec.assert_eq(stamp.count(ff.scorch as *Stamp), 2)
+        }
+        spec.it("the fire's light goes to the hottest blazes near the craft") callback {
+            s = fresh(0)
+            ff = flamefx.flamefx_new(eng())
+            s.x = sortie.fire_at(s, 0).x
+            s.z = sortie.fire_at(s, 0).z
+            sortie.fire_at(s, 0).heat = 0.9
+            flamefx.frame(ff, s, 0.016)
+            l = (ff.lights as ptr[])[0] as *Light
+            spec.assert_true(fabs(l.position.x - sortie.fire_at(s, 0).x) < 0.001)
+            spec.assert_true(l.intensity > 6.0)
+        }
+        spec.it("a person, a cylinder, a chem plant each pooled as wanted") callback {
+            s = fresh(17)
+            p = props.props_new(eng())
+            props.frame(p, s, 0.016)
+            spec.assert_eq(list.size(p.civs), sortie.civ_count(s))
+            spec.assert_eq(list.size(p.hazmat), 3)
+            s2 = fresh(10)
+            props.clear(p)
+            props.frame(p, s2, 0.016)
+            spec.assert_eq(list.size(p.tanks), 3)
+        }
+    }
+}
+
+looking(fw: @keep ptr) {
+    spec.describe(fw, "the chase lens") {
+        spec.it("settles about 25 m behind the craft and 7 up, looking ahead of it") callback {
+            s = fresh(0)
+            s.y = 50.0
+            l = lens.lens_new()
+            lens.snap(l, s)
+            st = tick.sticks_new()
+            k = 0
+            while k < 240 {
+                lens.chase(l, s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            dx = l.x - s.x
+            dz = l.z - s.z
+            back = 0.0 - (dx * sin_of(s.yaw) + dz * cos_of(s.yaw))
+            spec.assert_true(back > 15.0 && back < 32.0)
+            spec.assert_true(l.y > s.y + 3.0 && l.y < s.y + 14.0)
+        }
+        spec.it("a tower in the way lifts the lens over it rather than losing the craft") callback {
+            s = fresh(7)
+            c = sortie.town(s)
+            l = lens.lens_new()
+            st = tick.sticks_new()
+            // the craft low in a street beside a tall tower, looking along it
+            b = city.bldg_at(c, 0)
+            s.x = b.x
+            s.z = b.z + b.hd + 4.0
+            s.y = 6.0
+            s.yaw = 0.0
+            lens.snap(l, s)
+            k = 0
+            while k < 240 {
+                lens.chase(l, s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(lens.clear_line(c, s.x, s.y + 1.2, s.z, l.x, l.y - 0.5, l.z) || sqrt((l.x - s.x) * (l.x - s.x) + (l.z - s.z) * (l.z - s.z)) < 12.0)
+        }
+    }
+}
+
+sin_of(a: float) -> float { return core.sin_of(a) }
+cos_of(a: float) -> float { return core.cos_of(a) }
+
+keeping(fw: @keep ptr) {
+    spec.describe(fw, "the logbook and the liveries") {
+        spec.it("mission 1 and the siege open, the rest behind a star") callback {
+            lb = logbook.open()
+            lb.writes = false
+            spec.assert_true(logbook.unlocked(lb, 0))
+            spec.assert_true(!logbook.unlocked(lb, 1))
+            spec.assert_true(logbook.unlocked(lb, 22))
+        }
+        spec.it("a win opens the next mission and keeps the best") callback {
+            lb = logbook.open()
+            lb.writes = false
+            s = fresh(0)
+            k = 0
+            while k < sortie.fire_count(s) {
+                sortie.douse(s, sortie.fire_at(s, k))
+                k = k + 1
+            }
+            _b = logbook.won(lb, s)
+            spec.assert_eq(logbook.stars(lb, 0), 3)
+            spec.assert_true(logbook.unlocked(lb, 1))
+            spec.assert_eq(logbook.best(lb, 0), s.score)
+        }
+        spec.it("NIGHTHAWK at 12 stars: bought by the win that crosses it") callback {
+            lb = logbook.open()
+            lb.writes = false
+            c = lb.c as *KitCampaign
+            k = 1
+            while k < 4 {
+                (c.stars as int[])[k] = 3
+                k = k + 1
+            }
+            spec.assert_true(!logbook.livery_open(lb, 1))
+            s = fresh(0)
+            k = 0
+            while k < sortie.fire_count(s) {
+                sortie.douse(s, sortie.fire_at(s, k))
+                k = k + 1
+            }
+            spec.assert_eq(logbook.won(lb, s), 1)
+            spec.assert_true(logbook.livery_open(lb, 1))
+            spec.assert_true(!logbook.livery_open(lb, 2))
+        }
+        spec.it("a livery repaints the airframe's colours") callback {
+            h = heli.heli_new(eng())
+            heli.livery(h, 3)
+            spec.assert_eq(h.a, 0xeef2f7)
+            spec.assert_eq(h.c, 0x1f6fc4)
+            heli.livery(h, 0)
+            spec.assert_eq(h.a, 0xb32a1f)
+        }
+    }
+    spec.describe(fw, "the demos and the art") {
+        spec.it("24 demos, each saying what it wants") callback {
+            p = demos.plan(1)
+            spec.assert_eq(p.count, 24)
+            spec.assert_true(string.starts_with(demos.needs(demos.plan(7)), "150 FIREHAWK_LEVEL=3") == 1)
+        }
+        spec.it("a demo's holds and presses are made at their seconds") callback {
+            p = demos.plan(5)
+            st = tick.sticks_new()
+            _o = demos.sticks(p, st, 0.5)
+            spec.assert_true(!st.bucket)
+            _o2 = demos.sticks(p, st, 1.1)
+            spec.assert_true(st.bucket)
+            p3 = demos.plan(3)
+            st3 = tick.sticks_new()
+            _o3 = demos.sticks(p3, st3, 1.0)
+            spec.assert_true(fabs(st3.thrust - 1.0) < 0.001)
+            spec.assert_true(demos.sticks(demos.plan(22), st3, 1.5) == "pause")
+        }
+        spec.it("every picture is painted and the sky of every palette") callback {
+            art.make_all()
+            spec.assert_true(picture.width(picture.load("firehawk://facade0")) == 192)
+            spec.assert_true(picture.width(picture.load("firehawk://windows3")) == 192)
+            spec.assert_true(picture.width(picture.load("firehawk://road")) == 256)
+            spec.assert_true(picture.width(picture.load("firehawk://ring")) == 128)
+            n = heavens.paint(missions.palette("dusk"))
+            spec.assert_true(picture.width(picture.load(n)) == 1024)
+        }
+        spec.it("a lit window is lit in its glow and painted as lit on its wall") callback {
+            k = 0
+            lit = 0
+            while k < 6 * 13 {
+                if art.lit(0, k % 6, k / 6) { lit = lit + 1 }
+                k = k + 1
+            }
+            spec.assert_true(lit > 4 && lit < 25)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("Firehawk over a headless engine (town, flamefx, props, lens, logbook, heli, demos, art)")
+    drawing(fw)
+    looking(fw)
+    keeping(fw)
+    return spec.run_summary(fw)
+}

@@ -319,3 +319,27 @@ reads as a glassy lattice, not as a fault, for this one part.
   missing ("4%" read "1%", shots/kaiju/demo6 at commit a816ef9), and
   a "1" in a menu label at the same size ("$18461" read "$ 8461"). The
   port's small text is 14.5 pt and the card's lines taller.
+
+## Firehawk: what the burning city met
+
+- **`core.camera_set_fov` is the vertical angle at this pin**, whatever
+  the Ember Winds note above says: `camera_update_projection` hands it to
+  `mat4_perspective`, whose `m5` is `1 / tan(fov / 2)` and `m0` that over
+  the aspect. Converting three.js's 58 degrees to a horizontal angle (89)
+  put the chase lens nearly twice too far out (`shots/firehawk/p4-spray` at
+  commit 977cbd5, before the fix). Worth one line in the camera's comment.
+- **A glow stamp drew far brighter than its instance colour (seen, not run
+  to ground).** The drop line under the craft (an instanced
+  `kit.shapes.frustum`, closed or open, on the glow path with BLEND_ADD,
+  `model_set_instance_color` at 0.004 of white) drew as a pale opaque
+  column on both renderers, where the fire columns made the same way at
+  similar strengths drew faint. Capacity 1 or 2, closed or open, made no
+  difference. The line is off (`FIREHAWK_LINE=1` shows it); no smaller
+  program written.
+- **`ae3d.particles`' fire is the right tool for a burning city and wants
+  sizes three.js never needed:** the flame tongues read as a campfire on a
+  17 m roof until each particle was 4 to 10 m (set_fire doubles the
+  height). Not a gap; a note for the next fire game.
+- **A hidden run's weather:** `weather_set(RAIN)` draws its streaks and the
+  fog the port sets afterwards holds; rain under a palette's own fog looks
+  right (`shots/firehawk/demo5`).

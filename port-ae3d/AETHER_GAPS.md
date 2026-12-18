@@ -197,3 +197,13 @@ import alias would settle it.
   functions that loop over several kinds of unit: `c` for a car, a civilian
   and a hauler in one function is three errors; the port names them `cr`,
   `cv`, `hl`.
+
+## Firehawk: small things met
+
+- `after` is refused as a function name (the lens's after-action orbit is
+  `aftermath`), as Golf and Crypt Cleaver found.
+- `list.get_int` does not exist and a list cannot hold ints (gap 3): the
+  pool of towers to light is a `calloc(n, 4) as int[]`.
+- `centre()` in a hudvg text centres both ways (its middle at x, y), where
+  a reader of `right()` expects the top kept: the end card's rank letter
+  and the buttons' words sat high until their y was the box's middle.
