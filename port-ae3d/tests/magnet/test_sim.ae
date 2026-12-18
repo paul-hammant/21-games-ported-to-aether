@@ -124,6 +124,18 @@ laying(fw: @keep ptr) {
                 k = k + 1
             }
         }
+        spec.it("no shift lays more pieces than the pile has bodies and solids for") callback {
+            k = 0
+            most = 0
+            while k <= levels.ENDLESS {
+                r = sim.open(k, 1)
+                if run.item_count(r) > most { most = run.item_count(r) }
+                spec.assert_true(r.tally.haz_start == levels.get(k).haz)
+                k = k + 1
+            }
+            spec.assert_true(most <= run.MOST_ITEMS)
+            spec.assert_true(most > 100)
+        }
         spec.it("the same seed lays the same yard") callback {
             a = sim.open(5, 7)
             b = sim.open(5, 7)
@@ -189,6 +201,15 @@ button(fw: @keep ptr) {
             spec.assert_true(r.want_len < 6.0)
             spec.assert_true(heard(r, "grab") > 0)
             spec.assert_true(said(r, "DRUM") > 0)
+        }
+        spec.it("a piece within a metre and a quarter is taken at once") callback {
+            r = bare(0)
+            k = piece(r, scrap.DRUM, 4.0, 2.0)
+            over(r, 3.0, 2.0)
+            lowered(r, 1.0)
+            r.mode = run.DOWN
+            play(r, keys(), 0.05)
+            spec.assert_eq(r.held, k)
         }
         spec.it("the magnet ignores scrap beyond its field") callback {
             r = bare(0)
@@ -265,12 +286,27 @@ paying(fw: @keep ptr) {
             carried(r, k1, yard.TRUCK_X + 4.0, 3.0)
             crane.release(r, false)
             first = r.delivered
+            spec.assert_eq(first, 30)
             spec.assert_eq(r.chain, 1)
             carried(r, k2, yard.TRUCK_X + 4.0, 3.0)
             crane.release(r, false)
-            spec.assert_true(r.delivered - first > first)
+            spec.assert_eq(r.delivered - first, 35)
             spec.assert_eq(r.chain, 2)
             spec.assert_eq(r.tally.max_chain, 2)
+        }
+        spec.it("a release near the middle but off the gold ring pays 15%, on it 30%") callback {
+            r = bare(0)
+            k = piece(r, scrap.DRUM, 0.0, 0.0)
+            carried(r, k, yard.TRUCK_X + 1.3 * yard.bull_rx(yard.PAD_TRUCK), 0.0)
+            crane.release(r, false)
+            spec.assert_eq(r.delivered, 81)
+            spec.assert_eq(r.tally.bull, 0)
+            q = bare(0)
+            k2 = piece(q, scrap.DRUM, 0.0, 0.0)
+            carried(q, k2, yard.TRUCK_X + 0.71 * yard.bull_rx(yard.PAD_TRUCK), 0.0)
+            crane.release(q, false)
+            spec.assert_eq(q.delivered, 91)
+            spec.assert_eq(q.tally.bull, 1)
         }
         spec.it("a chain runs out nine seconds after the last load") callback {
             r = bare(0)
@@ -395,6 +431,21 @@ hazards(fw: @keep ptr) {
             press(r)
             spec.assert_eq(r.mode, run.UP)
         }
+        spec.it("a jammer on the cable buzzes the magnet, a plain load hangs still") callback {
+            r = bare(0)
+            k = piece(r, scrap.DRUM, 0.0, 0.0)
+            carried(r, k, -8.0, 0.0)
+            r.wind = 0.0
+            play(r, keys(), 1.0)
+            calm = num.hypot(r.pvx, r.pvz)
+            q = bare(0)
+            kq = piece(q, scrap.JAM, 0.0, 0.0)
+            carried(q, kq, -8.0, 0.0)
+            q.wind = 0.0
+            play(q, keys(), 1.0)
+            spec.assert_true(calm < 0.05)
+            spec.assert_true(num.hypot(q.pvx, q.pvz) > 0.3)
+        }
         spec.it("the coil recovers with the current off") callback {
             r = bare(12)
             r.heat = 0.6
@@ -412,6 +463,7 @@ hazards(fw: @keep ptr) {
             spec.assert_eq(r.held, -1)
             spec.assert_eq(r.tally.drops, 1)
             spec.assert_true(said(r, "BULLDOZER") > 0)
+            spec.assert_true(dz.cd > 1.0)
         }
         spec.it("the shunter's cycle: quiet, warning, then the train") callback {
             r = bare(16)
@@ -443,9 +495,12 @@ hazards(fw: @keep ptr) {
             q.train.z = 40.0
             over(q, 8.0, 0.0)
             lowered(q, 3.0)
+            t1 = q.time_left
             play(q, keys(), 2.0)
             spec.assert_eq(q.tally.line_clear, 1)
             spec.assert_eq(q.tally.train_hits, 0)
+            spec.assert_true(q.train.cd > 12.0)
+            spec.assert_true(q.time_left > t1 - 2.0 + 1.4)
         }
         spec.it("the wrecking ball strikes at the bottom of its swing") callback {
             r = bare(22)
@@ -637,6 +692,25 @@ shifts(fw: @keep ptr) {
 
 autopilot(fw: @keep ptr) {
     spec.describe(fw, "the autopilot") {
+        spec.it("every shift opens and plays its first twenty seconds under the autopilot") callback {
+            k = 0
+            while k <= levels.ENDLESS {
+                r = sim.open(k, 3)
+                sim.begin(r)
+                a = sim.auto_new()
+                a.on = true
+                t = 0.0
+                while t < 20.0 && r.state == run.PLAY {
+                    sim.step(r, sim.auto_drive(a, r, DT), DT)
+                    juice.clear(run.fx_of(r))
+                    t = t + DT
+                }
+                spec.assert_true(r.time_left > 0.0)
+                spec.assert_true(r.bx >= yard.LIM_X0 - 0.01 && r.bx <= yard.LIM_X1 + 0.01)
+                spec.assert_true(r.my >= 0.6)
+                k = k + 1
+            }
+        }
         spec.it("hauls scrap to the truck on the first shift") callback {
             r = sim.open(0, 1)
             sim.begin(r)
