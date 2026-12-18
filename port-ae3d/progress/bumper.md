@@ -125,7 +125,9 @@ committed; it lived in `build/bumper.tmp/oracle/`.
 Shown to fail by breaking the code (mutate.sh): the restitution, the teeter
 time, the posts' bounce, the aggressor's kick, the bar's push, the oil's
 grip, the bomb's fresh fuse, a plank's heat rate, the clean-round bonus,
-the bounty times the combo, the seat's goal, the lives, the gull's tier.
+the bounty times the combo, the seat's goal, the lives, the gull's tier;
+the mat's print pinned to the world, the stripe's depth, the camera's
+safe band, a cup's lock, the paint's repaint.
 
 ## Keys and debug starts
 
