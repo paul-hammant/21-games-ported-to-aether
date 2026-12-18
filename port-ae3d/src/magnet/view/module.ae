@@ -1,0 +1,211 @@
+// magnet.view: where the camera is, as numbers from the shift's state. The
+// working shot is the original's: one low three-quarter lens that leans
+// with the job (a high survey over an empty hook, a tight side view over a
+// load, swinging round to the open side toward the bay), a distance
+// authored by the job and breathing with the gantry's speed, a focus
+// that hangs off the magnet and is drawn a little toward the bay carrying
+// to, a flight in from the title pose, a lean into the drive, and the
+// title and report shots. `step` is pure; `apply` hands it to the engine.
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import magnet.yard
+import magnet.scrap
+import magnet.run
+import magnet.run (Run)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const INTRO = 1.15
+
+struct View {
+    px: float
+    py: float
+    pz: float
+    lx: float                   // what it looks at
+    ly: float
+    lz: float
+    fx: float                   // the focus the rig hangs off
+    fy: float
+    fz: float
+    dist: float
+    wide: float
+    roll: float
+    dir_x: float                // the lens's direction, eased
+    dir_y: float
+    dir_z: float
+    intro: float
+    started: bool
+    t: float
+    fov: float
+    dice: ptr
+}
+
+new() -> *View {
+    v = heap.new(View)
+    v.dist = 20.0
+    v.fov = 50.0
+    v.dir_x = -0.63
+    v.dir_y = 0.41
+    v.dir_z = 0.66
+    v.dice = rng.seeded(9) as ptr
+    return v
+}
+
+norm3(x: float, y: float, z: float) -> Vec3 {
+    l = sqrt(x * x + y * y + z * z)
+    return core.vec3(x / l, y / l, z / l)
+}
+
+// The shift opens: the rig will fly in from the title pose.
+restart(v: *View) {
+    v.started = false
+    v.intro = INTRO
+}
+
+// The title shot: a low three-quarter from the sun side, the gantry across
+// the upper third, the truck in the right third; a metre of drift.
+title(v: *View, dt: float) {
+    v.t = v.t + dt
+    t = v.t * 0.5
+    k = 1.0 - pow(0.05, dt)
+    v.px = v.px + (31.5 + sin(t) * 2.6 - v.px) * k
+    v.py = v.py + (9.6 + sin(t * 0.7) * 0.55 - v.py) * k
+    v.pz = v.pz + (28.5 + cos(t) * 2.0 - v.pz) * k
+    v.lx = v.lx + (0.0 - 4.5 - v.lx) * k
+    v.ly = v.ly + (6.3 - v.ly) * k
+    v.lz = v.lz + (0.0 - 3.0 - v.lz) * k
+    v.fov = num.damp(v.fov, 50.0, 3.0, dt)
+}
+
+// Where the camera is for this frame.
+step(v: *View, r: *Run, dt: float) {
+    if r.state == run.MENU {
+        title(v, dt)
+        return
+    }
+    if r.state == run.OVER {
+        v.t = v.t + dt
+        ct = r.end_t
+        push = num.least(1.0, ct * 0.26)
+        e = 1.0 - pow(1.0 - push, 3.0)
+        cx = r.truck_x + yard.TRUCK_X
+        a = v.t * 0.09 + 0.6
+        v.px = cx - 14.2 + e * 3.0
+        v.py = 6.6 - e * 0.55 + sin(a * 0.7) * 0.22
+        v.pz = 12.4 - e * 1.0
+        v.lx = cx + 3.2
+        v.ly = 3.2
+        v.lz = 0.0 - 0.6
+        v.fov = num.damp(v.fov, 50.0, 3.0, dt)
+        v.started = false
+        return
+    }
+    // ---- the working shot ----
+    bay_t = num.clamp((r.bx - 5.0) / 13.0, 0.0, 1.0)
+    held = r.held >= 0
+    // the lens direction, leaning with the job and swinging toward the bay
+    e_x = -0.63
+    e_y = 0.44
+    e_z = 0.66
+    if held {
+        e_x = -0.67
+        e_y = 0.38
+        e_z = 0.68
+    }
+    bx = e_x + (-0.30 - e_x) * bay_t * 0.78
+    by = e_y + (0.60 - e_y) * bay_t * 0.78
+    bz = e_z + (0.74 - e_z) * bay_t * 0.78
+    d = norm3(bx, by, bz)
+    // the focus: the hook, pulled toward the bay it is carrying to
+    tx = r.mx
+    tz = r.mz
+    ty = r.my * 0.82 + 1.1
+    if held {
+        pad = yard.PAD_TRUCK
+        it = run.held_item(r)
+        if it != null && it.kind == scrap.HAZ && r.tally.haz_start > 0 { pad = yard.PAD_SKIP }
+        tx = tx + (yard.pad_x(pad) - tx) * 0.38
+        tz = tz + (yard.pad_z(pad) - tz) * 0.38
+    }
+    if !v.started {
+        v.started = true
+        v.fx = tx
+        v.fy = ty
+        v.fz = tz
+        v.intro = INTRO
+        v.wide = 1.0
+    }
+    kf = 1.0 - pow(0.0009, dt)
+    v.fx = v.fx + (tx + r.vx * 0.10 - v.fx) * kf
+    v.fz = v.fz + (tz + r.vz * 0.10 - v.fz) * kf
+    v.fy = v.fy + (ty - v.fy) * num.least(1.0, 5.0 * dt)
+    v.fy = num.clamp(v.fy, 2.2, 13.5)
+    v.dir_x = num.damp(v.dir_x, d.x, 3.0, dt)
+    v.dir_y = num.damp(v.dir_y, d.y, 3.0, dt)
+    v.dir_z = num.damp(v.dir_z, d.z, 3.0, dt)
+    dd = norm3(v.dir_x, v.dir_y, v.dir_z)
+    // "read the yard" moments: stowed, empty and at rest, the shot eases wide
+    speed = num.hypot(r.vx, r.vz)
+    idle = !held && r.len < 3.4 + 2.5 && speed < 2.6 && r.mode != run.DOWN
+    want_wide = 0.0
+    if idle { want_wide = 1.0 }
+    rate = 7.0
+    if idle { rate = 1.6 }
+    v.wide = v.wide + (want_wide - v.wide) * num.least(1.0, rate * dt)
+    base = 18.8
+    if held { base = 15.4 }
+    bay_add = 0.0
+    if held { bay_add = bay_t * 1.6 }
+    want = num.clamp(base + v.wide * 4.4 + num.most(0.0, speed - 3.5) * 0.55 + bay_add, 14.0, 30.0)
+    v.dist = v.dist + (want - v.dist) * num.least(1.0, 3.4 * dt)
+    wx = num.clamp(v.fx + dd.x * v.dist, -29.0, yard.TRUCK_X + 22.0)
+    wz = num.clamp(v.fz + dd.z * v.dist, -26.0, 28.0)
+    wy = num.most(5.2, v.fy + dd.y * v.dist)
+    // the aim follows closely, with only a hint of easing
+    k2 = num.least(1.0, 11.0 * dt)
+    v.lx = v.lx + (v.fx - v.lx) * k2
+    v.ly = v.ly + (v.fy - v.ly) * k2
+    v.lz = v.lz + (v.fz - v.lz) * k2
+    v.px = wx
+    v.py = wy
+    v.pz = wz
+    // the flight in from the title pose
+    if v.intro > 0.0 {
+        v.intro = num.most(0.0, v.intro - dt)
+        k3 = 1.0 - v.intro / INTRO
+        s = k3 * k3 * (3.0 - 2.0 * k3)
+        v.px = (0.0 - 23.5) + (v.px - (0.0 - 23.5)) * s
+        v.py = 4.3 + (v.py - 4.3) * s
+        v.pz = 25.5 + (v.pz - 25.5) * s
+        v.lx = 1.0 + (v.lx - 1.0) * s
+        v.ly = 6.6 + (v.ly - 6.6) * s
+        v.lz = (0.0 - 4.5) + (v.lz - (0.0 - 4.5)) * s
+    }
+    // lean into the drive, and a touch more while a heavy load swings
+    lat = (r.vx + r.vz) * 0.7071
+    want_roll = num.clamp(0.0 - lat * 0.0050, -0.05, 0.05)
+    if held { want_roll = want_roll + num.clamp(0.0 - r.pvx * 0.0035, -0.028, 0.028) }
+    v.roll = num.damp(v.roll, want_roll, 4.0, dt)
+    v.fov = num.damp(v.fov, 50.0, 3.0, dt)
+}
+
+// The camera moved for a frame, shaken by the shift's knocks.
+apply(v: *View, e: *Engine, r: *Run, dt: float) {
+    step(v, r, dt)
+    fx = run.fx_of(r)
+    dice = v.dice as *KitRng
+    sway = juice.sway(fx)
+    cam = engine.engine_camera(e)
+    core.camera_set_fov(cam, v.fov)
+    core.camera_set_position(cam, core.vec3(v.px + rng.between(dice, -sway, sway), v.py + rng.between(dice, -sway, sway) * 0.8, v.pz + rng.between(dice, -sway, sway)))
+    core.camera_look_at(cam, core.vec3(v.lx, v.ly, v.lz))
+    core.camera_set_roll(cam, v.roll)
+}

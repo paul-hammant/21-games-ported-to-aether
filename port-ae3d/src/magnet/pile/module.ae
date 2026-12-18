@@ -1,0 +1,537 @@
+// magnet.pile: the scrap in the yard as the engine has it. Every piece is a
+// rigid body on the engine's physics (ae3d.physics): the heaps are dropped
+// and settle, a missed load lands and rolls, the train and the wrecking
+// ball knock pieces about. The rules lead where the magnet touches a piece
+// (its pull, the cable's hold), and the bodies lead everywhere else; where a
+// piece lies is written back into the rules. A piece is drawn as a few
+// instanced solids (a drum is a cylinder and two rings), kinds of solid in
+// shared pools, so the whole yard is a handful of draws.
+//
+// The yard's floor and walls and the containers are static bodies of the
+// same world.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.loader
+import ae3d.physics
+import kit.num
+import kit.parts
+import kit.parts (KitPool)
+import kit.shapes
+import magnet.yard
+import magnet.yard (Box)
+import magnet.scrap
+import magnet.scrap (Kind)
+import magnet.run
+import magnet.run (Run, Item)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+// The solids a piece is drawn with.
+const S_BOX = 0
+const S_CYL = 1
+const S_BALL = 2
+const S_ICO = 3
+const SHAPES = 4
+const PER_ITEM = 14
+
+struct Part {
+    shape: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    rx: float
+    ry: float
+    rz: float
+    hex: int
+    own: bool                   // its own colour, not the kind's
+}
+
+struct Pile {
+    e: ptr
+    pools: ptr                  // *KitPool x SHAPES
+    table: ptr                  // list (a kind) of list of *Part
+    objects: ptr                // list of *GameObject, a body each
+    live: ptr                   // int[MOST_ITEMS]: 1 while the body is in the world
+    shown: ptr                  // int[MOST_ITEMS + BED_SLOTS]: 1 while its solids are placed
+    quats: ptr                  // float[4 * MOST_ITEMS]
+    still: ptr                  // float[MOST_ITEMS]: seconds slow
+    statics: ptr                // list of *GameObject: the containers
+    bodies: bool
+    hang: float
+}
+
+var g_pile: ptr = null
+
+the() -> *Pile { return g_pile as *Pile }
+
+pool_of(p: *Pile, shape: int) -> *KitPool { return (p.pools as ptr[])[shape] as *KitPool }
+
+// ── What each kind is drawn with ───────────────────────────────────────
+
+add(l: ptr, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, rx: float, ry: float, rz: float, hex: int, own: bool) {
+    p = heap.new(Part)
+    p.shape = shape
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.rx = rx
+    p.ry = ry
+    p.rz = rz
+    p.hex = hex
+    p.own = own
+    list.add_raw(l, p as ptr)
+}
+
+box_(l: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, own: bool) { add(l, S_BOX, x, y, z, w, h, d, 0.0, 0.0, 0.0, hex, own) }
+cyl_(l: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, own: bool) { add(l, S_CYL, x, y, z, r * 2.0, h, r * 2.0, 0.0, 0.0, 0.0, hex, own) }
+cylx(l: ptr, x: float, y: float, z: float, r: float, len: float, hex: int, own: bool) { add(l, S_CYL, x, y, z, r * 2.0, len, r * 2.0, 0.0, 0.0, 1.5707963, hex, own) }
+cylz(l: ptr, x: float, y: float, z: float, r: float, len: float, hex: int, own: bool) { add(l, S_CYL, x, y, z, r * 2.0, len, r * 2.0, 1.5707963, 0.0, 0.0, hex, own) }
+ball_(l: ptr, x: float, y: float, z: float, r: float, hex: int, own: bool) { add(l, S_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, 0.0, 0.0, 0.0, hex, own) }
+
+kind_parts(kind: int) -> ptr {
+    l = list.new()
+    match (kind) {
+        0 -> {
+            cyl_(l, 0.0, 0.0, 0.0, 0.35, 0.55, 0, false)
+        }
+        1 -> {
+            cyl_(l, 0.0, 0.0, 0.0, 0.55, 1.1, 0, false)
+            cyl_(l, 0.0, 0.25, 0.0, 0.59, 0.1, 0x6a3a22, true)
+            cyl_(l, 0.0, -0.25, 0.0, 0.59, 0.1, 0x6a3a22, true)
+        }
+        2 -> {
+            box_(l, 0.0, 0.0, 0.0, 1.6, 2.0, 0.12, 0, false)
+        }
+        3 -> {
+            box_(l, 0.0, 0.0, 0.0, 1.2, 1.9, 0.95, 0, false)
+            box_(l, 0.45, 0.2, 0.5, 0.08, 0.7, 0.1, 0x444444, true)
+        }
+        4 -> {
+            box_(l, 0.0, 0.0, 0.0, 1.5, 1.1, 1.2, 0, false)
+            cylx(l, 0.0, 0.6, 0.0, 0.28, 1.6, 0, false)
+        }
+        5 -> {
+            cylx(l, 0.0, 0.0, 0.0, 0.22, 2.4, 0, false)
+            cylx(l, -1.0, 0.0, 0.0, 0.6, 0.25, 0, false)
+            cylx(l, 1.0, 0.0, 0.0, 0.6, 0.25, 0, false)
+        }
+        6 -> {
+            box_(l, 0.0, 0.0, 0.0, 1.5, 1.25, 1.15, 0, false)
+            box_(l, 0.0, 0.06, 0.55, 1.24, 1.0, 0.1, 0x14161a, true)
+            box_(l, 0.0, 0.06, 0.6, 1.05, 0.82, 0.05, 0x9fd8ff, true)
+            cylz(l, 0.48, -0.42, 0.6, 0.08, 0.1, 0xc9c2b4, true)
+            cylz(l, 0.26, -0.42, 0.6, 0.08, 0.1, 0xc9c2b4, true)
+            add(l, S_CYL, -0.35, 0.95, -0.1, 0.05, 1.1, 0.05, 0.0, 0.0, 0.5, 0x2b2f36, true)
+            add(l, S_CYL, 0.3, 0.95, -0.1, 0.05, 1.1, 0.05, 0.0, 0.0, -0.2, 0x2b2f36, true)
+        }
+        7 -> {
+            cyl_(l, 0.0, 0.0, 0.0, 0.5, 1.5, 0, false)
+            ball_(l, 0.0, 0.72, 0.0, 0.5, 0, false)
+            cyl_(l, 0.0, 0.0, 0.0, 0.53, 0.42, 0xf0b429, true)
+            cyl_(l, 0.0, 1.2, 0.0, 0.12, 0.4, 0x2b2f36, true)
+            ball_(l, 0.0, 0.95, 0.5, 0.11, 0x9dff6a, true)
+        }
+        8 -> {
+            add(l, S_ICO, 0.0, 0.0, 0.0, 0.85, 0.85, 0.85, 0.0, 0.0, 0.0, 0, false)
+            add(l, S_ICO, 0.6, 0.35, -0.3, 0.55, 0.55, 0.55, 0.3, 0.6, 0.1, 0, false)
+            add(l, S_ICO, -0.5, 0.1, 0.4, 0.45, 0.45, 0.45, 0.7, 0.4, 0.0, 0, false)
+            add(l, S_ICO, 0.15, 0.9, 0.2, 0.2, 0.2, 0.2, 0.0, 0.0, 0.0, 0xfff3c0, true)
+        }
+        9 -> {
+            cylx(l, 0.0, 0.0, 0.0, 1.15, 1.25, 0, false)
+            cylx(l, 0.0, 0.0, 0.0, 0.52, 1.3, 0x2a2622, true)
+            cylx(l, 0.0, 0.0, 0.0, 1.19, 0.12, 0xf0b429, true)
+        }
+        10 -> {
+            i = 0
+            while i < 6 {
+                a = (i % 3) - 1
+                b = (i / 3) as float - 0.5
+                cylx(l, 0.0, b * 0.46, (a as float) * 0.44 + b * 0.1, 0.22, 2.5, 0, false)
+                i = i + 1
+            }
+            cylx(l, -0.8, 0.0, 0.0, 0.62, 0.12, 0x2f2a26, true)
+            cylx(l, 0.8, 0.0, 0.0, 0.62, 0.12, 0x2f2a26, true)
+            ball_(l, 0.0, 0.75, 0.0, 0.17, 0xffd08a, true)
+        }
+        11 -> {
+            cyl_(l, 0.0, 0.0, 0.0, 1.0, 0.7, 0, false)
+            box_(l, 0.0, -0.42, 0.0, 1.9, 0.28, 1.15, 0, false)
+            cyl_(l, -0.55, 0.42, 0.0, 0.5, 0.34, 0xc06a2a, true)
+            cyl_(l, 0.55, 0.42, 0.0, 0.5, 0.34, 0xc06a2a, true)
+            box_(l, 0.0, 0.62, 0.0, 1.7, 0.2, 0.3, 0x4a4d52, true)
+            ball_(l, 0.0, -0.62, 0.0, 0.2, 0xff6a4a, true)
+        }
+        _ -> {
+            box_(l, 0.0, 0.1, 0.0, 2.5, 0.72, 1.25, 0, false)
+            add(l, S_BOX, -0.12, 0.66, 0.0, 1.25, 0.35, 1.15, 0.0, 0.0, 0.14, 0, false)
+            add(l, S_BOX, 0.55, 0.62, 0.0, 0.06, 0.42, 1.0, 0.0, 0.0, -0.4, 0x9fd6e8, true)
+            add(l, S_BOX, -0.78, 0.62, 0.0, 0.06, 0.42, 1.0, 0.0, 0.0, 0.5, 0x9fd6e8, true)
+            add(l, S_BOX, 1.0, 0.5, 0.0, 0.8, 0.16, 1.2, 0.0, 0.0, -0.32, 0, false)
+            cylz(l, -0.85, -0.3, 0.62, 0.36, 0.28, 0x1a1a1c, true)
+            cylz(l, -0.85, -0.3, -0.62, 0.36, 0.28, 0x1a1a1c, true)
+            cylz(l, 0.85, -0.3, -0.62, 0.36, 0.28, 0x1a1a1c, true)
+            box_(l, -1.28, 0.12, 0.0, 0.16, 0.3, 1.3, 0xb8bcc2, true)
+            ball_(l, 0.0, 1.05, 0.0, 0.17, 0xff9a8a, true)
+        }
+    }
+    return l
+}
+
+// ── Building ───────────────────────────────────────────────────────────
+
+build(e: *Engine) -> *Pile {
+    p = heap.new(Pile)
+    g_pile = p as ptr
+    p.e = e as ptr
+    total = (run.MOST_ITEMS + run.BED_SLOTS) * PER_ITEM
+    pools = calloc(SHAPES, 8)
+    pl = pools as ptr[]
+    pl[S_BOX] = parts.pool(e, "scrap boxes", loader.cube(1.0), total) as ptr
+    pl[S_CYL] = parts.pool(e, "scrap cylinders", shapes.frustum(0.5, 0.5, 1.0, 14), total) as ptr
+    pl[S_BALL] = parts.pool(e, "scrap balls", loader.sphere(0.5, 14, 10), total) as ptr
+    pl[S_ICO] = parts.pool(e, "scrap rocks", shapes.icosahedron(1.0), total) as ptr
+    k = 0
+    while k < SHAPES {
+        m = parts.pool_mesh(pl[k] as *KitPool)
+        core.model_set_pbr(m, 0.5, 0.5)
+        k = k + 1
+    }
+    p.pools = pools
+    p.table = list.new()
+    k = 0
+    while k < scrap.KINDS {
+        list.add_raw(p.table, kind_parts(k))
+        k = k + 1
+    }
+    p.objects = list.new()
+    p.live = calloc(run.MOST_ITEMS, 4)
+    p.shown = calloc(run.MOST_ITEMS + run.BED_SLOTS, 4)
+    p.quats = calloc(run.MOST_ITEMS * 4, 8)
+    p.still = calloc(run.MOST_ITEMS, 8)
+    p.statics = list.new()
+    // the floor and the walls: static bodies
+    ph = physics.of(e)
+    if ph != null { physics.physics_set_gravity(ph, core.vec3(0.0, 0.0 - yard.GRAV, 0.0)) }
+    wall(e, 0.0, -0.5, 0.0, 120.0, 0.5, 120.0)
+    wall(e, yard.LIM_X0 - 3.5, 3.0, 0.0, 0.5, 3.0, 19.0)
+    wall(e, yard.X1 + 5.5, 3.0, 0.0, 0.5, 3.0, 19.0)
+    wall(e, 0.0, 3.0, 0.0 - 19.0, 40.0, 3.0, 0.5)
+    wall(e, 0.0, 3.0, 19.0, 40.0, 3.0, 0.5)
+    return p
+}
+
+wall(e: *Engine, x: float, y: float, z: float, hx: float, hy: float, hz: float) -> *GameObject {
+    o = engine.object(e, "yard wall", null)
+    behaviour.object_set_position(o, core.vec3(x, y, z))
+    _rb = physics.rigidbody(o, physics.STATIC)
+    _s = physics.box_collider(o, core.vec3(hx, hy, hz), physics.material(0.8, 0.1), 1.0)
+    return o
+}
+
+// Half sizes of a kind's collider at the size of 1 (a piece's own scale
+// multiplies them): the kind's shape as the engine's.
+body_for(o: *GameObject, kind: int, s: float) {
+    mat = physics.material(0.75, 0.12)
+    kg = scrap.kind(kind).kg as float
+    d = 0.4 + kg / 400.0
+    match (kind) {
+        0 -> { _s = physics.cylinder_collider(o, core.vec3(0.0, -0.275 * s, 0.0), core.vec3(0.0, 0.275 * s, 0.0), 0.35 * s, mat, d) }
+        1 -> { _s = physics.cylinder_collider(o, core.vec3(0.0, -0.55 * s, 0.0), core.vec3(0.0, 0.55 * s, 0.0), 0.55 * s, mat, d) }
+        2 -> { _s = physics.box_collider(o, core.vec3(0.8 * s, 1.0 * s, 0.1 * s), mat, d) }
+        3 -> { _s = physics.box_collider(o, core.vec3(0.6 * s, 0.95 * s, 0.475 * s), mat, d) }
+        4 -> { _s = physics.box_collider(o, core.vec3(0.75 * s, 0.55 * s, 0.6 * s), mat, d) }
+        5 -> { _s = physics.cylinder_collider(o, core.vec3(-1.2 * s, 0.0, 0.0), core.vec3(1.2 * s, 0.0, 0.0), 0.3 * s, mat, d) }
+        6 -> { _s = physics.box_collider(o, core.vec3(0.75 * s, 0.62 * s, 0.575 * s), mat, d) }
+        7 -> { _s = physics.cylinder_collider(o, core.vec3(0.0, -0.75 * s, 0.0), core.vec3(0.0, 0.75 * s, 0.0), 0.5 * s, mat, d) }
+        8 -> { _s = physics.sphere_collider(o, 0.85 * s, mat, d) }
+        9 -> { _s = physics.cylinder_collider(o, core.vec3(-0.62 * s, 0.0, 0.0), core.vec3(0.62 * s, 0.0, 0.0), 1.15 * s, mat, d) }
+        10 -> { _s = physics.box_collider(o, core.vec3(1.25 * s, 0.45 * s, 0.55 * s), mat, d) }
+        11 -> { _s = physics.cylinder_collider(o, core.vec3(0.0, -0.35 * s, 0.0), core.vec3(0.0, 0.35 * s, 0.0), 0.95 * s, mat, d) }
+        _ -> { _s = physics.box_collider(o, core.vec3(1.25 * s, 0.45 * s, 0.62 * s), mat, d) }
+    }
+}
+
+parked(k: int) -> Vec3 { return core.vec3(-900.0 + (k as float) * 3.0, -300.0, 900.0) }
+
+// The containers of a shift: static boxes, the last shift's taken away.
+stand_boxes(p: *Pile, r: *Run) {
+    e = p.e as *Engine
+    k = 0
+    while k < list.size(p.statics) {
+        o = list.get_raw(p.statics, k) as *GameObject
+        physics.rigidbody_remove(o)
+        behaviour.object_set_position(o, core.vec3(0.0, -400.0, 0.0))
+        k = k + 1
+    }
+    list.clear(p.statics)
+    k = 0
+    while k < run.box_count(r) {
+        b = run.box_at(r, k)
+        o2 = wall(e, b.x, (b.y0 + b.y1) / 2.0, b.z, b.hw, 1.35, b.hd)
+        list.add_raw(p.statics, o2 as ptr)
+        k = k + 1
+    }
+}
+
+// A body for piece k, made when the piece first needs one.
+body_of(p: *Pile, k: int, it: *Item) -> *GameObject {
+    while list.size(p.objects) <= k {
+        n = list.size(p.objects)
+        o = engine.object(p.e as *Engine, "scrap", null)
+        behaviour.object_set_position(o, parked(n))
+        list.add_raw(p.objects, o as ptr)
+        if n == k {
+            _rb = physics.rigidbody(o, physics.KINEMATIC)
+            body_for(o, it.kind, 1.45 * it.ws)
+        }
+    }
+    return list.get_raw(p.objects, k) as *GameObject
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+yaw_of(it: *Item) -> Quat { return core.quat_rotate((it.seed % 628) as float / 100.0, core.vec3(0.0, 1.0, 0.0)) }
+
+// The pieces' bodies and solids brought up to the rules, and the rules to
+// where the bodies have them.
+frame(p: *Pile, r: *Run, dt: float) {
+    live = p.live as int[]
+    still = p.still as float[]
+    qs = p.quats as float[]
+    n = run.item_count(r)
+    k = 0
+    while k < n && k < run.MOST_ITEMS {
+        it = run.item_at(r, k)
+        o = body_of(p, k, it)
+        rb = physics.rigidbody_of(o)
+        q = yaw_of(it)
+        if it.st == run.GONE {
+            if live[k] == 1 {
+                live[k] = 0
+                physics.rigidbody_set_kind(rb, physics.KINEMATIC)
+                physics.rigidbody_place(rb, parked(k), core.quat_ident())
+            }
+        } else if it.st == run.HELD {
+            if live[k] == 0 || physics.rigidbody_kind(rb) != physics.KINEMATIC {
+                live[k] = 1
+                physics.rigidbody_set_kind(rb, physics.KINEMATIC)
+            }
+            q = swing_of(r, it)
+            physics.rigidbody_place(rb, core.vec3(it.x, it.y, it.z), q)
+            set_q(qs, k, q)
+        } else {
+            if live[k] == 0 || physics.rigidbody_kind(rb) != physics.DYNAMIC {
+                live[k] = 1
+                still[k] = 0.0
+                physics.rigidbody_set_kind(rb, physics.DYNAMIC)
+                physics.rigidbody_place(rb, core.vec3(it.x, it.y, it.z), tilt_of(it))
+                physics.rigidbody_set_velocity(rb, core.vec3(it.vx, it.vy, it.vz))
+                physics.rigidbody_set_angular_velocity(rb, core.vec3(0.0, 0.0, 0.0))
+                it.kicked = false
+                it.moved = false
+                set_q(qs, k, tilt_of(it))
+            } else if it.moved {
+                it.moved = false
+                at = behaviour.object_rotation(o)
+                physics.rigidbody_place(rb, core.vec3(it.x, it.y, it.z), at)
+                physics.rigidbody_set_velocity(rb, core.vec3(0.0, 0.0, 0.0))
+                physics.rigidbody_set_angular_velocity(rb, core.vec3(0.0, 0.0, 0.0))
+                set_q(qs, k, at)
+            } else {
+                if it.kicked {
+                    it.kicked = false
+                    physics.rigidbody_set_velocity(rb, core.vec3(it.vx, it.vy, it.vz))
+                    physics.rigidbody_set_angular_velocity(rb, core.vec3(it.vz * 0.4, 0.0, 0.0 - it.vx * 0.4))
+                }
+                at2 = behaviour.object_position(o)
+                it.x = at2.x
+                it.y = at2.y
+                it.z = at2.z
+                v = physics.rigidbody_velocity(rb)
+                it.vx = v.x
+                it.vy = v.y
+                it.vz = v.z
+                set_q(qs, k, behaviour.object_rotation(o))
+                slow = num.hypot(num.hypot(v.x, v.y), v.z) < 0.8
+                if slow { still[k] = still[k] + dt } else { still[k] = 0.0 }
+                if it.st == run.FALL && (still[k] > 0.25 || !physics.rigidbody_is_awake(rb)) {
+                    it.st = run.FREE
+                    run.spark(r, "dust", it.x, 0.3, it.z, 8.0)
+                    run.say(r, "drop", 1.0)
+                }
+                if it.y < -6.0 {
+                    it.y = 1.0
+                    it.vx = 0.0
+                    it.vy = 0.0
+                    it.vz = 0.0
+                    it.moved = true
+                }
+            }
+        }
+        k = k + 1
+    }
+    draw(p, r)
+}
+
+set_q(qs: float[], k: int, q: Quat) {
+    qs[k * 4] = q.x
+    qs[k * 4 + 1] = q.y
+    qs[k * 4 + 2] = q.z
+    qs[k * 4 + 3] = q.w
+}
+
+get_q(qs: float[], k: int) -> Quat {
+    return Quat { x: qs[k * 4], y: qs[k * 4 + 1], z: qs[k * 4 + 2], w: qs[k * 4 + 3] }
+}
+
+// A piece lying where it was set: a little off level, as the heap lays it.
+tilt_of(it: *Item) -> Quat {
+    a = (it.seed % 300) as float / 100.0 - 1.5
+    b = ((it.seed / 7) % 300) as float / 100.0 - 1.5
+    kind = it.kind
+    lean = 0.2
+    if kind == scrap.DOOR { lean = 0.3 }
+    if kind == scrap.FRIDGE || kind == scrap.ENGINE { lean = 0.0 }
+    qy = yaw_of(it)
+    qx = core.quat_rotate(a * lean, core.vec3(1.0, 0.0, 0.0))
+    qz = core.quat_rotate(b * lean, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(core.quat_mul(qy, qx), qz)
+}
+
+// What hangs on the cable swings with the magnet and turns in its pull.
+swing_of(r: *Run, it: *Item) -> Quat {
+    qy = core.quat_rotate((it.seed % 628) as float / 100.0 + it.spin, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(atan2(0.0 - r.pvx, 8.0) * 0.8, core.vec3(0.0, 0.0, 1.0))
+    qx = core.quat_rotate(atan2(r.pvz, 8.0) * 0.8, core.vec3(1.0, 0.0, 0.0))
+    return core.quat_mul(core.quat_mul(qz, qx), qy)
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────
+
+hide_slots(p: *Pile, slot: int) {
+    sh = p.shown as int[]
+    if sh[slot] == 0 { return }
+    sh[slot] = 0
+    s = 0
+    while s < SHAPES {
+        j = 0
+        while j < PER_ITEM {
+            parts.drop(pool_of(p, s), slot * PER_ITEM + j)
+            j = j + 1
+        }
+        s = s + 1
+    }
+}
+
+// One piece's solids put at a place, turned, at a size (its own colour when
+// it has one, the kind's otherwise). `tone` lightens or darkens the kind's.
+put_piece(p: *Pile, slot: int, kind: int, at: Vec3, q: Quat, s: float, tone: float, mix_to: int) {
+    sh = p.shown as int[]
+    sh[slot] = 1
+    kd = scrap.kind(kind)
+    l = list.get_raw(p.table, kind) as ptr
+    n = list.size(l)
+    counts = calloc_four()
+    j = 0
+    while j < n {
+        pt = list.get_raw(l, j) as *Part
+        hex = pt.hex
+        if !pt.own { hex = kd.col }
+        local = core.vec3(pt.x * s, pt.y * s, pt.z * s)
+        w = core.vec3(at.x + core.quat_apply(q, local).x, at.y + core.quat_apply(q, local).y, at.z + core.quat_apply(q, local).z)
+        qp = core.quat_mul(q, parts.euler(pt.rx, pt.ry, pt.rz))
+        size = core.vec3(pt.sx * s, pt.sy * s, pt.sz * s)
+        if pt.shape == S_ICO { size = core.vec3(pt.sx * s, pt.sy * s, pt.sz * s) }
+        pool = pool_of(p, pt.shape)
+        idx = slot * PER_ITEM + (counts[pt.shape])
+        counts[pt.shape] = counts[pt.shape] + 1
+        parts.put(pool, idx, w, size, qp, tint(hex, tone, mix_to, pt.own))
+        j = j + 1
+    }
+    heap.free(counts as ptr)
+}
+
+calloc_four() -> int[] { return calloc(SHAPES, 4) as int[] }
+
+// A colour toned: scaled in brightness, pulled toward a hex (0 for none).
+tint(hex: int, tone: float, mix_to: int, own: bool) -> int {
+    r = ((hex >> 16) & 255) as float
+    g = ((hex >> 8) & 255) as float
+    b = (hex & 255) as float
+    if mix_to != 0 && !own {
+        r = r * 0.8 + (((mix_to >> 16) & 255) as float) * 0.2
+        g = g * 0.8 + (((mix_to >> 8) & 255) as float) * 0.2
+        b = b * 0.8 + ((mix_to & 255) as float) * 0.2
+    }
+    r = num.clamp(r * tone, 0.0, 255.0)
+    g = num.clamp(g * tone, 0.0, 255.0)
+    b = num.clamp(b * tone, 0.0, 255.0)
+    return ((r as int) << 16) | ((g as int) << 8) | (b as int)
+}
+
+draw(p: *Pile, r: *Run) {
+    qs = p.quats as float[]
+    n = run.item_count(r)
+    k = 0
+    while k < n && k < run.MOST_ITEMS {
+        it = run.item_at(r, k)
+        if it.st == run.GONE {
+            hide_slots(p, k)
+        } else {
+            sc = it.scale
+            if sc < 0.1 { sc = 1.45 * it.ws }
+            put_piece(p, k, it.kind, core.vec3(it.x, it.y, it.z), get_q(qs, k), sc, 1.0, 0)
+        }
+        k = k + 1
+    }
+    while k < run.MOST_ITEMS {
+        hide_slots(p, k)
+        k = k + 1
+    }
+    // the bed's load: the very pieces hauled, laid in a 3 x 5 x 2 grid
+    b = 0
+    while b < run.BED_SLOTS {
+        slot = run.MOST_ITEMS + b
+        if b < r.bed_n && b < run.BED_SLOTS {
+            kind = run.bed_kind(r, b)
+            c = b % 3
+            row = (b / 3) % 5
+            layer = (b / 15) % 2
+            ox = ((c - 1) as float) * 1.70
+            oz = ((row - 2) as float) * 1.68
+            if layer == 1 { ox = ox + 0.36 } else { ox = ox - 0.36 }
+            if layer == 1 { oz = oz + 0.22 } else { oz = oz - 0.22 }
+            sd = b * 7919 + 13
+            s = 0.92 + num.least(0.40, (scrap.kind(kind).kg as float) / 1700.0)
+            s = s * 1.45
+            half = 0.5 * s
+            if kind == scrap.COIL { half = 1.15 * s }
+            if kind == scrap.CAR { half = 0.45 * s }
+            if kind == scrap.DOOR { half = 0.35 * s }
+            y = 2.06 + half
+            if layer == 1 { y = 2.06 + 2.0 * half + 0.1 }
+            if kind == scrap.DOOR { y = 2.2 + (layer as float) * 0.9 }
+            q = core.quat_rotate(((sd % 628) as float) / 100.0, core.vec3(0.0, 1.0, 0.0))
+            tone = 0.9 + ((sd / 3) % 20) as float / 100.0
+            squash = 1.0
+            if b == (r.bed_n - 1) % run.BED_SLOTS && r.pop > 0.0 { squash = 1.0 + sin(r.pop * 3.1415927) * 0.15 }
+            put_piece(p, slot, kind, core.vec3(yard.TRUCK_X + r.truck_x + ox, y, oz), q, s * squash, tone, 0xd08a52)
+        } else {
+            hide_slots(p, slot)
+        }
+        b = b + 1
+    }
+}

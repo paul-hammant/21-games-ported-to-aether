@@ -1,0 +1,485 @@
+// magnet.stage: the yard as the engine draws it: the slag floor and the
+// painted bays, the fence and the buffer posts, the runway and the plate
+// girder gantry with its trolley, cab and cable, the magnet, the truck, the
+// gas skip, the floodlight masts and the ridge on the horizon. Fixed things
+// are one parts model; what moves is a group of it, shifted each frame.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.look
+import kit.rng
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import magnet.art
+import magnet.yard
+import magnet.run
+import magnet.run (Run)
+import magnet.scrap
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const RAIL_X0 = -24.5           // the runway rails (YARD.x0 - 3.5, TRUCK_X + 3.5)
+const RAIL_X1 = 22.1
+const GIRDER_H = 1.5
+
+struct Stage {
+    e: ptr
+    fixed: ptr                  // *KitModel: the floor's marks, fence, rails, masts, skyline
+    bridge: ptr                 // *KitModel: the girder, ghosted
+    gantry: ptr                 // *KitModel: the trolley and magnet groups
+    truck: ptr                  // *KitModel
+    skip: ptr                   // *KitModel
+    cable: ptr                  // *KitPool
+    ground: ptr                 // *Model
+    reticle: ptr                // *Model: the drop ring on the dirt
+    field: ptr                  // *Model: the magnet's field cage
+    rings: ptr                  // *Model x3: the bays' sweet spots
+    skin: int
+}
+
+var g_stage: ptr = null
+
+the() -> *Stage { return g_stage as *Stage }
+
+// n alternating hazard stripes along x between x0 and x1.
+stripe_x(_ctx: ptr, x0: float, x1: float, y: float, z: float, h: float, d: float, n: int) {
+    w = (x1 - x0) / (n as float)
+    k = 0
+    while k < n {
+        hex = 0xf0b429
+        if k % 2 == 1 { hex = 0x221a12 }
+        parts.box(_ctx, x0 + w * (k as float + 0.5), y, z, w, h, d, hex)
+        k = k + 1
+    }
+}
+
+build(e: *Engine) -> *Stage {
+    art.all()
+    s = heap.new(Stage)
+    g_stage = s as ptr
+    s.e = e as ptr
+    // the floor: one wide sheet, its dirt repeated every 35 m
+    ground = shapes.slab(900.0, 900.0, 26.0, 26.0)
+    core.model_set_name(ground, "ground")
+    core.model_set_texture(ground, art.DIRT)
+    core.model_matte(ground, 0.70, 0.68, 0.65)
+    engine.engine_add_model(e, ground)
+    s.ground = ground as ptr
+    s.fixed = parts.model(e, "yard") {
+        lay_yard()
+    } as ptr
+    ridge = parts.model(e, "ridge") {
+        lay_ridge()
+    } as ptr
+    // haze shapes, not objects: a cool silhouette that the sun does not light up
+    rm = parts.mesh_of(ridge as *KitModel, 3)
+    core.model_matte(rm, 0.10, 0.10, 0.14)
+    core.model_set_emissive(rm, 0.30, 0.28, 0.40, 0.55)
+    core.model_set_casts_shadow(rm, false)
+    // the plate girder is X-RAYED, as the original's was near the lens: it
+    // is a ghost between the lens and the hook, so it cannot hide them
+    s.bridge = parts.model(e, "bridge") {
+        group("bridge", 0.0, 0.0, 0.0) {
+            lay_bridge()
+        }
+    } as ptr
+    gm = parts.mesh_of(s.bridge as *KitModel, 0)
+    core.model_set_blend(gm, core.BLEND_ALPHA)
+    core.model_set_alpha(gm, 0.42)
+    core.model_set_casts_shadow(gm, true)
+    s.gantry = parts.model(e, "gantry") {
+        group("trolley", 0.0, 0.0, 0.0) {
+            lay_trolley()
+        }
+        group("magnet", 0.0, 0.0, 0.0) {
+            lay_magnet()
+        }
+    } as ptr
+    s.truck = parts.model(e, "truck") {
+        group("truck", 0.0, 0.0, 0.0) {
+            lay_truck()
+        }
+    } as ptr
+    s.skip = parts.model(e, "skip") {
+        lay_skip()
+    } as ptr
+    cyl = shapes.frustum(0.5, 0.5, 1.0, 8)
+    core.model_set_casts_shadow(cyl, false)
+    s.cable = parts.pool(e, "cable", cyl, 1) as ptr
+    core.model_set_emissive(parts.pool_mesh(s.cable as *KitPool), 0.23, 0.18, 0.12, 0.6)
+    // the drop ring on the dirt, the field cage, the bays' rings
+    ring = shapes.ring(1.28, 1.40, 44)
+    core.model_set_name(ring, "reticle")
+    core.model_set_casts_shadow(ring, false)
+    core.model_matte(ring, 1.0, 0.85, 0.63)
+    core.model_set_emissive(ring, 1.0, 0.85, 0.63, 1.6)
+    engine.engine_add_model(e, ring)
+    s.reticle = ring as ptr
+    cage = shapes.frustum_open(2.4, 1.5, 3.4, 28)
+    core.model_set_name(cage, "field")
+    core.model_set_casts_shadow(cage, false)
+    core.model_matte(cage, 1.0, 0.66, 0.30)
+    core.model_set_emissive(cage, 1.0, 0.66, 0.30, 1.4)
+    core.model_set_double_sided(cage, true)
+    core.model_set_blend(cage, core.BLEND_ALPHA)
+    core.model_set_alpha(cage, 0.16)
+    engine.engine_add_model(e, cage)
+    s.field = cage as ptr
+    rings = calloc_ptrs(3)
+    p = 0
+    while p < 3 {
+        rg = shapes.ring(0.94, 1.0, 48)
+        core.model_set_name(rg, "bay ring")
+        core.model_set_casts_shadow(rg, false)
+        if p == yard.PAD_SKIP {
+            core.model_set_emissive(rg, 1.0, 0.55, 0.16, 1.8)
+        } else if p == yard.PAD_FLAT {
+            core.model_set_emissive(rg, 0.5, 0.91, 1.0, 1.8)
+        } else {
+            core.model_set_emissive(rg, 1.0, 0.82, 0.29, 1.8)
+        }
+        core.model_matte(rg, 0.2, 0.2, 0.2)
+        engine.engine_add_model(e, rg)
+        core.model_set_scale(rg, yard.bull_rx(p), 1.0, yard.bull_rz(p))
+        core.model_set_position(rg, yard.pad_x(p), yard.pad_y(p) + 0.09, yard.pad_z(p))
+        (rings as ptr[])[p] = rg as ptr
+        p = p + 1
+    }
+    s.rings = rings
+    return s
+}
+
+extern calloc(count: int, size: int) -> ptr
+calloc_ptrs(n: int) -> ptr { return calloc(n, 8) }
+
+// ── What stands still ──────────────────────────────────────────────────
+
+lay_yard(_ctx: ptr) {
+    // the bay's painted frame on the dirt, and the apron's hazard chevrons
+    parts.box(_ctx, yard.TRUCK_X, 0.02, 0.0, yard.BED_W + 3.2, 0.03, 0.18, 0xf0e2bb)
+    parts.box(_ctx, yard.TRUCK_X, 0.02, 0.0 - (yard.BED_D + 2.4) / 2.0, yard.BED_W + 3.2, 0.03, 0.18, 0xf0e2bb)
+    parts.box(_ctx, yard.TRUCK_X, 0.02, (yard.BED_D + 2.4) / 2.0, yard.BED_W + 3.2, 0.03, 0.18, 0xf0e2bb)
+    parts.box(_ctx, yard.TRUCK_X - (yard.BED_W + 3.2) / 2.0, 0.02, 0.0, 0.18, 0.03, yard.BED_D + 2.4, 0xf0e2bb)
+    parts.box(_ctx, yard.TRUCK_X + (yard.BED_W + 3.2) / 2.0, 0.02, 0.0, 0.18, 0.03, yard.BED_D + 2.4, 0xf0e2bb)
+    stripe_x(_ctx, yard.TRUCK_X - 3.6, yard.TRUCK_X + 3.6, 0.025, (yard.BED_D + 2.4) / 2.0 + 0.5, 0.03, 0.8, 9)
+    // the working limit: a hazard-striped border on the dirt and buffer posts outside it
+    w = yard.LIM_X1 - yard.LIM_X0
+    stripe_x(_ctx, yard.LIM_X0, yard.LIM_X1, 0.022, 0.0 - yard.LIM_Z, 0.025, 0.3, 28)
+    stripe_x(_ctx, yard.LIM_X0, yard.LIM_X1, 0.022, yard.LIM_Z, 0.025, 0.3, 28)
+    z = 0.0 - yard.LIM_Z
+    while z <= yard.LIM_Z + 0.01 {
+        parts.box(_ctx, yard.LIM_X0 - 1.5, 0.36, z, 0.26, 0.72, 0.26, 0x4a443c)
+        parts.box(_ctx, yard.LIM_X0 - 1.5, 0.80, z, 0.34, 0.17, 0.34, 0xb02a18)
+        parts.box(_ctx, yard.LIM_X1 + 1.5, 0.36, z, 0.26, 0.72, 0.26, 0x4a443c)
+        parts.box(_ctx, yard.LIM_X1 + 1.5, 0.80, z, 0.34, 0.17, 0.34, 0xb02a18)
+        z = z + 5.0
+    }
+    x = yard.LIM_X0
+    while x <= yard.LIM_X1 + 0.01 {
+        parts.box(_ctx, x, 0.36, 0.0 - yard.LIM_Z - 1.5, 0.26, 0.72, 0.26, 0x4a443c)
+        parts.box(_ctx, x, 0.80, 0.0 - yard.LIM_Z - 1.5, 0.34, 0.17, 0.34, 0xb02a18)
+        parts.box(_ctx, x, 0.36, yard.LIM_Z + 1.5, 0.26, 0.72, 0.26, 0x4a443c)
+        parts.box(_ctx, x, 0.80, yard.LIM_Z + 1.5, 0.34, 0.17, 0.34, 0xb02a18)
+        x = x + 5.0
+    }
+    // the end stops' beams
+    parts.box(_ctx, yard.LIM_X0 - 1.5, 0.66, 0.0, 0.26, 0.26, yard.LIM_Z * 2.0 + 3.0, 0xc79a2e)
+    parts.box(_ctx, yard.LIM_X1 + 1.5, 0.66, 0.0, 0.26, 0.26, yard.LIM_Z * 2.0 + 3.0, 0xc79a2e)
+    // the fence round the whole yard: posts and two rails
+    fx = 0.0 - 32.0
+    while fx <= 34.0 {
+        parts.cyl(_ctx, fx, 0.8, 0.0 - 21.0, 0.13, 1.6, 0x5a3a22)
+        parts.cyl(_ctx, fx, 0.8, 21.0, 0.13, 1.6, 0x5a3a22)
+        fx = fx + 4.0
+    }
+    fz = 0.0 - 21.0
+    while fz <= 21.0 {
+        parts.cyl(_ctx, 0.0 - 32.0, 0.8, fz, 0.13, 1.6, 0x5a3a22)
+        parts.cyl(_ctx, 34.0, 0.8, fz, 0.13, 1.6, 0x5a3a22)
+        fz = fz + 4.0
+    }
+    ry = 0.8
+    while ry < 1.5 {
+        parts.box(_ctx, 1.0, ry, 0.0 - 21.0, 66.0, 0.1, 0.1, 0x6e4a2a)
+        parts.box(_ctx, 1.0, ry, 21.0, 66.0, 0.1, 0.1, 0x6e4a2a)
+        parts.box(_ctx, 0.0 - 32.0, ry, 0.0, 0.1, 0.1, 42.0, 0x6e4a2a)
+        parts.box(_ctx, 34.0, ry, 0.0, 0.1, 0.1, 42.0, 0x6e4a2a)
+        ry = ry + 0.6
+    }
+    // the runway: rails along z, the legs and braces at both ends
+    rx = 0.0
+    side = 0
+    while side < 2 {
+        if side == 0 { rx = RAIL_X0 } else { rx = RAIL_X1 }
+        parts.box(_ctx, rx, yard.RAIL_Y + 0.25, 0.0, 0.7, 0.45, 46.0, 0x4a4d52)
+        parts.box(_ctx, rx, yard.RAIL_Y + 0.55, 0.0, 0.2, 0.16, 46.0, 0x8a8d92)
+        zz = 0.0 - 21.0
+        while zz < 22.0 {
+            parts.box(_ctx, rx, yard.RAIL_Y / 2.0 - 0.3, zz, 0.55, yard.RAIL_Y, 2.2, 0x6a5a3e)
+            parts.box_turned(_ctx, rx, yard.RAIL_Y - 2.5, zz * 0.83, 0.35, 0.35, 7.0, 0x2b2f36, 0.0 - 0.6 * (zz / 21.0), 0.0, 0.0)
+            zz = zz + 42.0
+        }
+        side = side + 1
+    }
+    // six floodlight masts round the perimeter: mast, a bank of three lamps
+    m = 0
+    while m < 6 {
+        mx = 0.0 - 26.0
+        mz = 0.0 - 18.0
+        if m == 1 { mz = 0.0 }
+        if m == 2 { mz = 18.0 }
+        if m >= 3 { mx = 24.0 }
+        if m == 4 { mz = 0.0 }
+        if m == 5 { mz = 18.0 }
+        if m == 3 { mz = 0.0 - 18.0 }
+        parts.cyl(_ctx, mx, 6.0, mz, 0.16, 12.0, 0x3c4048)
+        parts.box(_ctx, mx, 12.1, mz, 2.0, 0.5, 0.4, 0x2b2f36)
+        parts.box(_ctx, mx, 12.1, mz, 1.7, 0.3, 0.46, 0xfff0d0)
+        parts.box_turned(_ctx, mx, 6.0, mz, 0.12, 12.0, 0.12, 0x3c4048, 0.0, 0.0, 0.0)
+        m = m + 1
+    }
+}
+
+lay_ridge(_ctx: ptr) {
+    band = 0
+    while band < 3 {
+        n = 40 + band * 6
+        d = 168.0 + (band as float) * 86.0
+        hex = 0x3c3c5a
+        if band == 1 { hex = 0x4c4c6c }
+        if band == 2 { hex = 0x5e5e7e }
+        k = 0
+        while k < n {
+            a = (k as float) / (n as float) * 6.2831853
+            hh = 4.0 + (sin(a * 3.0 + (band as float)) * 0.5 + 0.5) * 10.0 + (sin(a * 7.0 + 1.7) * 0.5 + 0.5) * 5.0
+            wd = 36.0 + sin(a * 5.0) * 10.0
+            parts.blob(_ctx, cos(a) * d, 0.0, sin(a) * d, wd, hh, wd * 0.8, hex)
+            k = k + 1
+        }
+        band = band + 1
+    }
+}
+
+// ── The gantry ─────────────────────────────────────────────────────────
+
+lay_bridge(_ctx: ptr) {
+    bl = RAIL_X1 - RAIL_X0 + 4.0
+    mid = (RAIL_X0 + RAIL_X1) / 2.0
+    {
+        // the plate girder along x: webs, flanges, a hazard walkway and a rail
+        parts.box(_ctx, mid, GIRDER_H / 2.0, 0.0 - 0.62, bl, GIRDER_H - 0.26, 0.10, 0x6d5a3c)
+        parts.box(_ctx, mid, GIRDER_H / 2.0, 0.62, bl, GIRDER_H - 0.26, 0.10, 0x6d5a3c)
+        parts.box(_ctx, mid, GIRDER_H, 0.0 - 0.62, bl, 0.26, 0.5, 0x7a6a4a)
+        parts.box(_ctx, mid, GIRDER_H, 0.62, bl, 0.26, 0.5, 0x7a6a4a)
+        parts.box(_ctx, mid, 0.0, 0.0 - 0.62, bl, 0.26, 0.5, 0x7a6a4a)
+        parts.box(_ctx, mid, 0.0, 0.62, bl, 0.26, 0.5, 0x7a6a4a)
+        stripe_x(_ctx, mid - bl / 2.0 + 1.0, mid + bl / 2.0 - 1.0, GIRDER_H + 0.2, 0.0, 0.1, 0.9, 50)
+        parts.box(_ctx, mid, GIRDER_H + 0.85, 0.0 - 0.44, bl, 0.07, 0.07, 0x2b2f36)
+        parts.box(_ctx, mid, GIRDER_H + 0.85, 0.44, bl, 0.07, 0.07, 0x2b2f36)
+        parts.box(_ctx, mid, GIRDER_H + 0.16, 0.0, bl - 3.0, 0.12, 0.34, 0x4a4d52)
+        x = mid - bl / 2.0 + 1.0
+        while x < mid + bl / 2.0 {
+            parts.box(_ctx, x, GIRDER_H / 2.0, 0.0 - 0.62, 0.14, GIRDER_H - 0.2, 0.2, 0x7a6a4a)
+            parts.box(_ctx, x, GIRDER_H / 2.0, 0.62, 0.14, GIRDER_H - 0.2, 0.2, 0x7a6a4a)
+            parts.box(_ctx, x, GIRDER_H + 0.5, 0.0 - 0.44, 0.06, 0.72, 0.06, 0x2b2f36)
+            parts.box(_ctx, x, GIRDER_H + 0.5, 0.44, 0.06, 0.72, 0.06, 0x2b2f36)
+            x = x + 2.2
+        }
+        // the end trucks on the rails, hazard-painted
+        side = 0
+        while side < 2 {
+            ex = RAIL_X0
+            if side == 1 { ex = RAIL_X1 }
+            parts.box(_ctx, ex, 0.0 - 0.35, 0.0, 2.1, 0.9, 1.9, 0xf0b429)
+            parts.box(_ctx, ex, 0.0 - 0.35, 0.0, 2.14, 0.2, 1.94, 0x221a12)
+            parts.cyl_z(_ctx, ex + 0.6, 0.0 - 0.75, 0.0, 0.34, 0.5, 0x2b2f36)
+            parts.cyl_z(_ctx, ex - 0.6, 0.0 - 0.75, 0.0, 0.34, 0.5, 0x2b2f36)
+            side = side + 1
+        }
+    }
+}
+
+lay_trolley(_ctx: ptr) {
+    {
+        parts.box(_ctx, 0.0, 0.0, 0.0, 2.0, 0.75, 2.4, 0x2b2f36)
+        parts.box(_ctx, 0.0, 0.0 - 0.34, 0.0, 2.06, 0.22, 2.46, 0xf0b429)
+        parts.box(_ctx, 0.0, 0.0 - 1.45, 0.0 - 2.5, 1.7, 1.5, 1.9, 0xd4531f)
+        parts.box(_ctx, 0.0, 0.0 - 1.1, 0.0 - 2.5, 1.82, 0.72, 1.96, 0x8fd0e6)
+        parts.box(_ctx, 0.0, 0.0 - 0.62, 0.0 - 2.5, 2.0, 0.14, 2.2, 0x2b2f36)
+        parts.box(_ctx, 0.0 - 0.8, 0.0 - 0.4, 0.0 - 2.5, 0.16, 1.0, 0.16, 0x2b2f36)
+        parts.box(_ctx, 0.8, 0.0 - 0.4, 0.0 - 2.5, 0.16, 1.0, 0.16, 0x2b2f36)
+        parts.ball(_ctx, 0.0, 0.0 - 0.46, 0.0 - 2.5, 0.17, 0xffa020)
+        // the winch drum the cable runs off
+        parts.cyl_z(_ctx, 0.0, 0.0 - 0.55, 0.0, 0.42, 1.2, 0x4a4d52)
+    }
+}
+
+lay_magnet(_ctx: ptr) {
+    {
+        parts.cyl(_ctx, 0.0, 0.0, 0.0, 1.26, 0.9, 0x9aa3ae)
+        parts.cyl(_ctx, 0.0, 0.06, 0.0, 1.27, 0.34, 0xf0641c)
+        parts.cyl(_ctx, 0.0, 0.0 - 0.48, 0.0, 1.34, 0.16, 0xa9b1bb)
+        parts.cyl(_ctx, 0.0, 0.56, 0.0, 0.92, 0.3, 0x9aa3ae)
+        parts.cyl(_ctx, 0.0, 0.92, 0.0, 0.3, 0.7, 0x4a4d52)
+        parts.box(_ctx, 0.0, 1.3, 0.0, 0.5, 0.18, 0.18, 0x4a4d52)
+        i = 0
+        while i < 4 {
+            a = (i as float) * 1.5707963 + 0.4
+            parts.box_turned(_ctx, cos(a) * 1.30, 0.0 - 0.34, sin(a) * 1.30, 0.3, 0.62, 0.44, 0xf0641c, 0.0, 0.0 - a, 0.0)
+            i = i + 1
+        }
+        j = 0
+        while j < 16 {
+            a2 = (j as float) / 16.0 * 6.2831853
+            parts.box_turned(_ctx, cos(a2) * 1.27, 0.30, sin(a2) * 1.27, 0.1, 0.42, 0.34, 0x9aa3ae, 0.0, 0.0 - a2, 0.0)
+            j = j + 1
+        }
+        parts.ball(_ctx, 0.0, 0.62, 1.0, 0.16, 0xff5a30)
+    }
+}
+
+// ── The truck ──────────────────────────────────────────────────────────
+
+lay_truck(_ctx: ptr) {
+    {
+        tx = yard.TRUCK_X
+        parts.box(_ctx, tx, 1.78, 0.0, yard.BED_W + 0.6, 0.55, yard.BED_D + 0.6, 0x2b3340)
+        parts.box(_ctx, tx, 2.065, 0.0, yard.BED_W - 0.15, 0.04, yard.BED_D - 0.15, 0x6b6355)
+        rib = 0
+        while rib < 7 {
+            parts.box(_ctx, tx, 2.1, 0.0 - yard.BED_D / 2.0 + 0.9 + (rib as float) * (yard.BED_D - 1.8) / 6.0, yard.BED_W - 0.2, 0.06, 0.16, 0x141920)
+            rib = rib + 1
+        }
+        // olive drop sides, hazard tailgate
+        parts.box(_ctx, tx - yard.BED_W / 2.0 - 0.16, 2.6, 0.0, 0.3, 1.35, yard.BED_D + 0.6, 0x44603f)
+        parts.box(_ctx, tx + yard.BED_W / 2.0 + 0.16, 2.6, 0.0, 0.3, 1.35, yard.BED_D + 0.6, 0x44603f)
+        parts.box(_ctx, tx, 2.6, 0.0 - yard.BED_D / 2.0 - 0.16, yard.BED_W + 0.6, 1.35, 0.3, 0x44603f)
+        stripe_x(_ctx, tx - (yard.BED_W + 0.6) / 2.0, tx + (yard.BED_W + 0.6) / 2.0, 2.6, yard.BED_D / 2.0 + 0.16, 1.4, 0.24, 11)
+        // the cab
+        cz = 0.0 - 8.4
+        parts.box(_ctx, tx, 2.6, cz, 3.3, 2.5, 3.4, 0xd8471f)
+        parts.box(_ctx, tx, 3.15, cz - 1.72, 3.05, 1.05, 0.14, 0x8fd0e6)
+        parts.box(_ctx, tx - 1.66, 3.1, cz - 0.2, 0.12, 0.85, 2.6, 0x8fd0e6)
+        parts.box(_ctx, tx + 1.66, 3.1, cz - 0.2, 0.12, 0.85, 2.6, 0x8fd0e6)
+        parts.box(_ctx, tx, 2.2, cz - 1.78, 2.6, 1.1, 0.2, 0x9aa1a8)
+        parts.box(_ctx, tx, 1.35, cz - 1.85, 3.4, 0.55, 0.5, 0x9aa1a8)
+        parts.box(_ctx, tx - 1.05, 2.85, cz - 1.8, 0.64, 0.64, 0.18, 0xe8dcbc)
+        parts.box(_ctx, tx + 1.05, 2.85, cz - 1.8, 0.64, 0.64, 0.18, 0xe8dcbc)
+        parts.cyl(_ctx, tx - 1.85, 3.6, cz + 1.3, 0.17, 3.2, 0x9aa1a8)
+        parts.cyl(_ctx, tx + 1.85, 3.6, cz + 1.3, 0.17, 3.2, 0x9aa1a8)
+        parts.box_turned(_ctx, tx, 4.2, cz + 0.5, 3.0, 0.9, 1.5, 0xb83c1a, 0.0 - 0.28, 0.0, 0.0)
+        parts.box(_ctx, tx, 3.55, cz + 1.5, 3.2, 1.1, 1.5, 0xc24019)
+        parts.box(_ctx, tx, 0.8, 0.0 - 2.5, 2.4, 0.7, 17.0, 0x141920)
+        parts.cyl_x(_ctx, tx + 1.5, 1.25, 0.0 - 4.6, 0.6, 2.4, 0x9aa1a8)
+        wi = 0
+        while wi < 6 {
+            wx = -2.3
+            if wi % 2 == 1 { wx = 2.3 }
+            wz = 0.0 - 9.2
+            if wi >= 2 { wz = 0.0 - 1.2 }
+            if wi >= 4 { wz = 3.4 }
+            parts.cyl_x(_ctx, tx + wx, 0.74, wz, 0.74, 0.6, 0x191919)
+            parts.cyl_x(_ctx, tx + wx, 0.74, wz, 0.42, 0.68, 0xbfc3c8)
+            wi = wi + 1
+        }
+    }
+}
+
+// ── The gas skip ───────────────────────────────────────────────────────
+
+lay_skip(_ctx: ptr) {
+    sx = yard.SKIP_X
+    sz = yard.SKIP_Z
+    w = yard.SKIP_W
+    parts.box(_ctx, sx, 0.62, sz, w, 1.0, w, 0xb0431a)
+    parts.box(_ctx, sx, 1.16, sz, w - 0.5, 0.06, w - 0.5, 0x2a1a12)
+    parts.box(_ctx, sx, 1.2, sz - w / 2.0 + 0.1, w, 0.45, 0.22, 0xf0b429)
+    parts.box(_ctx, sx, 1.2, sz + w / 2.0 - 0.1, w, 0.45, 0.22, 0xf0b429)
+    parts.box(_ctx, sx - w / 2.0 + 0.1, 1.2, sz, 0.22, 0.45, w, 0xf0b429)
+    parts.box(_ctx, sx + w / 2.0 - 0.1, 1.2, sz, 0.22, 0.45, w, 0xf0b429)
+    parts.ball(_ctx, sx + w / 2.0, 1.5, sz + w / 2.0, 0.22, 0xffb020)
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
+
+// The moving parts of the yard put where the run has them.
+frame(s: *Stage, r: *Run, t: float) {
+    g = s.gantry as *KitModel
+    bm = s.bridge as *KitModel
+    parts.shift(bm, "bridge", 0.0, yard.BRIDGE_Y, r.bz)
+    parts.place(bm, bm.at, bm.facing)
+    parts.shift(g, "trolley", r.bx, yard.TROLLEY_Y, r.bz)
+    sq = r.squash * r.squash
+    parts.shift(g, "magnet", r.mx, r.my, r.mz)
+    tilt = core.quat_mul(core.quat_rotate(num.clamp(r.pvz * 0.05, -0.45, 0.45), core.vec3(1.0, 0.0, 0.0)), core.quat_rotate(num.clamp(0.0 - r.pvx * 0.05, -0.45, 0.45), core.vec3(0.0, 0.0, 1.0)))
+    parts.turn(g, "magnet", tilt)
+    parts.place(g, g.at, g.facing)
+    tk = s.truck as *KitModel
+    parts.shift(tk, "truck", r.truck_x, 0.0, 0.0)
+    parts.place(tk, tk.at, tk.facing)
+    // the cable from the drum to the magnet
+    ax = r.bx
+    ay = yard.ANCHOR_Y
+    az = r.bz
+    dx = r.mx - ax
+    dy = (r.my + 1.3) - ay
+    dz = r.mz - az
+    len = num.hypot(num.hypot(dx, dy), dz)
+    if len < 0.2 { len = 0.2 }
+    q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), core.vec3(dx / len, dy / len, dz / len))
+    parts.put(s.cable as *KitPool, 0, core.vec3(ax + dx * 0.5, ay + dy * 0.5, az + dz * 0.5), core.vec3(0.23, len, 0.23), q, 0x6a5e50)
+    // the drop ring on the dirt: green when there is scrap under it
+    aim = r.held < 0 && r.mode == run.DOWN && scrap_near(r)
+    ret = s.reticle as *Model
+    core.model_set_position(ret, r.mx, 0.05, r.mz)
+    base = num.clamp(0.8 + (r.my - 1.0) * 0.035, 0.8, 1.15)
+    core.model_set_scale(ret, base, 1.0, base)
+    if aim {
+        core.model_set_emissive(ret, 0.62, 1.0, 0.75, 2.2)
+    } else {
+        core.model_set_emissive(ret, 1.0, 0.85, 0.63, 1.2)
+    }
+    cage = s.field as *Model
+    if r.mode == run.DOWN && r.burn_t <= 0.0 {
+        core.model_set_position(cage, r.mx, r.my - 2.0, r.mz)
+        core.model_set_scale(cage, 1.0, 1.0, 1.0)
+    } else {
+        core.model_set_scale(cage, 0.0, 0.0, 0.0)
+    }
+    // the bays' rings shine when a load is over them; the flatbed's rides its deck
+    p = 0
+    while p < 3 {
+        rg = (s.rings as ptr[])[p] as *Model
+        on = true
+        if p == yard.PAD_SKIP { on = r.tally.haz_start > 0 }
+        if p == yard.PAD_FLAT { on = r.flat.on && r.flat.st == run.F_WAIT }
+        if on {
+            pad_x = yard.pad_x(p)
+            core.model_set_scale(rg, yard.bull_rx(p), 1.0, yard.bull_rz(p))
+            px = pad_x
+            pz = yard.pad_z(p)
+            if p == yard.PAD_FLAT { pz = r.flat.z }
+            if p == yard.PAD_TRUCK { px = pad_x + r.truck_x }
+            core.model_set_position(rg, px, yard.pad_y(p) + 0.09, pz)
+        } else {
+            core.model_set_scale(rg, 0.0, 0.0, 0.0)
+        }
+        p = p + 1
+    }
+}
+
+scrap_near(r: *Run) -> bool {
+    k = 0
+    while k < run.item_count(r) {
+        it = run.item_at(r, k)
+        if it.st == run.FREE && num.hypot(it.x - r.mx, it.z - r.mz) < 4.0 { return true }
+        k = k + 1
+    }
+    return false
+}

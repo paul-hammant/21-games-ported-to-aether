@@ -1,0 +1,341 @@
+// Magnet on ae3d. A one-button scrapyard crane: W A S D drive the gantry,
+// SPACE is the only button: drop the magnet, it latches onto scrap and the
+// winch hauls, SPACE again lets the load go over the truck bed, the gas skip
+// or the flatbed. 26 shifts and an endless night.
+//
+//     ./build.sh magnet
+//     AE3D_ROOT=ext/ae3d ./build/magnet
+//
+// W A S D (or the arrows) drive, SPACE or ENTER the magnet, ESC pauses,
+// R restarts, N the next shift after a win, M the board.
+// Debug starts: magnet.debug (MAGNET_LEVEL, _GO, _AUTO, _DEMO, _LOOK, ...).
+
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import ae3d.physics
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.parts
+import kit.parts (KitModel)
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.run
+import magnet.run (Run, Controls)
+import magnet.crane
+import magnet.pay
+import magnet.sim
+import magnet.sim (Auto)
+import magnet.dusk
+import magnet.dusk (Dusk)
+import magnet.stage
+import magnet.stage (Stage)
+import magnet.pile
+import magnet.pile (Pile)
+import magnet.fleet
+import magnet.fleet (Fleet)
+import magnet.view
+import magnet.view (View)
+import magnet.dust
+import magnet.sound
+import magnet.sound (Sounds)
+import magnet.panels
+import magnet.debug
+import magnet.demos
+import magnet.demos (DemoPlan)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Game {
+    run: ptr                    // *Run
+    auto: ptr                   // *Auto
+    dusk: ptr
+    stage: ptr
+    pile: ptr
+    fleet: ptr
+    view: ptr
+    chrome: ptr
+    camp: ptr
+    sounds: ptr
+    dust: ptr
+    chosen: int
+    paused: bool
+    recorded: bool
+    record: KitRecord
+    skin: int
+    skin_on: int
+    frames: int
+    said: float
+    clock: float
+}
+
+var g_game: ptr = null
+
+// A shift opened, stood in its yard under its own light.
+open(g: *Game, e: *Engine, index: int) {
+    r = sim.open(index, debug.seed())
+    r.bodies = true
+    g.run = r as ptr
+    a = sim.auto_new()
+    a.on = debug.auto()
+    g.auto = a as ptr
+    g.chosen = index
+    g.recorded = false
+    g.paused = false
+    look_index = levels.look_of(index)
+    if debug.look() >= 0 { look_index = debug.look() }
+    dusk.apply(g.dusk as *Dusk, e, look_index)
+    pile.stand_boxes(g.pile as *Pile, r)
+    chrome.reset(g.chrome as *KitChrome)
+    view.restart(g.view as *View)
+}
+
+// The shift begins: the clock runs.
+begin(g: *Game, with_auto: bool) {
+    r = g.run as *Run
+    a = g.auto as *Auto
+    if with_auto { a.on = true }
+    sim.begin(r)
+    debug.stage(r)
+    view.restart(g.view as *View)
+}
+
+start(state: ptr, go: *GameObject) {
+    e = engine.of(go)
+    g = g_game as *Game
+    keys = engine.engine_input(e)
+    input.bind_axis(keys, "gx", platform.KEY_D, platform.KEY_A)
+    input.bind_axis(keys, "gx", platform.KEY_RIGHT, platform.KEY_LEFT)
+    input.bind_axis(keys, "gz", platform.KEY_S, platform.KEY_W)
+    input.bind_axis(keys, "gz", platform.KEY_DOWN, platform.KEY_UP)
+    input.bind_key(keys, "magnet", platform.KEY_SPACE)
+    input.bind_key(keys, "magnet2", platform.KEY_ENTER)
+    input.bind_key(keys, "pause", platform.KEY_ESCAPE)
+    input.bind_key(keys, "pause2", platform.KEY_P)
+    input.bind_key(keys, "restart", platform.KEY_R)
+    input.bind_key(keys, "board", platform.KEY_M)
+    input.bind_key(keys, "next", platform.KEY_N)
+    input.bind_key(keys, "watch", platform.KEY_A)
+    input.bind_key(keys, "skin", platform.KEY_S)
+    input.bind_key(keys, "menu_left", platform.KEY_LEFT)
+    input.bind_key(keys, "menu_right", platform.KEY_RIGHT)
+    input.bind_key(keys, "menu_up", platform.KEY_UP)
+    input.bind_key(keys, "menu_down", platform.KEY_DOWN)
+    g.dusk = dusk.build(e) as ptr
+    g.stage = stage.build(e) as ptr
+    g.pile = pile.build(e) as ptr
+    g.fleet = fleet.build(e) as ptr
+    g.view = view.new() as ptr
+    g.chrome = chrome.new() as ptr
+    g.sounds = sound.build(e) as ptr
+    g.dust = dust.build(e) as ptr
+    camp = campaign.open("magnet", levels.count())
+    g.camp = camp as ptr
+    first = campaign.first_playable(camp, debug.all())
+    if first >= levels.SHIFTS { first = levels.SHIFTS - 1 }
+    if core.env_int("MAGNET_LEVEL", 0) > 0 { first = debug.level() }
+    g.skin = core.env_int("MAGNET_SKIN", 1) - 1
+    g.skin_on = 0
+    open(g, e, first)
+    if debug.go() || debug.demo() > 0 { begin(g, false) }
+    cam = engine.engine_camera(e)
+    core.camera_set_far(cam, 1200.0)
+    core.camera_set_near(cam, 0.3)
+}
+
+medals_total(camp: *KitCampaign) -> int {
+    t = 0
+    k = 0
+    while k < levels.SHIFTS {
+        t = t + campaign.stars(camp, k)
+        k = k + 1
+    }
+    return t
+}
+
+// Whether a shift may be started: the endless night after six medals, the
+// others once the one before has been won.
+playable(camp: *KitCampaign, i: int) -> bool {
+    if i == levels.ENDLESS { return debug.all() || medals_total(camp) >= 6 }
+    return campaign.unlocked(camp, i, debug.all())
+}
+
+// The board's keys: the arrows move over the cards, Enter or Space starts,
+// A starts with the autopilot, S changes the magnet's paint, Esc leaves.
+menu_keys(g: *Game, e: *Engine) {
+    keys = engine.engine_input(e)
+    camp = g.camp as *KitCampaign
+    n = levels.count()
+    want = g.chosen
+    if input.pressed(keys, "menu_right") { want = want + 1 }
+    if input.pressed(keys, "menu_left") { want = want - 1 }
+    if input.pressed(keys, "menu_down") { want = want + panels.COLUMNS }
+    if input.pressed(keys, "menu_up") { want = want - panels.COLUMNS }
+    want = num.clamp_int(want, 0, n - 1)
+    if want != g.chosen && playable(camp, want) { open(g, e, want) }
+    if input.pressed(keys, "skin") {
+        k = 1
+        pick = g.skin
+        while k <= 5 {
+            cand = (g.skin + k) % 5
+            if medals_total(camp) >= panels.skin_need(cand) && pick == g.skin { pick = cand }
+            k = k + 1
+        }
+        g.skin = pick
+    }
+    if input.pressed(keys, "magnet") || input.pressed(keys, "magnet2") {
+        begin(g, false)
+    } else if input.pressed(keys, "watch") {
+        begin(g, true)
+    } else if input.pressed(keys, "pause") {
+        engine.engine_stop(e)
+    }
+}
+
+// A shift just ended: a win goes into the saved progress, once.
+settle(g: *Game) {
+    r = g.run as *Run
+    if g.recorded || r.state != run.OVER { return }
+    g.recorded = true
+    if !r.won { return }
+    camp = g.camp as *KitCampaign
+    g.record = campaign.record(camp, g.chosen, pay.medals(r), r.score, r.time_left, pay.contracts_met(r))
+    if !debug.auto() && debug.demo() == 0 { _s = campaign.save(camp) }
+}
+
+// The title's own show: the crane demonstrates itself over the yard.
+menu_idle(r: *Run, t: float) {
+    r.mx = 0.0 - 2.0 + sin(t * 1.0) * 6.0
+    r.my = 6.2 + sin(t * 1.6) * 0.9
+    r.mz = cos(t * 0.7) * 6.0
+    r.bx = r.mx
+    r.bz = r.mz
+    r.len = yard_anchor() - r.my
+    r.mode = run.DOWN
+}
+
+yard_anchor() -> float { return 11.65 }
+
+update(state: ptr, go: *GameObject, delta: float) {
+    e = engine.of(go)
+    g = g_game as *Game
+    r = g.run as *Run
+    dt = num.least(delta, 0.05)
+    g.frames = g.frames + 1
+    g.clock = g.clock + dt
+    keys = engine.engine_input(e)
+    ch = g.chrome as *KitChrome
+    camp = g.camp as *KitCampaign
+    fx = run.fx_of(r)
+    pressed = false
+    if r.state == run.MENU {
+        menu_keys(g, e)
+        r = g.run as *Run
+        fx = run.fx_of(r)
+    } else if r.state == run.OVER {
+        has_next = r.won && g.chosen + 1 < levels.SHIFTS && g.chosen != levels.ENDLESS
+        if input.pressed(keys, "next") && has_next {
+            open(g, e, g.chosen + 1)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "restart") || input.pressed(keys, "magnet") || input.pressed(keys, "magnet2") {
+            nxt = g.chosen
+            if has_next && !input.pressed(keys, "restart") { nxt = g.chosen + 1 }
+            open(g, e, nxt)
+            begin(g, false)
+            return
+        }
+        if input.pressed(keys, "board") || input.pressed(keys, "pause") {
+            open(g, e, g.chosen)
+            return
+        }
+    } else {
+        if input.pressed(keys, "pause") || input.pressed(keys, "pause2") { g.paused = !g.paused }
+        if input.pressed(keys, "restart") {
+            open(g, e, g.chosen)
+            begin(g, false)
+            return
+        }
+        if g.paused && input.pressed(keys, "board") {
+            open(g, e, g.chosen)
+            return
+        }
+        pressed = input.pressed(keys, "magnet") || input.pressed(keys, "magnet2")
+    }
+    plan = demos.plan(debug.demo())
+    if !g.paused {
+        c = sim.auto_drive(g.auto as *Auto, r, dt)
+        c.ax = num.clamp(c.ax + input.axis(keys, "gx") + demos.sideways(plan, r.play_t), -1.0, 1.0)
+        c.az = num.clamp(c.az + input.axis(keys, "gz") + demos.forward(plan, r.play_t), -1.0, 1.0)
+        c.press = c.press || pressed || demos.presses(plan, r.play_t, dt)
+        if r.state == run.MENU { menu_idle(r, g.clock) }
+        dts = juice.scaled(fx, dt)
+        sim.step(r, c, dts)
+        settle(g)
+        pile.frame(g.pile as *Pile, r, dts)
+        // the pile moved a piece: the rules' pull and kicks have been taken
+        stage.frame(g.stage as *Stage, r, g.clock)
+        fleet.frame(g.fleet as *Fleet, r, g.clock)
+        dusk.frame(g.dusk as *Dusk, r, g.clock)
+        if g.skin != g.skin_on {
+            parts.repaint(stage.the().gantry as *KitModel, panels.skin_hex(g.skin_on), panels.skin_hex(g.skin))
+            g.skin_on = g.skin
+        }
+        chrome.hear(ch, fx)
+        sound.frame(g.sounds as *Sounds, r)
+        sparks.hear(g.dust as *KitSparks, fx)
+        chrome.step(ch, dt)
+        view.apply(g.view as *View, e, r, dt)
+        juice.settle(fx, dt)
+        juice.clear(fx)
+        if debug.log() && g.clock - g.said >= 1.0 {
+            g.said = g.clock
+            println("magnet: t ${num.fixed(r.play_t, 1)} gantry ${num.fixed(r.bx, 1)},${num.fixed(r.bz, 1)} magnet y ${num.fixed(r.my, 1)} held ${r.held} delivered ${r.delivered}/${r.target} left ${num.fixed(r.time_left, 1)} score ${r.score} chain ${r.chain}")
+        }
+    }
+    if r.state == run.MENU {
+        panels.menu(e, camp, g.chosen, debug.all(), g.skin)
+    } else {
+        if debug.hud() { panels.play(e, r) }
+        chrome.overlays(ch, e)
+        if r.state == run.OVER {
+            panels.finish(e, r, g.record, r.won && g.chosen + 1 < levels.SHIFTS && g.chosen != levels.ENDLESS)
+        }
+        if g.paused { panels.paused(e, r) }
+    }
+}
+
+main() {
+    // MAGNET_NEEDS=1: say what a demo wants beside MAGNET_DEMO, and stop
+    if core.env_int("MAGNET_NEEDS", 0) != 0 {
+        plan = demos.plan(debug.demo())
+        println("${plan.frames} ${plan.needs}")
+        return
+    }
+    if debug.demo() > 0 { println("magnet: demo ${debug.demo()}: ${demos.plan(debug.demo()).words}") }
+    g = heap.new(Game)
+    g_game = g as ptr
+    e = engine.engine_new()
+    engine.engine_set_size(e, 1280, 720)
+    engine.engine_set_title(e, "Magnet")
+    engine.engine_set_camera_input(e, false)
+    _p = physics.attach(e)
+    holder = engine.object(e, "Magnet", null)
+    engine.script(holder, "magnet", null, start, update)
+    engine.engine_run(e)
+    if debug.auto() || debug.demo() > 0 {
+        r = g.run as *Run
+        println("magnet: shift ${r.index + 1} state ${r.state} won ${r.won} stars ${pay.medals(r)} score ${r.score} delivered ${r.delivered}/${r.target} left ${num.fixed(r.time_left, 1)} loads ${r.tally.loads} drops ${r.tally.drops} chain ${r.tally.max_chain}")
+    }
+    engine.engine_free(e)
+}

@@ -1,0 +1,493 @@
+// magnet.panels: what is drawn over the yard. In play: the console at the
+// left rail (the shift's name, the clock, the tonnage bar against the
+// target, the score and its rating, the chain, the two contracts with their
+// live progress, the wind, the coil's gauge, the shunter's timetable, the
+// flatbed's cycle, the Grubber's race), the prompt over the bottom edge,
+// the gust and final-load warnings, the load's tag. And the three screens:
+// the shift board with its stars, pause, and the report card. Drawn with
+// kit.chrome over ae3d.hudvg, in points.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.num
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import magnet.levels
+import magnet.levels (Shift)
+import magnet.scrap
+import magnet.run
+import magnet.run (Run)
+import magnet.pay
+import magnet.menace
+import magnet.yard
+
+const COLUMNS = 7               // the board's cards across
+
+rgba(r: float, g: float, b: float, a: float) -> Vec4 { return hud.rgba(r, g, b, a) }
+
+ink_back() -> Vec4 { return rgba(0.13, 0.10, 0.08, 0.88) }
+plate() -> Vec4 { return rgba(0.20, 0.14, 0.09, 0.93) }
+amber() -> Vec4 { return rgba(1.0, 0.70, 0.25, 1.0) }
+
+stars_text(n: int) -> string {
+    if n >= 3 { return "* * *" }
+    if n == 2 { return "* * -" }
+    if n == 1 { return "* - -" }
+    return "- - -"
+}
+
+// The prompt line: what SPACE does now.
+prompt(r: *Run) -> string {
+    if r.burn_t > 0.0 { return "COIL COOLING - ${num.fixed(r.burn_t, 1)} s" }
+    if r.final_load { return "FINAL LOAD - get it on the truck!" }
+    if r.held >= 0 {
+        it = run.held_item(r)
+        pad = pay.pad_under(r)
+        if pad >= 0 { return "SPACE - LET GO: ${scrap.kind(it.kind).tag} into the ${pad_name(pad)}" }
+        if scrap.kind(it.kind).haz { return "SPACE over the ORANGE SKIP - gas goes in the skip" }
+        return "SPACE over the glowing bay - let go"
+    }
+    if r.mode == run.DOWN { return "SPACE - STOW   (the magnet grabs what is near)" }
+    return "SPACE - DROP THE MAGNET   (WASD drives the gantry)"
+}
+
+pad_name(p: int) -> string {
+    if p == yard.PAD_SKIP { return "SKIP" }
+    if p == yard.PAD_FLAT { return "FLATBED" }
+    return "TRUCK"
+}
+
+// The play HUD.
+play(e: *Engine, r: *Run) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    sh = run.shift_of(r)
+    low = r.time_left < 15.0 && r.state == run.PLAY
+    clock_ink = chrome.cream()
+    if low { clock_ink = chrome.bad() }
+    title = "${sh.id + 1}. ${sh.name}"
+    if sh.endless { title = "ENDLESS NIGHT SHIFT" }
+    tgt = r.target
+    share = 0.0
+    if tgt > 0 { share = num.clamp((r.delivered as float) / (tgt as float), 0.0, 1.0) }
+    tonnage = "${num.thousands(r.delivered)} / ${num.thousands(tgt)} kg"
+    if sh.endless { tonnage = "${num.thousands(r.delivered)} kg  -  WAVE ${r.wave}" }
+    grade = pay.grade_of(r.score, tgt)
+    line = prompt(r)
+    extra = 0.0
+    if sh.heat { extra = extra + 30.0 }
+    if r.train.on { extra = extra + 30.0 }
+    if r.flat.on { extra = extra + 30.0 }
+    if r.rival.on { extra = extra + 30.0 }
+    if sh.wind > 0.0 { extra = extra + 26.0 }
+    nct = pay.contracts_count(r)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(14.0, 14.0, 252.0, 188.0 + extra + (nct as float) * 22.0, plate()) {
+                text(12.0, 9.0, 13.0, title) { colour(chrome.gold()) }
+                y = 30.0
+                chrome.row(y, 252.0, "CLOCK", num.clock(num.most(0.0, r.time_left)), clock_ink)
+                chrome.meter(12.0, y + 19.0, 228.0, 5.0, r.time_left / num.most(1.0, sh.time), clock_ink)
+                y = y + 32.0
+                chrome.row(y, 252.0, "TONNAGE", tonnage, chrome.cream())
+                chrome.meter(12.0, y + 19.0, 228.0, 7.0, share, chrome.good())
+                y = y + 34.0
+                text(12.0, y, 25.0, num.thousands(r.score)) { colour(chrome.gold()) }
+                text(240.0, y + 4.0, 20.0, grade) {
+                    right()
+                    colour(amber())
+                }
+                y = y + 32.0
+                if r.chain >= 1 {
+                    chrome.row(y, 252.0, "CHAIN x${r.chain}", "PAY x${num.fixed(1.0 + 0.16 * (r.chain as float), 2)}", chrome.good())
+                    chrome.meter(12.0, y + 19.0, 228.0, 4.0, r.chain_t / 9.0, chrome.good())
+                } else {
+                    chrome.row(y, 252.0, "CHAIN", "-", chrome.dim())
+                }
+                y = y + 26.0
+                it = run.held_item(r)
+                if it != null {
+                    chrome.row(y, 252.0, "ON THE HOOK", "${it.kg} kg  ${scrap.kind(it.kind).tag}", chrome.cream())
+                } else {
+                    chrome.row(y, 252.0, "ON THE HOOK", "nothing", chrome.dim())
+                }
+                y = y + 24.0
+                c = 0
+                while c < nct {
+                    id = sh.ctr_a
+                    if c == 1 { id = sh.ctr_b }
+                    ink = chrome.cream()
+                    mark = "o"
+                    if pay.contract_met(r, id) {
+                        ink = chrome.good()
+                        mark = "*"
+                    }
+                    chrome.row(y, 252.0, "${mark} ${levels.short(id)}", pay.progress(r, id), ink)
+                    y = y + 22.0
+                    c = c + 1
+                }
+                if sh.wind > 0.0 {
+                    wind_ink = chrome.cream()
+                    if r.gust_t > 0.0 { wind_ink = chrome.bad() }
+                    chrome.row(y, 252.0, "WIND", "${num.fixed(num.hypot(r.wind_x, r.wind_z), 1)} m/s", wind_ink)
+                    y = y + 26.0
+                }
+                if sh.heat {
+                    heat_ink = chrome.good()
+                    if r.heat > 0.62 { heat_ink = chrome.bad() }
+                    words = "${num.round(r.heat * 100.0)}%"
+                    if r.burn_t > 0.0 { words = "COOLING ${num.fixed(r.burn_t, 1)}s" }
+                    chrome.row(y, 252.0, "COIL", words, heat_ink)
+                    chrome.meter(12.0, y + 19.0, 228.0, 5.0, r.heat, heat_ink)
+                    y = y + 30.0
+                }
+                if r.train.on {
+                    safe = "TRACK CLEAR - CROSS NOW"
+                    ink2 = chrome.good()
+                    if r.train.st == run.T_WARN {
+                        safe = "CROSSING CLOSED IN ${num.fixed(num.most(0.0, r.train.t), 1)} s"
+                        ink2 = chrome.bad()
+                    } else if r.train.st == run.T_RUN {
+                        safe = "SHUNTER PASSING"
+                        ink2 = chrome.bad()
+                    } else if r.train.cd < 3.0 {
+                        safe = "CROSSING CLOSES SOON"
+                        ink2 = chrome.gold()
+                    }
+                    chrome.row(y, 252.0, "SHUNTER", "${num.fixed(num.most(0.0, r.train.cd), 1)} s", ink2)
+                    text(12.0, y + 16.0, 9.5, safe) { colour(ink2) }
+                    y = y + 30.0
+                }
+                if r.flat.on {
+                    fl = "NEXT IN ${num.round(num.most(0.0, r.flat.cd))}s"
+                    if r.flat.st == run.F_IN { fl = "ROLLING IN" }
+                    if r.flat.st == run.F_WAIT { fl = "LOADING ${num.fixed(r.flat.t, 1)}s" }
+                    if r.flat.st == run.F_OUT { fl = "PULLING OUT" }
+                    chrome.row(y, 252.0, "FLATBED x1.6", fl, chrome.cream())
+                    y = y + 30.0
+                }
+                if r.rival.on {
+                    lead = menace.rival_lead(r)
+                    ink3 = chrome.good()
+                    if lead > 0 { ink3 = chrome.bad() }
+                    chrome.row(y, 252.0, "GRUBBER", "${num.round(r.rival.kg)} kg", ink3)
+                    chrome.meter(12.0, y + 19.0, 228.0, 4.0, num.clamp(r.rival.kg / num.most(1.0, (r.delivered as float) + r.rival.kg), 0.0, 1.0), ink3)
+                    y = y + 30.0
+                }
+            }
+            chrome.pill(ui, s.k, s.w * 0.5, s.h - 40.0, 13.0, line, rgba(0.13, 0.10, 0.08, 0.86), chrome.cream())
+            if r.gust_warn > 0.0 || (r.gust_t > 0.0 && r.gust_mul > 1.6) {
+                chrome.pill(ui, s.k, s.w * 0.5, 60.0, 14.0, "GUST - hold your load steady", rgba(0.50, 0.30, 0.08, 0.92), chrome.cream())
+            }
+            if r.train.st == run.T_WARN {
+                chrome.pill(ui, s.k, s.w * 0.5, 94.0, 14.0, "SHUNTER ${shunter_way(r)} - CLEAR THE TRACK  ${num.fixed(num.most(0.0, r.train.t), 1)}", rgba(0.55, 0.12, 0.08, 0.94), chrome.cream())
+            }
+            if r.final_load {
+                chrome.pill(ui, s.k, s.w * 0.5, 128.0, 15.0, "FINAL LOAD - deliver it to win", rgba(0.62, 0.20, 0.08, 0.94), chrome.cream())
+            }
+            if r.play_t < 9.0 {
+                chrome.pill(ui, s.k, s.w - 220.0, s.h - 40.0, 10.5, "W A S D drive   SPACE magnet   ESC pause   R restart", rgba(0.13, 0.10, 0.08, 0.7), chrome.dim())
+            }
+        }
+    }
+}
+
+shunter_way(r: *Run) -> string {
+    if r.train.dir > 0.0 { return "NORTHBOUND" }
+    return "SOUTHBOUND"
+}
+
+// The title and the shift board: the 26 shifts and the endless night,
+// the chosen one's brief, and how to start.
+menu(e: *Engine, camp: *KitCampaign, chosen: int, everything: bool, skin: int) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    n = levels.count()
+    sh = levels.get(chosen)
+    total = 0
+    t = 0
+    while t < levels.SHIFTS {
+        total = total + campaign.stars(camp, t)
+        t = t + 1
+    }
+    pw = 1000.0
+    ph = 600.0
+    px = 20.0
+    py = (s.h - ph) * 0.5
+    cw = 132.0
+    chh = 50.0
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, rgba(0.17, 0.11, 0.07, 0.90)) {
+                text(pw * 0.5, 24.0, 40.0, "MAGNET") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(pw * 0.5, 66.0, 12.0, "ONE-BUTTON SCRAPYARD CRANE  -  26 SHIFTS AND AN ENDLESS NIGHT        MEDALS ${total} / ${levels.SHIFTS * 3}") {
+                    centre()
+                    colour(chrome.dim())
+                }
+                i = 0
+                while i < n {
+                    col = i % COLUMNS
+                    row = i / COLUMNS
+                    lv = levels.get(i)
+                    open = campaign.unlocked(camp, i, everything)
+                    if lv.endless { open = everything || total >= 6 }
+                    back = rgba(0.36, 0.24, 0.12, 0.95)
+                    if lv.endless { back = rgba(0.25, 0.22, 0.42, 0.95) }
+                    if !open { back = rgba(0.20, 0.15, 0.10, 0.80) }
+                    cell = panel(14.0 + (col as float) * (cw + 4.0), 90.0 + (row as float) * (chh + 5.0), cw, chh)
+                    hudvg.radius(cell as ptr, 7.0)
+                    hudvg.fill(cell as ptr, back)
+                    if i == chosen { hudvg.stroke(cell as ptr, 2.5, chrome.gold()) }
+                    ink = chrome.cream()
+                    if !open { ink = rgba(0.60, 0.54, 0.44, 0.8) }
+                    head = "SHIFT ${i + 1}"
+                    if lv.endless { head = "ENDLESS" }
+                    top = hudvg.text(cell as ptr, 8.0, 4.0, 8.5, head)
+                    hudvg.colour(top as ptr, chrome.dim())
+                    name = hudvg.text(cell as ptr, 8.0, 15.0, 10.0, lv.name)
+                    hudvg.colour(name as ptr, ink)
+                    stars = hudvg.text(cell as ptr, 8.0, 32.0, 10.5, stars_text(campaign.stars(camp, i)))
+                    hudvg.colour(stars as ptr, chrome.gold())
+                    note = "${num.clock(lv.time)}"
+                    if campaign.best(camp, i) > 0 { note = "${num.thousands(campaign.best(camp, i))}" }
+                    if !open { note = "LOCKED" }
+                    info = hudvg.text(cell as ptr, cw - 8.0, 33.0, 9.0, note)
+                    hudvg.right(info as ptr)
+                    hudvg.colour(info as ptr, ink)
+                    i = i + 1
+                }
+                // the chosen shift
+                chrome.card(14.0, 340.0, pw - 28.0, 190.0, rgba(0.12, 0.08, 0.05, 0.9)) {
+                    head2 = "SHIFT ${chosen + 1} - ${sh.name}"
+                    if sh.endless { head2 = "ENDLESS NIGHT SHIFT - SCORE ALL YOU CAN" }
+                    text((pw - 28.0) * 0.5, 18.0, 20.0, head2) {
+                        centre()
+                        colour(chrome.gold())
+                    }
+                    brief = "Fill the truck: ${num.thousands(sh.target)} kg in ${num.clock(sh.time)}  -  the speed medal wants ${levels.par(sh)} s left"
+                    if sh.endless { brief = "Every load buys time; every 900 kg brings a fresh heap and 22 more seconds" }
+                    text((pw - 28.0) * 0.5, 46.0, 12.5, brief) {
+                        centre()
+                        colour(chrome.cream())
+                    }
+                    bits = "in the yard:"
+                    if sh.wind > 0.0 { bits = "${bits}  wind" }
+                    if sh.gust { bits = "${bits}  gusts" }
+                    if sh.gold > 0 { bits = "${bits}  prize brass" }
+                    if sh.fragile > 0 { bits = "${bits}  CRTs" }
+                    if sh.haz > 0 { bits = "${bits}  gas bottles (to the skip)" }
+                    if sh.beams > 0 { bits = "${bits}  steel coils" }
+                    if sh.copper > 0 { bits = "${bits}  copper x2" }
+                    if sh.jam > 0 { bits = "${bits}  jammers" }
+                    if sh.cars > 0 { bits = "${bits}  car wrecks" }
+                    if sh.heat { bits = "${bits}  the coil cooks" }
+                    if sh.dozer > 0 { bits = "${bits}  bulldozers" }
+                    if sh.wrecker > 0 { bits = "${bits}  the demolisher" }
+                    if sh.train { bits = "${bits}  the shunter" }
+                    if sh.rival { bits = "${bits}  the Grubber" }
+                    if sh.flat { bits = "${bits}  the flatbed" }
+                    text((pw - 28.0) * 0.5, 70.0, 11.5, bits) {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                    if sh.ctr_a >= 0 {
+                        text((pw - 28.0) * 0.5, 94.0, 12.0, "CONTRACTS:   ${levels.label(sh.ctr_a)}   -   ${levels.label(sh.ctr_b)}") {
+                            centre()
+                            colour(chrome.good())
+                        }
+                    }
+                    record = "never worked"
+                    if campaign.best(camp, chosen) > 0 { record = "record ${num.thousands(campaign.best(camp, chosen))}   ${stars_text(campaign.stars(camp, chosen))}" }
+                    text((pw - 28.0) * 0.5, 120.0, 11.5, record) {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                    text((pw - 28.0) * 0.5, 146.0, 11.0, "MAGNET PAINT:  ${skin_name(skin)}   (S to change; earn medals to unlock)") {
+                        centre()
+                        colour(chrome.dim())
+                    }
+                }
+                start = "START SHIFT ${chosen + 1}"
+                if sh.endless { start = "START THE ENDLESS NIGHT" }
+                chrome.pill(ui, s.k, pw * 0.5, 546.0, 15.0, start, chrome.gold(), rgba(0.16, 0.10, 0.05, 1.0))
+                text(pw * 0.5, 574.0, 11.5, "ARROWS choose   ENTER or SPACE start   A watch the autopilot   ESC quit        W A S D drive   SPACE magnet") {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}
+
+// The magnet paints (SKINS) and what they cost in medals.
+skin_name(i: int) -> string {
+    match (i) {
+        0 -> { return "YARD ORANGE" }
+        1 -> { return "FOREMAN GOLD" }
+        2 -> { return "HAZMAT RED" }
+        3 -> { return "COOLANT TEAL" }
+        _ -> { return "MIDNIGHT" }
+    }
+}
+
+skin_need(i: int) -> int {
+    match (i) {
+        0 -> { return 0 }
+        1 -> { return 6 }
+        2 -> { return 15 }
+        3 -> { return 27 }
+        _ -> { return 39 }
+    }
+}
+
+skin_hex(i: int) -> int {
+    match (i) {
+        0 -> { return 0xf0641c }
+        1 -> { return 0xe8b021 }
+        2 -> { return 0xc4231a }
+        3 -> { return 0x1f9c96 }
+        _ -> { return 0x3a4a7a }
+    }
+}
+
+// The report card.
+finish(e: *Engine, r: *Run, record: KitRecord, has_next: bool) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    sh = run.shift_of(r)
+    pw = 460.0
+    ph = 500.0
+    px = s.w - pw - 30.0
+    py = (s.h - ph) * 0.5
+    stars = pay.medals(r)
+    head = "SHIFT FAILED"
+    head_ink = chrome.bad()
+    if r.won {
+        head = "SHIFT DONE!"
+        head_ink = chrome.gold()
+        if stars == 3 { head = "PERFECT SHIFT!" }
+        if sh.id == levels.SHIFTS - 1 { head = "FOREMAN! ALL SHIFTS DONE!" }
+        if sh.endless { head = "SHIFT OVER - ${r.delivered} kg" }
+    } else if sh.endless {
+        head = "NIGHT OVER"
+    }
+    par = levels.par(sh)
+    fast = r.time_left >= (par as float)
+    keys = "R again     ESC the board"
+    if has_next { keys = "N next shift     R again     ESC the board" }
+    info = "${num.thousands(r.delivered)} / ${num.thousands(r.target)} kg   -   ${r.tally.loads} loads"
+    if sh.endless { info = "wave ${r.wave} reached   -   ${r.tally.loads} loads" }
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(px, py, pw, ph, rgba(0.17, 0.11, 0.07, 0.95)) {
+                text(pw * 0.5, 22.0, 26.0, head) {
+                    centre()
+                    colour(head_ink)
+                }
+                if r.won && !sh.endless {
+                    text(pw * 0.5, 58.0, 30.0, stars_text(stars)) {
+                        centre()
+                        colour(chrome.gold())
+                    }
+                }
+                text(pw * 0.5, 100.0, 12.0, info) {
+                    centre()
+                    colour(chrome.cream())
+                }
+                chrome.card(24.0, 126.0, pw - 48.0, 270.0, rgba(0.12, 0.08, 0.05, 0.9)) {
+                    w = pw - 48.0
+                    y = 12.0
+                    if !sh.endless {
+                        truck = "truck filled"
+                        tink = chrome.good()
+                        if !r.won {
+                            truck = "${num.round((r.delivered as float) / num.most(1.0, r.target as float) * 100.0)}% of the load"
+                            tink = chrome.bad()
+                        }
+                        chrome.row(y, w, "* Truck", truck, tink)
+                        y = y + 22.0
+                        fink = chrome.dim()
+                        if r.won && fast { fink = chrome.good() }
+                        chrome.row(y, w, "* Fast shift (par ${par} s)", "${num.ceil_int(num.most(0.0, r.time_left))} s left", fink)
+                        y = y + 22.0
+                        c = 0
+                        nct = pay.contracts_count(r)
+                        while c < nct {
+                            id = sh.ctr_a
+                            if c == 1 { id = sh.ctr_b }
+                            cink = chrome.dim()
+                            if pay.contract_met(r, id) { cink = chrome.good() }
+                            chrome.row(y, w, levels.label(id), pay.progress(r, id), cink)
+                            y = y + 22.0
+                            c = c + 1
+                        }
+                    }
+                    y = y + 6.0
+                    chrome.row(y, w, "Bullseye drops", "${r.tally.bull}", chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y, w, "Best chain", "x${r.tally.max_chain}", chrome.cream())
+                    y = y + 22.0
+                    if r.rival.on {
+                        rv = "BEAT THE GRUBBER"
+                        if (r.delivered as float) <= r.rival.kg { rv = "OUT-HAULED" }
+                        chrome.row(y, w, rv, "${r.delivered} vs ${num.round(r.rival.kg)} kg", chrome.cream())
+                        y = y + 22.0
+                    }
+                    chrome.row(y, w, "Misses", "${r.tally.drops}", chrome.cream())
+                    y = y + 22.0
+                    chrome.row(y + 6.0, w, "SCORE", num.thousands(r.score), chrome.gold())
+                    chrome.row(y + 30.0, w, "OPERATOR RATING", pay.grade_of(r.score, r.target), amber())
+                }
+                best = ""
+                if r.won && record.new_best { best = "NEW RECORD!" }
+                text(pw * 0.5, 412.0, 13.0, best) {
+                    centre()
+                    colour(chrome.good())
+                }
+                text(pw * 0.5, 450.0, 12.0, keys) {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}
+
+paused(e: *Engine, r: *Run) {
+    s = chrome.screen(e)
+    ui = s.ui as *Hud
+    sh = run.shift_of(r)
+    hudvg.draw(ui) {
+        group() {
+            scale(s.k, s.k)
+            chrome.card(s.w * 0.5 - 200.0, s.h * 0.5 - 90.0, 400.0, 180.0, rgba(0.17, 0.11, 0.07, 0.95)) {
+                text(200.0, 24.0, 30.0, "PAUSED") {
+                    centre()
+                    colour(chrome.gold())
+                }
+                text(200.0, 68.0, 12.0, sh.name) {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(200.0, 90.0, 12.0, "${num.thousands(r.delivered)} / ${num.thousands(r.target)} kg loaded") {
+                    centre()
+                    colour(chrome.cream())
+                }
+                text(200.0, 128.0, 12.0, "ESC resume     R restart     M the board") {
+                    centre()
+                    colour(chrome.dim())
+                }
+            }
+        }
+    }
+}

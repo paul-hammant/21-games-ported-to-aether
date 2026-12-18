@@ -1,0 +1,323 @@
+// magnet.fleet: what moves in the yard on its own, as the engine draws it:
+// the bulldozers on their lanes, the demolisher's tower and swinging ball,
+// the shunter and its track, the Grubber's rig on the far side of the
+// fence, the flatbed that rolls in as a second bay. One parts model each
+// (shared where there are two), placed and turned from the run each frame.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.parts
+import kit.parts (KitModel, KitPool)
+import kit.shapes
+import magnet.yard
+import magnet.run
+import magnet.run (Run)
+import magnet.menace
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+struct Fleet {
+    dozers: ptr                 // *KitModel x 2
+    wreckers: ptr               // *KitModel x 2
+    train: ptr
+    track: ptr
+    rival: ptr
+    rival_cable: ptr            // *KitPool
+    flat: ptr
+}
+
+var g_fleet: ptr = null
+
+the() -> *Fleet { return g_fleet as *Fleet }
+
+hidden_at() -> Vec3 { return core.vec3(0.0, -200.0, 0.0) }
+
+build(e: *Engine) -> *Fleet {
+    f = heap.new(Fleet)
+    g_fleet = f as ptr
+    f.dozers = calloc(2, 8)
+    f.wreckers = calloc(2, 8)
+    k = 0
+    while k < 2 {
+        (f.dozers as ptr[])[k] = parts.model(e, "bulldozer") {
+            lay_dozer()
+        } as ptr
+        (f.wreckers as ptr[])[k] = parts.model(e, "demolisher") {
+            lay_wrecker()
+            group("arm", 0.0, yard.WRK_PIVOT, 0.0) {
+                lay_arm(6.4)
+            }
+        } as ptr
+        k = k + 1
+    }
+    f.train = parts.model(e, "shunter") {
+        lay_train()
+    } as ptr
+    f.track = parts.model(e, "track") {
+        lay_track()
+    } as ptr
+    f.rival = parts.model(e, "grubber") {
+        lay_rival()
+        group("trolley", 0.0, 0.0, 0.0) {
+            lay_trolley()
+        }
+        group("magnet", 0.0, 0.0, 0.0) {
+            lay_drum()
+        }
+        group("fill", 0.0, 0.0, 0.0) {
+            box(0.0, 1.0, 0.0, 3.0, 1.2, 3.0, 0x7a6a58)
+        }
+    } as ptr
+    cyl = shapes.frustum(0.5, 0.5, 1.0, 8)
+    core.model_set_casts_shadow(cyl, false)
+    f.rival_cable = parts.pool(e, "grubber cable", cyl, 1) as ptr
+    f.flat = parts.model(e, "flatbed") {
+        lay_flat()
+    } as ptr
+    hide_all(f)
+    return f
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+hide_all(f: *Fleet) {
+    k = 0
+    while k < 2 {
+        parts.show(model_at(f.dozers, k), false)
+        parts.show(model_at(f.wreckers, k), false)
+        k = k + 1
+    }
+    parts.show(f.train as *KitModel, false)
+    parts.show(f.rival as *KitModel, false)
+    parts.show(f.flat as *KitModel, false)
+}
+
+model_at(p: ptr, k: int) -> *KitModel { return (p as ptr[])[k] as *KitModel }
+
+lay_dozer(_ctx: ptr) {
+    parts.box(_ctx, 0.0, 1.5, 0.0, 2.6, 1.5, 3.6, 0xe0a51a)
+    parts.box(_ctx, 0.0, 2.5, 0.0 - 0.7, 2.2, 0.9, 1.5, 0xe0a51a)
+    parts.box(_ctx, 0.0, 2.9, 0.9, 2.1, 1.3, 1.7, 0x2b2f36)
+    parts.box(_ctx, 0.0, 3.0, 0.9, 2.16, 0.8, 1.76, 0x8fd0e6)
+    parts.box_turned(_ctx, 0.0, 0.95, 0.0 - 2.1, 3.4, 1.15, 0.28, 0xb9bcc2, 0.2, 0.0, 0.0)
+    parts.box(_ctx, 1.0, 1.1, 0.0 - 1.3, 0.22, 0.22, 1.6, 0xb9bcc2)
+    parts.box(_ctx, 0.0 - 1.0, 1.1, 0.0 - 1.3, 0.22, 0.22, 1.6, 0xb9bcc2)
+    parts.box(_ctx, 1.35, 0.6, 0.0, 0.85, 0.85, 3.9, 0x1b1b1b)
+    parts.box(_ctx, 0.0 - 1.35, 0.6, 0.0, 0.85, 0.85, 3.9, 0x1b1b1b)
+    parts.cyl(_ctx, 0.85, 3.3, 0.0 - 0.4, 0.13, 1.5, 0x2b2f36)
+    parts.ball(_ctx, 0.0, 3.75, 0.9, 0.2, 0xffb020)
+    parts.ball(_ctx, 0.0, 2.4, 0.0 - 1.5, 0.18, 0xfff2d0)
+    parts.box(_ctx, 0.0, 1.9, 0.0 - 1.75, 2.7, 0.3, 0.3, 0xf0b429)
+}
+
+lay_wrecker(_ctx: ptr) {
+    sx = -1.0
+    while sx < 1.5 {
+        sz = -1.0
+        while sz < 1.5 {
+            parts.box(_ctx, sx * 0.95, yard.WRK_PIVOT / 2.0, sz * 0.95, 0.30, yard.WRK_PIVOT, 0.30, 0x55606b)
+            sz = sz + 2.0
+        }
+        sx = sx + 2.0
+    }
+    y = 1.8
+    while y < yard.WRK_PIVOT {
+        parts.box(_ctx, 0.0, y, 0.0 - 0.95, 2.1, 0.13, 0.13, 0x55606b)
+        parts.box(_ctx, 0.0, y, 0.95, 2.1, 0.13, 0.13, 0x55606b)
+        parts.box(_ctx, 0.0 - 0.95, y, 0.0, 0.13, 0.13, 2.1, 0x55606b)
+        parts.box(_ctx, 0.95, y, 0.0, 0.13, 0.13, 2.1, 0x55606b)
+        y = y + 2.4
+    }
+    parts.box(_ctx, 0.0, yard.WRK_PIVOT + 0.3, 0.0, 2.6, 0.6, 2.6, 0xf0b429)
+    parts.box(_ctx, 0.0, yard.WRK_PIVOT + 0.8, 0.0, 2.0, 0.4, 2.0, 0x221a12)
+    parts.ball(_ctx, 0.0, yard.WRK_PIVOT + 1.2, 0.0, 0.3, 0xff3a2a)
+}
+
+lay_arm(_ctx: ptr, len: float) {
+    parts.box(_ctx, 0.0, 0.0 - len / 2.0, 0.0, 0.14, len, 0.14, 0x2a2a2e)
+    parts.ball(_ctx, 0.0, 0.0 - len, 0.0, 1.5, 0x34373d)
+    parts.box(_ctx, 0.0, 0.0 - len + 1.2, 0.0, 0.5, 0.4, 0.5, 0xf0b429)
+    parts.ball(_ctx, 0.0, 0.0 - len + 1.5, 0.0, 0.22, 0xff3a2a)
+}
+
+lay_train(_ctx: ptr) {
+    parts.box(_ctx, 0.0, 2.5, 0.0, 3.2, 2.9, 9.0, 0x2f4a3a)
+    parts.box(_ctx, 0.0, 3.6, 3.2, 3.0, 1.9, 2.2, 0x2f4a3a)
+    parts.box(_ctx, 0.0, 4.0, 3.3, 2.7, 1.0, 1.9, 0x9fd8ee)
+    parts.cyl(_ctx, 0.0, 4.4, 1.0, 0.38, 1.1, 0x1c1c1e)
+    parts.box(_ctx, 0.0 - 1.55, 1.9, 0.0, 0.3, 1.5, 8.6, 0xc8402a)
+    parts.box(_ctx, 1.55, 1.9, 0.0, 0.3, 1.5, 8.6, 0xc8402a)
+    parts.ball(_ctx, 0.0, 2.4, 4.6, 0.3, 0xfff0c8)
+    parts.ball(_ctx, 0.0, 3.4, 0.0 - 4.6, 0.24, 0xff2a18)
+    i = 0
+    while i < 4 {
+        z = -3.0 + (i as float) * 2.0
+        parts.cyl_x(_ctx, 0.0 - 1.5, 0.7, z, 0.62, 0.34, 0x1c1c1e)
+        parts.cyl_x(_ctx, 1.5, 0.7, z, 0.62, 0.34, 0x1c1c1e)
+        i = i + 1
+    }
+    h = 0
+    while h < 3 {
+        off = 6.4 + (h as float) * 7.4
+        body = 0x53565c
+        if h % 2 == 1 { body = 0x6a3f2a }
+        parts.box(_ctx, 0.0, 1.9, 0.0 - off, 3.0, 2.2, 7.0, body)
+        parts.box(_ctx, 0.0, 3.05, 0.0 - off, 3.2, 0.22, 7.2, 0xc8402a)
+        l = 0
+        while l < 7 {
+            lc = 0x7a5a3a
+            if l % 3 == 1 { lc = 0x9a5a34 }
+            if l % 3 == 2 { lc = 0x5c5a56 }
+            parts.box_turned(_ctx, ((l % 3) as float - 1.0) * 0.7, 3.2, 0.0 - off + ((l / 3) as float - 1.0) * 1.9, 1.0 + (l % 2) as float * 0.5, 0.8, 1.1, lc, 0.4 * (l as float), 0.6 * (l as float), 0.2)
+            l = l + 1
+        }
+        w = 0
+        while w < 6 {
+            wx = -1.4
+            if w % 2 == 1 { wx = 1.4 }
+            parts.cyl_x(_ctx, wx, 0.6, 0.0 - off + ((w / 2) as float - 1.0) * 2.2, 0.5, 0.3, 0x1c1c1e)
+            w = w + 1
+        }
+        h = h + 1
+    }
+}
+
+lay_track(_ctx: ptr) {
+    parts.box(_ctx, yard.TRACK_X, 0.03, 0.0, 5.0, 0.14, 120.0, 0x6b5b4a)
+    parts.box(_ctx, yard.TRACK_X - 1.0, 0.16, 0.0, 0.22, 0.28, 120.0, 0x4a4d52)
+    parts.box(_ctx, yard.TRACK_X + 1.0, 0.16, 0.0, 0.22, 0.28, 120.0, 0x4a4d52)
+    i = 0
+    while i < 110 {
+        parts.box(_ctx, yard.TRACK_X, 0.07, -58.0 + (i as float) * 1.05, 3.4, 0.16, 0.55, 0x3a2a1c)
+        i = i + 1
+    }
+    side = 0
+    while side < 2 {
+        zz = -15.5
+        if side == 1 { zz = 15.5 }
+        parts.box(_ctx, yard.TRACK_X + 3.0, 2.1, zz, 0.24, 4.2, 0.24, 0x2b2f36)
+        parts.box(_ctx, yard.TRACK_X + 3.0, 4.0, zz, 1.5, 0.7, 0.4, 0x2b2f36)
+        parts.ball(_ctx, yard.TRACK_X + 2.58, 4.0, zz + 0.24, 0.22, 0xff2a10)
+        parts.ball(_ctx, yard.TRACK_X + 3.42, 4.0, zz + 0.24, 0.22, 0xff2a10)
+        side = side + 1
+    }
+}
+
+lay_rival(_ctx: ptr) {
+    // a tower at each end of the far side, a beam across, a hopper under it
+    parts.box(_ctx, yard.RIV_X0 - 3.0, 4.1, 0.0, 0.6, 8.2, 0.6, 0x55606b)
+    parts.box(_ctx, 5.0, 4.1, 0.0, 0.6, 8.2, 0.6, 0x55606b)
+    parts.box(_ctx, (yard.RIV_X0 + 2.0) / 2.0, yard.RIV_BEAM_Y, 0.0, 26.0, 0.5, 0.9, 0x6a3a8a)
+    parts.box(_ctx, -7.0, 0.8, 0.0 - 5.0, 5.0, 1.6, 4.0, 0x3a2a4a)
+    parts.box(_ctx, -7.0, 1.7, 0.0 - 5.0, 5.2, 0.2, 4.2, 0xb060ff)
+    parts.ball(_ctx, yard.RIV_X0 - 3.0, 8.6, 0.0, 0.25, 0xb060ff)
+    parts.ball(_ctx, 5.0, 8.6, 0.0, 0.25, 0xb060ff)
+}
+
+lay_trolley(_ctx: ptr) {
+    parts.box(_ctx, 0.0, 0.0, 0.0, 1.8, 0.7, 1.4, 0x4a3a6a)
+}
+
+lay_drum(_ctx: ptr) {
+    parts.cyl(_ctx, 0.0, 0.0, 0.0, 1.1, 0.8, 0x8a7aa8)
+    parts.cyl(_ctx, 0.0, 0.0 - 0.45, 0.0, 1.15, 0.14, 0xa8a0c0)
+}
+
+lay_flat(_ctx: ptr) {
+    fw = yard.FLAT_W
+    fd = yard.FLAT_D
+    parts.box(_ctx, 0.0, yard.FLAT_Y - 0.16, 0.0, fw, 0.30, fd, 0x4a5a4e)
+    i = -3
+    while i <= 3 {
+        parts.box(_ctx, 0.0, yard.FLAT_Y + 0.02, (i as float) * 1.1, fw - 0.3, 0.06, 0.16, 0x2a2c30)
+        i = i + 1
+    }
+    sx = -1.0
+    while sx < 1.5 {
+        j = -1
+        while j <= 2 {
+            parts.box(_ctx, sx * (fw / 2.0 - 0.14), yard.FLAT_Y + 0.6, (j as float) * 2.4, 0.18, 1.25, 0.18, 0x2a2c30)
+            j = j + 1
+        }
+        sx = sx + 2.0
+    }
+    parts.box(_ctx, 0.0, yard.FLAT_Y - 0.55, 0.0 - 0.3, fw - 0.9, 0.42, fd - 1.2, 0x2a2c30)
+    parts.box(_ctx, 0.0, 1.55, fd / 2.0 + 1.1, 2.5, 1.7, 2.2, 0x1f6b7a)
+    parts.box(_ctx, 0.0, 1.95, fd / 2.0 + 1.2, 2.15, 0.8, 1.9, 0x9fd8ee)
+    parts.ball(_ctx, 0.0, 2.55, fd / 2.0 + 1.1, 0.22, 0xffc24a)
+    wi = 0
+    while wi < 6 {
+        wx = -1.0
+        if wi % 2 == 1 { wx = 1.0 }
+        wz = -2.6
+        if wi >= 2 { wz = -1.4 }
+        if wi >= 4 { wz = 2.4 }
+        parts.cyl_x(_ctx, wx * (fw / 2.0 - 0.2), 0.62, wz, 0.62, 0.42, 0x1a1a1c)
+        wi = wi + 1
+    }
+}
+
+// The movers put where the run has them.
+frame(f: *Fleet, r: *Run, t: float) {
+    k = 0
+    while k < 2 {
+        d = model_at(f.dozers, k)
+        if k < run.dozer_count(r) {
+            dz = run.dozer_at(r, k)
+            parts.show(d, true)
+            facing = 0.0
+            if dz.dir < 0.0 { facing = 3.1415927 }
+            parts.place(d, core.vec3(dz.x, 0.0, dz.z), core.quat_rotate(facing, core.vec3(0.0, 1.0, 0.0)))
+        } else {
+            parts.show(d, false)
+        }
+        w = model_at(f.wreckers, k)
+        if k < run.wrecker_count(r) {
+            wr = run.wrecker_at(r, k)
+            parts.show(w, true)
+            parts.place(w, core.vec3(wr.x, 0.0, wr.z), core.quat_ident())
+            parts.turn(w, "arm", core.quat_rotate(wr.angle, core.vec3(0.0, 0.0, 1.0)))
+        } else {
+            parts.show(w, false)
+        }
+        k = k + 1
+    }
+    tr = f.train as *KitModel
+    if r.train.on && r.train.st == run.T_RUN {
+        parts.show(tr, true)
+        facing2 = 0.0
+        if r.train.dir < 0.0 { facing2 = 3.1415927 }
+        parts.place(tr, core.vec3(yard.TRACK_X, 0.0, r.train.z), core.quat_rotate(facing2, core.vec3(0.0, 1.0, 0.0)))
+    } else {
+        parts.show(tr, false)
+    }
+    parts.show(f.track as *KitModel, r.train.on)
+    rv = f.rival as *KitModel
+    if r.rival.on {
+        parts.show(rv, true)
+        parts.place(rv, core.vec3(0.0, 0.0, yard.RIV_Z), core.quat_ident())
+        parts.shift(rv, "trolley", r.rival.x, yard.RIV_BEAM_Y + 1.3, 0.0)
+        mag_y = yard.RIV_BEAM_Y + 0.9 - r.rival.cable
+        parts.shift(rv, "magnet", r.rival.x, mag_y, 0.0)
+        parts.shift(rv, "fill", -7.0, 0.0 - 5.0 - 1.0 + 0.8 + r.rival.fill * 0.5, 0.0 - 5.0)
+        parts.conceal(rv, "fill", r.rival.fill < 0.02)
+        top = yard.RIV_BEAM_Y + 1.0
+        len = top - (mag_y + 0.5)
+        parts.put(f.rival_cable as *KitPool, 0, core.vec3(r.rival.x, top - len / 2.0, yard.RIV_Z), core.vec3(0.2, len, 0.2), core.quat_ident(), 0x6a5e50)
+    } else {
+        parts.show(rv, false)
+        parts.drop(f.rival_cable as *KitPool, 0)
+    }
+    fl = f.flat as *KitModel
+    if r.flat.on && r.flat.st != run.F_GONE {
+        parts.show(fl, true)
+        facing3 = 0.0
+        if r.flat.dir < 0.0 { facing3 = 3.1415927 }
+        parts.place(fl, core.vec3(yard.FLAT_X, 0.0, r.flat.z), core.quat_rotate(facing3, core.vec3(0.0, 1.0, 0.0)))
+    } else {
+        parts.show(fl, false)
+    }
+}
