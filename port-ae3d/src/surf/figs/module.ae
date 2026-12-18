@@ -1,0 +1,355 @@
+// surf.figs: everything on the wave drawn as figures of a few solids, each
+// solid an instance in a pool shared by every figure: one pool for each shape
+// and way of being drawn (lit, glowing, added), so a wave full of rocks,
+// surfers, sharks, gates and hoops is some twenty draws. (Neon Drift's
+// neon.figs, the pattern its progress file wishes into the kit; copied here
+// with this game's shapes: a funnel for the waterspout, a fin, a wedge for the
+// kicker.) A figure is described once in a block
+// (the original's THREE.Group of meshes and materials, after kit.parts) and
+// stamped wherever it is each frame:
+//
+//     gate = figs.figure(f, "gate") {
+//         box(0.0, 0.6, 0.0, 0.3, 1.2, 0.3, 0x14102a)            // a dark post, lit
+//         glow(figs.BOX, 0.0, 1.25, 0.0, 0.4, 0.1, 0.4, 0xff2e9a) // its hot cap, unlit light
+//         haze(figs.QUAD, 0.0, 0.6, 0.0, 3.0, 1.2, 1.0, 0xff6a2e) // a field added over what is behind
+//         spin(1)                                                  // the last one turns with the pose's a1
+//     }
+//     figs.begin(f)
+//     figs.stamp(f, gate, pose)        // at a place, a turn, a size, its spins and light
+//     figs.finish(f)                   // every pool drawn as far as it was filled
+//
+// The glow is the engine's unlit glow (model_set_exposure over 10): the
+// colour is the instance's, so one pool lights every colour. A colour of 0
+// takes the pose's own tint (a livery, a phase wall's state).
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.shapes
+import surf.art
+
+extern pow(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+const BOX = 0
+const CYL = 1
+const CONE = 2
+const BALL = 3
+const TORUS = 4
+const RING = 5                     // a flat annulus, lying
+const DISC = 6                     // a flat disc, lying
+const OCTA = 7
+const ICO = 8
+const QUAD = 9                     // an upright quad facing +z
+const HALO = 10                    // a soft round light that always faces the camera
+const WEDGE = 11                   // a ramp: 1 x 1 x 1, rising toward -z
+const FUNNEL = 12                  // an open cone, wide at the top (a waterspout)
+const FIN = 13                     // a thin triangle standing on its base, tip up, along z
+const SHAPES = 14
+
+const LIT = 0
+const GLOW = 1
+const ADD = 2
+
+// What a part does with the pose.
+const T_NONE = 0
+const T_SPIN1 = 1                  // turned about its own y by the pose's a1
+const T_SPIN2 = 2                  // ... by a2
+const T_ROLL1 = 3                  // turned about its own z by a1
+const T_ROLL2 = 4                  // ... by a2
+const T_SHOW = 5                   // drawn only when the pose's flag is up
+const T_HIDE = 6                   // drawn only when it is down
+const T_GROW = 7                   // its height times the pose's k (a rake's teeth, a flame)
+const T_PITCH1 = 8                 // turned about its own x by a1
+
+struct FigPart {
+    shape: int
+    mode: int
+    pos: Vec3
+    size: Vec3
+    q: Quat
+    hex: int
+    tag: int
+}
+
+struct Fig {
+    name: string
+    parts: ptr                     // list of *FigPart
+}
+
+struct Pool {
+    model: ptr                     // *Model, or null with no engine
+    cap: int
+    n: int
+    used_last: int
+}
+
+struct Figs {
+    e: ptr
+    pools: ptr                     // *Pool[SHAPES * 3]
+    stamped: int                   // parts stamped this frame
+}
+
+// Where and how a figure is stamped.
+struct Pose {
+    at: Vec3
+    yaw: float
+    pitch: float
+    roll: float
+    scale: float
+    a1: float
+    a2: float
+    k: float                       // T_GROW's height
+    flag: bool
+    bright: float                  // the glows' brightness, times their colour
+    tint: int                      // the colour of parts painted 0
+}
+
+pose(x: float, y: float, z: float, yaw: float) -> Pose {
+    return Pose { at: core.vec3(x, y, z), yaw: yaw, pitch: 0.0, roll: 0.0, scale: 1.0, a1: 0.0, a2: 0.0, k: 1.0, flag: false,
+                  bright: 1.0, tint: 0xffffff }
+}
+
+figs_new(e: *Engine) -> *Figs {
+    f = heap.new(Figs)
+    f.e = e as ptr
+    f.pools = calloc(SHAPES * 3, 8)
+    return f
+}
+
+
+mesh_for(shape: int) -> *Model {
+    match shape {
+        0 -> { return loader.cube(1.0) }
+        1 -> { return shapes.frustum(0.5, 0.5, 1.0, 16) }
+        2 -> { return shapes.cone(0.5, 1.0, 14) }
+        3 -> { return loader.sphere(0.5, 16, 12) }
+        4 -> { return shapes.torus(0.5, 0.06, 28, 6) }
+        5 -> { return shapes.ring(0.42, 0.5, 32) }
+        6 -> { return shapes.disc(0.5, 28) }
+        7 -> { return shapes.octahedron(0.5) }
+        8 -> { return shapes.icosahedron(0.5) }
+        9 -> { return loader.quad(1.0, 1.0) }
+        10 -> {
+            m = loader.quad(1.0, 1.0)
+            core.model_set_texture(m, art.halo())
+            core.model_set_billboard(m, 2)
+            return m
+        }
+        11 -> { return wedge() }
+        12 -> { return shapes.frustum_open(0.5, 0.12, 1.0, 20) }
+        _ -> { return fin() }
+    }
+}
+
+// A ramp of 1 x 1 x 1: its foot at z = +0.5 on the ground, its lip at z = -0.5, 1 high.
+wedge() -> *Model {
+    m = shapes.empty()
+    a = core.vec3(-0.5, 0.0, 0.5)
+    b = core.vec3(0.5, 0.0, 0.5)
+    c = core.vec3(0.5, 1.0, -0.5)
+    d = core.vec3(-0.5, 1.0, -0.5)
+    e = core.vec3(-0.5, 0.0, -0.5)
+    g = core.vec3(0.5, 0.0, -0.5)
+    shapes.flat_quad(m.mesh, a, b, c, d)
+    shapes.flat_quad(m.mesh, e, d, c, g)
+    shapes.flat_tri(m.mesh, a, d, e)
+    shapes.flat_tri(m.mesh, b, g, c)
+    return shapes.done(m)
+}
+
+// A fin: 1 long (z), 1 high, thin; its leading edge raked back.
+fin() -> *Model {
+    m = shapes.empty()
+    a = core.vec3(0.0, 0.0, 0.5)
+    b = core.vec3(0.0, 0.0, -0.5)
+    c = core.vec3(0.0, 1.0, -0.35)
+    l = core.vec3(-0.04, 0.0, 0.0)
+    rr = core.vec3(0.04, 0.0, 0.0)
+    shapes.flat_tri(m.mesh, core.v3_add(a, rr), core.v3_add(b, rr), core.v3_add(c, rr))
+    shapes.flat_tri(m.mesh, core.v3_add(a, l), core.v3_add(c, l), core.v3_add(b, l))
+    return shapes.done(m)
+}
+
+pool_of(f: *Figs, shape: int, mode: int) -> *Pool {
+    k = shape * 3 + mode
+    arr = f.pools as ptr[]
+    if arr[k] != null { return arr[k] as *Pool }
+    p = heap.new(Pool)
+    p.cap = 768
+    if shape == HALO || shape == BOX { p.cap = 1536 }
+    arr[k] = p as ptr
+    if f.e == null { return p }
+    m = mesh_for(shape)
+    core.model_set_name(m, "surf fig ${shape} ${mode}")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_casts_shadow(m, false)
+    if mode == LIT {
+        core.model_set_pbr(m, 0.25, 0.42)
+    } else {
+        core.model_set_exposure(m, 20.0)
+        if mode == ADD || shape == HALO {
+            core.model_set_exposure(m, 11.0)
+            core.model_set_blend(m, core.BLEND_ADD)
+            core.model_ensure_material(m)
+            core.material_set_blend(core.model_material_at(m, 0), core.BLEND_ADD)
+        }
+    }
+    if shape == QUAD || shape == RING || shape == DISC || shape == WEDGE || shape == FUNNEL || shape == FIN || mode == ADD { core.model_set_double_sided(m, true) }
+    _ok = core.model_enable_instancing(m, p.cap)
+    _c = core.model_enable_instance_colors(m)
+    engine.engine_add_model(f.e as *Engine, m)
+    core.model_set_instance_draw_count(m, 0)
+    p.model = m as ptr
+    return p
+}
+
+// ── Describing ─────────────────────────────────────────────────────────
+
+fig_new() -> ptr {
+    g = heap.new(Fig)
+    g.parts = list.new()
+    return g as ptr
+}
+
+add(_ctx: ptr, shape: int, mode: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) {
+    g = _ctx as *Fig
+    p = heap.new(FigPart)
+    p.shape = shape
+    p.mode = mode
+    p.pos = core.vec3(x, y, z)
+    p.size = core.vec3(sx, sy, sz)
+    p.q = core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0))
+    p.hex = hex
+    list.add_raw(g.parts, p as ptr)
+}
+
+last(_ctx: ptr) -> *FigPart {
+    g = _ctx as *Fig
+    return list.get_raw(g.parts, list.size(g.parts) - 1) as *FigPart
+}
+
+// A dark lit box (centre, then size).
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) { add(_ctx, BOX, LIT, x, y, z, w, h, d, hex) }
+// Any shape, lit.
+solid(_ctx: ptr, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) { add(_ctx, shape, LIT, x, y, z, sx, sy, sz, hex) }
+// Any shape as light of its own.
+glow(_ctx: ptr, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) { add(_ctx, shape, GLOW, x, y, z, sx, sy, sz, hex) }
+// Any shape as light added over what is behind it (a field, a beam, a halo).
+haze(_ctx: ptr, shape: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, hex: int) { add(_ctx, shape, ADD, x, y, z, sx, sy, sz, hex) }
+// A soft round light of radius r.
+halo(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) { add(_ctx, HALO, ADD, x, y, z, r * 2.0, r * 2.0, 1.0, hex) }
+
+// The last part turned (three.js's order: x, then y, then z).
+turned(_ctx: ptr, rx: float, ry: float, rz: float) { last(_ctx).q = euler(rx, ry, rz) }
+// The last part answers the pose (T_*).
+tag(_ctx: ptr, t: int) { last(_ctx).tag = t }
+spin(_ctx: ptr, which: int) {
+    if which == 2 { last(_ctx).tag = T_SPIN2 } else { last(_ctx).tag = T_SPIN1 }
+}
+
+builder figure(f: *Figs, name: string) with fig_new -> *Fig {
+    g = _builder as *Fig
+    g.name = name
+    // make the pools now, so nothing is added to the engine mid-run
+    k = 0
+    while k < list.size(g.parts) {
+        p = list.get_raw(g.parts, k) as *FigPart
+        _p = pool_of(f, p.shape, p.mode)
+        k = k + 1
+    }
+    return g
+}
+
+euler(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qx, core.quat_mul(qy, qz))
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+// ── Stamping ───────────────────────────────────────────────────────────
+
+begin(f: *Figs) {
+    arr = f.pools as ptr[]
+    k = 0
+    while k < SHAPES * 3 {
+        if arr[k] != null { (arr[k] as *Pool).n = 0 }
+        k = k + 1
+    }
+    f.stamped = 0
+}
+
+// A figure stamped with its pose.
+stamp(f: *Figs, g: *Fig, ps: Pose) {
+    facing = euler(ps.pitch, ps.yaw, ps.roll)
+    k = 0
+    while k < list.size(g.parts) {
+        p = list.get_raw(g.parts, k) as *FigPart
+        k = k + 1
+        if p.tag == T_SHOW && !ps.flag { continue }
+        if p.tag == T_HIDE && ps.flag { continue }
+        q = p.q
+        size = p.size
+        if p.tag == T_SPIN1 { q = core.quat_mul(q, core.quat_rotate(ps.a1, core.vec3(0.0, 1.0, 0.0))) }
+        if p.tag == T_SPIN2 { q = core.quat_mul(q, core.quat_rotate(ps.a2, core.vec3(0.0, 1.0, 0.0))) }
+        if p.tag == T_ROLL1 { q = core.quat_mul(q, core.quat_rotate(ps.a1, core.vec3(0.0, 0.0, 1.0))) }
+        if p.tag == T_ROLL2 { q = core.quat_mul(q, core.quat_rotate(ps.a2, core.vec3(0.0, 0.0, 1.0))) }
+        if p.tag == T_PITCH1 { q = core.quat_mul(q, core.quat_rotate(ps.a1, core.vec3(1.0, 0.0, 0.0))) }
+        pos = p.pos
+        if p.tag == T_GROW {
+            size = core.vec3(size.x, size.y * ps.k, size.z)
+            pos = core.vec3(pos.x, pos.y * ps.k, pos.z)
+        }
+        world = core.v3_add(ps.at, core.quat_apply(facing, core.v3_mul(pos, ps.scale)))
+        hex = p.hex
+        if hex == 0 { hex = ps.tint }
+        br = 1.0
+        if p.mode != LIT { br = ps.bright }
+        put(f, p.shape, p.mode, world, core.v3_mul(size, ps.scale), core.quat_mul(facing, q), lin(hex, 16) * br, lin(hex, 8) * br, lin(hex, 0) * br)
+    }
+}
+
+// One solid by itself (a trail mote, a ring on the tarmac, a speed line).
+put(f: *Figs, shape: int, mode: int, at: Vec3, size: Vec3, q: Quat, r: float, g: float, b: float) {
+    pl = pool_of(f, shape, mode)
+    if pl.n >= pl.cap { return }
+    f.stamped = f.stamped + 1
+    if pl.model != null {
+        m = pl.model as *Model
+        core.model_set_instance_transform(m, pl.n, at, size, q)
+        core.model_set_instance_color(m, pl.n, r, g, b)
+    }
+    pl.n = pl.n + 1
+}
+
+finish(f: *Figs) {
+    arr = f.pools as ptr[]
+    k = 0
+    while k < SHAPES * 3 {
+        if arr[k] != null {
+            p = arr[k] as *Pool
+            if p.model != null && (p.n != p.used_last || p.n > 0) { core.model_set_instance_draw_count(p.model as *Model, p.n) }
+            p.used_last = p.n
+        }
+        k = k + 1
+    }
+}
+
+part_count(g: *Fig) -> int { return list.size(g.parts) }
+
+// An sRGB colour made `f` times as bright in linear light (for an added
+// glow, which a full neon colour would saturate).
+dim(hex: int, f: float) -> int {
+    k = pow(f, 1.0 / 2.2)
+    r = (((hex >> 16) & 255) as float * k) as int
+    g = (((hex >> 8) & 255) as float * k) as int
+    b = ((hex & 255) as float * k) as int
+    if r > 255 { r = 255 }
+    if g > 255 { g = 255 }
+    if b > 255 { b = 255 }
+    return (r << 16) | (g << 8) | b
+}

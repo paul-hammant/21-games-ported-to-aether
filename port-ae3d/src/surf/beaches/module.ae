@@ -1,0 +1,479 @@
+// surf.beaches: the 21 beaches and Score Attack, the run's section rhythms,
+// the boards and the wetsuits, as the original's tables. A beach is a block:
+//
+//     beach("Turtle Cove", "learn to carve") {
+//         ride(1150.0, 19.0, 12.8, 0.7, 3)          // metres, base speed, wave, curl, boards
+//         sky(0x2f9ad8, 0x9fdcf5, 0xfbeccd)  sea(0x065b7d, 0x11b0b4, 0x86e6d4)  sand(0xf2dda6)  fog(0xb6dff0)
+//         rocks(2.0)  shells(26)  goals(6500, 2, 1)  star3(17000)
+//     }
+//
+// Hazard numbers are how thick each kind is (its gap in metres is a base
+// over it). Goal scores and three-star scores are the original's after its
+// round-20 retune (times 1.5 and 2.15, to the hundred). Pure.
+
+import std.list
+
+const LEVELS = 22
+const ENDLESS = 21           // Score Attack's index
+const NEED_ENDLESS = 4       // stars to open the bonus mode
+const NEED_JAM = 9           // stars to open Barrel Jam (a challenge)
+const PRO_NEED = 6           // stars to wear PRO
+
+// Hazard kinds, as the spawner counts them.
+const H_ROCK = 0
+const H_SURFER = 1
+const H_JELLY = 2
+const H_SHARK = 3
+const H_LOG = 4
+const H_KELP = 5
+const H_DOLPHIN = 6
+const H_RIP = 7
+const H_SURGE = 8
+const H_HUNTER = 9
+const H_RAMP = 10
+const H_SPOUT = 11
+const HAZARDS = 12
+
+// Section objectives.
+const O_SHELL = 0
+const O_GATE = 1
+const O_TRICK = 2
+const O_TUBE = 3
+const O_DOLPHIN = 4
+const O_NEAR = 5
+const O_RIP = 6
+const O_KICKER = 7
+const O_HUNTER = 8
+const O_HOOP = 9
+const O_SPOUT = 10
+
+extern calloc(count: int, size: int) -> ptr
+
+struct Beach {
+    index: int
+    name: string
+    sub: string
+    len: float               // metres to the beach; 0 for the endless wave
+    speed: float             // the base speed
+    wave: float              // the wave's height
+    curl: float
+    life: int                // boards
+    night: bool
+    jam: bool
+    endless: bool
+    sky_top: int
+    sky_mid: int
+    sky_hor: int
+    deep: int
+    mid: int
+    shallow: int
+    sand: int
+    fog: int
+    haz: ptr                 // float[HAZARDS]
+    wind: float
+    hoops: int
+    shells: int
+    gates: int
+    pearls: int
+    goal_score: int
+    goal_tricks: int
+    goal_tubes: int
+    goal_gates: int
+    goal_dolphins: int
+    star3: int
+}
+
+struct Section {
+    id: string
+    name: string
+    sub: string
+    mul: float               // the section's score multiplier
+    haz: float               // how thick its hazards are
+    shell: float             // how often shells come
+    wave: float              // the swell's lift
+    curl: float
+    obj: int                 // its objective (O_*)
+    need: int                // how many, before it is scaled by the section's length
+}
+
+struct Skin {
+    name: string
+    need: int                // stars to unlock
+    a: int                   // a board's deck, a suit's top
+    b: int                   // a board's second deck colour, a suit's bottom
+    c: int                   // a board's stripe
+    d: int                   // a board's fin
+    wide: float
+}
+
+var g_beaches: ptr = null
+var g_sections: ptr = null
+var g_boards: ptr = null
+var g_suits: ptr = null
+
+// ── The beaches ───────────────────────────────────────────────────────
+
+table() -> ptr {
+    return beaches() {
+        beach("Turtle Cove", "learn to carve") {
+            ride(1150.0, 19.0, 12.8, 0.7, 3)
+            sky(0x2f9ad8, 0x9fdcf5, 0xfbeccd)  sea(0x065b7d, 0x11b0b4, 0x86e6d4)  sand(0xf2dda6)  fog(0xb6dff0)
+            hazard(H_ROCK, 2.0)  shells(26)  goals(6500, 2, 1)  star3(17000)
+        }
+        beach("Palm Point", "rocks on the reef") {
+            ride(1300.0, 20.0, 13.6, 0.85, 3)
+            sky(0x2b95d6, 0x98d9f4, 0xfae8c4)  sea(0x055c7c, 0x0fa6ad, 0x7fddcd)  sand(0xeed79c)  fog(0xafe0f2)
+            hazard(H_ROCK, 1.1)  shells(30)  goals(7500, 3, 1)  star3(19000)
+        }
+        beach("Surfer Lane", "mind the other surfers") {
+            ride(1450.0, 21.0, 14.4, 0.95, 3)
+            sky(0x278fd2, 0x92d6f3, 0xf8e4bc)  sea(0x045474, 0x0d9ba6, 0x78d6c8)  sand(0xe9d193)  fog(0xa8dcf0)
+            hazard(H_ROCK, 0.9)  hazard(H_SURFER, 1.0)  shells(32)  goals(8000, 4, 2)  star3(20500)
+        }
+        beach("Jelly Alley", "stingers in the swell") {
+            ride(1600.0, 22.0, 15.2, 1.1, 3)
+            sky(0x2287cc, 0x8bd1f2, 0xf6dfb2)  sea(0x044d6d, 0x0b919f, 0x73d0c5)  sand(0xe6cb8c)  fog(0xa0d8ee)
+            hazard(H_ROCK, 0.9)  hazard(H_SURFER, 0.7)  hazard(H_JELLY, 1.3)  shells(34)  goals(9000, 5, 2)  star3(22000)
+        }
+        beach("Barrel Bay", "the wave hollows out") {
+            ride(1750.0, 23.0, 16.2, 1.5, 3)
+            sky(0x1f7fc4, 0x84cbef, 0xf4d9a8)  sea(0x034565, 0x09879a, 0x6dc8c3)  sand(0xe2c684)  fog(0x98d3ec)
+            hazard(H_ROCK, 1.0)  hazard(H_SURFER, 0.8)  hazard(H_JELLY, 0.9)  shells(36)  goals(9500, 5, 4)  star3(23500)
+        }
+        beach("Shark Point", "a fin in the channel") {
+            ride(1900.0, 24.0, 17.2, 1.4, 2)
+            sky(0x1b74b8, 0x7cc3ea, 0xf2d09a)  sea(0x033d5c, 0x087e93, 0x68c2bf)  sand(0xdfc17e)  fog(0x90cce7)
+            hazard(H_ROCK, 1.1)  hazard(H_SURFER, 1.0)  hazard(H_JELLY, 0.9)  hazard(H_SHARK, 1.0)
+            shells(38)  goals(10000, 6, 4)  star3(25000)
+        }
+        beach("Cliff Break", "everything, at once") {
+            ride(2100.0, 25.0, 18.4, 1.6, 2)
+            sky(0xc9713c, 0xf7bd85, 0xffe6bf)  sea(0x043753, 0x0d768c, 0x7bbcb4)  sand(0xe6bd7a)  fog(0xe8c39a)
+            hazard(H_ROCK, 1.2)  hazard(H_SURFER, 1.1)  hazard(H_JELLY, 1.0)  hazard(H_SHARK, 1.0)
+            shells(40)  goals(11000, 7, 5)  star3(27000)
+        }
+        beach("Ribbon Gates", "thread the ribbon gates") {
+            ride(1700.0, 23.0, 16.0, 1.2, 3)
+            sky(0x2a93cf, 0x95d7f2, 0xfae6ba)  sea(0x055273, 0x0fa2ac, 0x7fdccd)  sand(0xecd698)  fog(0xa6dcef)
+            hazard(H_ROCK, 0.8)  hazard(H_SURFER, 0.6)  shells(30)  gates(24)  goals(8500, 3, 1)  goal_gates(18)  star3(23000)
+        }
+        beach("Dolphin Run", "ride the dolphins out of the trough") {
+            ride(1850.0, 24.0, 16.8, 1.35, 3)
+            sky(0x2389cd, 0x8fd2f1, 0xf8e2b4)  sea(0x04506f, 0x0c99a8, 0x76d5c9)  sand(0xe9d193)  fog(0xa2d9ee)
+            hazard(H_ROCK, 0.8)  hazard(H_JELLY, 0.5)  hazard(H_KELP, 1.5)  hazard(H_DOLPHIN, 1.6)
+            shells(30)  gates(12)  goals(9500, 5, 2)  goal_dolphins(3)  star3(24500)
+        }
+        beach("Driftwood Run", "logs rolling down the face") {
+            ride(2000.0, 24.0, 16.8, 1.3, 3)
+            sky(0x2b8fc8, 0x93d4f0, 0xf9e2b6)  sea(0x04506f, 0x0c96a4, 0x76d2c6)  sand(0xe8cf90)  fog(0xa4d9ee)
+            hazard(H_ROCK, 0.9)  hazard(H_SURFER, 0.8)  hazard(H_JELLY, 0.6)  hazard(H_LOG, 1.6)
+            shells(36)  goals(10000, 5, 3)  star3(25500)
+        }
+        beach("Moonlight Reef", "night set - glowing water") {
+            ride(2200.0, 25.0, 17.6, 1.7, 2)  night()
+            sky(0x101a3e, 0x2b3f78, 0x6d5f96)  sea(0x03121f, 0x0a4a63, 0x2fb9b0)  sand(0x9aa7bd)  fog(0x24325e)
+            hazard(H_ROCK, 1.0)  hazard(H_SURFER, 0.9)  hazard(H_JELLY, 1.2)  hazard(H_SHARK, 0.9)  hazard(H_LOG, 0.9)
+            hazard(H_KELP, 0.8)  shells(42)  gates(12)  goals(11500, 7, 5)  star3(28000)
+        }
+        beach("Rip Channel", "the rip drags you down the face") {
+            ride(2050.0, 24.5, 17.0, 1.35, 3)
+            sky(0x2589c6, 0x8ccfec, 0xf6ddb0)  sea(0x04496a, 0x0b95a4, 0x76d3c8)  sand(0xe7ce90)  fog(0xa3d8ee)
+            hazard(H_ROCK, 1.0)  hazard(H_SURFER, 0.8)  hazard(H_RIP, 1.8)  shells(38)  pearls(4)
+            goals(10500, 5, 3)  star3(26500)
+        }
+        beach("Big Wave Day", "the swell of the year - nothing is safe") {
+            ride(2400.0, 26.0, 20.5, 1.9, 2)
+            sky(0x1a6fae, 0x74b9e2, 0xefc98e)  sea(0x03324f, 0x07708a, 0x63b9bd)  sand(0xdcb872)  fog(0x8bc6e2)
+            hazard(H_ROCK, 1.2)  hazard(H_SURFER, 1.0)  hazard(H_JELLY, 1.0)  hazard(H_SHARK, 1.1)  hazard(H_LOG, 1.1)
+            hazard(H_KELP, 0.9)  hazard(H_RIP, 1.3)  hazard(H_DOLPHIN, 1.2)  hazard(H_SURGE, 0.8)  hazard(H_HUNTER, 0.8)
+            hazard(H_RAMP, 1.0)  wind(0.8)  shells(44)  pearls(5)  gates(10)  goals(13000, 8, 6)  star3(32000)
+        }
+        beach("Whiteout Alley", "the wave closes out on you") {
+            ride(1980.0, 24.0, 17.6, 1.45, 3)
+            sky(0x2790cc, 0x93d5f1, 0xf8e0b2)  sea(0x04506f, 0x0e9fac, 0x7edcd0)  sand(0xe9d193)  fog(0xa8dcf0)
+            hazard(H_ROCK, 1.0)  hazard(H_LOG, 0.9)  hazard(H_SURFER, 0.7)  hazard(H_SURGE, 1.5)  shells(38)
+            goals(10500, 5, 3)  star3(28000)
+        }
+        beach("Barrel Jam", "barrel after barrel - thread eight") {
+            ride(1500.0, 23.0, 16.6, 2.45, 3)  jam()
+            sky(0x2a9ad2, 0x9ddcf6, 0xfdeec6)  sea(0x055f80, 0x14b6ba, 0x8ceada)  sand(0xf1dc9f)  fog(0xade2f4)
+            hazard(H_ROCK, 0.7)  hazard(H_SURFER, 0.6)  hazard(H_JELLY, 0.6)  hazard(H_SURGE, 0.9)  shells(44)  pearls(3)
+            goals(9000, 3, 8)  star3(30000)
+        }
+        beach("Storm Break", "gale-force wind on the face") {
+            ride(2100.0, 24.5, 18.0, 1.5, 3)
+            sky(0x3b5d78, 0x7d9aae, 0xd7d2c0)  sea(0x05384f, 0x0c6f80, 0x64b3ae)  sand(0xd8c79a)  fog(0x8aa6b6)
+            hazard(H_ROCK, 1.0)  hazard(H_SURFER, 0.8)  hazard(H_SURGE, 1.3)  hazard(H_KELP, 0.7)  wind(1.0)
+            shells(38)  pearls(4)  goals(11000, 6, 4)  star3(29000)
+        }
+        // (the original named its jellies `jelly` here, which its spawner never read: no jellies)
+        beach("Hunter Reef", "something is following you") {
+            ride(1950.0, 24.0, 17.4, 1.4, 3)
+            sky(0x1c7cba, 0x86cbec, 0xf6dcae)  sea(0x04486a, 0x0b93a2, 0x72d0c6)  sand(0xe7ce90)  fog(0x9ed5ec)
+            hazard(H_ROCK, 0.9)  hazard(H_SURFER, 0.7)  hazard(H_HUNTER, 1.7)  shells(36)  pearls(3)
+            goals(11000, 6, 3)  star3(29500)
+        }
+        beach("Kicker Bay", "reef ramps - launch and stack tricks") {
+            ride(1750.0, 23.0, 16.4, 1.15, 3)
+            sky(0x2a97d2, 0x9adcf6, 0xfdeec4)  sea(0x055f80, 0x13b3b8, 0x8ceada)  sand(0xf1dc9f)  fog(0xade2f4)
+            hazard(H_ROCK, 0.7)  hazard(H_SURFER, 0.6)  hazard(H_JELLY, 0.5)  hazard(H_RAMP, 2.4)  shells(34)  gates(10)
+            goals(10000, 9, 2)  star3(30000)
+        }
+        beach("Typhoon Alley", "wind, close-outs and hunters - the last beach") {
+            ride(2450.0, 26.0, 20.0, 1.85, 2)
+            sky(0x2c4a63, 0x6f8fa4, 0xcfc8b4)  sea(0x03304a, 0x0a6a7c, 0x5faaa8)  sand(0xd2c194)  fog(0x7f9dad)
+            hazard(H_ROCK, 1.2)  hazard(H_SURFER, 1.0)  hazard(H_JELLY, 0.9)  hazard(H_LOG, 1.0)  hazard(H_KELP, 0.8)
+            hazard(H_RIP, 1.1)  hazard(H_SURGE, 1.4)  hazard(H_HUNTER, 1.2)  hazard(H_RAMP, 1.2)  wind(1.25)
+            shells(44)  pearls(5)  gates(10)  goals(14000, 9, 5)  star3(34000)
+        }
+        beach("Hoop Grand Prix", "sky hoops - thread every chain") {
+            ride(1800.0, 23.5, 17.0, 1.2, 3)  hoops(4)
+            sky(0x2a9bd6, 0x9bddf7, 0xfdecc0)  sea(0x055c7e, 0x12b2b8, 0x8be9dc)  sand(0xecd698)  fog(0xabe1f4)
+            hazard(H_ROCK, 0.8)  hazard(H_SURFER, 0.7)  hazard(H_JELLY, 0.6)  hazard(H_RAMP, 1.3)  shells(32)  gates(10)
+            goals(10000, 6, 2)  star3(30000)
+        }
+        beach("Spout Alley", "waterspouts drag at your line") {
+            ride(1950.0, 24.5, 17.8, 1.45, 3)  hoops(3)
+            sky(0x33627f, 0x86a8bd, 0xdcd6bd)  sea(0x04384f, 0x0d7284, 0x6bbcb6)  sand(0xdccaa0)  fog(0x8fadbd)
+            hazard(H_ROCK, 0.9)  hazard(H_SURFER, 0.7)  hazard(H_KELP, 0.6)  hazard(H_SPOUT, 1.5)  hazard(H_SURGE, 0.9)
+            wind(0.7)  shells(36)  pearls(3)  goals(11000, 6, 3)  star3(31000)
+        }
+        beach("Score Attack", "endless wave - survive and stack") {
+            ride(0.0, 24.0, 16.4, 1.35, 3)  endless()  hoops(3)
+            sky(0x1f7fc4, 0x8ccbef, 0xf7dcaa)  sea(0x04456a, 0x0d93a2, 0x7ad5c8)  sand(0xecd698)  fog(0x9fd6ee)
+            hazard(H_ROCK, 1.0)  hazard(H_SURFER, 0.9)  hazard(H_JELLY, 0.9)  hazard(H_SHARK, 0.7)  hazard(H_LOG, 1.0)
+            hazard(H_KELP, 1.1)  hazard(H_DOLPHIN, 1.1)  hazard(H_RIP, 1.2)  hazard(H_SURGE, 0.7)  hazard(H_HUNTER, 0.9)
+            hazard(H_RAMP, 1.1)  hazard(H_SPOUT, 0.7)  wind(0.9)  shells(9999)  gates(9999)  pearls(9999)
+            goals(0, 0, 0)  star3(55000)
+        }
+    }
+}
+
+// ── The beach's words ─────────────────────────────────────────────────
+
+beaches() -> ptr { return list.new() }
+
+beach(_ctx: @into ptr, name: string, sub: string) -> ptr {
+    b = heap.new(Beach)
+    b.index = list.size(_ctx)
+    b.name = name
+    b.sub = sub
+    b.haz = calloc(HAZARDS, 8)
+    b.life = 3
+    list.add_raw(_ctx, b as ptr)
+    return b as ptr
+}
+
+
+ride(_ctx: ptr, len: float, speed: float, wave: float, curl: float, life: int) {
+    b = (_ctx as *Beach)
+    b.len = len
+    b.speed = speed
+    b.wave = wave
+    b.curl = curl
+    b.life = life
+}
+
+sky(_ctx: ptr, top: int, mid: int, hor: int) {
+    b = (_ctx as *Beach)
+    b.sky_top = top
+    b.sky_mid = mid
+    b.sky_hor = hor
+}
+
+sea(_ctx: ptr, deep: int, mid: int, shallow: int) {
+    b = (_ctx as *Beach)
+    b.deep = deep
+    b.mid = mid
+    b.shallow = shallow
+}
+
+sand(_ctx: ptr, hex: int) { (_ctx as *Beach).sand = hex }
+fog(_ctx: ptr, hex: int) { (_ctx as *Beach).fog = hex }
+night(_ctx: ptr) { (_ctx as *Beach).night = true }
+jam(_ctx: ptr) { (_ctx as *Beach).jam = true }
+endless(_ctx: ptr) { (_ctx as *Beach).endless = true }
+hazard(_ctx: ptr, kind: int, amount: float) { ((_ctx as *Beach).haz as float[])[kind] = amount }
+wind(_ctx: ptr, amount: float) { (_ctx as *Beach).wind = amount }
+hoops(_ctx: ptr, n: int) { (_ctx as *Beach).hoops = n }
+shells(_ctx: ptr, n: int) { (_ctx as *Beach).shells = n }
+gates(_ctx: ptr, n: int) { (_ctx as *Beach).gates = n }
+pearls(_ctx: ptr, n: int) { (_ctx as *Beach).pearls = n }
+
+// The goals: a score (the original's, retuned by 1.5 to the hundred),
+// tricks and tubes.
+goals(_ctx: ptr, score: int, tricks: int, tubes: int) {
+    b = (_ctx as *Beach)
+    b.goal_score = hundred((score as float) * 1.5)
+    b.goal_tricks = tricks
+    b.goal_tubes = tubes
+}
+
+goal_gates(_ctx: ptr, n: int) { (_ctx as *Beach).goal_gates = n }
+goal_dolphins(_ctx: ptr, n: int) { (_ctx as *Beach).goal_dolphins = n }
+
+// The three-star score (the original's, retuned by 2.15 to the hundred).
+star3(_ctx: ptr, score: int) { (_ctx as *Beach).star3 = hundred((score as float) * 2.15) }
+
+hundred(v: float) -> int { return ((v / 100.0 + 0.5) as int) * 100 }
+
+// ── Reading them ──────────────────────────────────────────────────────
+
+all() -> ptr {
+    if g_beaches == null { g_beaches = table() }
+    return g_beaches
+}
+
+count() -> int { return list.size(all()) }
+
+get(i: int) -> *Beach {
+    k = i
+    if k < 0 { k = 0 }
+    if k >= count() { k = count() - 1 }
+    return list.get_raw(all(), k) as *Beach
+}
+
+haz(b: *Beach, kind: int) -> float { return (b.haz as float[])[kind] }
+
+// ── The sections: a run's rhythm ──────────────────────────────────────
+
+section_table() -> ptr {
+    return sections() {
+        section("warm", "OPEN BEACH", "warm up - grab every shell") { feel(1.0, 0.5, 1.6, 0.94, 0.72)  aim(O_SHELL, 5) }
+        section("peel", "THE PEEL", "thread the ribbon line") { feel(1.25, 0.95, 1.2, 1.02, 1.05)  aim(O_GATE, 4) }
+        section("shoals", "THE SHOALS", "kelp and rock - small wave, tight lines") { feel(1.4, 1.55, 0.85, 0.80, 0.66)  aim(O_NEAR, 4) }
+        section("bowl", "THE BOWL", "the wave hollows out - go barrel") { feel(1.5, 1.0, 1.0, 1.18, 1.75)  aim(O_TUBE, 1) }
+        section("pack", "THE PACK", "everyone is out - skim them for style") { feel(1.45, 1.35, 1.1, 1.05, 1.0)  aim(O_NEAR, 5) }
+        section("pods", "THE PODS", "dolphins in the trough - drop down") { feel(1.5, 0.9, 1.0, 1.06, 0.95)  aim(O_DOLPHIN, 2) }
+        section("drift", "DRIFTWOOD", "logs rolling across the face") { feel(1.45, 1.5, 0.9, 1.0, 1.0)  aim(O_NEAR, 4) }
+        section("sprint", "SPRINT FINISH", "double points - bring it home") { feel(2.0, 1.7, 1.5, 1.14, 1.3)  aim(O_TRICK, 2) }
+        section("rip", "THE CHANNEL", "rips on the face - fight up and out") { feel(1.5, 1.2, 0.9, 1.1, 0.9)  aim(O_RIP, 3) }
+        section("jam", "THE JAM", "double-over doubles - hold S and go") { feel(1.85, 1.05, 1.15, 1.16, 2.35)  aim(O_TUBE, 2) }
+        section("gale", "THE GALE", "the wind is on the face - brace and carve") { feel(1.55, 1.3, 0.9, 1.2, 1.1)  aim(O_NEAR, 4) }
+        section("kick", "THE KICKERS", "reef ramps - launch off them for double tricks") { feel(1.6, 1.1, 1.0, 1.04, 0.9)  aim(O_KICKER, 3) }
+        section("hunt", "THE HUNT", "something is following - keep your speed up") { feel(1.7, 1.15, 0.95, 1.1, 1.0)  aim(O_HUNTER, 1) }
+        section("air", "THE AIR GAUNTLET", "launch high - thread every hoop") { feel(1.65, 1.05, 0.95, 1.06, 0.9)  aim(O_HOOP, 5) }
+        section("funnel", "THE FUNNELS", "waterspouts on the face - stay wide") { feel(1.6, 1.45, 0.9, 1.12, 1.0)  aim(O_SPOUT, 3) }
+    }
+}
+
+sections() -> ptr { return list.new() }
+
+section(_ctx: @into ptr, id: string, name: string, sub: string) -> ptr {
+    s = heap.new(Section)
+    s.id = id
+    s.name = name
+    s.sub = sub
+    s.mul = 1.0
+    s.haz = 1.0
+    s.shell = 1.0
+    s.wave = 1.0
+    s.curl = 1.0
+    list.add_raw(_ctx, s as ptr)
+    return s as ptr
+}
+
+// Its multiplier, hazard thickness, shell rate, swell and curl.
+feel(_ctx: ptr, mul: float, haz: float, shell: float, wave: float, curl: float) {
+    s = _ctx as *Section
+    s.mul = mul
+    s.haz = haz
+    s.shell = shell
+    s.wave = wave
+    s.curl = curl
+}
+
+aim(_ctx: ptr, obj: int, need: int) {
+    s = _ctx as *Section
+    s.obj = obj
+    s.need = need
+}
+
+section_by(id: string) -> *Section {
+    if g_sections == null { g_sections = section_table() }
+    k = 0
+    while k < list.size(g_sections) {
+        s = list.get_raw(g_sections, k) as *Section
+        if s.id == id { return s }
+        k = k + 1
+    }
+    return list.get_raw(g_sections, 0) as *Section
+}
+
+section_count() -> int {
+    if g_sections == null { g_sections = section_table() }
+    return list.size(g_sections)
+}
+
+// An objective's verb and noun, for the section's line ("THREAD 4 GATES").
+verb(obj: int) -> string {
+    if obj == O_SHELL { return "COLLECT" }
+    if obj == O_GATE || obj == O_HOOP { return "THREAD" }
+    if obj == O_TRICK { return "LAND" }
+    if obj == O_TUBE { return "RIDE" }
+    if obj == O_DOLPHIN || obj == O_KICKER { return "HIT" }
+    if obj == O_NEAR { return "SKIM" }
+    if obj == O_RIP { return "ESCAPE" }
+    if obj == O_HUNTER { return "OUTSWIM" }
+    return "PASS"
+}
+
+noun(obj: int, n: int) -> string {
+    w = "SHELL"
+    if obj == O_GATE { w = "GATE" }
+    if obj == O_TRICK { w = "TRICK" }
+    if obj == O_TUBE { w = "BARREL" }
+    if obj == O_DOLPHIN { w = "DOLPHIN" }
+    if obj == O_NEAR { w = "CLOSE CALL" }
+    if obj == O_RIP { w = "RIP" }
+    if obj == O_KICKER { w = "KICKER" }
+    if obj == O_HUNTER { w = "THE HUNTER" }
+    if obj == O_HOOP { w = "HOOP" }
+    if obj == O_SPOUT { w = "SPOUT" }
+    if n == 1 { return w }
+    return "${w}S"
+}
+
+// ── Boards and wetsuits ───────────────────────────────────────────────
+
+boards() -> ptr {
+    if g_boards == null {
+        g_boards = list.new()
+        skin(g_boards, "Foamie", 0, 0xffb03d, 0xfff4dd, 0xe8503f, 0x14424f, 1.0)
+        skin(g_boards, "Turtle Fish", 3, 0x1c9c7a, 0xffd166, 0xfff3d0, 0x0d4a3c, 1.06)
+        skin(g_boards, "Reef Gun", 7, 0x14324a, 0x35d7e8, 0xff5d5d, 0x0a2233, 0.9)
+        skin(g_boards, "Sunset Mid", 12, 0xff7a3d, 0xfff0c2, 0x7a2ea8, 0x5a1f00, 1.0)
+    }
+    return g_boards
+}
+
+suits() -> ptr {
+    if g_suits == null {
+        g_suits = list.new()
+        skin(g_suits, "Coral", 0, 0xff5d5d, 0x1b3a4b, 0, 0, 1.0)
+        skin(g_suits, "Lagoon", 5, 0x12b3c6, 0x0b3a52, 0, 0, 1.0)
+        skin(g_suits, "Mango", 9, 0xffc93c, 0xe0561f, 0, 0, 1.0)
+    }
+    return g_suits
+}
+
+skin(l: ptr, name: string, need: int, a: int, b: int, c: int, d: int, wide: float) {
+    s = heap.new(Skin)
+    s.name = name
+    s.need = need
+    s.a = a
+    s.b = b
+    s.c = c
+    s.d = d
+    s.wide = wide
+    list.add_raw(l, s as ptr)
+}
+
+board(i: int) -> *Skin { return list.get_raw(boards(), clamp_index(i, list.size(boards()))) as *Skin }
+suit(i: int) -> *Skin { return list.get_raw(suits(), clamp_index(i, list.size(suits()))) as *Skin }
+
+clamp_index(i: int, n: int) -> int {
+    if i < 0 { return 0 }
+    if i >= n { return n - 1 }
+    return i
+}

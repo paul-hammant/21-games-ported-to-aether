@@ -1,0 +1,178 @@
+// surf.lens: the chase camera, as the original's last rig (round 26): 10.4 m
+// behind the rider, 3.9 m up and barely outboard, looking 28 m up the line
+// and a little toward the lip, a 60 degree lens. The height of the lens is
+// the face meter (it climbs as you ride up the face and sinks into the
+// trough); a carve swings the look toward the turn and tips the horizon; it
+// pulls back and opens up with speed; in the air it climbs with the rider and
+// looks down on the trick; in the tube it tucks in low; in a wipeout it is
+// aimed at the rider by name; it never ends up in the face or the curl. The
+// menu drifts slowly down the line. Pure.
+
+import kit.num
+import surf.swell
+import surf.game
+import surf.game (Ride)
+
+extern exp(x: float) -> float
+extern sin(x: float) -> float
+
+const CHASE = 1
+const AIR = 2
+const WIPE = 3
+const TUBE = 4
+const MENU = 5
+
+struct Lens {
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    fov: float
+    roll: float
+    state: int
+    snap: bool
+}
+
+lens() -> *Lens {
+    l = heap.new(Lens)
+    l.px = 6.0
+    l.py = 8.0
+    l.pz = -12.0
+    l.ly = 3.0
+    l.lz = 8.0
+    l.fov = 62.0
+    l.snap = true
+    return l
+}
+
+// A frame of `real` seconds. `menu` drifts it slowly for the title.
+update(l: *Lens, r: *Ride, real: float, menu: bool) {
+    b = game.beach_of(r)
+    px = game.surfer_x(r)
+    py = r.y
+    dist = 10.4
+    h = 3.9
+    side = 1.7
+    ahead = 28.0
+    side2 = -7.4
+    fov = 60.0
+    up = -0.15
+    max_drop = 4.2
+    hi = num.clamp((r.fp - 0.30) / 0.50, 0.0, 1.0)
+    lo = num.clamp((0.34 - r.fp) / 0.28, 0.0, 1.0)
+    hn = num.clamp(game.wave_h(r, 0.0) / num.most(1.0, b.wave), 0.26, 1.35)
+    big = (hn - 0.80) * 2.2
+    dist = dist + hi * 0.5 + lo * 0.4 + big * 0.3
+    side = side + hi * 0.25 + lo * 0.35 + big * 0.3
+    h = h + hi * 0.7 - lo * 0.6 + big * 0.35
+    up = up + hi * 0.45 + lo * 0.4 + big * 0.35
+    ahead = ahead + hi * 0.9 + lo * 0.6
+    fov = fov + hi * 0.8 - lo * 0.8
+    side2 = side2 + hi * 0.5 + lo * 0.4
+    rise = num.most(0.0, r.y - game.wave_y(r, r.fp))
+    if r.air {
+        dist = 7.2 + num.least(2.6, rise * 0.22)
+        h = 1.5
+        side = 3.2
+        ahead = 17.0
+        side2 = -4.6
+        fov = 62.0
+        up = -0.55
+        max_drop = 20.0
+    }
+    if r.tube {
+        dist = 4.4
+        h = 0.7
+        side = 1.4
+        ahead = 15.0
+        side2 = -3.4
+        fov = 58.0
+        up = 0.4
+        max_drop = 2.6
+    }
+    // the lens leads the carve
+    if r.wipe <= 0.0 && !r.air && !r.tube {
+        whip = num.clamp(r.fpv * 0.85, -1.0, 1.0)
+        side2 = side2 + whip * 2.0
+        side = side + whip * 0.5
+        fov = fov + num.least(3.2, num.abs(r.fpv) * 2.6)
+    }
+    if r.wipe > 0.0 {
+        dist = 8.4
+        h = 3.2
+        side = 2.4
+        ahead = 4.5
+        side2 = 0.3
+        fov = 62.0
+        up = -0.4
+        max_drop = 9.0
+    }
+    if menu {
+        a = sin(r.t * 0.13)
+        dist = 9.5 + a * 1.4
+        h = 3.8 + a * 0.8
+        side = 2.6 + a * 0.6
+        ahead = 17.0
+        side2 = -7.0
+        fov = 60.0
+        up = 1.0
+    }
+    lead = num.clamp(r.fpv * 1.9, -1.0, 1.0)
+    if !menu {
+        side = side + lead * 1.1
+        side2 = side2 - lead * 1.6
+    }
+    push = num.clamp((r.spd - b.speed) * 0.30, -0.6, 2.4)
+    dist = dist + push
+    fov = fov + num.clamp((r.spd - b.speed) * 1.5, -4.0, 12.0)
+    rate = 9.0
+    if r.tube { rate = 14.0 } else if r.air || r.wipe > 0.0 { rate = 16.0 }
+    k = 1.0 - exp(0.0 - real * rate)
+    st = CHASE
+    if menu { st = MENU } else if r.air { st = AIR } else if r.wipe > 0.0 { st = WIPE } else if r.tube { st = TUBE }
+    if st != l.state {
+        if st != CHASE { l.snap = true }
+        l.state = st
+    }
+    crest_y = game.wave_y(r, 1.0) - 0.3
+    ty = py + h + (crest_y - py) * 0.055
+    if r.tube { ty = py + h } else if r.air { ty = num.most(game.wave_y(r, r.fp) + 1.2, py + h * 0.55) } else if r.wipe > 0.0 { ty = py + h }
+    cap = 2.0
+    if r.air { cap = 7.0 }
+    ty = num.least(ty, num.least(crest_y + cap, py + max_drop))
+    above = 1.15
+    if r.wipe > 0.0 { above = 2.6 }
+    ty = num.most(ty, game.wave_y(r, swell.face_fp_at(px + side)) + above)
+    tx = num.most(px + side, swell.LIP_X + 4.2)
+    tz = 0.0 - dist
+    k2 = k
+    if l.snap { k2 = 1.0 }
+    l.snap = false
+    l.px = num.lerp(l.px, tx, k2)
+    l.py = num.lerp(l.py, ty, k2)
+    l.pz = num.lerp(l.pz, tz, k2)
+    air_lift = 0.0
+    if r.air { air_lift = num.least(1.0, rise * 0.13) }
+    l.lx = num.lerp(l.lx, px + side2, k2)
+    l.ly = num.lerp(l.ly, py + up - air_lift, k2)
+    l.lz = num.lerp(l.lz, ahead, k2)
+    if r.wipe > 0.0 {
+        kk = num.least(1.0, k2 * 1.6)
+        l.lx = num.lerp(l.lx, px, kk)
+        l.ly = num.lerp(l.ly, py + 0.55, kk)
+        l.lz = num.lerp(l.lz, -1.2, kk)
+    }
+    // never dip into the face
+    cam_fp = swell.face_fp_at(l.px)
+    min_y = game.wave_y(r, num.clamp(cam_fp, 0.0, 1.0)) + 1.25
+    if l.py < min_y { l.py = num.lerp(l.py, min_y, 0.45) }
+    // a carve tips the horizon at once (the keys as well as the face's speed)
+    tube_sway = 0.0
+    if r.tube { tube_sway = sin(r.t * 3.0) * 0.02 }
+    bank = 0.0 - lead * 0.10 - r.carve * 0.085 + tube_sway
+    if menu { bank = 0.0 }
+    l.roll = num.lerp(l.roll, bank, 1.0 - exp(0.0 - real * 12.0))
+    l.fov = num.lerp(l.fov, fov, 1.0 - exp(0.0 - real * 4.0))
+}

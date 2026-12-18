@@ -1,0 +1,513 @@
+// surf.game: a ride's state and the small things every rule asks of it:
+// where the water is, the score's multipliers, the fever meter, and the
+// words the rules say (banners, pops, sounds, bursts) for the screen and
+// the speakers, through kit.juice. Pure: no window. surf.things spawns and
+// meets what is on the wave; surf.ride is the rider and the frame.
+
+import std.list
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import surf.swell
+import surf.beaches
+import surf.beaches (Beach, Section)
+
+// A ride's states.
+const PLAY = 0
+const OVER = 1
+const ATTRACT = 2            // the menu's ride behind the cards: no hazards, the pilot carving
+
+// What is on the wave.
+const ROCK = 0
+const SURFER = 1
+const JELLY = 2
+const SHARK = 3
+const LOG = 4
+const KELP = 5
+const DOLPHIN = 6
+const RIP = 7
+const SURGE = 8              // the close-out: a wall over a band of the face
+const HUNTER = 9
+const RAMP = 10
+const SPOUT = 11
+const SHELL = 12
+const GATE = 13
+const PEARL = 14
+const HOOP = 15
+const POCKET = 16
+const KINDS = 17
+
+const SPAWN_Z = 168.0
+const KILL_Z = -70.0
+const COMBO_MAX = 5
+const FEVER_TIME = 9.0
+const FEVER_SCALE = 0.5
+const PEARL_TIME = 10.0
+const FLOW_MAX = 100.0
+const ZONE_TIME = 11.0
+const GRAVITY = 21.0
+
+// Pop colours (the original's, as hex).
+const C_GOLD = 0xffd166
+const C_SHELL = 0xffd98a
+const C_MINT = 0x8affd8
+const C_CYAN = 0x9ef7ff
+const C_PALE = 0xcfe4ee
+const C_PINK = 0xffd6f4
+const C_RED = 0xffb0a0
+const C_TRICK = 0xffe08a
+const C_KELP = 0x9fe8a8
+
+struct Thing {
+    kind: int
+    on: bool
+    x: float
+    y: float
+    z: float
+    fp: float                // its place on the face; -1 for none (a hoop flies free)
+    lift: float              // over the water
+    r: float                 // its radius, for the hit test
+    drift: float             // across, metres a metre ridden
+    dfp: float               // up or down the face, a metre ridden
+    ph: float                // its phase, for the animation
+    size: float
+    yaw: float
+    roll: float
+    nm: bool                 // a close call already paid
+    used: bool
+    done: bool
+    miss: bool
+    jump: float              // a dolphin: when in its cycle it breaches
+    period: float
+    jt: float
+    spin: float
+    len: float               // a rip's length
+    band0: float             // a close-out's band of the face
+    band1: float
+    cov: bool                // the close-out owned your half of the face
+    late: bool               // and you were still in it ten metres out
+    lead: float              // a hunter's lead
+    gone: bool
+    lunge: bool
+    air_paid: bool
+    chain: int               // a hoop's chain
+    passed: bool
+    age: float
+    hit: bool
+}
+
+struct Barrel {
+    z: float
+    len: float
+    str: float
+    done: bool
+    entered: bool
+}
+
+struct Chain {
+    id: int
+    total: int
+    got: int
+    left: int
+}
+
+// A section of this run: one of beaches' rhythms, laid from d0 to d1.
+struct Leg {
+    sec: ptr                 // *Section
+    d0: float
+    d1: float
+    need: int
+    base: int
+    got: int
+    cleared: bool
+    entered: bool
+    text: string
+}
+
+// The keys a frame: carve (left, right), pump (up), stall and duck (down),
+// launch and grab (jump held), and the frame it went down.
+struct Controls {
+    left: bool
+    right: bool
+    up: bool
+    down: bool
+    jump: bool
+    press: bool
+}
+
+struct Ride {
+    beach: ptr               // *Beach
+    fx: ptr                  // *KitJuice
+    rng: ptr                 // *KitRng
+    mode: int
+    won: bool
+    reason: string
+    auto: bool               // the pilot of the original (the menu's), not the suites'
+    pro: bool
+    best_before: int         // the best on this beach before the ride (for "passing your best")
+    best_passed: bool
+    // the clock and the score
+    t: float
+    dist: float
+    scroll: float            // metres the world has scrolled (the swell's offset)
+    score: float
+    combo: int
+    combo_t: float
+    best_combo: int
+    chain: int
+    chain_t: float
+    chain_best: int
+    lives: int
+    tricks: int
+    tubes: int
+    stomps: int
+    shells_got: int
+    near_misses: int
+    gates: int
+    dolphins: int
+    ramps: int
+    hunters: int
+    hoops: int
+    spouts: int
+    surges: int
+    rips_escaped: int
+    pearls_got: int
+    pockets: int
+    top_speed: float
+    // the rider
+    fp: float
+    fpv: float
+    spd: float
+    y: float
+    vy: float
+    air: bool
+    air_t: float
+    spin: float
+    spinv: float
+    flip: float
+    flipv: float
+    grab: float
+    carve: float             // this frame's carve, -1 to 1 (for the pose and the lens)
+    last_carve: float
+    pumping: bool
+    tube: bool
+    tube_hold: float
+    tube_bar: ptr            // *Barrel
+    wipe: float
+    wipe_hop: float
+    inv: float
+    bailed: bool
+    clip_cd: float
+    space_latch: bool
+    tangle: float
+    kelp_t: float
+    ramp_t: float
+    // the frame's feel
+    time_scale: float
+    slow_t: float
+    hit_stop: float
+    shake: float
+    flash: float
+    wall_fp: float
+    // the multipliers
+    mul: float
+    set_mul: float
+    env_mul: float
+    set_on: bool
+    set_t: float
+    set_cd: float
+    last_set: bool
+    fever: float
+    fever_t: float
+    pearl_t: float
+    flow: float
+    zone_t: float
+    flow_streak: int
+    flow_best: int
+    curl: float              // the lip's curl now (eased toward the section's)
+    base_curl: float         // the tube's extra curl
+    // the sections
+    legs: ptr                // list of *Leg
+    leg: int
+    sec_bonus: int
+    // the wind
+    wind: float
+    gust: float
+    gust_dir: float
+    gust_t: float
+    gust_next: float
+    // the spawner
+    acc: ptr                 // float[KINDS]: the spawn accumulators
+    shells_left: int
+    pearls_left: int
+    gates_left: int
+    gate_streak: int
+    gate_best: int
+    hoop_cd: float
+    chain_id: int
+    chains: ptr              // list of *Chain
+    pocket_cd: float
+    rip_in: ptr              // *Thing
+    rip_hold: float
+    spout_pull: float
+    spout_near: float
+    things: ptr              // list of *Thing
+    barrels: ptr             // list of *Barrel
+    surge_taught: bool
+    spout_taught: bool
+    hoop_taught: bool
+    pocket_taught: bool
+}
+
+extern calloc(count: int, size: int) -> ptr
+
+// ── Helpers every rule uses ──────────────────────────────────────────
+
+beach_of(r: *Ride) -> *Beach { return r.beach as *Beach }
+fx_of(r: *Ride) -> *KitJuice { return r.fx as *KitJuice }
+rng_of(r: *Ride) -> *KitRng { return r.rng as *KitRng }
+
+rnd(r: *Ride, a: float, b: float) -> float { return rng.between(rng_of(r), a, b) }
+coin(r: *Ride, p: float) -> bool { return rng.chance(rng_of(r), p) }
+sign_coin(r: *Ride) -> float {
+    if coin(r, 0.5) { return -1.0 }
+    return 1.0
+}
+
+// The swell's offset down the line now.
+offset(r: *Ride) -> float { return swell.offset(r.scroll) }
+
+// The wave's height at `z` now (the set and the section's lift on it).
+wave_h(r: *Ride, z: float) -> float { return swell.height(beach_of(r).wave, offset(r), r.env_mul, z) }
+
+wave_y_at(r: *Ride, fp: float, z: float) -> float { return swell.face_y(fp, wave_h(r, z)) }
+wave_y(r: *Ride, fp: float) -> float { return wave_y_at(r, fp, 0.0) }
+surfer_x(r: *Ride) -> float { return swell.face_x(r.fp) }
+
+// The time-paid multiplier (capped at 5) and the event one (a softer curve).
+smul(r: *Ride) -> float { return num.least(r.mul, 5.0) }
+emul(r: *Ride) -> float { return 1.0 + (num.least(r.mul, 12.0) - 1.0) * 0.22 }
+
+pts(v: float) -> int { return num.round(v) }
+
+add_score(r: *Ride, p: int) { r.score = r.score + (p as float) }
+
+combo_up(r: *Ride, hold: float) {
+    r.combo = num.least_int(COMBO_MAX, r.combo + 1)
+    r.combo_t = hold
+}
+
+playing(r: *Ride) -> bool { return r.mode == PLAY }
+
+// ── The words ─────────────────────────────────────────────────────────
+
+banner(r: *Ride, a: string, b: string) { juice.banner(fx_of(r), a, b) }
+
+// A pop in the column over the rider, in a colour (sRGB hex); `tier` 3 for
+// a big one.
+pop(r: *Ride, text: string, hex: int) { juice.popup(fx_of(r), text, surfer_x(r), r.y + 1.6, 0.0, hex) }
+
+sound(r: *Ride, name: string, amount: float) { juice.sound(fx_of(r), name, amount) }
+
+burst(r: *Ride, name: string, x: float, y: float, z: float, count: float) { juice.burst(fx_of(r), name, x, y, z, count) }
+
+shake(r: *Ride, a: float) { r.shake = num.least(1.5, r.shake + a) }
+flash(r: *Ride, a: float) { r.flash = num.most(r.flash, a) }
+stop(r: *Ride, s: float) { r.hit_stop = num.most(r.hit_stop, s) }
+
+// ── Fever ─────────────────────────────────────────────────────────────
+
+// Style fills the meter; full, the ride goes FEVER for nine seconds (every
+// point doubled). The gains are halved once here, as the original's were.
+add_fever(r: *Ride, v0: float) {
+    if r.mode != PLAY { return }
+    v = v0 * FEVER_SCALE
+    if r.fever_t > 0.0 {
+        r.fever_t = num.least(FEVER_TIME, r.fever_t + v * 0.02)
+        return
+    }
+    r.fever = num.clamp(r.fever + v, 0.0, 100.0)
+    if r.fever >= 100.0 {
+        r.fever_t = FEVER_TIME
+        r.fever = 100.0
+        banner(r, "FEVER MODE", "DOUBLE POINTS ON TOP - go crazy")
+        flash(r, 0.35)
+        shake(r, 0.5)
+        sound(r, "fever_on", 1.0)
+        sound(r, "cheer", 0.9)
+        burst(r, "gold", surfer_x(r), r.y + 1.0, 0.0, 22.0)
+    }
+}
+
+// ── Things ────────────────────────────────────────────────────────────
+
+thing_count(r: *Ride) -> int { return list.size(r.things) }
+thing_at(r: *Ride, k: int) -> *Thing { return list.get_raw(r.things, k) as *Thing }
+
+// A free thing of a kind, out of its pool (the original's sizes), or null.
+grab(r: *Ride, kind: int) -> *Thing {
+    k = 0
+    while k < thing_count(r) {
+        o = thing_at(r, k)
+        if o.kind == kind && !o.on { return o }
+        k = k + 1
+    }
+    return null
+}
+
+live(r: *Ride, kind: int) -> int {
+    n = 0
+    k = 0
+    while k < thing_count(r) {
+        o = thing_at(r, k)
+        if o.kind == kind && o.on { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+pool_size(kind: int) -> int {
+    if kind == ROCK { return 8 }
+    if kind == SURFER { return 6 }
+    if kind == JELLY { return 8 }
+    if kind == SHARK { return 2 }
+    if kind == LOG { return 5 }
+    if kind == SHELL { return 26 }
+    if kind == GATE { return 14 }
+    if kind == DOLPHIN { return 9 }
+    if kind == KELP { return 8 }
+    if kind == RIP { return 6 }
+    if kind == PEARL { return 3 }
+    if kind == SURGE { return 4 }
+    if kind == HUNTER { return 2 }
+    if kind == RAMP { return 7 }
+    if kind == HOOP { return 10 }
+    if kind == SPOUT { return 3 }
+    return 3
+}
+
+make_things() -> ptr {
+    l = list.new()
+    kind = 0
+    while kind < KINDS {
+        n = pool_size(kind)
+        i = 0
+        while i < n {
+            o = heap.new(Thing)
+            o.kind = kind
+            o.fp = -1.0
+            o.size = 1.0
+            list.add_raw(l, o as ptr)
+            i = i + 1
+        }
+        kind = kind + 1
+    }
+    return l
+}
+
+acc(r: *Ride, kind: int) -> float { return (r.acc as float[])[kind] }
+set_acc(r: *Ride, kind: int, v: float) { (r.acc as float[])[kind] = v }
+
+// ── Sections ──────────────────────────────────────────────────────────
+
+leg_count(r: *Ride) -> int { return list.size(r.legs) }
+leg_at(r: *Ride, k: int) -> *Leg { return list.get_raw(r.legs, k) as *Leg }
+sec_of(l: *Leg) -> *Section { return l.sec as *Section }
+
+// The section being ridden.
+cur(r: *Ride) -> *Section {
+    if leg_count(r) == 0 { return beaches.section_by("warm") }
+    return sec_of(leg_at(r, r.leg))
+}
+
+// How many of a section's objective the ride has, all told.
+tally(r: *Ride, obj: int) -> int {
+    if obj == beaches.O_SHELL { return r.shells_got }
+    if obj == beaches.O_GATE { return r.gates }
+    if obj == beaches.O_TRICK { return r.tricks }
+    if obj == beaches.O_TUBE { return r.tubes }
+    if obj == beaches.O_DOLPHIN { return r.dolphins }
+    if obj == beaches.O_NEAR { return r.near_misses }
+    if obj == beaches.O_RIP { return r.rips_escaped }
+    if obj == beaches.O_KICKER { return r.ramps }
+    if obj == beaches.O_HUNTER { return r.hunters }
+    if obj == beaches.O_HOOP { return r.hoops }
+    return r.spouts
+}
+
+barrel_count(r: *Ride) -> int { return list.size(r.barrels) }
+barrel_at(r: *Ride, k: int) -> *Barrel { return list.get_raw(r.barrels, k) as *Barrel }
+
+chain_count(r: *Ride) -> int { return list.size(r.chains) }
+chain_at(r: *Ride, k: int) -> *Chain { return list.get_raw(r.chains, k) as *Chain }
+
+find_chain(r: *Ride, id: int) -> *Chain {
+    k = 0
+    while k < chain_count(r) {
+        c = chain_at(r, k)
+        if c.id == id { return c }
+        k = k + 1
+    }
+    return null
+}
+
+// The ride's score as a whole number.
+whole(r: *Ride) -> int { return num.round(r.score) }
+
+// A fresh ride's state (no beach laid yet: surf.ride.open does that).
+blank(b: *Beach, fx: *KitJuice, seed: int) -> *Ride {
+    r = heap.new(Ride)
+    r.beach = b as ptr
+    r.fx = fx as ptr
+    r.rng = rng.seeded(seed) as ptr
+    r.things = make_things()
+    r.barrels = list.new()
+    r.chains = list.new()
+    r.legs = list.new()
+    r.acc = calloc(KINDS, 8)
+    r.reason = ""
+    return r
+}
+
+// ── The wipeout: shared by every rule that ends a board ───────────────
+
+// A board lost: the combo gone, the rider thrown, the reason said.
+wipe_out(r: *Ride, why: string) {
+    if r.wipe > 0.0 || r.inv > 0.0 || r.mode != PLAY { return }
+    reason = why
+    if reason == "" { reason = "you ate the wave" }
+    r.wipe = 2.3
+    r.lives = r.lives - 1
+    r.combo = 1
+    r.combo_t = 0.0
+    r.air = false
+    r.tube = false
+    r.tube_bar = null
+    r.time_scale = 0.42
+    r.slow_t = 0.75
+    r.spin = 0.0
+    r.flip = 0.0
+    r.spinv = 0.0
+    r.flipv = 0.0
+    r.spd = r.spd * 0.3
+    px = surfer_x(r)
+    py = num.most(r.y, wave_y(r, r.fp))
+    burst(r, "splash", px, py, 0.0, 90.0)
+    burst(r, "spray", px, r.y + 0.5, 0.0, 40.0)
+    burst(r, "foamring", px, py + 0.12, 0.0, 26.0)
+    r.wipe_hop = 1.0
+    shake(r, 1.35)
+    flash(r, 0.4)
+    r.hit_stop = 0.11
+    sound(r, "splash", 1.0)
+    sound(r, "thud", 1.0)
+    sound(r, "duck_off", 0.0)
+    banner(r, "WIPEOUT", reason)
+    left = "LAST BOARD GONE"
+    if r.lives == 1 { left = "1 BOARD LEFT" }
+    if r.lives > 1 { left = "${r.lives} BOARDS LEFT" }
+    pop(r, left, 0xffd0c4)
+    r.reason = reason
+}

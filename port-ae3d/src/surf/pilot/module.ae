@@ -1,0 +1,130 @@
+// surf.pilot: a rider made of rules, for the suites and the demos (the
+// original's attract mode only carved a sine; this one plays). It pumps all
+// the time; picks a line on the face (high, where the speed is); steers it
+// off hazards coming down the line and out of a close-out's band, onto
+// shells, pearls, pockets, kickers and gates; climbs out of a rip and wide of
+// a waterspout; ducks into a barrel riding high; launches off the lip now and
+// then and throws a half spin, or a full one, and lets go to land it square.
+// Pure.
+
+import kit.num
+import surf.swell
+import surf.game
+import surf.game (Ride, Thing, Controls)
+import surf.ride
+
+extern sin(x: float) -> float
+
+struct Pilot {
+    want: float
+    spin_for: float          // seconds to hold the spin key in this jump
+    spin_dir: int
+    flip: bool
+    next_jump: float         // ride time of the next launch
+    tricks: bool             // whether it throws tricks at all
+    jumps: bool              // whether it launches at all
+}
+
+pilot() -> *Pilot {
+    p = heap.new(Pilot)
+    p.want = 0.7
+    p.next_jump = 4.0
+    p.tricks = true
+    p.jumps = true
+    p.spin_for = 0.32
+    p.spin_dir = 1
+    return p
+}
+
+hazard(kind: int) -> bool {
+    return kind == game.ROCK || kind == game.SURFER || kind == game.JELLY || kind == game.SHARK || kind == game.LOG || kind == game.KELP || kind == game.HUNTER
+}
+
+wanted(kind: int) -> bool {
+    return kind == game.SHELL || kind == game.PEARL || kind == game.POCKET || kind == game.RAMP || kind == game.GATE
+}
+
+// The line to ride now (a place on the face).
+choose(p: *Pilot, r: *Ride) -> float {
+    want = 0.70 + sin(r.t * 0.35) * 0.10
+    // what is worth riding over, nearest first
+    best_z = 60.0
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && wanted(o.kind) && o.fp >= 0.0 && o.z > 1.0 && o.z < best_z && !o.used && !o.done && !o.miss {
+            best_z = o.z
+            want = o.fp
+            if o.kind == game.GATE { want = swell.face_fp_at(o.x) }
+        }
+        k = k + 1
+    }
+    // off whatever is coming at the line
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && hazard(o.kind) && o.z > -1.0 && o.z < 34.0 {
+            if num.abs(o.fp - want) < 0.2 {
+                if o.fp > 0.5 { want = o.fp - 0.26 } else { want = o.fp + 0.26 }
+            }
+        }
+        if o.on && o.kind == game.SURGE && o.z > -2.0 && o.z < 45.0 {
+            if want > o.band0 - 0.08 && want < o.band1 + 0.08 {
+                if o.band0 > 0.2 { want = o.band0 - 0.14 } else { want = o.band1 + 0.12 }
+            }
+        }
+        if o.on && o.kind == game.SPOUT && o.z > -4.0 && o.z < 50.0 {
+            if num.abs(o.fp - want) < 0.3 {
+                if o.fp > 0.6 { want = o.fp - 0.34 } else { want = o.fp + 0.34 }
+            }
+        }
+        k = k + 1
+    }
+    // a barrel: ride high into it
+    if ride.barrel_here(r) != null { want = num.most(want, 0.86) }
+    // a rip drags you down: climb
+    if r.rip_in != null { want = 0.9 }
+    return num.clamp(want, 0.12, 0.93)
+}
+
+// The keys for a frame of the ride.
+fly(p: *Pilot, r: *Ride, k: *Controls, dt: float) {
+    k.left = false
+    k.right = false
+    k.up = true
+    k.down = false
+    k.jump = false
+    k.press = false
+    if r.wipe > 0.0 { return }
+    if r.air {
+        k.up = false
+        if p.tricks && r.air_t < p.spin_for {
+            if p.flip {
+                k.up = true
+            } else if p.spin_dir > 0 {
+                k.right = true
+            } else {
+                k.left = true
+            }
+        }
+        // a grab while it turns, once it has left the lip
+        if p.tricks && r.air_t > 0.2 && r.air_t < 0.6 { k.jump = true }
+        return
+    }
+    p.want = choose(p, r)
+    err = p.want - r.fp
+    if err > 0.03 { k.left = true }
+    if err < -0.03 { k.right = true }
+    bar = ride.barrel_here(r)
+    if bar != null && r.fp > 0.72 { k.down = true }
+    if r.tube { k.down = true }
+    // launch off the lip
+    if p.jumps && !r.tube && bar == null && r.t > p.next_jump && r.fp > 0.62 {
+        k.jump = true
+        p.next_jump = r.t + 5.0 + sin(r.t * 1.7) * 1.5
+        p.spin_dir = 0 - p.spin_dir
+        p.flip = sin(r.t * 0.9) > 0.6
+        p.spin_for = 0.30
+        if sin(r.t * 2.3) > 0.3 { p.spin_for = 0.62 }
+    }
+}

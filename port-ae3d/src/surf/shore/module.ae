@@ -1,0 +1,334 @@
+// surf.shore: the beach beside the wave and the coast beyond it. The sand
+// (a slope rising inland from the waterline, wet and dark at the water, dry
+// and pale up the strand, green far inland, grained with ripples), and two
+// sets of props a kilometre long scrolling past with the ride: palms along
+// the beach and scattered inland, bushes, rocks at the waterline, huts and
+// striped parasols on the strand, cliffs far back, a lighthouse, and islets
+// and sea stacks out in the channel with a faint ring of foam.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import ae3d.picture
+import surf.swell
+import surf.figs
+import surf.figs (Figs, Fig, Pose)
+
+extern sin(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PALM = 0
+const BUSH = 1
+const ROCK = 2
+const HUT = 3
+const HUT2 = 4
+const PARASOL = 5
+const CLIFF = 6
+const ISLET = 7
+const LIGHTHOUSE = 8
+const PROP_KINDS = 9
+
+const SAND_W = 300.0
+const SAND_L = 1500.0
+const TAU = 6.2831853
+
+struct Prop {
+    kind: int
+    x: float
+    y: float
+    z: float
+    yaw: float
+    s: float
+    sy: float
+    set: int
+}
+
+struct Shore {
+    sand: ptr                // *Model
+    props: ptr               // list of *Prop
+    figures: ptr             // *Fig[PROP_KINDS]
+    sand_hex: int
+}
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+smooth(a: float, b: float, x: float) -> float {
+    t = num.clamp((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// The sand's height `inland` metres from the waterline, at z.
+sand_y(inland: float, x: float, z: float) -> float {
+    h = 5.5 * smooth(0.0, 150.0, inland) + 1.6 * sin(z * 0.017) * smooth(10.0, 90.0, inland)
+    h = h + 0.9 * sin(x * 0.09 + z * 0.031) * smooth(4.0, 40.0, inland)
+    return h - 0.35
+}
+
+ch(hex: int, shift: int) -> float { return ((hex >> shift) & 255) as float / 255.0 }
+
+// The sand's picture: across, wet at the water to dry up the strand to green
+// inland; down, ripples and grain.
+sand_picture(hex: int, n: int) -> string {
+    w = 256
+    h = 512
+    bytes = calloc(w * h, 4)
+    out = bytes as byte[]
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            inland = (x as float) / (w as float) * SAND_W
+            dry = smooth(0.0, 26.0, inland)
+            veg = smooth(150.0, 250.0, inland)
+            r = ch(hex, 16) * (0.60 + 0.44 * dry)
+            g = ch(hex, 8) * (0.60 + 0.44 * dry)
+            b = ch(hex, 0) * (0.60 + 0.44 * dry)
+            r = r + (0.435 - r) * veg
+            g = g + (0.659 - g) * veg
+            b = b + (0.310 - b) * veg
+            rip = sin((y as float) * 0.32 * 6.0 + sin((x as float) * 0.045 * 3.0) * 3.2) * 0.5 + 0.5
+            grain = hashf((x * 73 + y * 151) as float)
+            v = (216.0 + rip * 26.0 + grain * 22.0) / 255.0
+            out[(y * w + x) * 4] = byte_of(r * v)
+            out[(y * w + x) * 4 + 1] = byte_of(g * v * 0.985)
+            out[(y * w + x) * 4 + 2] = byte_of(b * v * 0.94)
+            out[(y * w + x) * 4 + 3] = 255 as byte
+            x = x + 1
+        }
+        y = y + 1
+    }
+    name = "surf://sand${n}"
+    _r = picture_register(name, bytes, w, h)
+    free(bytes)
+    return name
+}
+
+
+picture_register(name: string, bytes: ptr, w: int, h: int) -> bool { return picture.register_rgba(name, bytes, w, h) }
+
+byte_of(v: float) -> byte {
+    c = num.clamp(v, 0.0, 1.0)
+    return ((c * 255.0 + 0.5) as int) as byte
+}
+
+hashf(n: float) -> float {
+    v = sin(n * 12.9898) * 43758.5453
+    return v - (v as long) as float
+}
+
+// The sand: 300 m inland of the waterline and 1.5 km down the line.
+sand_model(hex: int, n: int) -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    nx = 46
+    nz = 120
+    j = 0
+    while j <= nz {
+        z = (j as float) / (nz as float) * SAND_L - 220.0
+        i = 0
+        while i <= nx {
+            inland = (i as float) / (nx as float) * SAND_W
+            x = swell.SHORE_X - inland
+            y = sand_y(inland, x, z)
+            core.mesh_push_vertex(mesh, core.vec3(x, y, z), (i as float) / (nx as float), (j as float) / (nz as float), core.vec3(0.0, 1.0, 0.0))
+            i = i + 1
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < nz {
+        i = 0
+        while i < nx {
+            a = j * (nx + 1) + i
+            core.mesh_push_triangle(mesh, a, a + nx + 1, a + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + nx + 1, a + nx + 2)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.mesh_recalculate_normals(mesh)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_set_texture(m, sand_picture(hex, n))
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_name(m, "surf sand")
+    return m
+}
+
+figures(f: *Figs) -> ptr {
+    arr = calloc(PROP_KINDS, 8) as ptr[]
+    arr[PALM] = figs.figure(f, "palm") {
+        solid(figs.CYL, 0.0, 1.5, 0.0, 0.5, 3.0, 0.5, 0x8a6a48)
+        turned(0.0, 0.0, 0.08)
+        solid(figs.CYL, 0.25, 4.3, 0.0, 0.42, 2.8, 0.42, 0x7d6040)
+        turned(0.0, 0.0, 0.16)
+        solid(figs.CYL, 0.7, 6.9, 0.0, 0.36, 2.6, 0.36, 0x8a6a48)
+        turned(0.0, 0.0, 0.24)
+        solid(figs.BALL, 1.0, 8.2, 0.0, 0.7, 0.6, 0.7, 0x5a4a2a)
+        solid(figs.BOX, 2.2, 8.0, 0.0, 3.4, 0.08, 0.9, 0x3f8a3c)
+        turned(0.0, 0.0, -0.35)
+        solid(figs.BOX, -0.2, 8.0, 0.0, 3.4, 0.08, 0.9, 0x4a9a42)
+        turned(0.0, 0.0, 0.35)
+        solid(figs.BOX, 1.0, 8.0, 1.2, 0.9, 0.08, 3.4, 0x3f8a3c)
+        turned(0.35, 0.0, 0.0)
+        solid(figs.BOX, 1.0, 8.0, -1.2, 0.9, 0.08, 3.4, 0x4a9a42)
+        turned(-0.35, 0.0, 0.0)
+        solid(figs.BOX, 2.0, 8.1, 1.0, 2.8, 0.08, 0.8, 0x36803a)
+        turned(0.0, 0.785, -0.3)
+        solid(figs.BOX, 0.0, 8.1, -1.0, 2.8, 0.08, 0.8, 0x36803a)
+        turned(0.0, 0.785, 0.3)
+    } as ptr
+    arr[BUSH] = figs.figure(f, "bush") {
+        solid(figs.BALL, 0.0, 0.4, 0.0, 1.6, 1.1, 1.5, 0x4f8a3e)
+        solid(figs.BALL, 0.6, 0.3, 0.3, 1.0, 0.8, 1.0, 0x5d9a48)
+    } as ptr
+    arr[ROCK] = figs.figure(f, "shore rock") {
+        solid(figs.ICO, 0.0, 0.3, 0.0, 2.2, 1.6, 2.0, 0x4e545a)
+        turned(0.2, 0.5, 0.1)
+        haze(figs.RING, 0.0, 0.0, 0.0, 3.4, 1.0, 3.4, 0x6a7a80)
+    } as ptr
+    arr[HUT] = figs.figure(f, "hut") {
+        solid(figs.BOX, 0.0, 1.3, 0.0, 3.6, 2.6, 3.0, 0xc9a26a)
+        solid(figs.CONE, 0.0, 3.5, 0.0, 5.4, 2.0, 5.0, 0xb08848)
+        solid(figs.BOX, 0.0, 0.9, 1.52, 1.0, 1.8, 0.06, 0x5a3e24)
+    } as ptr
+    arr[HUT2] = figs.figure(f, "hut on stilts") {
+        solid(figs.CYL, 1.4, 1.0, 1.2, 0.2, 2.0, 0.2, 0x6a5034)
+        solid(figs.CYL, -1.4, 1.0, 1.2, 0.2, 2.0, 0.2, 0x6a5034)
+        solid(figs.CYL, 1.4, 1.0, -1.2, 0.2, 2.0, 0.2, 0x6a5034)
+        solid(figs.CYL, -1.4, 1.0, -1.2, 0.2, 2.0, 0.2, 0x6a5034)
+        solid(figs.BOX, 0.0, 2.9, 0.0, 3.6, 1.8, 3.0, 0xd6b47c)
+        solid(figs.CONE, 0.0, 4.6, 0.0, 5.2, 1.8, 4.8, 0xc29a58)
+    } as ptr
+    arr[PARASOL] = figs.figure(f, "parasol") {
+        solid(figs.CYL, 0.0, 1.2, 0.0, 0.08, 2.4, 0.08, 0xe8e0d0)
+        solid(figs.CONE, 0.0, 2.5, 0.0, 2.6, 0.7, 2.6, 0xff5d5d)
+        solid(figs.CONE, 0.0, 2.52, 0.0, 1.5, 0.45, 1.5, 0xfff4dd)
+        solid(figs.BOX, 1.4, 0.15, 0.0, 0.8, 0.12, 1.8, 0x35d7e8)
+    } as ptr
+    arr[CLIFF] = figs.figure(f, "cliff") {
+        solid(figs.ICO, 0.0, 8.0, 0.0, 34.0, 26.0, 30.0, 0x6a6458)
+        turned(0.1, 0.4, 0.0)
+        solid(figs.ICO, 12.0, 4.0, 10.0, 22.0, 16.0, 20.0, 0x5c574c)
+        solid(figs.ICO, -10.0, 14.0, -6.0, 20.0, 18.0, 18.0, 0x4f7a44)
+    } as ptr
+    arr[ISLET] = figs.figure(f, "islet") {
+        solid(figs.ICO, 0.0, 0.0, 0.0, 4.4, 4.4, 4.4, 0x4a5056)
+        turned(0.3, 0.2, 0.1)
+        haze(figs.RING, 0.0, 1.9, 0.0, 5.6, 1.0, 5.6, 0x5a6a70)
+    } as ptr
+    arr[LIGHTHOUSE] = figs.figure(f, "lighthouse") {
+        solid(figs.CYL, 0.0, 6.0, 0.0, 3.2, 12.0, 3.2, 0xf4f0e6)
+        solid(figs.CYL, 0.0, 3.0, 0.0, 3.3, 1.6, 3.3, 0xd94a3a)
+        solid(figs.CYL, 0.0, 9.0, 0.0, 3.0, 1.6, 3.0, 0xd94a3a)
+        solid(figs.CYL, 0.0, 12.8, 0.0, 3.6, 0.4, 3.6, 0x3a3a3a)
+        glow(figs.CYL, 0.0, 13.8, 0.0, 2.0, 1.6, 2.0, 0xfff0a0)
+        solid(figs.CONE, 0.0, 15.4, 0.0, 2.8, 1.6, 2.8, 0xd94a3a)
+    } as ptr
+    return arr as ptr
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+add_prop(s: *Shore, kind: int, x: float, y: float, z: float, yaw: float, sc: float, set: int) -> *Prop {
+    p = heap.new(Prop)
+    p.kind = kind
+    p.x = x
+    p.y = y
+    p.z = z
+    p.yaw = yaw
+    p.s = sc
+    p.sy = sc
+    p.set = set
+    list.add_raw(s.props, p as ptr)
+    return p
+}
+
+// The beach for a level: the sand in its colour, the two prop sets laid by
+// a seed from the beach's name (as the original's).
+shore(e: *Engine, f: *Figs, hex: int, seed: int, n: int) -> *Shore {
+    s = heap.new(Shore)
+    s.sand_hex = hex
+    s.props = list.new()
+    s.figures = figures(f)
+    m = sand_model(hex, n)
+    s.sand = m as ptr
+    if e != null { engine.engine_add_model(e, m) }
+    set = 0
+    while set < 2 {
+        g = rng.seeded(1000 + set * 77 + seed)
+        i = 0
+        while i < 26 {
+            inland = 16.0 + rng.unit(g) * 120.0
+            sc = 0.8 + rng.unit(g) * 0.55
+            _p = add_prop(s, PALM, swell.SHORE_X - inland, 4.6 * smooth(0.0, 150.0, inland) - 0.4, -160.0 + ((i as float) + rng.unit(g) * 0.8) * (1000.0 / 26.0), rng.unit(g) * TAU, sc, set)
+            i = i + 1
+        }
+        scatter(s, g, BUSH, 40, swell.SHORE_X - 150.0, swell.SHORE_X - 30.0, 0.2, 0.8, 1.7, set)
+        scatter(s, g, ROCK, 22, swell.SHORE_X - 14.0, swell.SHORE_X - 3.0, -0.4, 0.7, 1.8, set)
+        scatter(s, g, HUT, 5, swell.SHORE_X - 60.0, swell.SHORE_X - 22.0, 0.6, 1.0, 1.5, set)
+        scatter(s, g, HUT2, 4, swell.SHORE_X - 70.0, swell.SHORE_X - 24.0, 0.6, 1.0, 1.4, set)
+        scatter(s, g, PARASOL, 16, swell.SHORE_X - 34.0, swell.SHORE_X - 8.0, 0.1, 0.9, 1.3, set)
+        i = 0
+        while i < 4 {
+            sc = 0.8 + rng.unit(g) * 0.9
+            p = add_prop(s, CLIFF, swell.SHORE_X - 190.0 - rng.unit(g) * 90.0, -1.0, -140.0 + (i as float) * 260.0 + rng.unit(g) * 90.0, rng.unit(g) * TAU, sc, set)
+            p.sy = sc * (0.7 + rng.unit(g) * 0.8)
+            i = i + 1
+        }
+        i = 0
+        while i < 12 {
+            sc = 1.1 + rng.unit(g) * 2.4
+            far = rng.unit(g)
+            p = add_prop(s, ISLET, 78.0 + far * 260.0 + rng.unit(g) * 60.0, -1.9 * sc * 0.4, -220.0 + rng.unit(g) * 1100.0, rng.unit(g) * TAU, sc, set)
+            p.sy = sc * (0.55 + rng.unit(g) * 0.6)
+            i = i + 1
+        }
+        _l = add_prop(s, LIGHTHOUSE, swell.SHORE_X - 120.0 - rng.unit(g) * 40.0, 2.6, -100.0 + rng.unit(g) * 700.0, 0.0, 1.0, set)
+        set = set + 1
+    }
+    return s
+}
+
+scatter(s: *Shore, g: *KitRng, kind: int, count: int, min_x: float, max_x: float, y: float, s_min: float, s_max: float, set: int) {
+    i = 0
+    while i < count {
+        x = lerp(min_x, max_x, rng.unit(g))
+        z = -160.0 + rng.unit(g) * 1000.0
+        yaw = rng.unit(g) * TAU
+        sc = lerp(s_min, s_max, rng.unit(g))
+        _p = add_prop(s, kind, x, y, z, yaw, sc, set)
+        i = i + 1
+    }
+}
+
+fig_at(s: *Shore, kind: int) -> *Fig { return (s.figures as ptr[])[kind] as *Fig }
+
+// The props stamped where the scroll has carried them: each set slides by
+// (scroll + its offset) modulo a kilometre.
+draw(s: *Shore, f: *Figs, scroll: float, cam_z: float) {
+    k = 0
+    while k < list.size(s.props) {
+        p = list.get_raw(s.props, k) as *Prop
+        k = k + 1
+        off = scroll + (p.set as float) * 1000.0
+        wrap = off - ((off / 2000.0) as int as float) * 2000.0
+        z = p.z - wrap
+        if z < -1000.0 { z = z + 2000.0 }
+        if z < cam_z - 40.0 || z > 1300.0 { continue }
+        ps = figs.pose(p.x, p.y, z, p.yaw)
+        ps.scale = p.s
+        figs.stamp(f, fig_at(s, p.kind), ps)
+    }
+}
+
+// The beach let go (another is laid).
+close(s: *Shore, e: *Engine) {
+    if e != null && s.sand != null { engine.engine_remove_model(e, s.sand as *Model) }
+}

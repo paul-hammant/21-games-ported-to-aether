@@ -1,0 +1,129 @@
+// surf.view: the window's side of Surf Rush: one frame of the game: the
+// keys, the pilot or a demo's plan read, the ride stepped, the stage posed,
+// the lens set, what the ride said turned into sparks, sounds and overlays,
+// the HUD drawn, a finished ride written into the record.
+
+import std.list
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import kit.num
+import kit.juice
+import kit.juice (KitJuice)
+import kit.sparks
+import surf.beaches
+import surf.game
+import surf.game (Ride, Controls)
+import surf.ride
+import surf.pilot
+import surf.pilot (Pilot)
+import surf.lens
+import surf.lens (Lens)
+import surf.stage
+import surf.stage (Stage)
+import surf.keys
+import surf.debug
+
+const MENU = 0
+const PLAY = 1
+const END = 2
+
+struct View {
+    e: ptr
+    st: ptr
+    fx: ptr
+    ride: ptr
+    keys: ptr
+    pilot: ptr
+    lens: ptr
+    mode: int
+    li: int
+    t: float
+    frames: int
+    fps: float
+    log_at: float
+}
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    keys.bind(engine.engine_input(e))
+    v.fx = juice.new() as ptr
+    board = debug.board()
+    if board < 0 { board = 0 }
+    suit = debug.suit()
+    if suit < 0 { suit = 0 }
+    v.st = stage.stage(e, board, suit) as ptr
+    v.keys = heap.new(Controls) as ptr
+    v.pilot = pilot.pilot() as ptr
+    v.lens = lens.lens() as ptr
+    li = debug.level()
+    if li < 0 { li = 0 }
+    open(v, li)
+    return v
+}
+
+open(v: *View, li: int) {
+    v.li = li
+    st = v.st as *Stage
+    stage.open(st, li)
+    r = ride.open(beaches.get(li), v.fx as *KitJuice, debug.seed(), debug.pro(), 0)
+    r.auto = false
+    v.ride = r as ptr
+    p = debug.pos()
+    if p > 0.0 {
+        r.dist = p
+        r.scroll = p
+    }
+    (v.lens as *Lens).snap = true
+    v.mode = PLAY
+}
+
+ride_of(v: *View) -> *Ride { return v.ride as *Ride }
+
+frame(v: *View, e: *Engine, dt0: float) {
+    dt = num.least(dt0, 0.05)
+    v.frames = v.frames + 1
+    v.t = v.t + dt
+    v.fps = v.fps + (1.0 / num.most(0.001, dt0) - v.fps) * 0.06
+    r = ride_of(v)
+    k = v.keys as *Controls
+    if debug.auto() {
+        pilot.fly(v.pilot as *Pilot, r, k, dt)
+    } else {
+        keys.read(engine.engine_input(e), k)
+    }
+    ride.frame(r, k, dt)
+    st = v.st as *Stage
+    l = v.lens as *Lens
+    lens.update(l, r, dt, false)
+    stage.frame(st, r, dt, v.t, l.px, l.py, l.pz)
+    fx = v.fx as *KitJuice
+    sparks.hear(stage.sparks_of(st), fx)
+    juice.clear(fx)
+    cam = engine.engine_camera(e)
+    sx = (wob(v.frames * 7919) - 0.5) * r.shake * 0.84
+    sy = (wob(v.frames * 104729) - 0.5) * r.shake * 0.84
+    core.camera_set_position(cam, core.vec3(l.px + sx, l.py + sy, l.pz))
+    core.camera_look_at(cam, core.vec3(l.lx, l.ly, l.lz))
+    core.camera_set_roll(cam, l.roll)
+    core.camera_set_fov(cam, l.fov)
+    core.camera_set_far(cam, 4000.0)
+    if debug.log() && v.t - v.log_at >= 1.0 {
+        v.log_at = v.t
+        println("surf: t ${num.fixed(r.t, 1)} dist ${num.round(r.dist)} fp ${num.fixed(r.fp, 2)} spd ${num.fixed(r.spd, 1)} score ${game.whole(r)} lives ${r.lives} combo ${r.combo} tricks ${r.tricks} tubes ${r.tubes} mode ${r.mode} fps ${num.round(v.fps)}")
+    }
+}
+
+// A repeatable wobble from a counter, 0 to 1.
+wob(n: int) -> float {
+    s = ((n * 1103515245 + 12345) & 2147483647)
+    return ((s >> 8) & 65535) as float / 65536.0
+}
+
+report(v: *View) {
+    r = ride_of(v)
+    println("surf: beach ${v.li + 1} mode ${r.mode} won ${r.won} score ${game.whole(r)} dist ${num.round(r.dist)} lives ${r.lives} tricks ${r.tricks} tubes ${r.tubes} shells ${r.shells_got} reason ${r.reason}")
+}

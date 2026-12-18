@@ -1,0 +1,259 @@
+// surf.rider: the surfer and the board, posed from the ride every frame and
+// stamped into surf.figs' pools: a board (deck, stripe, three fins) in the
+// chosen board's colours; hips, thighs and shins in the stance (front foot
+// forward, back foot across the tail); a chest in the wetsuit's top colour,
+// a neck, a head with a swept cap of hair and a ponytail; arms in the suit's
+// sleeves with forearms bent at the elbow and hands. The lean into a carve,
+// the shoulders counter-turned, the crouch of a pump and of the tube, the
+// arms out for balance (spread wider in the air, the hands to the rail for a
+// grab), the spin and the flip in the air, the tumble of a wipeout with the
+// board flung away and falling back to the water.
+
+import ae3d.core
+import kit.num
+import surf.figs
+import surf.figs (Figs)
+import surf.beaches
+import surf.beaches (Skin)
+import surf.game
+import surf.game (Ride)
+
+extern exp(x: float) -> float
+extern sin(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const SKIN = 0xeab27f
+const HAIR = 0x5b3c22
+
+struct Xf {
+    o: Vec3
+    q: Quat
+}
+
+struct Rider {
+    board: int
+    suit: int
+    // eased pose
+    yaw: float
+    lean: float
+    twist: float
+    crouch: float
+    flip: float
+    torso: float
+    head: float
+    arm_lz: float
+    arm_rz: float
+    arm_lx: float
+    arm_rx: float
+    el_lx: float
+    el_rx: float
+    el_lz: float
+    el_rz: float
+    roll_x: float            // a wipeout's tumble
+    roll_z: float
+    back: float
+    // the flung board
+    fly: bool
+    fx: float
+    fy: float
+    fz: float
+    fvx: float
+    fvy: float
+    fvz: float
+    frx: float
+    fry: float
+    frz: float
+    fwx: float
+    fwy: float
+    fwz: float
+}
+
+rider(board: int, suit: int) -> *Rider {
+    rr = heap.new(Rider)
+    rr.board = board
+    rr.suit = suit
+    return rr
+}
+
+qx(a: float) -> Quat { return core.quat_rotate(a, core.vec3(1.0, 0.0, 0.0)) }
+qy(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+qz(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 0.0, 1.0)) }
+
+// three.js's Euler order: x, then y, then z, about the parent's axes.
+euler(rx: float, ry: float, rz: float) -> Quat { return core.quat_mul(qx(rx), core.quat_mul(qy(ry), qz(rz))) }
+
+// A child of `p` at `pos` (in p's frame), turned by `q` in p's frame.
+child(p: Xf, pos: Vec3, q: Quat) -> Xf { return Xf { o: core.v3_add(p.o, core.quat_apply(p.q, pos)), q: core.quat_mul(p.q, q) } }
+
+at(p: Xf, pos: Vec3) -> Vec3 { return core.v3_add(p.o, core.quat_apply(p.q, pos)) }
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+// One solid in frame `p`: centred at `pos`, of `size`, turned `q` more.
+part(f: *Figs, shape: int, p: Xf, pos: Vec3, size: Vec3, q: Quat, hex: int) {
+    figs.put(f, shape, figs.LIT, at(p, pos), size, core.quat_mul(p.q, q), lin(hex, 16), lin(hex, 8), lin(hex, 0))
+}
+
+one() -> Quat { return qy(0.0) }
+
+// A limb hanging `len` down from its joint, `r` round.
+limb(f: *Figs, p: Xf, len: float, r: float, hex: int) {
+    part(f, figs.CYL, p, core.vec3(0.0, 0.0 - len * 0.5, 0.0), core.vec3(r * 2.0, len + r, r * 2.0), one(), hex)
+}
+
+ease(a: float, b: float, rate: float, dt: float) -> float { return num.lerp(a, b, 1.0 - exp(0.0 - dt * rate)) }
+
+// The board: deck, stripe, rails and fins, in frame `p` (its middle).
+board_parts(f: *Figs, p: Xf, sk: *Skin) {
+    w = 0.57 * sk.wide
+    part(f, figs.BALL, p, core.vec3(0.0, 0.0, 0.0), core.vec3(w, 0.09, 2.12), one(), sk.a)
+    part(f, figs.BALL, p, core.vec3(0.0, 0.035, 0.02), core.vec3(w * 0.36, 0.05, 1.9), one(), sk.b)
+    part(f, figs.BOX, p, core.vec3(0.0, 0.05, -0.1), core.vec3(0.04, 0.012, 1.5), one(), sk.c)
+    part(f, figs.FIN, p, core.vec3(0.0, -0.2, -0.78), core.vec3(1.0, 0.26, 0.2), one(), sk.d)
+    part(f, figs.FIN, p, core.vec3(0.15, -0.14, -0.64), core.vec3(1.0, 0.16, 0.14), one(), sk.d)
+    part(f, figs.FIN, p, core.vec3(-0.15, -0.14, -0.64), core.vec3(1.0, 0.16, 0.14), one(), sk.d)
+}
+
+// The rider posed and stamped for a frame of `real` seconds.
+draw(rr: *Rider, f: *Figs, r: *Ride, real: float) {
+    sk = beaches.board(rr.board)
+    su = beaches.suit(rr.suit)
+    px = game.surfer_x(r)
+    py = r.y
+    carve = r.carve
+    whip = num.clamp(r.fpv * 1.1, -1.0, 1.0)
+    lean_t = carve * 0.62 + whip * 0.22
+    if r.air { lean_t = 0.0 }
+    if r.tube { lean_t = lean_t - 0.1 }
+    rr.lean = ease(rr.lean, lean_t, 9.0, real)
+    rr.twist = ease(rr.twist, 0.0 - carve * 0.46 - whip * 0.14, 8.0, real)
+    crouch = sin(r.t * 6.0) * 0.012
+    if r.tube { crouch = crouch + 0.42 }
+    if r.air { crouch = crouch - 0.08 }
+    if r.pumping { crouch = crouch + 0.06 }
+    rr.crouch = ease(rr.crouch, crouch, 8.0, real)
+    if r.air {
+        rr.yaw = r.spin
+        rr.flip = r.flip
+    } else {
+        rr.yaw = ease(rr.yaw, 0.0, 12.0, real)
+        rr.flip = ease(rr.flip, 0.0, 12.0, real)
+    }
+    wob = sin(r.t * 5.1) * 0.14 + sin(r.t * 2.3) * 0.08
+    spread = 1.05
+    if r.air { spread = 1.5 }
+    if r.tube { spread = 0.5 }
+    grab = r.grab > 0.3
+    rr.arm_lz = ease(rr.arm_lz, 0.0 - (spread + wob * 0.5 + carve * 0.35), 10.0, real)
+    rr.arm_rz = ease(rr.arm_rz, spread - wob * 0.5 - carve * 0.35, 10.0, real)
+    lx = -0.25 + wob * 0.3
+    if grab { lx = 1.5 }
+    rr.arm_lx = ease(rr.arm_lx, lx, 9.0, real)
+    rx = -0.25 - wob * 0.3
+    if grab { rx = -0.2 }
+    rr.arm_rx = ease(rr.arm_rx, rx, 9.0, real)
+    elbow = 0.55 + num.abs(carve) * 0.55 + wob * 0.25
+    if r.tube { elbow = 1.5 + wob * 0.25 }
+    gl = 1.0
+    gr = 1.0
+    if grab {
+        gl = 1.6
+        gr = 0.5
+    }
+    rr.el_lx = ease(rr.el_lx, 0.0 - elbow * gl, 10.0, real)
+    rr.el_rx = ease(rr.el_rx, 0.0 - elbow * gr, 10.0, real)
+    rr.el_lz = ease(rr.el_lz, 0.20 + carve * 0.30, 10.0, real)
+    rr.el_rz = ease(rr.el_rz, -0.20 + carve * 0.30, 10.0, real)
+    tt = 0.06
+    if r.tube { tt = 0.5 } else if r.pumping { tt = 0.24 }
+    rr.torso = ease(rr.torso, tt, 7.0, real)
+    ht = -0.1
+    if r.tube { ht = -0.45 }
+    rr.head = ease(rr.head, ht, 7.0, real)
+    // the wipeout: the body tumbles and rides the foam, the board flies
+    if r.wipe > 0.0 {
+        if !rr.fly {
+            rr.fly = true
+            rr.fx = px + 0.2
+            rr.fy = py + 0.25
+            rr.fz = 0.1
+            rr.fvx = sin(r.t * 13.0) * 2.5
+            rr.fvy = 8.5
+            rr.fvz = 5.0
+            rr.fwx = 7.5
+            rr.fwy = sin(r.t * 7.0) * 6.0
+            rr.fwz = 10.0
+            rr.frx = 0.0
+            rr.fry = 0.0
+            rr.frz = 0.0
+        }
+        rr.roll_x = rr.roll_x - real * 7.5
+        rr.roll_z = rr.roll_z + real * 5.0
+        rr.back = ease(rr.back, -1.5, 2.0, real)
+    } else {
+        rr.fly = false
+        rr.roll_x = 0.0
+        rr.roll_z = 0.0
+        rr.back = 0.0
+    }
+    // the frames: the root on the water, the tilt of the carve, the body's flip and crouch
+    root = Xf { o: core.vec3(px, py + 0.16, 0.0), q: qy(rr.yaw) }
+    tilt = child(root, core.vec3(0.0, 0.0, 0.0), euler(0.0, rr.twist, 0.0 - rr.lean))
+    body = child(tilt, core.vec3(0.0, 0.0 - rr.crouch, rr.back), euler(rr.flip + rr.roll_x, 0.0, rr.roll_z))
+    if r.wipe <= 0.0 {
+        board_parts(f, body, sk)
+    } else {
+        rr.fvy = rr.fvy - 16.0 * real
+        rr.fx = rr.fx + rr.fvx * real
+        rr.fy = rr.fy + rr.fvy * real
+        rr.fz = rr.fz + rr.fvz * real
+        rr.frx = rr.frx + rr.fwx * real
+        rr.fry = rr.fry + rr.fwy * real
+        rr.frz = rr.frz + rr.fwz * real
+        floor_y = game.wave_y(r, r.fp) + 0.1
+        if rr.fy < floor_y {
+            rr.fy = floor_y
+            rr.fvx = 0.0
+            rr.fvy = 0.0
+            rr.fvz = 0.0
+            rr.fwx = rr.fwx * 0.2
+            rr.fwy = rr.fwy * 0.2
+            rr.fwz = rr.fwz * 0.2
+        }
+        board_parts(f, Xf { o: core.vec3(rr.fx, rr.fy, rr.fz), q: euler(rr.frx, rr.fry, rr.frz) }, sk)
+    }
+    hips = child(body, core.vec3(0.0, 0.55, -0.02), one())
+    part(f, figs.BALL, hips, core.vec3(0.0, 0.0, 0.0), core.vec3(0.44, 0.3, 0.26), one(), su.b)
+    // the legs, in the stance
+    leg_l = child(hips, core.vec3(0.13, 0.0, 0.0), euler(-0.95, 0.35, 0.12))
+    limb(f, leg_l, 0.3, 0.075, su.b)
+    shin_l = child(leg_l, core.vec3(0.0, -0.3, 0.0), qx(1.5))
+    limb(f, shin_l, 0.28, 0.06, SKIN)
+    part(f, figs.BOX, shin_l, core.vec3(0.0, -0.28, 0.05), core.vec3(0.11, 0.05, 0.24), one(), SKIN)
+    leg_r = child(hips, core.vec3(-0.13, 0.0, 0.0), euler(-0.5, -0.4, -0.1))
+    limb(f, leg_r, 0.3, 0.075, su.b)
+    shin_r = child(leg_r, core.vec3(0.0, -0.3, 0.0), qx(1.1))
+    limb(f, shin_r, 0.28, 0.06, SKIN)
+    part(f, figs.BOX, shin_r, core.vec3(0.0, -0.28, 0.05), core.vec3(0.11, 0.05, 0.24), one(), SKIN)
+    // the torso, the head
+    torso = child(hips, core.vec3(0.0, 0.1, 0.0), qx(rr.torso))
+    part(f, figs.BALL, torso, core.vec3(0.0, 0.24, 0.0), core.vec3(0.39, 0.66, 0.27), one(), su.a)
+    part(f, figs.CYL, torso, core.vec3(0.0, 0.5, 0.0), core.vec3(0.13, 0.1, 0.13), one(), SKIN)
+    head = child(torso, core.vec3(0.0, 0.62, 0.01), qx(rr.head))
+    part(f, figs.BALL, head, core.vec3(0.0, 0.0, 0.0), core.vec3(0.27, 0.29, 0.275), one(), SKIN)
+    part(f, figs.BALL, head, core.vec3(0.0, 0.03, -0.03), core.vec3(0.285, 0.25, 0.27), one(), HAIR)
+    part(f, figs.CYL, head, core.vec3(0.0, -0.03, -0.14), core.vec3(0.09, 0.2, 0.09), qx(0.9), HAIR)
+    // the arms: sleeved upper arm, the elbow, the forearm and the hand
+    arm_l = child(torso, core.vec3(0.20, 0.44, 0.0), euler(rr.arm_lx, 0.0, rr.arm_lz))
+    limb(f, arm_l, 0.27, 0.072, SKIN)
+    part(f, figs.CYL, arm_l, core.vec3(0.0, -0.11, 0.0), core.vec3(0.2, 0.24, 0.2), one(), su.a)
+    elbow_l = child(arm_l, core.vec3(0.0, -0.27, 0.0), euler(rr.el_lx, 0.0, rr.el_lz))
+    limb(f, elbow_l, 0.26, 0.058, SKIN)
+    part(f, figs.BALL, elbow_l, core.vec3(0.0, -0.30, 0.0), core.vec3(0.156, 0.156, 0.156), one(), SKIN)
+    arm_r = child(torso, core.vec3(-0.20, 0.44, 0.0), euler(rr.arm_rx, 0.0, rr.arm_rz))
+    limb(f, arm_r, 0.27, 0.072, SKIN)
+    part(f, figs.CYL, arm_r, core.vec3(0.0, -0.11, 0.0), core.vec3(0.2, 0.24, 0.2), one(), su.a)
+    elbow_r = child(arm_r, core.vec3(0.0, -0.27, 0.0), euler(rr.el_rx, 0.0, rr.el_rz))
+    limb(f, elbow_r, 0.26, 0.058, SKIN)
+    part(f, figs.BALL, elbow_r, core.vec3(0.0, -0.30, 0.0), core.vec3(0.156, 0.156, 0.156), one(), SKIN)
+}

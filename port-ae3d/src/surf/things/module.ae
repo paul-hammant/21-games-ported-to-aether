@@ -1,0 +1,1371 @@
+// surf.things: everything on the wave and what it does to a ride: the
+// spawner (each kind's gap thinned by the ride's ramp and the section's
+// pressure), the shells, gates, pearls and pockets laid in runs, the barrels,
+// the sky hoops thrown along your own jump, and every meeting: the rocks,
+// surfers, jellies, sharks, logs and kelp (a hit, or a close call shaved
+// past), the close-out wall (carve out of its band or fly over it), the
+// rip's drag, the waterspout's pull, the hunter's lead, the reef kicker's
+// launch, the dolphins' breach, the gust of the gale. Pure.
+
+import std.list
+import kit.num
+import surf.swell
+import surf.beaches
+import surf.beaches (Beach, Section)
+import surf.game
+import surf.game (Ride, Thing, Barrel, Chain, Leg)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+
+const TAU = 6.2831853
+
+// ── The spawner ───────────────────────────────────────────────────────
+
+// How the hazards thicken: along a beach (0.55 at the start to 1.6 at the
+// end; endless with time), more on PRO.
+ramp_of(r: *Ride) -> float {
+    b = game.beach_of(r)
+    if b.endless {
+        p = 1.0
+        if r.pro { p = 1.5 }
+        return num.clamp(0.35 + r.t / 95.0, 0.35, 2.1) * p
+    }
+    p = 1.0
+    if r.pro { p = 1.35 }
+    return (0.55 + 1.05 * num.clamp(r.dist / num.most(1.0, b.len), 0.0, 1.0)) * p
+}
+
+// Metres between two of a hazard kind now (a huge number for none).
+gap(r: *Ride, kind: int) -> float {
+    b = game.beach_of(r)
+    h = 0.0
+    base = 0.0
+    if kind == game.ROCK {
+        h = beaches.haz(b, beaches.H_ROCK)
+        base = 105.0
+    } else if kind == game.SURFER {
+        h = beaches.haz(b, beaches.H_SURFER)
+        base = 150.0
+    } else if kind == game.JELLY {
+        h = beaches.haz(b, beaches.H_JELLY)
+        base = 130.0
+    } else if kind == game.SHARK {
+        h = beaches.haz(b, beaches.H_SHARK)
+        base = 340.0
+    } else if kind == game.LOG {
+        h = beaches.haz(b, beaches.H_LOG)
+        base = 96.0
+    } else if kind == game.KELP {
+        h = beaches.haz(b, beaches.H_KELP)
+        base = 120.0
+    } else if kind == game.DOLPHIN {
+        h = beaches.haz(b, beaches.H_DOLPHIN)
+        base = 210.0
+    } else if kind == game.RIP {
+        h = beaches.haz(b, beaches.H_RIP)
+        base = 260.0
+    } else if kind == game.SURGE {
+        h = beaches.haz(b, beaches.H_SURGE)
+        base = 330.0
+    } else if kind == game.HUNTER {
+        h = beaches.haz(b, beaches.H_HUNTER)
+        base = 165.0
+    } else if kind == game.RAMP {
+        h = beaches.haz(b, beaches.H_RAMP)
+        base = 92.0
+    } else if kind == game.SPOUT {
+        h = beaches.haz(b, beaches.H_SPOUT)
+        base = 300.0
+    }
+    if h <= 0.0 { return 1000000000.0 }
+    rr = ramp_of(r) * game.cur(r).haz
+    // the hunter does not come faster than its own pace
+    if kind == game.HUNTER { rr = num.least(1.0, rr) }
+    return base / h / rr
+}
+
+// A thing set down on the face at `fp`, `lift` over the water, at the
+// spawn line.
+place(r: *Ride, o: *Thing, fp: float, lift: float) {
+    o.fp = fp
+    o.lift = lift
+    o.x = swell.face_x(fp)
+    o.z = game.SPAWN_Z + game.rnd(r, -8.0, 8.0)
+    o.on = true
+    o.nm = false
+    o.used = false
+    o.done = false
+    o.miss = false
+    o.passed = false
+    o.drift = 0.0
+    o.dfp = 0.0
+    o.size = 1.0
+    o.y = game.wave_y_at(r, fp, o.z) + lift
+    o.ph = game.rnd(r, 0.0, TAU)
+}
+
+// The close-out: a wall over the face's upper or lower band, at the
+// spawn line; the first of a session is taught.
+spawn_surge(r: *Ride, high: int) -> *Thing {
+    o = game.grab(r, game.SURGE)
+    if o == null { return null }
+    hi = game.coin(r, 0.5)
+    if high == 1 { hi = true }
+    if high == 0 { hi = false }
+    if hi {
+        o.band0 = 0.36
+        o.band1 = 1.02
+    } else {
+        o.band0 = -0.02
+        o.band1 = 0.60
+    }
+    o.fp = -1.0
+    o.x = 0.0
+    o.lift = 0.0
+    o.r = 6.0
+    o.z = game.SPAWN_Z + game.rnd(r, -10.0, 10.0)
+    o.y = -0.15
+    o.on = true
+    o.nm = false
+    o.cov = false
+    o.late = false
+    o.ph = game.rnd(r, 0.0, TAU)
+    if !r.surge_taught {
+        r.surge_taught = true
+        game.banner(r, "CLOSE-OUT", "a wall of whitewater - CARVE out of it, or SPACE over it")
+        game.sound(r, "sting_set", 1.0)
+        game.flash(r, 0.1)
+    }
+    return o
+}
+
+// One of a hazard kind, as the original laid each.
+spawn_one(r: *Ride, kind: int) -> *Thing {
+    if kind == game.SURGE { return spawn_surge(r, -1) }
+    o = game.grab(r, kind)
+    if o == null { return null }
+    if kind == game.ROCK {
+        s = game.rnd(r, 0.85, 1.55)
+        place(r, o, game.rnd(r, 0.10, 0.72), -0.55 * s)
+        o.size = s
+        o.r = 1.5 * s
+    } else if kind == game.SURFER {
+        place(r, o, game.rnd(r, 0.35, 0.9), 0.05)
+        o.size = 1.15
+        o.r = 1.15
+        o.drift = game.rnd(r, -0.06, 0.06)
+        o.yaw = game.rnd(r, -0.3, 0.3)
+    } else if kind == game.JELLY {
+        place(r, o, game.rnd(r, 0.25, 0.85), game.rnd(r, 0.1, 1.4))
+        o.size = game.rnd(r, 0.8, 1.3)
+        o.r = 1.1
+        o.drift = game.rnd(r, -0.09, 0.09)
+    } else if kind == game.SHARK {
+        if game.live(r, game.SHARK) >= 2 { return null }
+        place(r, o, game.rnd(r, 0.15, 0.8), -0.3)
+        o.size = 1.2
+        o.r = 1.5
+        o.drift = game.rnd(r, 0.05, 0.12) * game.sign_coin(r)
+    } else if kind == game.LOG {
+        if game.live(r, game.LOG) >= 3 { return null }
+        place(r, o, game.rnd(r, 0.16, 0.82), -0.30)
+        s = game.rnd(r, 0.85, 1.25)
+        o.size = s
+        o.r = 1.7 * s
+        o.dfp = game.rnd(r, 0.045, 0.115) * game.sign_coin(r)
+        o.spin = game.rnd(r, 1.2, 2.6)
+        if o.dfp < 0.0 { o.spin = 0.0 - o.spin }
+        o.roll = 0.0
+    } else if kind == game.KELP {
+        place(r, o, game.rnd(r, 0.14, 0.78), -0.45)
+        s = game.rnd(r, 0.9, 1.35)
+        o.size = s
+        o.r = 1.5 * s
+        o.dfp = game.rnd(r, 0.02, 0.06) * game.sign_coin(r)
+        o.yaw = game.rnd(r, 0.0, TAU)
+    } else if kind == game.DOLPHIN {
+        if game.live(r, game.DOLPHIN) >= 3 { return null }
+        // a pod leaps out of the trough: low on the face, so you drop down the wall for them
+        place(r, o, game.rnd(r, 0.16, 0.40), 0.0)
+        o.size = game.rnd(r, 1.7, 2.3)
+        o.r = 2.0
+        o.jump = game.rnd(r, 0.4, 1.4)
+        o.period = game.rnd(r, 3.4, 4.6)
+        o.jt = 0.0
+        o.spin = game.sign_coin(r)
+    } else if kind == game.RIP {
+        if game.live(r, game.RIP) >= 3 { return null }
+        // a band of dirty water across the whole face: nothing to steer round, only to fight
+        place(r, o, 0.5, 0.0)
+        o.z = game.SPAWN_Z + game.rnd(r, 0.0, 30.0)
+        o.y = game.wave_y_at(r, 0.5, o.z)
+        o.len = game.rnd(r, 26.0, 46.0)
+        if r.pro { o.len = o.len * 1.15 }
+        o.r = 1.0
+    } else if kind == game.HUNTER {
+        if game.live(r, game.HUNTER) >= 1 { return null }
+        // it holds station ahead of the rider and homes its line toward his: the only answer is speed
+        place(r, o, num.clamp(r.fp + game.rnd(r, -0.1, 0.1), 0.2, 0.9), 0.1)
+        o.size = 2.0
+        o.r = 2.3
+        o.z = 30.0
+        o.lead = 30.0
+        o.gone = false
+        o.lunge = false
+        o.air_paid = false
+        game.banner(r, "HUNTER", "it follows your line - keep the PUMP down and out-swim it")
+        game.sound(r, "sting_rip", 1.0)
+        game.flash(r, 0.1)
+    } else if kind == game.RAMP {
+        place(r, o, game.rnd(r, 0.14, 0.5), -0.15)
+        o.size = 1.15
+        o.r = 2.0
+    } else if kind == game.SPOUT {
+        if game.live(r, game.SPOUT) >= 2 { return null }
+        // it stands on the face and wanders across it: a moving hole in the wall to cross
+        place(r, o, game.rnd(r, 0.44, 0.86), 0.0)
+        o.r = 2.0
+        o.dfp = game.rnd(r, 0.012, 0.038) * game.sign_coin(r)
+        o.yaw = game.rnd(r, 0.0, TAU)
+        if !r.spout_taught {
+            r.spout_taught = true
+            game.banner(r, "WATERSPOUT", "it PULLS you toward it - stay wide and cross fast")
+            game.sound(r, "sting_rip", 1.0)
+            game.flash(r, 0.08)
+        }
+    } else if kind == game.PEARL {
+        fp = num.clamp(r.fp + game.rnd(r, -0.16, 0.16), 0.2, 0.84)
+        place(r, o, fp, 1.25 * (1.0 - 0.7 * fp * fp))
+        o.z = game.SPAWN_Z + game.rnd(r, -4.0, 4.0)
+        o.y = game.wave_y_at(r, fp, o.z) + o.lift
+        o.r = 1.2
+        o.size = 1.15
+    }
+    return o
+}
+
+// A slalom of three or four ribbon gates up and down the face.
+spawn_gate_run(r: *Ride) {
+    if r.gates_left <= 0 { return }
+    n = num.least_int(r.gates_left, 3 + (game.rnd(r, 0.0, 2.0) as int))
+    fp0 = num.clamp(r.fp + game.rnd(r, -0.25, 0.25), 0.2, 0.9)
+    dir = game.sign_coin(r)
+    r.gates_left = r.gates_left - n
+    i = 0
+    while i < n {
+        o = game.grab(r, game.GATE)
+        if o == null {
+            r.gates_left = r.gates_left + n - i
+            return
+        }
+        fp = num.clamp(fp0 + dir * sin((i as float) * 1.15) * 0.34, 0.14, 0.88)
+        place(r, o, fp, 2.35 * (1.0 - 0.55 * fp))
+        o.z = game.SPAWN_Z + 20.0 + (i as float) * 26.0
+        o.y = game.wave_y_at(r, fp, o.z) + o.lift
+        o.r = 2.2
+        i = i + 1
+    }
+}
+
+// A drift of shells the water has collected: scattered up and down the face
+// in clumps, lying on the water (their lift shrinks toward the lip).
+spawn_shell_run(r: *Ride, z_base: float) {
+    if r.shells_left <= 0 { return }
+    n = num.least_int(r.shells_left, 4 + (game.rnd(r, 0.0, 3.0) as int))
+    fp0 = num.clamp(r.fp + game.rnd(r, -0.22, 0.22), 0.18, 0.9)
+    dir = game.sign_coin(r)
+    z0 = z_base
+    if z0 < 0.0 { z0 = game.SPAWN_Z }
+    r.shells_left = r.shells_left - n
+    wob = game.rnd(r, 0.0, TAU)
+    i = 0
+    z = z0
+    while i < n {
+        o = game.grab(r, game.SHELL)
+        if o == null {
+            r.shells_left = r.shells_left + n - i
+            return
+        }
+        wob = wob + game.rnd(r, 0.7, 1.5)
+        scatter = sin(wob) * 0.17 + game.rnd(r, -0.06, 0.06)
+        fp = num.clamp(fp0 + dir * ((i as float) - (n as float) / 2.0) * 0.13 + scatter, 0.12, 0.84)
+        lift = (0.85 + sin((i as float) * 0.9) * 0.3 + game.rnd(r, 0.0, 0.5)) * (1.0 - 0.75 * fp * fp)
+        place(r, o, fp, lift)
+        o.z = z
+        z = z + game.rnd(r, 7.4, 10.6)
+        o.y = game.wave_y_at(r, fp, o.z) + lift
+        o.r = 1.25
+        i = i + 1
+    }
+}
+
+spawn_barrel(r: *Ride) {
+    b = heap.new(Barrel)
+    b.z = game.SPAWN_Z + 30.0
+    b.len = game.rnd(r, 30.0, 46.0)
+    b.str = num.clamp(game.beach_of(r).curl * game.rnd(r, 0.8, 1.05), 0.4, 1.4)
+    list.add_raw(r.barrels, b as ptr)
+    if game.barrel_count(r) > 10 { list.remove(r.barrels, 0) }
+}
+
+// A chain of sky hoops along the arc the rider is about to fly: the world
+// scrolls at his speed, so a hoop `spd * t` ahead at the jump's height at t
+// arrives exactly t seconds from now. Every hoop is reachable: they are the
+// shape of his own jump drawn in the air.
+spawn_hoops(r: *Ride, vy0: float) {
+    b = game.beach_of(r)
+    if b.hoops <= 0 || r.hoop_cd > 0.0 || r.mode != game.PLAY { return }
+    r.hoop_cd = 4.6
+    spd = num.most(9.0, r.spd)
+    air_t = num.clamp(2.0 * vy0 / game.GRAVITY, 0.7, 2.2)
+    n = num.clamp_int(b.hoops, 2, 6)
+    r.chain_id = r.chain_id + 1
+    x0 = game.surfer_x(r)
+    y0 = r.y + 1.1
+    made = 0
+    i = 0
+    while i < n {
+        u = 0.5
+        if n > 1 { u = (i as float) / ((n - 1) as float) }
+        t = air_t * (0.26 + 0.62 * u)
+        o = game.grab(r, game.HOOP)
+        if o == null { break }
+        o.z = spd * t
+        o.x = x0 - 0.85
+        if i % 2 == 1 { o.x = x0 + 0.85 }
+        o.y = y0 + vy0 * t - 10.5 * t * t
+        o.fp = -1.0
+        o.lift = 0.0
+        o.drift = 0.0
+        o.dfp = 0.0
+        o.on = true
+        o.done = false
+        o.miss = false
+        o.chain = r.chain_id
+        o.r = 2.0
+        o.roll = game.rnd(r, -0.25, 0.25)
+        o.ph = game.rnd(r, 0.0, TAU)
+        made = made + 1
+        i = i + 1
+    }
+    if made > 0 {
+        c = heap.new(Chain)
+        c.id = r.chain_id
+        c.total = made
+        c.left = made
+        list.add_raw(r.chains, c as ptr)
+        game.sound(r, "whoosh", 0.5)
+        if !r.hoop_taught {
+            r.hoop_taught = true
+            game.banner(r, "SKY HOOPS", "fly through every ring - clear the chain for a bonus")
+        }
+    }
+}
+
+// The spawner for `d` metres ridden.
+spawning(r: *Ride, d: float) {
+    b = game.beach_of(r)
+    kind = 0
+    while kind <= game.SPOUT {
+        a = game.acc(r, kind) + d / gap(r, kind)
+        while a >= 1.0 {
+            a = a - 1.0
+            _o = spawn_one(r, kind)
+        }
+        game.set_acc(r, kind, a)
+        kind = kind + 1
+    }
+    // pearls are rare on purpose: one every quarter of the ride
+    if r.pearls_left > 0 {
+        per = 150.0
+        if !b.endless {
+            np = b.pearls
+            if np <= 0 { np = 3 }
+            per = b.len / (np as float)
+        }
+        a = game.acc(r, game.PEARL) + d / per
+        while a >= 1.0 && r.pearls_left > 0 {
+            a = a - 1.0
+            r.pearls_left = r.pearls_left - 1
+            if spawn_one(r, game.PEARL) != null {
+                game.banner(r, "PEARL", "something glowing in the set")
+                game.sound(r, "bell", 1180.0)
+            } else {
+                r.pearls_left = r.pearls_left + 1
+            }
+        }
+        game.set_acc(r, game.PEARL, a)
+    }
+    if r.gates_left > 0 {
+        len = b.len
+        if len <= 0.0 { len = 1800.0 }
+        per = num.most(120.0, len / num.most(3.0, (num.ceil_int((r.gates_left as float) / 4.0)) as float))
+        a = game.acc(r, game.GATE) + d / per
+        while a >= 1.0 && r.gates_left > 0 {
+            a = a - 1.0
+            spawn_gate_run(r)
+        }
+        game.set_acc(r, game.GATE, a)
+    }
+    if r.shells_left > 0 {
+        sh = game.cur(r).shell
+        each = num.most(38.0, (b.len - 160.0) / num.most(1.0, num.ceil_int((b.shells as float) / 5.0) as float))
+        if b.endless { each = 38.0 }
+        a = game.acc(r, game.SHELL) + d / (each / sh)
+        while a >= 1.0 && r.shells_left > 0 {
+            a = a - 1.0
+            spawn_shell_run(r, -1.0)
+        }
+        game.set_acc(r, game.SHELL, a)
+    }
+    // barrels peel more often on a hollow wave
+    a = game.acc(r, game.POCKET) + d / (300.0 / num.clamp(b.curl, 0.3, 2.0))
+    while a >= 1.0 {
+        a = a - 1.0
+        spawn_barrel(r)
+    }
+    game.set_acc(r, game.POCKET, a)
+}
+
+// Everything slides `d` metres toward the rider (and past him); drifting
+// things drift; what is far behind is let go.
+scroll(r: *Ride, d: float) {
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind != game.POCKET {
+            o.z = o.z - d
+            if o.drift != 0.0 { o.x = o.x + o.drift * d * 2.2 }
+            if o.dfp != 0.0 {
+                o.fp = num.clamp(o.fp + o.dfp * d * 0.055, 0.08, 0.96)
+                o.x = swell.face_x(o.fp)
+            }
+            if o.z < game.KILL_Z { o.on = false }
+        }
+        k = k + 1
+    }
+    i = game.barrel_count(r) - 1
+    while i >= 0 {
+        br = game.barrel_at(r, i)
+        br.z = br.z - d
+        if br.z < -140.0 { list.remove(r.barrels, i) }
+        i = i - 1
+    }
+}
+
+// The water under each thing now (the swell moves under it), the dolphins'
+// breaching cycles: once a frame of real time `dt`.
+settle(r: *Ride, dt: float) {
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on {
+            if o.fp >= 0.0 && o.kind != game.HUNTER && o.kind != game.POCKET { o.y = game.wave_y_at(r, o.fp, o.z) + o.lift }
+            if o.kind == game.DOLPHIN {
+                o.jt = o.jt + dt
+                if o.jt > o.period { o.jt = o.jt - o.period }
+            }
+            if o.kind == game.LOG { o.roll = o.roll + dt * o.spin }
+        }
+        k = k + 1
+    }
+}
+
+// How high a dolphin is over the water now: breaching for 1.8 s of its
+// cycle, idling just under the surface the rest.
+dolphin_lift(o: *Thing) -> float {
+    u = (o.jt - o.jump) / 1.8
+    if u > 0.0 && u < 1.0 { return sin(u * 3.14159265) * 5.6 }
+    return -9.0
+}
+
+// ── Meetings ──────────────────────────────────────────────────────────
+
+near_miss(r: *Ride, o: *Thing) {
+    o.nm = true
+    r.near_misses = r.near_misses + 1
+    p = game.pts((50.0 + r.spd * 1.5) * (r.combo as float) * game.emul(r))
+    game.add_score(r, p)
+    game.add_fever(r, 15.0)
+    game.pop(r, "CLOSE CALL +${p}", game.C_GOLD)
+    px = game.surfer_x(r)
+    side = 1.2
+    if o.x < px { side = -1.2 }
+    game.burst(r, "spark", px + side, r.y + 0.5, o.z, 14.0)
+    game.shake(r, 0.16)
+    game.flash(r, 0.07)
+    game.sound(r, "ping", 1.0)
+    game.stop(r, 0.035)
+}
+
+// Kelp: no wipeout, but speed, combo and fever go, and the whitewater jumps
+// up the face; a second within nine seconds takes the board.
+tangle(r: *Ride, o: *Thing) {
+    r.tangle = 1.6
+    r.spd = r.spd * 0.62
+    lost = r.combo > 1
+    r.combo = 1
+    r.combo_t = 0.0
+    r.fever = num.most(0.0, r.fever - 26.0)
+    if r.fever_t > 0.0 { r.fever_t = num.most(0.0, r.fever_t - 3.0) }
+    game.burst(r, "kelp", o.x, o.y + 0.6, o.z, 34.0)
+    r.wall_fp = num.least(0.86, r.wall_fp + 0.22)
+    game.shake(r, 0.35)
+    game.flash(r, 0.08)
+    game.sound(r, "thud", 0.6)
+    game.stop(r, 0.05)
+    again = r.t - r.kelp_t < 9.0
+    if again { game.wipe_out(r, "the kelp swallowed your board") }
+    r.kelp_t = r.t
+    if lost { game.pop(r, "TANGLED - combo gone", game.C_KELP) } else { game.pop(r, "TANGLED - lost speed", game.C_KELP) }
+    if again { game.banner(r, "IN THE KELP", "AGAIN - the kelp is closing") } else { game.banner(r, "IN THE KELP", "speed gone - climb the face NOW") }
+}
+
+// Off the lip: into the air with the speed and the height on the face.
+launch(r: *Ride) {
+    if r.air || r.wipe > 0.0 || r.tube { return }
+    r.air = true
+    r.air_t = 0.0
+    r.vy = 8.4 + r.spd * 0.20 + num.most(0.0, r.fp - 0.24) * 7.6
+    r.spin = 0.0
+    r.flip = 0.0
+    r.spinv = 0.0
+    r.flipv = 0.0
+    r.grab = 0.0
+    px = game.surfer_x(r)
+    game.burst(r, "spray", px, r.y, 0.0, 30.0)
+    game.shake(r, 0.18)
+    game.sound(r, "whoosh", 0.9)
+    spawn_hoops(r, r.vy)
+}
+
+hit_ramp(r: *Ride, o: *Thing) {
+    o.used = true
+    r.ramps = r.ramps + 1
+    launch(r)
+    r.vy = num.most(r.vy, 11.5 + r.spd * 0.24)
+    r.ramp_t = 2.6
+    p = game.pts(240.0 * (r.combo as float) * game.emul(r))
+    game.add_score(r, p)
+    game.add_fever(r, 16.0)
+    game.burst(r, "cyan", o.x, o.y + 1.2, o.z, 30.0)
+    game.burst(r, "gold", game.surfer_x(r), r.y, 0.0, 22.0)
+    game.pop(r, "KICKER  +${p}", 0x8ff4ff)
+    game.banner(r, "REEF KICKER", "free air - tricks pay DOUBLE for a moment")
+    game.sound(r, "whoosh", 1.0)
+    game.sound(r, "chime", 2.0)
+    game.sound(r, "cheer", 0.5)
+    game.shake(r, 0.34)
+    game.flash(r, 0.12)
+    game.stop(r, 0.045)
+}
+
+hit_reason(kind: int) -> string {
+    if kind == game.SHARK { return "something big down there" }
+    if kind == game.JELLY { return "stung" }
+    if kind == game.SURFER { return "you clipped another surfer" }
+    if kind == game.LOG { return "driftwood - instant wipeout" }
+    return "rock"
+}
+
+// The hits, the close calls, the close-out, the shells: once a frame.
+hits(r: *Ride, dt: float) {
+    px = game.surfer_x(r)
+    py = r.y
+    if r.inv > 0.0 || r.wipe > 0.0 { return }
+    // the kicker: the one hazard you want to hit
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.RAMP && !o.used && !r.air && !r.tube && num.abs(o.z) <= 2.4 {
+            if num.abs(o.x - px) < 2.5 && (o.y - py) < 2.4 {
+                hit_ramp(r, o)
+                break
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        hazard = o.kind == game.ROCK || o.kind == game.SURFER || o.kind == game.JELLY || o.kind == game.SHARK || o.kind == game.LOG || o.kind == game.KELP
+        if o.on && hazard && num.abs(o.z) <= 2.4 {
+            dx = o.x - px
+            dy = o.y - py
+            if o.kind == game.KELP {
+                hk = (dx * dx) / ((o.r + 0.5) * (o.r + 0.5)) + (dy * dy * 0.5) / ((o.r + 1.0) * (o.r + 1.0)) < 1.0
+                if hk && r.tangle <= 0.0 {
+                    o.on = false
+                    tangle(r, o)
+                }
+            } else {
+                rx = o.r
+                if o.kind == game.LOG { rx = o.r * 0.55 }
+                hit = (dx * dx) / (rx * rx) + (dy * dy * 0.7) / ((o.r + 0.55) * (o.r + 0.55)) < 1.0
+                if !hit && !o.nm && num.abs(o.z) < 1.4 {
+                    g = sqrt((dx * dx) / ((rx + 3.6) * (rx + 3.6)) + (dy * dy) / ((o.r + 3.4) * (o.r + 3.4)))
+                    if g < 1.0 { near_miss(r, o) }
+                }
+                if hit {
+                    o.on = false
+                    game.wipe_out(r, hit_reason(o.kind))
+                    if o.kind == game.LOG { game.burst(r, "wood", o.x, o.y, 0.0, 26.0) }
+                    return
+                }
+            }
+        }
+        k = k + 1
+    }
+    // the close-out: a wall, not a point; get out of its band or fly over it
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.SURGE && num.abs(o.z) <= 10.0 {
+            in_band = r.fp > o.band0 - 0.05 && r.fp < o.band1 + 0.05
+            if o.z > 3.6 {
+                if in_band && !r.air && o.z < 9.0 { o.late = true }
+            } else {
+                if in_band && !r.air { o.cov = true }
+                clear = r.air || (py - game.wave_y(r, r.fp)) > 3.0
+                if in_band && !clear {
+                    o.on = false
+                    game.burst(r, "splash", px, game.wave_y(r, r.fp), 0.0, 90.0)
+                    game.wipe_out(r, "the close-out swallowed you")
+                    return
+                }
+                if !o.nm && num.abs(o.z) < 2.8 {
+                    o.nm = true
+                    if !o.cov {
+                        game.pop(r, "WALL MISSED - no pay", game.C_PALE)
+                    } else {
+                        late = 1.0
+                        if o.late { late = 1.5 }
+                        base = 260.0
+                        if clear { base = 420.0 }
+                        p = game.pts(base * late * (r.combo as float) * game.emul(r))
+                        game.add_score(r, p)
+                        r.surges = r.surges + 1
+                        game.add_fever(r, 26.0)
+                        r.near_misses = r.near_misses + 1
+                        word = "SHAVED IT +"
+                        if o.late { word = "LAST-SECOND CARVE +" }
+                        if clear { word = "AIR DODGE +" }
+                        game.pop(r, "${word}${p}", game.C_CYAN)
+                        game.burst(r, "spray", px, r.y + 0.5, 0.0, 22.0)
+                        game.shake(r, 0.2)
+                        game.flash(r, 0.08)
+                        game.sound(r, "whoosh", 1.0)
+                        game.sound(r, "ping", 1.0)
+                        game.stop(r, 0.04)
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    // shells: a gentle magnet, then the pickup
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.SHELL {
+            dx = o.x - px
+            dy = o.y - (py + 0.7)
+            d2 = dx * dx + dy * dy
+            if num.abs(o.z) < 14.0 && d2 < 26.0 && o.z > -2.0 {
+                m = num.clamp(dt * 3.2, 0.0, 0.4)
+                o.x = o.x - dx * m
+                o.lift = o.lift - dy * m * 0.6
+            }
+            if num.abs(o.z) <= 2.2 && d2 < 3.4 {
+                o.on = false
+                r.shells_got = r.shells_got + 1
+                p = game.pts(60.0 * (r.combo as float) * game.emul(r))
+                game.add_score(r, p)
+                game.combo_up(r, 3.2)
+                game.burst(r, "gold", o.x, o.y, o.z, 22.0)
+                game.add_fever(r, 7.0)
+                game.pop(r, "+${p}", game.C_SHELL)
+                game.flash(r, 0.06)
+                game.sound(r, "bell", 660.0 + (num.least_int(6, r.combo) as float) * 90.0)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// Pearls: picked up like shells, worth a fortune, and PEARL RUSH (triple
+// points, the fever pinned) for ten seconds.
+pearls(r: *Ride, dt: float) {
+    px = game.surfer_x(r)
+    py = r.y
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.PEARL {
+            dx = o.x - px
+            dy = o.y - (py + 0.7)
+            d2 = dx * dx + dy * dy
+            if num.abs(o.z) < 16.0 && d2 < 30.0 && o.z > -2.0 {
+                m = num.clamp(dt * 3.6, 0.0, 0.4)
+                o.x = o.x - dx * m
+                o.lift = o.lift - dy * m * 0.6
+            }
+            if num.abs(o.z) <= 2.4 && d2 < 6.0 { grab_pearl(r, o) }
+        }
+        k = k + 1
+    }
+}
+
+grab_pearl(r: *Ride, o: *Thing) {
+    r.pearls_got = r.pearls_got + 1
+    r.pearl_t = game.PEARL_TIME
+    r.fever = 100.0
+    if r.fever_t <= 0.0 {
+        r.fever_t = game.FEVER_TIME
+        game.sound(r, "fever_on", 1.0)
+    }
+    p = game.pts(900.0 * num.least(r.mul, 4.0))
+    game.add_score(r, p)
+    o.on = false
+    game.burst(r, "pearl", o.x, o.y, o.z, 40.0)
+    game.flash(r, 0.24)
+    game.shake(r, 0.3)
+    game.stop(r, 0.06)
+    game.pop(r, "PEARL  +${p}", game.C_PINK)
+    game.banner(r, "PEARL RUSH", "TRIPLE POINTS - the wave is yours")
+    game.sound(r, "chime", 4.0)
+    game.sound(r, "sting_pearl", 1.0)
+    game.sound(r, "cheer", 0.7)
+}
+
+// Gates (threaded or broken as they pass) and dolphins (hit in the air for
+// a big pay, or ridden off for free air): checked even while invulnerable.
+gates(r: *Ride) {
+    px = game.surfer_x(r)
+    py = r.y
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.GATE && !o.done && !o.miss && o.z <= 2.6 && o.z >= -2.6 {
+            dy = (o.y - 2.35) - (py + 0.75)
+            dx = o.x - px
+            if num.abs(dx) < 1.9 && dy > -2.0 && dy < 2.0 { thread_gate(r, o) } else { break_gate(r, o) }
+        }
+        if o.on && o.kind == game.DOLPHIN && !o.used {
+            lift = dolphin_lift(o)
+            if lift >= 0.6 {
+                dx = o.x - px
+                dy = o.y + lift - (py + 0.5)
+                if dx * dx + o.z * o.z < 7.5 && num.abs(dy) < 3.2 { dolphin_hit(r, o, r.air) }
+            }
+        }
+        k = k + 1
+    }
+}
+
+thread_gate(r: *Ride, o: *Thing) {
+    o.done = true
+    r.gates = r.gates + 1
+    r.gate_streak = r.gate_streak + 1
+    if r.gate_streak > r.gate_best { r.gate_best = r.gate_streak }
+    p = game.pts((170.0 + 90.0 * (num.least_int(6, r.gate_streak) as float)) * (r.combo as float) * game.emul(r))
+    game.add_score(r, p)
+    game.burst(r, "cyan", o.x, o.y, o.z, 22.0)
+    game.add_fever(r, 11.0)
+    colour = game.C_CYAN
+    if r.gate_streak >= 3 { colour = game.C_MINT }
+    game.pop(r, "GATE x${r.gate_streak}  +${p}", colour)
+    if r.gate_streak >= 3 {
+        game.banner(r, "LINE x${r.gate_streak}", "thread them all - no misses")
+        game.flash(r, 0.1)
+        game.sound(r, "chime", (num.least_int(3, r.gate_streak - 2)) as float)
+    } else {
+        game.sound(r, "ping", 1.0)
+    }
+    game.flash(r, 0.05)
+}
+
+break_gate(r: *Ride, o: *Thing) {
+    o.miss = true
+    if r.gate_streak >= 2 { game.pop(r, "LINE BROKEN", game.C_RED) }
+    r.gate_streak = 0
+    game.sound(r, "bell", 240.0)
+}
+
+dolphin_hit(r: *Ride, o: *Thing, air: bool) {
+    o.used = true
+    r.dolphins = r.dolphins + 1
+    base = 240.0
+    if air { base = 700.0 }
+    p = game.pts(base * (r.combo as float) * game.emul(r))
+    game.add_score(r, p)
+    f = 14.0
+    if air { f = 30.0 }
+    game.add_fever(r, f)
+    py = num.most(o.y, game.wave_y_at(r, o.fp, o.z) + 1.0)
+    game.burst(r, "splash", o.x, py, o.z, 30.0)
+    game.burst(r, "gold", o.x, py + 0.6, o.z, 22.0)
+    if air {
+        game.pop(r, "DOLPHIN HIT  +${p}", 0xbff4ff)
+        game.banner(r, "DOLPHIN HIT", "+${p} - you jumped with them")
+        game.combo_up(r, 3.4)
+    } else {
+        game.pop(r, "DOLPHIN LAUNCH  +${p}", 0xbff4ff)
+        game.banner(r, "DOLPHIN LAUNCH", "+${p} - free air")
+    }
+    game.sound(r, "chime", 2.0)
+    game.sound(r, "cheer", 0.6)
+    game.flash(r, 0.16)
+    game.shake(r, 0.3)
+}
+
+// The hoops: threaded when the rider flies through one (inside 2.1 m of its
+// middle), let go behind him; a chain cleared pays the AIR GAUNTLET.
+hoops(r: *Ride, dt: float) {
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.HOOP {
+            if o.z < -3.2 {
+                o.on = false
+                resolve_hoop(r, o, false)
+            } else if r.air && o.z <= 3.0 {
+                dx = o.x - game.surfer_x(r)
+                dy = o.y - (r.y + 0.75)
+                if dx * dx + dy * dy < 4.6 { thread_hoop(r, o) }
+            }
+        }
+        k = k + 1
+    }
+    if r.hoop_cd > 0.0 { r.hoop_cd = r.hoop_cd - dt }
+}
+
+thread_hoop(r: *Ride, o: *Thing) {
+    o.done = true
+    o.on = false
+    r.hoops = r.hoops + 1
+    p = game.pts(110.0 * (r.combo as float) * game.emul(r))
+    game.add_score(r, p)
+    game.combo_up(r, 3.4)
+    game.add_fever(r, 10.0)
+    game.pop(r, "HOOP +${p}", game.C_CYAN)
+    game.burst(r, "cyan", o.x, o.y, o.z, 22.0)
+    game.flash(r, 0.06)
+    game.shake(r, 0.14)
+    game.sound(r, "bell", 720.0 + (num.least_int(8, r.combo) as float) * 80.0)
+    resolve_hoop(r, o, true)
+}
+
+resolve_hoop(r: *Ride, o: *Thing, threaded: bool) {
+    c = game.find_chain(r, o.chain)
+    if c == null { return }
+    if threaded { c.got = c.got + 1 }
+    c.left = c.left - 1
+    if c.left > 0 { return }
+    k = 0
+    while k < game.chain_count(r) {
+        if game.chain_at(r, k) == c {
+            list.remove(r.chains, k)
+            break
+        }
+        k = k + 1
+    }
+    if c.got >= c.total {
+        p = game.pts((200.0 + 120.0 * (c.total as float)) * r.mul)
+        game.add_score(r, p)
+        game.add_fever(r, 30.0)
+        game.banner(r, "AIR GAUNTLET", "all ${c.total} hoops - +${num.thousands(p)}")
+        game.pop(r, "GAUNTLET CLEAR +${num.thousands(p)}", game.C_CYAN)
+        game.burst(r, "cyan", game.surfer_x(r), r.y + 1.2, 0.0, 34.0)
+        game.shake(r, 0.3)
+        game.flash(r, 0.14)
+        game.sound(r, "cheer", 0.85)
+        game.sound(r, "chime", 3.0)
+        game.stop(r, 0.05)
+    } else if c.got > 0 {
+        game.pop(r, "${c.got}/${c.total} HOOPS", 0xcfe9f4)
+    }
+}
+
+// The rip: a zone, not a hitbox. Inside its band the current drags you down
+// the wall and eats your speed; carve up to fight it and get out the far
+// side for a bonus. Sit in it and it takes you.
+rips(r: *Ride, dt: float) {
+    inr = null as *Thing
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.RIP {
+            h = o.len * 0.5
+            if o.z < h && o.z > 0.0 - h {
+                inr = o
+                break
+            }
+        }
+        k = k + 1
+    }
+    if inr == null {
+        if r.rip_in != null {
+            if r.rip_hold > 0.75 {
+                r.rips_escaped = r.rips_escaped + 1
+                p = game.pts(700.0 * (r.combo as float) * game.emul(r))
+                game.add_score(r, p)
+                game.pop(r, "ESCAPED THE RIP  +${p}", 0xbff4ff)
+                game.sound(r, "chime", 1.0)
+                game.sound(r, "sting_ripout", 1.0)
+                game.add_fever(r, 14.0)
+                game.flash(r, 0.12)
+                game.combo_up(r, 3.2)
+            }
+            r.rip_in = null
+            r.rip_hold = 0.0
+        }
+        return
+    }
+    if r.rip_in != inr as ptr {
+        r.rip_hold = 0.0
+        game.sound(r, "splash", 0.55)
+        game.sound(r, "sting_rip", 1.0)
+        game.shake(r, 0.22)
+        game.flash(r, 0.1)
+    }
+    r.rip_in = inr as ptr
+    r.rip_hold = r.rip_hold + dt
+    ease = smooth(0.0, 1.0, r.rip_hold)
+    pull = 0.18 + 0.28 * ease * num.clamp(r.rip_hold, 0.0, 2.2)
+    air_k = 1.0
+    if r.air { air_k = 0.2 }
+    r.fp = num.clamp(r.fp - pull * dt * air_k, 0.05, 1.0)
+    r.spd = r.spd * (1.0 - 0.42 * dt)
+    r.wall_fp = num.least(0.9, r.wall_fp + 0.13 * ease * dt)
+    r.tangle = num.most(r.tangle, 0.12)
+    game.shake(r, 0.035)
+    if r.rip_hold > 2.9 || (!r.air && r.fp < 0.09 && r.rip_hold > 1.9) {
+        r.rip_in = null
+        game.wipe_out(r, "the rip dragged you under")
+    }
+}
+
+smooth(a: float, b: float, x: float) -> float {
+    t = num.clamp((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+// The waterspout: a 26 m suction field. Inside it your line is dragged
+// toward the funnel's and your speed eaten; inside 2.7 m it takes the board.
+// Crossing one clean pays SPOUT PASSED.
+spouts(r: *Ride, dt: float) {
+    pull = 0.0
+    nearest = 0.0
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.SPOUT {
+            if !o.passed && o.z < -3.0 {
+                o.passed = true
+                o.on = false
+                r.spouts = r.spouts + 1
+                p = game.pts(150.0 * r.mul)
+                game.add_score(r, p)
+                game.add_fever(r, 9.0)
+                game.pop(r, "SPOUT PASSED +${p}", 0xbff0ff)
+                game.sound(r, "ping", 1.0)
+            } else if o.z >= -8.0 && o.z <= 70.0 {
+                dx = o.x - game.surfer_x(r)
+                dz = o.z * 0.85
+                d = sqrt(dx * dx + dz * dz)
+                if d <= 26.0 {
+                    s = 1.0 - d / 26.0
+                    if nearest == 0.0 || d < nearest { nearest = d }
+                    if !r.air && r.wipe <= 0.0 && !r.tube {
+                        if s > pull { pull = s }
+                        r.fpv = r.fpv + num.clamp(o.fp - r.fp, -0.5, 0.5) * 5.4 * s * dt
+                        r.spd = num.most(5.0, r.spd - s * 3.2 * dt)
+                        if d < 2.7 {
+                            o.on = false
+                            game.burst(r, "splash", o.x, game.wave_y_at(r, o.fp, o.z), o.z, 90.0)
+                            game.wipe_out(r, "a waterspout took the board")
+                            r.spout_pull = 0.0
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    r.spout_pull = pull
+    r.spout_near = nearest
+}
+
+// The hunter holds station ahead at a lead your speed opens or closes.
+// Out-swim it past 52 m and it gives up for a pay; let it close and it lunges.
+hunters(r: *Ride, dt: float) {
+    b = game.beach_of(r)
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.HUNTER {
+            if o.gone {
+                o.lead = o.lead + 26.0 * dt
+                if o.lead > 110.0 { o.on = false }
+                o.z = o.lead
+                o.fp = num.clamp(o.fp, 0.1, 0.95)
+                o.x = swell.face_x(o.fp)
+                o.y = game.wave_y_at(r, o.fp, o.z) + 0.1
+            } else {
+                o.lead = num.clamp(o.lead + num.clamp((r.spd - b.speed) * 3.1, -12.0, 14.0) * dt, 1.2, 120.0)
+                o.fp = o.fp + num.clamp(r.fp - o.fp, -1.0, 1.0) * num.clamp(dt * 0.5, 0.0, 0.035)
+                o.z = o.lead
+                o.x = swell.face_x(o.fp)
+                o.y = game.wave_y_at(r, o.fp, o.z) + 0.1
+                if o.lead > 52.0 {
+                    o.gone = true
+                    r.hunters = r.hunters + 1
+                    p = game.pts(900.0 * (r.combo as float) * game.emul(r))
+                    game.add_score(r, p)
+                    game.add_fever(r, 30.0)
+                    game.pop(r, "OUTSWAM THE HUNTER  +${p}", game.C_MINT)
+                    game.banner(r, "OUT-SWAM IT", "+${p} - speed is the only defence")
+                    game.sound(r, "cheer", 0.85)
+                    game.sound(r, "chime", 3.0)
+                    game.flash(r, 0.14)
+                } else {
+                    near = o.lead < 9.0
+                    if near != o.lunge {
+                        o.lunge = near
+                        if near {
+                            game.sound(r, "sting_rip", 1.0)
+                            game.shake(r, 0.3)
+                        }
+                    }
+                    if near {
+                        game.shake(r, 0.05)
+                        dx = o.x - game.surfer_x(r)
+                        over = (r.y - game.wave_y(r, r.fp)) > 2.6
+                        if o.lead < 3.4 && num.abs(dx) < 2.4 && !over && !r.tube && !r.air {
+                            o.on = false
+                            game.burst(r, "splash", game.surfer_x(r), r.y, 0.0, 90.0)
+                            game.wipe_out(r, "the hunter caught your line")
+                            return
+                        }
+                        if !o.air_paid && over && o.lead < 8.0 {
+                            o.air_paid = true
+                            p = game.pts(520.0 * (r.combo as float) * game.emul(r))
+                            game.add_score(r, p)
+                            r.hunters = r.hunters + 1
+                            game.pop(r, "AIR OVER THE HUNTER  +${p}", game.C_GOLD)
+                            game.sound(r, "chime", 2.0)
+                            game.add_fever(r, 22.0)
+                            game.flash(r, 0.1)
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+}
+
+// The pockets: a hoop of light on the face every six to nine seconds,
+// drifting up and down it as it comes; ride THROUGH it (on the water, within
+// 0.185 of its place) to fill the FLOW meter. Five in a row is the ZONE.
+pockets(r: *Ride, dt: float) {
+    b = game.beach_of(r)
+    k = 0
+    while k < game.thing_count(r) {
+        o = game.thing_at(r, k)
+        if o.on && o.kind == game.POCKET {
+            o.age = o.age + dt
+            o.z = o.z - r.spd * dt
+            o.fp = num.clamp(o.fp + o.drift * dt, 0.16, 0.94)
+            if o.fp <= 0.16 || o.fp >= 0.94 { o.drift = 0.0 - o.drift }
+            o.x = swell.face_x(o.fp)
+            o.y = game.wave_y_at(r, o.fp, o.z) + 1.15
+            if !o.hit && o.z < 1.4 {
+                if !r.air && r.wipe <= 0.0 && num.abs(r.fp - o.fp) < 0.185 {
+                    pocket_hit(r, o)
+                } else if o.z < -1.0 {
+                    o.on = false
+                    if r.wipe <= 0.0 && !r.air {
+                        r.flow_streak = 0
+                        r.flow = num.most(0.0, r.flow - 9.0)
+                        game.pop(r, "MISSED THE POCKET", game.C_PALE)
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    if r.zone_t > 0.0 {
+        r.zone_t = r.zone_t - dt
+        r.flow = num.most(0.0, game.FLOW_MAX * r.zone_t / game.ZONE_TIME)
+        if r.zone_t <= 0.0 {
+            r.zone_t = 0.0
+            r.flow = 0.0
+            r.flow_streak = 0
+            game.banner(r, "THE ZONE FADES", "chain more pockets to get back in")
+            game.sound(r, "fever_off", 1.0)
+        }
+    } else if r.flow > 0.0 {
+        r.flow = num.most(0.0, r.flow - dt * 3.4)
+    }
+    if r.mode != game.PLAY { return }
+    r.pocket_cd = r.pocket_cd - dt
+    if r.pocket_cd <= 0.0 {
+        heat = 0.4
+        if b.len > 0.0 { heat = num.clamp(r.dist / b.len, 0.0, 1.0) }
+        r.pocket_cd = game.rnd(r, 6.2, 9.0) - heat * 1.8
+        spawn_pocket(r)
+    }
+}
+
+spawn_pocket(r: *Ride) -> *Thing {
+    o = game.grab(r, game.POCKET)
+    if o == null { return null }
+    b = game.beach_of(r)
+    o.on = true
+    o.hit = false
+    o.age = 0.0
+    o.ph = game.rnd(r, 0.0, TAU)
+    o.z = 138.0
+    o.fp = num.clamp(game.rnd(r, 0.34, 0.80), 0.2, 0.9)
+    heat = 0.4
+    if b.len > 0.0 { heat = num.clamp(r.dist / b.len, 0.0, 1.0) }
+    pro = 0.0
+    if r.pro { pro = 0.05 }
+    o.drift = (0.05 + 0.13 * heat + pro) * game.sign_coin(r)
+    o.x = swell.face_x(o.fp)
+    o.y = game.wave_y_at(r, o.fp, o.z) + 1.15
+    if !r.pocket_taught {
+        r.pocket_taught = true
+        game.banner(r, "THE POCKET", "carve up and down the face to ride THROUGH the hoop - flow pays")
+        game.sound(r, "sting_set", 1.0)
+        game.flash(r, 0.1)
+    }
+    return o
+}
+
+pocket_hit(r: *Ride, o: *Thing) {
+    o.hit = true
+    o.on = false
+    r.flow = num.least(game.FLOW_MAX, r.flow + 21.0)
+    r.pockets = r.pockets + 1
+    r.flow_streak = r.flow_streak + 1
+    if r.flow_streak > r.flow_best { r.flow_best = r.flow_streak }
+    p = game.pts((140.0 + 60.0 * (num.least_int(6, r.flow_streak) as float)) * game.smul(r))
+    game.add_score(r, p)
+    game.pop(r, "POCKET +${num.thousands(p)}", 0x8ff0ff)
+    game.add_fever(r, 9.0)
+    game.burst(r, "cyan", game.surfer_x(r), r.y + 1.2, 0.6, 30.0)
+    game.burst(r, "shock", game.surfer_x(r), game.wave_y(r, o.fp) + 1.2, 0.4, 1.0)
+    game.flash(r, 0.16)
+    game.shake(r, 0.26)
+    game.stop(r, 0.045)
+    game.sound(r, "bell", 760.0 + (num.least_int(7, r.flow_streak) as float) * 95.0)
+    if r.flow >= game.FLOW_MAX && r.zone_t <= 0.0 {
+        r.zone_t = game.ZONE_TIME
+        r.flow = game.FLOW_MAX
+        game.banner(r, "IN THE ZONE", "DOUBLE POINTS - hold the line")
+        game.sound(r, "cheer", 1.0)
+        game.sound(r, "chime", 3.0)
+        game.flash(r, 0.3)
+        game.shake(r, 0.5)
+    }
+}
+
+// The gale: a slow sway and gusts that snap on, up or down the face; the
+// first of each is said, and the streaks in the air lean with it.
+wind(r: *Ride, dt: float) {
+    w = game.beach_of(r).wind
+    if w <= 0.0 || r.mode != game.PLAY {
+        r.wind = 0.0
+        return
+    }
+    r.gust_t = r.gust_t + dt
+    r.gust = num.most(0.0, r.gust - dt * 1.4)
+    if r.gust_t > r.gust_next {
+        r.gust_t = 0.0
+        r.gust_next = game.rnd(r, 4.5, 9.0) / w
+        dir = game.sign_coin(r)
+        mag = game.rnd(r, 0.45, 1.0) * w
+        if dir > 0.0 {
+            game.banner(r, "GUST - IT LIFTS YOU", "ride it up to the lip, or brace")
+        } else {
+            game.banner(r, "GUST - IT BLOWS YOU DOWN", "brace - it pushes you into the whitewater")
+        }
+        r.gust = mag
+        r.gust_dir = dir
+        game.sound(r, "whoosh", 0.7 + mag * 0.5)
+        game.flash(r, 0.06)
+        game.shake(r, 0.12)
+    }
+    sway = sin(r.t * 0.43) * 0.30 + sin(r.t * 0.17 + 1.2) * 0.22
+    gd = r.gust_dir
+    if gd == 0.0 { gd = 1.0 }
+    r.wind = num.clamp(sway * w * 0.7 + r.gust * gd * 1.05, -1.6, 1.6)
+}
+
+// ── Sections ──────────────────────────────────────────────────────────
+
+// The run cut into named sections: a warm-up, the beach's own rhythms in a
+// shuffled order (one for each of its mechanics, then the bowl and the
+// pack), a sprint to the sand. Barrel Jam is jam after jam; the endless wave
+// keeps cycling.
+lay_sections(r: *Ride) {
+    b = game.beach_of(r)
+    total = b.len
+    if total <= 0.0 { total = 1600.0 }
+    mid = list.new()
+    if beaches.haz(b, beaches.H_RIP) > 0.0 { add_sec(mid, "rip") }
+    if b.gates > 0 && b.gates < 9000 { add_sec(mid, "peel") }
+    if beaches.haz(b, beaches.H_KELP) > 0.0 { add_sec(mid, "shoals") }
+    if beaches.haz(b, beaches.H_DOLPHIN) > 0.0 { add_sec(mid, "pods") }
+    if beaches.haz(b, beaches.H_LOG) > 0.0 { add_sec(mid, "drift") }
+    if beaches.haz(b, beaches.H_RAMP) > 0.0 { add_sec(mid, "kick") }
+    if beaches.haz(b, beaches.H_HUNTER) > 0.0 { add_sec(mid, "hunt") }
+    if b.hoops > 0 { add_sec(mid, "air") }
+    if beaches.haz(b, beaches.H_SPOUT) > 0.0 { add_sec(mid, "funnel") }
+    if b.wind > 0.0 { add_sec(mid, "gale") }
+    add_sec(mid, "bowl")
+    add_sec(mid, "pack")
+    // shuffled
+    i = list.size(mid) - 1
+    while i > 0 {
+        j = (game.rnd(r, 0.0, 1.0) * ((i + 1) as float)) as int
+        if j > i { j = i }
+        pa = list.get_raw(mid, i)
+        pc = list.get_raw(mid, j)
+        list.set(mid, i, pc)
+        list.set(mid, j, pa)
+        i = i - 1
+    }
+    seq = list.new()
+    if b.jam {
+        add_sec(seq, "warm")
+        add_sec(seq, "jam")
+        add_sec(seq, "bowl")
+        add_sec(seq, "jam")
+        add_sec(seq, "pack")
+        add_sec(seq, "jam")
+        add_sec(seq, "sprint")
+    } else {
+        add_sec(seq, "warm")
+        k = 0
+        while k < list.size(mid) {
+            list.add_raw(seq, list.get_raw(mid, k))
+            k = k + 1
+        }
+        add_sec(seq, "sprint")
+    }
+    if b.endless {
+        while list.size(seq) < 14 { list.add_raw(seq, list.get_raw(mid, (list.size(seq) - 1) % list.size(mid))) }
+    }
+    n = list.size(seq)
+    ws = calloc(n, 8) as float[]
+    sum = 0.0
+    k = 0
+    while k < n {
+        w = 0.72 + game.rnd(r, 0.0, 0.5)
+        if k == 0 { w = 0.17 }
+        if k == n - 1 && b.len > 0.0 { w = 0.19 }
+        ws[k] = w
+        sum = sum + w
+        k = k + 1
+    }
+    d = 0.0
+    list.clear(r.legs)
+    k = 0
+    while k < n {
+        l = heap.new(Leg)
+        l.sec = list.get_raw(seq, k)
+        l.d0 = d
+        l.d1 = d + total * ws[k] / sum
+        d = l.d1
+        sec = game.sec_of(l)
+        l.need = num.most_int(1, num.round((sec.need as float) * num.clamp((l.d1 - l.d0) / 430.0, 0.55, 1.6)))
+        l.text = "${beaches.verb(sec.obj)} ${l.need} ${beaches.noun(sec.obj, l.need)}"
+        list.add_raw(r.legs, l as ptr)
+        k = k + 1
+    }
+    free(ws as ptr)
+    list.free(mid)
+    list.free(seq)
+}
+
+add_sec(l: ptr, id: string) { list.add_raw(l, beaches.section_by(id) as ptr) }
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// The section at `dist` (the endless wave cycles its list).
+leg_at_dist(r: *Ride, dist: float) -> int {
+    n = game.leg_count(r)
+    if n == 0 { return 0 }
+    b = game.beach_of(r)
+    if b.endless {
+        unit = num.most(240.0, game.leg_at(r, 0).d1)
+        return ((dist / unit) as int) % n
+    }
+    k = 0
+    while k < n {
+        if dist < game.leg_at(r, k).d1 { return k }
+        k = k + 1
+    }
+    return n - 1
+}
+
+// A section entered: named, its line stocked (shells, gates, a bowl's double
+// barrel), its objective counted from here.
+enter(r: *Ride, i: int) {
+    if i < 0 || i >= game.leg_count(r) { return }
+    l = game.leg_at(r, i)
+    if i == r.leg && l.entered { return }
+    r.leg = i
+    l.entered = true
+    sec = game.sec_of(l)
+    l.base = game.tally(r, sec.obj)
+    l.got = 0
+    l.cleared = false
+    game.banner(r, sec.name, sec.sub)
+    game.sound(r, "chime", 2.0)
+    game.sound(r, "sting_section", 1.0)
+    game.flash(r, 0.09)
+    game.shake(r, 0.16)
+    if sec.id == "warm" || sec.id == "peel" || sec.id == "sprint" { r.shells_left = r.shells_left + 8 }
+    if sec.id == "peel" && game.beach_of(r).gates > 0 { r.gates_left = r.gates_left + 8 }
+    if sec.id == "bowl" {
+        spawn_barrel(r)
+        spawn_barrel(r)
+        if game.barrel_count(r) > 1 {
+            last = game.barrel_at(r, game.barrel_count(r) - 1)
+            last.z = last.z + 58.0
+            last.len = last.len * 1.25
+        }
+    }
+}
+
+// The section's objective counted; met, it pays (650 a time, up to x3).
+check_section(r: *Ride) {
+    if game.leg_count(r) == 0 { return }
+    l = game.leg_at(r, r.leg)
+    if l.cleared { return }
+    sec = game.sec_of(l)
+    l.got = game.tally(r, sec.obj) - l.base
+    if l.got >= l.need {
+        l.cleared = true
+        r.sec_bonus = r.sec_bonus + 1
+        p = game.pts(650.0 * num.least(r.mul, 3.0))
+        game.add_score(r, p)
+        game.add_fever(r, 46.0)
+        game.flash(r, 0.22)
+        game.shake(r, 0.3)
+        r.hit_stop = 0.05
+        game.burst(r, "gold", game.surfer_x(r), r.y + 0.6, 0.0, 26.0)
+        game.banner(r, "SECTION CLEAR", "${sec.name} - bonus +${num.thousands(p)}")
+        game.sound(r, "cheer", 0.9)
+        game.sound(r, "chime", 3.0)
+    }
+}
