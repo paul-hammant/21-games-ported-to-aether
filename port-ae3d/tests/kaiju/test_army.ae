@@ -1,0 +1,342 @@
+// The army and the run, pure: each unit's mind against a monster standing
+// still (it locks on, fires, and what it fires lands), the fire gate, the
+// streets' panic, the waves on their clock, the boss on its cue, the clock
+// running out, endless's waves and the rebuilt city, and the tally.
+
+import std.spec
+import std.list
+import kit.juice
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run, Block, Brute, Tank, Heli, Jet, Silo, Mech, Drone, Blimp, Worm, Hauler, Shell, Civ, Car)
+import kaiju.brute
+import kaiju.army
+import kaiju.streets
+import kaiju.rampage
+import kaiju.rampage (Tally)
+
+landed(lv: int) -> *Run {
+    w = world.run_new(lv, 1, 11)
+    p = world.brute(w)
+    p.y = 0.0
+    p.vy = 0.0
+    p.grounded = true
+    p.intro = false
+    p.inv = 0.0
+    return w
+}
+
+// n frames of the whole run, the monster standing still.
+run_for(w: *Run, seconds: float) {
+    n = (seconds * 60.0) as int
+    k = 0
+    while k < n {
+        _d = rampage.step(w, brute.intent_none(), 1.0 / 60.0)
+        world.clear_blasts(w)
+        juice.clear(world.fx(w))
+        k = k + 1
+    }
+}
+
+// n frames of the army alone.
+army_for(w: *Run, seconds: float) {
+    n = (seconds * 60.0) as int
+    k = 0
+    while k < n {
+        w.clock = w.clock + 1.0 / 60.0
+        army.step(w, 1.0 / 60.0)
+        world.clear_blasts(w)
+        juice.clear(world.fx(w))
+        k = k + 1
+    }
+}
+
+hp(w: *Run) -> float { return world.brute(w).hp }
+
+army_suite(fw: @keep ptr) {
+    spec.describe(fw, "the army's minds") {
+        spec.it("a tank drives to range, aims a second, fires; the shell lands") callback {
+            w = landed(1)
+            t = list.get_raw(w.tanks, 0) as *Tank
+            t.x = 40.0
+            t.z = 0.0
+            t.cool = 0.0
+            w.fire_gate = 0.0
+            army_for(w, 0.1)
+            spec.assert_eq(t.mode, world.TK_AIM)
+            army_for(w, 1.1)
+            spec.assert_eq(t.mode, world.TK_COOL)
+            spec.assert_true(list.size(w.shells) >= 1)
+            army_for(w, 3.0)
+            spec.assert_true(hp(w) < 100.0)
+        }
+        spec.it("one lock at a time: the fire gate holds the second tank") callback {
+            w = landed(1)
+            world.spawn_tanks(w, 1)
+            a = list.get_raw(w.tanks, 0) as *Tank
+            b = list.get_raw(w.tanks, 1) as *Tank
+            a.x = 40.0
+            a.z = 0.0
+            b.x = 0.0
+            b.z = 40.0
+            a.cool = 0.0
+            b.cool = 0.0
+            w.fire_gate = 0.0
+            army_for(w, 0.05)
+            n = 0
+            if a.mode == world.TK_AIM { n = n + 1 }
+            if b.mode == world.TK_AIM { n = n + 1 }
+            spec.assert_eq(n, 1)
+        }
+        spec.it("a gunship circles at 30-38 m and looses a homing missile") callback {
+            w = landed(2)
+            world.spawn_helis(w, 1)
+            h = list.get_raw(w.helis, list.size(w.helis) - 1) as *Heli
+            h.cool = 0.0
+            w.fire_gate = 0.0
+            army_for(w, 0.05)
+            spec.assert_true(list.size(w.missiles) >= 1)
+            army_for(w, 4.0)
+            spec.assert_true(hp(w) < 100.0)
+        }
+        spec.it("a silo marks the spot and lobs a ballistic shell that lands in 2.6 s") callback {
+            w = landed(3)
+            world.spawn_silos(w, 1)
+            s = list.get_raw(w.silos, list.size(w.silos) - 1) as *Silo
+            s.cool = 0.0
+            w.fire_gate = 0.0
+            army_for(w, 0.05)
+            spec.assert_true(list.size(w.shells) >= 1)
+            sh = list.get_raw(w.shells, 0) as *Shell
+            spec.assert_eq(sh.kind, world.SH_BALLISTIC)
+            army_for(w, 2.6)
+            spec.assert_true(hp(w) < 100.0)
+        }
+        spec.it("a jet swings round, then drops three marked bombs") callback {
+            w = landed(2)
+            j = list.get_raw(w.jets, 0) as *Jet
+            j.cool = 0.0
+            army_for(w, 0.05)
+            spec.assert_eq(j.state, world.JET_IN)
+            army_for(w, 3.5)
+            spec.assert_eq(j.state, world.JET_BOMB)
+            army_for(w, 1.4)
+            spec.assert_eq(j.drops, 3)
+        }
+        spec.it("a worm travels under the street, rears at 24 m and slams") callback {
+            w = landed(16)
+            world.spawn_worms(w, 1, false)
+            o = list.get_raw(w.worms, list.size(w.worms) - 1) as *Worm
+            o.x = 30.0
+            o.z = 0.0
+            o.yaw = -1.5708
+            w.cam_x = -100.0
+            w.cam_z = -100.0
+            army_for(w, 0.6)
+            spec.assert_eq(o.st, world.W_REAR)
+            // it rears where it is; the slam reaches 19 m
+            p = world.brute(w)
+            p.x = o.x - 12.0
+            army_for(w, 1.5)
+            spec.assert_true(o.st == world.W_SLAM || o.st == world.W_SINK)
+            spec.assert_true(hp(w) < 100.0)
+        }
+        spec.it("a drone's eye flares half a second, then a two-bolt burst") callback {
+            w = landed(11)
+            d = list.get_raw(w.drones, 0) as *Drone
+            d.cool = 0.0
+            w.drone_gate = 0.0
+            army_for(w, 0.05)
+            spec.assert_true(d.charge > 0.0)
+            army_for(w, 0.75)
+            spec.assert_true(list.size(w.shells) >= 1)
+        }
+        spec.it("a leap into a blimp is a SKY SLAM") callback {
+            w = landed(14)
+            b = list.get_raw(w.blimps, 0) as *Blimp
+            p = world.brute(w)
+            b.x = p.x
+            b.z = p.z
+            b.y = 24.0
+            p.grounded = false
+            p.y = 12.0
+            before = b.hp
+            army_for(w, 0.02)
+            spec.assert_near(b.hp, before - 150.0, 0.001)
+        }
+        spec.it("a hauler keeps to the roads and fires a three-missile salvo") callback {
+            w = landed(19)
+            c = list.get_raw(w.haulers, 0) as *Hauler
+            c.cool = 0.0
+            army_for(w, 1.2)
+            spec.assert_eq(c.salvo, 0)
+            spec.assert_true(list.size(w.missiles) >= 3)
+            // on a lane, near enough
+            spec.assert_true(world.absf(c.x - army.near_lane(w, c.x)) < 1.0 || world.absf(c.z - army.near_lane(w, c.z)) < 1.0)
+        }
+        spec.it("the mech fires twin shells and stomps when close") callback {
+            w = landed(8)
+            world.spawn_mech(w)
+            m = w.mech as *Mech
+            m.x = 20.0
+            m.z = 0.0
+            m.cool = 0.0
+            w.fire_gate = 0.0
+            army_for(w, 0.05)
+            spec.assert_true(list.size(w.shells) >= 2)
+            spec.assert_true(m.stomp > 0.0)
+        }
+        spec.it("the mech overdrives at half health and calls two drones") callback {
+            w = landed(8)
+            world.spawn_mech(w)
+            n = list.size(w.drones)
+            world.hurt_mech(w, 900.0)
+            m = w.mech as *Mech
+            spec.assert_true(m.phase2)
+            spec.assert_near(m.speed, 15.0, 0.001)
+            spec.assert_eq(list.size(w.drones), n + 2)
+        }
+        spec.it("a barrage marks a zone, counts down 3.4 s, then five shells fall") callback {
+            w = landed(14)
+            w.barrage_t = 0.01
+            army_for(w, 0.05)
+            spec.assert_eq(list.size(w.barrages), 1)
+            army_for(w, 3.4)
+            spec.assert_eq(list.size(w.barrages), 0)
+            spec.assert_true(list.size(w.shells) >= 5)
+        }
+    }
+    spec.describe(fw, "the streets") {
+        spec.it("a crowd of 110 (170, the most, on a packed market day)") callback {
+            w = landed(0)
+            spec.assert_eq(w.civ_count, 110)
+            m = landed(13)
+            spec.assert_eq(m.civ_count, 170)
+        }
+        spec.it("citizens near the monster panic and are counted once") callback {
+            w = landed(13)
+            k = 1
+            while k < list.size(w.civs) {
+                o = world.civ_at(w, k)
+                o.horiz = true
+                o.lane = 120.0
+                k = k + 1
+            }
+            c = world.civ_at(w, 0)
+            c.horiz = true
+            c.lane = 10.0
+            c.pos = 10.0
+            streets.step(w, 1.0 / 60.0)
+            spec.assert_true(c.scared)
+            spec.assert_eq(w.panicked, 1)
+            streets.step(w, 1.0 / 60.0)
+            spec.assert_eq(w.panicked, 1)
+        }
+        spec.it("a car underfoot is flattened, then comes back") callback {
+            w = landed(0)
+            c = world.car_at(w, 0)
+            c.horiz = true
+            c.lane = 2.0
+            c.pos = 2.0
+            c.dir = 1.0
+            streets.step(w, 1.0 / 60.0)
+            spec.assert_true(c.dead)
+            spec.assert_eq(w.cars, 1)
+            k = 0
+            while k < 900 {
+                streets.step(w, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_false(c.dead)
+        }
+    }
+    spec.describe(fw, "the run") {
+        spec.it("the second wave comes at 45% of the clock") callback {
+            w = landed(4)
+            spec.assert_eq(w.wave, 1)
+            w.elapsed = w.wave_at1 - 0.01
+            world.brute(w).inv = 1000.0
+            run_for(w, 0.1)
+            spec.assert_eq(w.wave, 2)
+        }
+        spec.it("the boss walks in nine seconds after the drop") callback {
+            w = landed(8)
+            world.brute(w).inv = 1000.0
+            spec.assert_true(w.mech == null)
+            run_for(w, 9.2)
+            spec.assert_true(w.mech != null)
+        }
+        spec.it("the clock running out is a loss") callback {
+            w = landed(0)
+            w.time_left = 0.05
+            run_for(w, 0.2)
+            spec.assert_true(w.lost)
+            t = rampage.tally(w)
+            spec.assert_eq(t.stars, 0)
+        }
+        spec.it("a won run tallies stars and the time bonus") callback {
+            w = landed(0)
+            w.won = true
+            w.time_left = 59.0
+            w.money = 1000
+            w.obj_done = 1
+            w.best_combo = 20
+            t = rampage.tally(w)
+            spec.assert_eq(t.stars, 3)
+            spec.assert_eq(t.score, 1000 + 59 * 12 + 1500)
+        }
+        spec.it("fury burns down in eleven seconds") callback {
+            w = landed(0)
+            w.rage = 100.0
+            _f = world.start_fury(w)
+            world.brute(w).inv = 1000.0
+            // the beat of slow motion first (0.55 s at a third), then eleven seconds
+            run_for(w, 10.5)
+            spec.assert_true(w.fury_t > 0.0)
+            run_for(w, 1.5)
+            spec.assert_near(w.fury_t, 0.0, 0.001)
+        }
+    }
+    spec.describe(fw, "endless") {
+        spec.it("the first wave comes 2.6 s after the drop, then every 28.9 s and less") callback {
+            w = landed(0)
+            world.begin_endless(w)
+            world.brute(w).inv = 1000.0
+            spec.assert_true(w.endless)
+            run_for(w, 3.4)
+            spec.assert_eq(w.end_wave, 1)
+            // the next in 30 - 1.1 x 1 s (endlessInterval of the wave just come)
+            spec.assert_true(w.time_left > 28.0 && w.time_left < 28.9)
+        }
+        spec.it("half the city down and it rebuilds, paying out") callback {
+            w = landed(0)
+            world.begin_endless(w)
+            world.brute(w).inv = 1000.0
+            n = list.size(w.blocks) / 2 + 1
+            k = 0
+            while k < n {
+                world.damage_block(w, world.block(w, k), 1.0e6)
+                k = k + 1
+            }
+            money = w.money
+            run_for(w, 0.05)
+            spec.assert_eq(w.rebuilds, 1)
+            spec.assert_eq(w.destroyed, 0)
+            spec.assert_true(w.money > money + 2000)
+            spec.assert_true(world.block(w, 0).alive)
+        }
+        spec.it("endless never wins, even when a goal-less frame counts a car") callback {
+            w = landed(0)
+            world.begin_endless(w)
+            world.squash_car(w, world.car_at(w, 0))
+            spec.assert_false(w.won)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kaiju army")
+    army_suite(fw)
+    return spec.run_summary(fw)
+}

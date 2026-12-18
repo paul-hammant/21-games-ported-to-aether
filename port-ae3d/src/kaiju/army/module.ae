@@ -1,0 +1,1062 @@
+// kaiju.army: the army's minds, a frame at a time. Tanks drive to range,
+// paint the monster with a laser and fire; gunships circle and loose homing
+// missiles; jets swing round and dive-bomb with a marked run; silos lob
+// ballistic shells at a marked spot; the Mecha-Gorilla advances, fires twin
+// shells and stomps (overdrive at half health); hunter drones orbit at head
+// height and fire telegraphed bursts; war blimps crawl overhead dropping
+// cluster bombs (a leap into the envelope is a SKY SLAM); Subterra worms
+// travel under the streets, rear and slam; War Haulers drive the roads,
+// fire salvos and launch drones; off-map barrages mark a zone and shell it.
+// One unit at a time may lock on (the fire gate). Pure: numbers on a Run.
+
+import std.list
+import kaiju.world
+import kaiju.world (Run, Brute, Block, Tank, Heli, Jet, Silo, Mech, Drone, Blimp, Worm, Hauler, Shell, Missile, Mark, Barrage, Fire, Car)
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const PI = 3.14159265358979
+
+// ── Projectiles ────────────────────────────────────────────────────────
+
+shell_new(w: *Run, kind: int, x: float, y: float, z: float, vx: float, vy: float, vz: float, g: float, life: float) -> *Shell {
+    s = heap.new(Shell)
+    s.kind = kind
+    s.x = x
+    s.y = y
+    s.z = z
+    s.vx = vx
+    s.vy = vy
+    s.vz = vz
+    s.g = g
+    s.life = life
+    list.add_raw(w.shells, s as ptr)
+    return s
+}
+
+// A tank's or the mech's shell, flat and fast toward (tx, tz).
+fire_shell(w: *Run, x: float, y: float, z: float, tx: float, tz: float, speed: float) {
+    dx = tx - x
+    dz = tz - z
+    l = world.maxf(0.001, world.hypot(dx, dz))
+    _s = shell_new(w, world.SH_SHELL, x, y, z, dx / l * speed, 5.5, dz / l * speed, 5.0, 4.0)
+}
+
+fire_missile(w: *Run, x: float, y: float, z: float) {
+    p = world.brute(w)
+    m = heap.new(Missile)
+    m.x = x
+    m.y = y
+    m.z = z
+    dx = p.x - x
+    dy = p.y + 6.0 - y
+    dz = p.z - z
+    l = world.maxf(0.001, sqrt(dx * dx + dy * dy + dz * dz))
+    m.dx = dx / l
+    m.dy = dy / l
+    m.dz = dz / l
+    m.life = 5.5
+    m.spd = 24.0
+    list.add_raw(w.missiles, m as ptr)
+}
+
+// A silo's ballistic shell: up from 14 m, down on (tx, tz) in 2.6 s.
+silo_shell(w: *Run, x: float, z: float, tx: float, tz: float) {
+    g = 22.0
+    t = 2.6
+    _s = shell_new(w, world.SH_BALLISTIC, x, 14.0, z, (tx - x) / t, (0.0 - 14.0 + 0.5 * g * t * t) / t, (tz - z) / t, g, 6.0)
+}
+
+drop_bomb(w: *Run, x: float, z: float) {
+    s = shell_new(w, world.SH_BOMB, x, 26.0, z, 0.0, -2.0, 0.0, 44.0, 9.0)
+    s.mark = world.add_mark(w, x, z, 7.5, 0xff3333, 3.2) as ptr
+}
+
+fire_bolt(w: *Run, x: float, y: float, z: float, tx: float, ty: float, tz: float) {
+    dx = tx - x
+    dy = ty - y
+    dz = tz - z
+    l = world.maxf(0.001, sqrt(dx * dx + dy * dy + dz * dz))
+    _s = shell_new(w, world.SH_BOLT, x, y, z, dx / l * 56.0, dy / l * 56.0, dz / l * 56.0, 5.0, 2.6)
+    world.sound(w, "bolt", 1.0)
+}
+
+drop_cluster(w: *Run, x: float, y: float, z: float, tx: float, tz: float) {
+    g = 26.0
+    t = 2.5
+    _s = shell_new(w, world.SH_CLUSTER, x, y, z, (tx - x) / t, (0.0 - y + 0.5 * g * t * t) / t, (tz - z) / t, g, 6.0)
+}
+
+// An off-map shell falling from 120 m on (tx, tz) in 2.3 s.
+incoming(w: *Run, tx: float, tz: float) {
+    a = world.rnd(w, 0.0, 6.28)
+    fx = tx + cos(a) * 80.0
+    fz = tz + sin(a) * 80.0
+    g = 34.0
+    t = 2.3
+    _s = shell_new(w, world.SH_BALLISTIC, fx, 120.0, fz, (tx - fx) / t, (0.0 - 120.0 + 0.5 * g * t * t) / t, (tz - fz) / t, g, 6.0)
+}
+
+hurt_blocks_near(w: *Run, x: float, z: float, r: float, d: float) {
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        if b.alive && world.hypot(b.x - x, b.z - z) < r { world.damage_block(w, b, d) }
+        k = k + 1
+    }
+}
+
+shells(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = list.size(w.shells) - 1
+    while k >= 0 {
+        s = list.get_raw(w.shells, k) as *Shell
+        s.life = s.life - dt
+        s.vy = s.vy - s.g * dt
+        s.x = s.x + s.vx * dt
+        s.y = s.y + s.vy * dt
+        s.z = s.z + s.vz * dt
+        s.trail = s.trail - dt
+        if s.trail <= 0.0 {
+            s.trail = 0.06
+            world.dust(w, s.x, s.y, s.z, 1, 0.4, 0xb3ada8)
+        }
+        done = false
+        // R13: cluster bomblets open over the target and scatter
+        if s.kind == world.SH_CLUSTER && s.y < 19.0 {
+            world.sparks(w, s.x, s.y, s.z, 14, 0xffaa55)
+            world.sound(w, "missile", 1.0)
+            j = 0
+            while j < 3 {
+                a = world.rnd(w, 0.0, 6.28)
+                sp = world.rnd(w, 3.0, 8.0)
+                _b = shell_new(w, world.SH_BOMBLET, s.x, s.y, s.z, cos(a) * sp, -6.0, sin(a) * sp, 44.0, 5.0)
+                j = j + 1
+            }
+            done = true
+        }
+        if !done {
+            hit_ground = s.y <= 0.6
+            hit_player = world.hypot(s.x - p.x, s.z - p.z) < 5.0 && world.absf(s.y - (p.y + 7.0)) < 10.0
+            if hit_ground || hit_player || s.life <= 0.0 {
+                big = s.kind == world.SH_BOMB || s.kind == world.SH_BALLISTIC
+                sy = world.maxf(0.6, s.y)
+                if big {
+                    world.sparks(w, s.x, sy, s.z, 20, 0xffcc44)
+                    world.dust(w, s.x, 1.0, s.z, 30, 14.0, 0xa89c8f)
+                    rr = 11.0
+                    if s.kind == world.SH_BALLISTIC { rr = 14.0 }
+                    world.ring(w, s.x, s.z, rr + 1.0, 0xffcc66, 2.2)
+                    world.sound(w, "boom", 1.0)
+                    world.shake(w, 0.8)
+                    world.flash(w, 0.14)
+                    sc = 4.0
+                    if s.kind == world.SH_BALLISTIC { sc = 6.0 }
+                    world.scorch(w, s.x, s.z, sc)
+                    hurt_blocks_near(w, s.x, s.z, rr, 45.0)
+                    if world.hypot(s.x - p.x, s.z - p.z) < rr { world.hurt(w, 15.0, s.x, s.z, true) }
+                } else {
+                    world.sparks(w, s.x, sy, s.z, 14, 0xff8844)
+                    world.dust(w, s.x, 1.0, s.z, 12, 7.0, 0xa89c8f)
+                    world.sound(w, "boom", 0.6)
+                    world.shake(w, 0.22)
+                    hurt_blocks_near(w, s.x, s.z, 5.0, 30.0)
+                    d = 9.0
+                    if s.kind == world.SH_BOLT { d = 5.0 }
+                    if world.hypot(s.x - p.x, s.z - p.z) < 7.0 { world.hurt(w, d, s.x, s.z, true) }
+                }
+                world.kill_mark(s.mark)
+                done = true
+            }
+        }
+        if done {
+            heap.free(s)
+            list.remove(w.shells, k)
+        }
+        k = k - 1
+    }
+}
+
+missiles(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = list.size(w.missiles) - 1
+    while k >= 0 {
+        m = list.get_raw(w.missiles, k) as *Missile
+        m.life = m.life - dt
+        tx = p.x - m.x
+        ty = p.y + 7.0 - m.y
+        tz = p.z - m.z
+        dl = sqrt(tx * tx + ty * ty + tz * tz)
+        if dl > 0.001 {
+            tx = tx / dl
+            ty = ty / dl
+            tz = tz / dl
+        }
+        a = world.minf(1.0, dt * 2.6)
+        m.dx = world.lerp(m.dx, tx, a)
+        m.dy = world.lerp(m.dy, ty, a)
+        m.dz = world.lerp(m.dz, tz, a)
+        ml = world.maxf(0.001, sqrt(m.dx * m.dx + m.dy * m.dy + m.dz * m.dz))
+        m.dx = m.dx / ml
+        m.dy = m.dy / ml
+        m.dz = m.dz / ml
+        m.spd = world.minf(38.0, m.spd + 22.0 * dt)
+        m.x = m.x + m.dx * m.spd * dt
+        m.y = m.y + m.dy * m.spd * dt
+        m.z = m.z + m.dz * m.spd * dt
+        m.trail = m.trail - dt
+        if m.trail <= 0.0 {
+            m.trail = 0.04
+            world.dust(w, m.x, m.y, m.z, 1, 0.6, 0x9e99a3)
+        }
+        if m.y < 0.6 || dl < 5.0 || m.life <= 0.0 {
+            world.sparks(w, m.x, world.maxf(1.0, m.y), m.z, 16, 0xffaa33)
+            world.dust(w, m.x, 1.0, m.z, 16, 9.0, 0x998c80)
+            world.ring(w, m.x, m.z, 7.0, 0xffaa55, 2.4)
+            world.sound(w, "boom", 1.0)
+            world.shake(w, 0.25)
+            if world.hypot(m.x - p.x, m.z - p.z) < 8.0 && world.absf(m.y - (p.y + 7.0)) < 10.0 { world.hurt(w, 12.0, m.x, m.z, true) }
+            hurt_blocks_near(w, m.x, m.z, 6.0, 26.0)
+            heap.free(m)
+            list.remove(w.missiles, k)
+        }
+        k = k - 1
+    }
+}
+
+// ── Tanks ──────────────────────────────────────────────────────────────
+
+tanks(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead {
+            dx = p.x - t.x
+            dz = p.z - t.z
+            dist = world.hypot(dx, dz)
+            aim_yaw = atan2(dx, dz)
+            if t.wob > 0.0 { t.wob = t.wob - dt * 2.0 }
+            if t.mode == world.TK_DRIVE {
+                want = 0.0
+                if dist > 46.0 {
+                    want = 1.0
+                } else if dist < 30.0 {
+                    want = -0.7
+                }
+                t.x = world.clampf(t.x + sin(aim_yaw) * 9.0 * want * dt, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+                t.z = world.clampf(t.z + cos(aim_yaw) * 9.0 * want * dt, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+                t.yaw = world.lerp_angle(t.yaw, aim_yaw, world.minf(1.0, dt * 3.0))
+                t.tur = world.lerp_angle(t.tur, t.yaw, world.minf(1.0, dt * 3.0))
+                t.cool = t.cool - dt
+                if dist < 70.0 && t.cool <= 0.0 && w.fire_gate <= 0.0 && !p.dead && !w.won {
+                    t.mode = world.TK_AIM
+                    t.aim = 0.0
+                    w.fire_gate = w.fire_gap
+                    world.sound(w, "beep", 1.0)
+                }
+            } else if t.mode == world.TK_AIM {
+                t.aim = t.aim + dt
+                t.tur = world.lerp_angle(t.tur, aim_yaw, world.minf(1.0, dt * 5.0))
+                t.yaw = world.lerp_angle(t.yaw, aim_yaw, world.minf(1.0, dt * 2.0))
+                lead = 0.25 + world.minf(0.4, dist / 240.0)
+                t.lx = p.x + p.vx * lead
+                t.lz = p.z + p.vz * lead
+                if t.aim > 1.05 {
+                    t.mode = world.TK_COOL
+                    t.cool = world.rnd(w, 3.4, 4.6)
+                    fire_shell(w, t.x, 3.2, t.z, t.lx, t.lz, 34.0)
+                    world.sound(w, "boom", 0.7)
+                    world.shake(w, 0.12)
+                    world.sparks(w, t.x + sin(t.tur) * 4.0, 3.2, t.z + cos(t.tur) * 4.0, 6, 0xffcc66)
+                }
+            } else {
+                t.cool = t.cool - dt
+                t.tur = world.lerp_angle(t.tur, aim_yaw, world.minf(1.0, dt * 2.0))
+                if t.cool <= 0.0 {
+                    t.mode = world.TK_AIM
+                    t.aim = 0.0
+                    world.sound(w, "beep", 1.0)
+                }
+            }
+            world.move_mark(t.mark, t.x, t.z)
+        }
+        k = k + 1
+    }
+}
+
+// ── Gunships ───────────────────────────────────────────────────────────
+
+helis(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = list.size(w.helis) - 1
+    while k >= 0 {
+        h = list.get_raw(w.helis, k) as *Heli
+        h.rotor = h.rotor + dt * 34.0
+        if h.dead {
+            // a spiralling wreck
+            h.dead_t = h.dead_t - dt
+            h.vy = h.vy - 38.0 * dt
+            h.x = h.x + sin(h.spin * 3.0) * 10.0 * dt
+            h.z = h.z + cos(h.spin * 3.0) * 10.0 * dt
+            h.y = world.maxf(0.8, h.y + h.vy * dt)
+            h.spin = h.spin + dt * 5.0
+            h.roll = h.roll + dt * 5.5
+            h.pitch = sin(h.spin * 2.0) * 0.4
+            if world.chance(w, dt * 20.0) { world.dust(w, h.x, h.y, h.z, 1, 0.5, 0x38332e) }
+            if h.y <= 1.2 && !h.crashed {
+                h.crashed = true
+                world.sparks(w, h.x, 1.5, h.z, 22, 0xffaa33)
+                world.dust(w, h.x, 1.0, h.z, 26, 13.0, 0x8c8073)
+                world.ring(w, h.x, h.z, 10.0, 0xffaa44, 2.2)
+                world.scorch(w, h.x, h.z, 5.0)
+                world.rubble(w, h.x, h.z, 4.0, 4.0, 0x46566e)
+                world.sound(w, "crash", 1.0)
+                world.shake(w, 0.4)
+            }
+            if h.dead_t < -1.6 {
+                heap.free(h)
+                list.remove(w.helis, k)
+            }
+        } else {
+            if h.wob > 0.0 {
+                h.wob = h.wob - dt * 3.0
+                h.x = h.x + sin(w.clock * 50.0) * h.wob * 0.5
+            }
+            h.ang = h.ang + dt * 0.42
+            tx = p.x + cos(h.ang) * h.r
+            tz = p.z + sin(h.ang) * h.r
+            h.x = world.lerp(h.x, tx, dt * 1.4)
+            h.z = world.lerp(h.z, tz, dt * 1.4)
+            h.y = world.lerp(h.y, h.ty + sin(w.clock * 1.3 + h.ang) * 1.4, dt * 2.0)
+            h.yaw = atan2(p.x - h.x, p.z - h.z)
+            h.cool = h.cool - dt
+            hd = world.hypot(h.x - p.x, h.z - p.z)
+            if h.cool <= 0.0 && w.fire_gate <= 0.0 && !p.dead && !w.won && hd < 72.0 {
+                h.cool = world.rnd(w, 4.2, 6.0)
+                w.fire_gate = w.fire_gap * 1.3
+                fire_missile(w, h.x, h.y, h.z)
+                world.sound(w, "missile", 1.0)
+                _m = world.add_mark(w, h.x, h.z, 6.0, 0xff7733, 1.2)
+            }
+        }
+        k = k - 1
+    }
+}
+
+// ── Silos ──────────────────────────────────────────────────────────────
+
+silos(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead {
+            s.dish = s.dish + dt * 1.4
+            up = 12.0
+            if s.cool < 1.2 { up = 15.4 }
+            s.hatch = world.lerp(s.hatch, up, dt * 4.0)
+            if s.wob > 0.0 { s.wob = s.wob - dt * 2.0 }
+            s.cool = s.cool - dt
+            d = world.hypot(s.x - p.x, s.z - p.z)
+            if s.cool <= 0.0 && w.fire_gate <= 0.0 && !p.dead && !w.won && d < 115.0 {
+                s.cool = world.rnd(w, 5.5, 8.0)
+                w.fire_gate = w.fire_gap * 1.2
+                tx = p.x + p.vx * 0.7 + world.rnd(w, -4.0, 4.0)
+                tz = p.z + p.vz * 0.7 + world.rnd(w, -4.0, 4.0)
+                _m = world.add_mark(w, tx, tz, 9.0, 0xff8833, 3.4)
+                world.sound(w, "missile", 1.0)
+                world.sound(w, "alarm", 0.6)
+                s.hatch = 15.6
+                silo_shell(w, s.x, s.z, tx, tz)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// ── The Mecha-Gorilla ──────────────────────────────────────────────────
+
+mech(w: *Run, dt: float) {
+    if w.mech == null { return }
+    p = world.brute(w)
+    m = w.mech as *Mech
+    if m.dead {
+        if m.dead_t > 0.0 {
+            m.dead_t = m.dead_t - dt
+            m.tilt = world.lerp(m.tilt, 0.7, dt * 1.4)
+            m.sink = world.maxf(-9.0, m.sink - dt * 5.0)
+            if world.chance(w, dt * 20.0) { world.dust(w, m.x + world.rnd(w, -5.0, 5.0), world.rnd(w, 1.0, 10.0), m.z + world.rnd(w, -5.0, 5.0), 2, 4.0, 0x665c57) }
+            if m.dead_t <= 0.0 { m.gone = true }
+        }
+        return
+    }
+    dx = p.x - m.x
+    dz = p.z - m.z
+    dist = world.hypot(dx, dz)
+    m.yaw = world.lerp_angle(m.yaw, atan2(dx, dz), world.minf(1.0, dt * 1.6))
+    if m.wob > 0.0 { m.wob = m.wob - dt * 2.5 }
+    adv = 0.15
+    if dist > 58.0 {
+        adv = 1.0
+    } else if dist < 22.0 {
+        adv = -0.4
+    }
+    m.x = world.clampf(m.x + sin(m.yaw) * m.speed * adv * dt, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+    m.z = world.clampf(m.z + cos(m.yaw) * m.speed * adv * dt, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+    m.walk = m.walk + dt * (1.4 + world.absf(adv) * 3.4)
+    m.stomp_pose = world.maxf(0.0, m.stomp_pose - dt * 2.0)
+    // standing under it hurts
+    if dist < 11.0 && p.y < 14.0 { world.hurt(w, dt * 15.0, m.x, m.z, true) }
+    m.cool = m.cool - dt
+    if m.cool <= 0.0 && w.fire_gate <= 0.0 && dist < 95.0 && !p.dead && !w.won {
+        if m.phase2 {
+            m.cool = world.rnd(w, 1.7, 2.4)
+            w.fire_gate = w.fire_gap * 0.7
+        } else {
+            m.cool = world.rnd(w, 2.6, 3.6)
+            w.fire_gate = w.fire_gap
+        }
+        world.sound(w, "boom", 1.0)
+        s2 = -1.0
+        while s2 <= 1.0 {
+            ox = m.x + cos(m.yaw) * s2 * 5.6
+            oz = m.z - sin(m.yaw) * s2 * 5.6
+            fire_shell(w, ox, 17.0, oz, p.x + p.vx * 0.3, p.z + p.vz * 0.3, 46.0)
+            world.sparks(w, ox, 17.0, oz, 5, 0xffcc66)
+            s2 = s2 + 2.0
+        }
+        world.shake(w, 0.2)
+    }
+    // the stomp when the monster is close
+    m.stomp = m.stomp - dt
+    if dist < 26.0 && m.stomp <= 0.0 {
+        m.stomp = 6.0
+        if m.phase2 { m.stomp = 3.8 }
+        m.stomp_pose = 1.0
+        world.ring(w, m.x, m.z, 20.0, 0xff8866, 2.0)
+        world.sound(w, "crash", 1.0)
+        world.shake(w, 0.8)
+        if dist < 24.0 { world.hurt(w, 11.0, m.x, m.z, true) }
+        k = 0
+        while k < list.size(w.cars_l) {
+            c = world.car_at(w, k)
+            if !c.dead && world.hypot(world.car_x(c) - m.x, world.car_z(c) - m.z) < 20.0 { world.squash_car(w, c) }
+            k = k + 1
+        }
+        hurt_blocks_near(w, m.x, m.z, 16.0, 70.0)
+    }
+}
+
+// ── Jets ───────────────────────────────────────────────────────────────
+
+jets(w: *Run, dt: float) {
+    p = world.brute(w)
+    if p.dead || w.won { return }
+    k = 0
+    while k < list.size(w.jets) {
+        j = list.get_raw(w.jets, k) as *Jet
+        if j.state == world.JET_WAIT {
+            j.cool = j.cool - dt
+            if j.cool <= 0.0 {
+                a = world.rnd(w, 0.0, 6.28)
+                j.x = p.x + cos(a) * 120.0
+                j.y = 30.0
+                j.z = p.z + sin(a) * 120.0
+                j.state = world.JET_IN
+                j.drops = 0
+                j.drop_t = 0.0
+                j.has_ang = false
+                j.yaw = atan2(p.x - j.x, p.z - j.z)
+                j.lap = 0.0
+                world.sound(w, "jet", 1.0)
+            }
+        } else if j.state == world.JET_IN {
+            // swing over the monster and line up a run
+            if !j.has_ang {
+                j.ang = atan2(j.x - p.x, j.z - p.z)
+                j.has_ang = true
+            }
+            j.ang = j.ang + dt * 0.55
+            tx = p.x + sin(j.ang) * 54.0
+            tz = p.z + cos(j.ang) * 54.0
+            want = atan2(tx - j.x, tz - j.z)
+            j.yaw = world.lerp_angle(j.yaw, want, world.minf(1.0, dt * 2.2))
+            j.x = j.x + sin(j.yaw) * 40.0 * dt
+            j.z = j.z + cos(j.yaw) * 40.0 * dt
+            j.y = world.lerp(j.y, 21.0, dt * 1.4)
+            j.lap = j.lap + dt
+            if j.lap > 3.4 {
+                j.state = world.JET_BOMB
+                j.drop_t = 0.3
+                _m = world.add_mark(w, p.x + p.vx * 0.5, p.z + p.vz * 0.5, 9.0, 0xff3333, 2.0)
+                world.sound(w, "alarm", 1.0)
+            }
+        } else if j.state == world.JET_BOMB {
+            want = atan2(p.x - j.x, p.z - j.z)
+            j.yaw = world.lerp_angle(j.yaw, want, world.minf(1.0, dt * 2.4))
+            j.x = j.x + sin(j.yaw) * 44.0 * dt
+            j.z = j.z + cos(j.yaw) * 44.0 * dt
+            j.y = world.lerp(j.y, 23.0, dt * 1.5)
+            j.drop_t = j.drop_t - dt
+            if j.drop_t <= 0.0 && j.drops < 3 {
+                j.drops = j.drops + 1
+                j.drop_t = 0.5
+                bx = p.x + p.vx * 0.6 + world.rnd(w, -5.0, 5.0)
+                bz = p.z + p.vz * 0.6 + world.rnd(w, -5.0, 5.0)
+                drop_bomb(w, bx, bz)
+            }
+            if j.drops >= 3 && j.drop_t <= 0.0 {
+                j.state = world.JET_OUT
+                j.yaw_out = atan2(j.x - p.x, j.z - p.z)
+            }
+        } else {
+            j.x = j.x + sin(j.yaw_out) * 46.0 * dt
+            j.z = j.z + cos(j.yaw_out) * 46.0 * dt
+            j.yaw = world.lerp_angle(j.yaw, j.yaw_out, world.minf(1.0, dt * 3.0))
+            j.y = world.lerp(j.y, 34.0, dt * 1.1)
+            if world.hypot(j.x - p.x, j.z - p.z) > 165.0 {
+                j.state = world.JET_WAIT
+                j.cool = world.rnd(w, 10.0, 16.0)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// ── Hunter drones (R8) ─────────────────────────────────────────────────
+
+drones(w: *Run, dt: float) {
+    p = world.brute(w)
+    w.drone_gate = w.drone_gate - dt
+    k = list.size(w.drones) - 1
+    while k >= 0 {
+        d = list.get_raw(w.drones, k) as *Drone
+        if d.dead {
+            d.dead_t = d.dead_t - dt
+            d.vy = d.vy - 44.0 * dt
+            d.y = world.maxf(0.7, d.y + d.vy * dt)
+            d.spin = d.spin + dt * 6.0
+            if d.y <= 1.0 && !d.crashed {
+                d.crashed = true
+                world.sparks(w, d.x, 1.5, d.z, 20, 0x9fe8ff)
+                world.dust(w, d.x, 1.0, d.z, 20, 11.0, 0x8c8075)
+                world.ring(w, d.x, d.z, 9.0, 0x9fe8ff, 2.4)
+                world.scorch(w, d.x, d.z, 3.0)
+                world.rubble(w, d.x, d.z, 3.0, 3.0, 0x39414f)
+                world.sound(w, "crash", 1.0)
+                world.shake(w, 0.3)
+            }
+            if d.dead_t < -1.2 {
+                heap.free(d)
+                list.remove(w.drones, k)
+            }
+        } else {
+            // orbit the monster, bobbing, closing in when far
+            pd = world.hypot(d.x - p.x, d.z - p.z)
+            d.r = world.lerp(d.r, world.clampf(pd, 25.0, 32.0) + sin(w.clock * 0.8 + d.ph) * 5.0, dt * 1.1)
+            if pd < 17.0 && pd > 0.01 {
+                d.x = d.x + (d.x - p.x) / pd * 14.0 * dt
+                d.z = d.z + (d.z - p.z) / pd * 14.0 * dt
+            }
+            d.ang = d.ang + dt * (0.5 + d.ph * 0.03)
+            d.x = world.lerp(d.x, p.x + cos(d.ang) * d.r, world.minf(1.0, dt * 1.7))
+            d.z = world.lerp(d.z, p.z + sin(d.ang) * d.r, world.minf(1.0, dt * 1.7))
+            d.y = world.lerp(d.y, 17.0 + sin(w.clock * 1.4 + d.ph) * 3.2, world.minf(1.0, dt * 1.3))
+            if d.wob > 0.0 { d.wob = d.wob - dt * 2.4 }
+            if d.flash > 0.0 { d.flash = d.flash - dt }
+            if !p.dead && !w.won {
+                d.cool = d.cool - dt
+                // the eye flares half a second before a burst: dodgeable
+                if d.charge > 0.0 {
+                    d.charge = d.charge - dt
+                    d.flash = world.maxf(d.flash, d.charge)
+                    if d.charge <= 0.0 {
+                        d.burst = 2
+                        d.burst_t = 0.04
+                    }
+                } else if d.cool <= 0.0 && d.burst <= 0 && w.drone_gate <= 0.0 {
+                    d.cool = world.rnd(w, 5.5, 8.5)
+                    d.charge = 0.55
+                    w.drone_gate = 1.5
+                    world.sound(w, "drone", 1.0)
+                }
+                if d.burst > 0 {
+                    d.burst_t = d.burst_t - dt
+                    if d.burst_t <= 0.0 {
+                        d.burst = d.burst - 1
+                        d.burst_t = 0.19
+                        fire_bolt(w, d.x, d.y - 0.6, d.z, p.x + p.vx * 0.35 + world.rnd(w, -4.5, 4.5), p.y + 9.0, p.z + p.vz * 0.35 + world.rnd(w, -4.5, 4.5))
+                        world.sparks(w, d.x, d.y - 1.0, d.z, 3, 0x9fe8ff)
+                    }
+                }
+            }
+        }
+        k = k - 1
+    }
+}
+
+// ── War blimps (R13) ───────────────────────────────────────────────────
+
+blimps(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = list.size(w.blimps) - 1
+    while k >= 0 {
+        b = list.get_raw(w.blimps, k) as *Blimp
+        if b.dead {
+            b.dead_t = b.dead_t - dt
+            b.vy = b.vy - 13.0 * dt
+            b.y = world.maxf(1.4, b.y + b.vy * dt)
+            b.spin = b.spin + dt * 1.6
+            b.roll = sin(b.spin) * 0.7
+            b.pitch = b.pitch + dt * 0.35
+            if world.chance(w, dt * 30.0) { world.dust(w, b.x, b.y + 1.0, b.z, 1, 1.5, 0x332e29) }
+            if b.y <= 2.0 && !b.crashed {
+                b.crashed = true
+                world.sparks(w, b.x, 3.0, b.z, 44, 0xffcc55)
+                world.dust(w, b.x, 2.0, b.z, 44, 17.0, 0x998c80)
+                world.ring(w, b.x, b.z, 26.0, 0xffaa44, 1.8)
+                world.scorch(w, b.x, b.z, 11.0)
+                world.rubble(w, b.x, b.z, 10.0, 10.0, 0x9aa3b4)
+                hurt_blocks_near(w, b.x, b.z, 18.0, 60.0)
+                world.sound(w, "crash", 1.0)
+                world.shake(w, 1.1)
+            }
+            if b.dead_t < -1.5 {
+                heap.free(b)
+                list.remove(w.blimps, k)
+            }
+        } else {
+            // a slow circuit round the monster, always overhead
+            pd = world.hypot(b.x - p.x, b.z - p.z)
+            b.r = world.lerp(b.r, world.clampf(pd, 30.0, 50.0), world.minf(1.0, dt * 0.5))
+            b.ang = b.ang + dt * 0.21
+            nx = p.x + cos(b.ang) * b.r
+            nz = p.z + sin(b.ang) * b.r
+            dx = nx - b.x
+            dz = nz - b.z
+            b.x = world.lerp(b.x, nx, world.minf(1.0, dt * 0.9))
+            b.z = world.lerp(b.z, nz, world.minf(1.0, dt * 0.9))
+            b.y = world.lerp(b.y, 24.0 + sin(w.clock * 0.7 + b.ang) * 2.2, world.minf(1.0, dt * 0.8))
+            if b.wob > 0.0 { b.wob = b.wob - dt * 2.0 }
+            b.yaw = world.lerp_angle(b.yaw, atan2(dx, dz), world.minf(1.0, dt * 1.4))
+            b.roll = sin(w.clock * 0.6) * 0.06
+            // the cluster-bomb run
+            b.cool = b.cool - dt
+            if b.cool <= 0.0 && pd < 92.0 && !p.dead && !w.won {
+                b.cool = world.rnd(w, 6.5, 9.5)
+                bx = p.x + p.vx * 0.8 + world.rnd(w, -6.0, 6.0)
+                bz = p.z + p.vz * 0.8 + world.rnd(w, -6.0, 6.0)
+                drop_cluster(w, b.x, b.y - 7.0, b.z, bx, bz)
+                _m = world.add_mark(w, bx, bz, 10.0, 0xff5522, 2.6)
+                world.sound(w, "missile", 1.0)
+                world.sparks(w, b.x, b.y - 6.0, b.z, 5, 0xffaa55)
+            }
+            // SKY SLAM: leap into the envelope
+            b.punch_cd = b.punch_cd - dt
+            if !p.grounded && p.y > 7.0 && b.punch_cd <= 0.0 && world.hypot(p.x - b.x, p.z - b.z) < 12.0 && world.absf(p.y + 12.0 - b.y) < 11.0 {
+                b.punch_cd = 1.8
+                b.wob = 1.6
+                b.r = world.minf(90.0, b.r + 16.0)
+                p.vy = world.minf(p.vy, 6.0)
+                world.sparks(w, b.x, b.y - 3.0, b.z, 24, 0xffcc66)
+                world.dust(w, b.x, b.y - 4.0, b.z, 16, 10.0, 0xb3a899)
+                world.ring(w, b.x, b.z, 14.0, 0xffdd88, 2.4)
+                world.popup(w, "SKY SLAM!", b.x, b.y - 4.0, b.z, true)
+                world.sound(w, "crash", 1.0)
+                world.shake(w, 0.7)
+                world.hit_stop(w, 0.06)
+                world.hurt(w, 5.0, b.x, b.z, true)
+                world.add_rage(w, 6.0)
+                world.hurt_blimp(w, b, 150.0)
+            }
+        }
+        k = k - 1
+    }
+}
+
+// ── Subterra worms (R18) ───────────────────────────────────────────────
+
+worms(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = list.size(w.worms) - 1
+    while k >= 0 {
+        o = list.get_raw(w.worms, k) as *Worm
+        removed = false
+        if o.dead {
+            // the corpse sinks back into the hole it came from
+            o.dead_t = o.dead_t - dt
+            o.rise = world.maxf(0.0, o.rise - dt * 0.9)
+            if world.chance(w, dt * 20.0) { world.dust(w, o.x + world.rnd(w, -3.0, 3.0), 0.7, o.z + world.rnd(w, -3.0, 3.0), 2, 5.0, 0x807057) }
+            if o.dead_t < -1.2 {
+                heap.free(o)
+                list.remove(w.worms, k)
+                removed = true
+            }
+        } else {
+            dx = p.x - o.x
+            dz = p.z - o.z
+            dist = world.hypot(dx, dz)
+            turn = 5.0
+            if o.st == world.W_BURROW { turn = 2.2 }
+            o.yaw = world.lerp_angle(o.yaw, atan2(dx, dz), world.minf(1.0, dt * turn))
+            if o.wob > 0.0 { o.wob = o.wob - dt * 2.4 }
+            if o.st == world.W_BURROW {
+                s = 0.0
+                if dist > 10.0 { s = o.spd * dt }
+                o.x = world.clampf(o.x + sin(o.yaw) * s, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+                o.z = world.clampf(o.z + cos(o.yaw) * s, 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+                o.rise = world.maxf(0.0, o.rise - dt * 3.0)
+                o.dust_t = o.dust_t - dt
+                if o.dust_t <= 0.0 {
+                    o.dust_t = 0.11
+                    world.dust(w, o.x + world.rnd(w, -2.0, 2.0), 0.5, o.z + world.rnd(w, -2.0, 2.0), 2, 3.0, 0x8c7a66)
+                }
+                world.move_mark(o.mark, o.x, o.z)
+                reach = 24.0
+                if o.boss { reach = 34.0 }
+                if dist < reach && !p.dead && !w.won {
+                    o.st = world.W_REAR
+                    o.t = 0.0
+                    world.sound(w, "roar", 0.7)
+                    world.shake(w, 0.5)
+                    rr = 14.0
+                    if o.boss { rr = 24.0 }
+                    world.ring(w, o.x, o.z, rr, 0xffcf90, 2.4)
+                    world.dust(w, o.x, 1.0, o.z, 26, 14.0, 0x80705c)
+                    world.debris(w, o.x, 1.0, o.z, 10, 0x6b543c, 12.0, 14.0)
+                    sc = 4.0
+                    if o.boss { sc = 8.0 }
+                    world.scorch(w, o.x, o.z, sc)
+                    if o.boss { w.boss_kind = world.U_WORM }
+                }
+            } else if o.st == world.W_REAR {
+                // bursts up, jaws open, telegraphs the slam
+                o.t = o.t + dt
+                o.rise = world.minf(1.0, o.rise + dt * 2.2)
+                world.move_mark(o.mark, o.x, o.z)
+                if o.boss {
+                    o.spit = o.spit - dt
+                    if o.spit <= 0.0 && o.t > 0.5 {
+                        o.spit = 1.5
+                        w.fire_gate = w.fire_gap
+                        fire_shell(w, o.x, o.tall * 0.85, o.z, p.x + p.vx * 0.6 + world.rnd(w, -5.0, 5.0), p.z + p.vz * 0.6 + world.rnd(w, -5.0, 5.0), 38.0)
+                        world.sparks(w, o.x, o.tall * 0.85, o.z, 8, 0xff8ad0)
+                    }
+                }
+                hold = 1.05
+                if o.boss { hold = 1.5 }
+                if o.t > hold {
+                    o.st = world.W_SLAM
+                    o.t = 0.0
+                    o.hit = false
+                    world.sound(w, "slamfall", 1.0)
+                }
+            } else if o.st == world.W_SLAM {
+                // the whole body crashes back down
+                o.t = o.t + dt
+                kk = world.minf(1.0, o.t / 0.5)
+                o.rise = world.maxf(0.12, 1.0 - kk * kk)
+                if !o.hit && o.t > 0.34 {
+                    o.hit = true
+                    rr = 17.0
+                    reach = 19.0
+                    if o.boss {
+                        rr = 30.0
+                        reach = 34.0
+                    }
+                    world.ring(w, o.x, o.z, rr, 0xffb060, 2.2)
+                    world.dust(w, o.x, 1.5, o.z, 30, 16.0, 0x857360)
+                    if o.boss { world.shake(w, 1.0) } else { world.shake(w, 0.5) }
+                    if world.hypot(p.x - o.x, p.z - o.z) < reach {
+                        dm = 11.0
+                        if o.boss { dm = 20.0 }
+                        world.hurt(w, dm, o.x, o.z, true)
+                        p.vx = p.vx + (p.x - o.x) * 0.6
+                        p.vz = p.vz + (p.z - o.z) * 0.6
+                    }
+                    if o.boss {
+                        j = 0
+                        while j < 6 {
+                            a = world.rnd(w, 0.0, 6.28)
+                            r = world.rnd(w, 8.0, 24.0)
+                            incoming(w, world.clampf(o.x + cos(a) * r, 0.0 - world.CITY + 10.0, world.CITY - 10.0), world.clampf(o.z + sin(a) * r, 0.0 - world.CITY + 10.0, world.CITY - 10.0))
+                            j = j + 1
+                        }
+                    }
+                }
+                if o.t > 0.75 {
+                    o.st = world.W_SINK
+                    if o.boss && world.chance(w, 0.5) { o.st = world.W_BURROW }
+                    o.t = 0.0
+                    o.spit = world.rnd(w, 2.0, 4.0)
+                }
+            } else if o.st == world.W_SINK {
+                o.t = o.t + dt
+                o.rise = world.maxf(0.0, o.rise - dt * 1.4)
+                if world.chance(w, dt * 18.0) { world.dust(w, o.x + world.rnd(w, -3.0, 3.0), 0.6, o.z + world.rnd(w, -3.0, 3.0), 1, 3.0, 0x807057) }
+                if o.rise <= 0.0 {
+                    o.st = world.W_BURROW
+                    o.cool = world.rnd(w, 2.5, 4.5)
+                }
+            }
+            if o.st == world.W_BURROW && o.cool > 0.0 { o.cool = o.cool - dt }
+            // R18: a risen worm never parks between the lens and the monster
+            if o.rise > 0.2 {
+                cx = o.x - w.cam_x
+                cz = o.z - w.cam_z
+                cd = world.hypot(cx, cz)
+                if cd < 34.0 && cd > 0.01 {
+                    kk = (34.0 - cd) * world.minf(1.0, dt * 2.6) / cd
+                    o.x = world.clampf(o.x + cx * kk, 0.0 - world.CITY + 12.0, world.CITY - 12.0)
+                    o.z = world.clampf(o.z + cz * kk, 0.0 - world.CITY + 12.0, world.CITY - 12.0)
+                }
+            }
+        }
+        k = k - 1
+    }
+}
+
+// ── War Haulers (R23) ──────────────────────────────────────────────────
+
+near_lane(w: *Run, v: float) -> float {
+    best = world.lane(w, 0)
+    bd = 1.0e9
+    k = 0
+    while k < world.LANES {
+        l = world.lane(w, k)
+        d = world.absf(v - l)
+        if d < bd {
+            bd = d
+            best = l
+        }
+        k = k + 1
+    }
+    return best
+}
+
+haulers(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = 0
+    while k < list.size(w.haulers) {
+        c = list.get_raw(w.haulers, k) as *Hauler
+        if c.dead {
+            c.dead_t = c.dead_t - dt
+            c.tip = world.minf(1.1, c.tip + dt * 0.9)
+            c.sink = 0.0 - world.minf(3.4, (3.4 - c.dead_t) * 2.4)
+            if world.chance(w, dt * 7.0) { world.sparks(w, c.x + world.rnd(w, -6.0, 6.0), 6.0 + world.rnd(w, 0.0, 4.0), c.z + world.rnd(w, -8.0, 8.0), 3, 0xff8833) }
+        } else {
+            dx = p.x - c.x
+            dz = p.z - c.z
+            dist = world.maxf(0.001, world.hypot(dx, dz))
+            // a 26 m dreadnought drives the ROADS: along its axis, switching at a crossing
+            hz = near_lane(w, c.z)
+            vx = near_lane(w, c.x)
+            hz_d = world.absf(c.z - hz)
+            vx_d = world.absf(c.x - vx)
+            if c.axis == 0 {
+                if hz_d <= vx_d { c.axis = 1 } else { c.axis = 2 }
+            }
+            tx = 0.0
+            tz = 0.0
+            if c.axis == 1 {
+                tx = p.x
+                tz = hz
+                if world.absf(c.x - near_lane(w, p.x)) < 15.0 && hz_d > 8.0 { c.axis = 2 }
+            } else {
+                tx = vx
+                tz = p.z
+                if world.absf(c.z - near_lane(w, p.z)) < 15.0 && vx_d > 8.0 { c.axis = 1 }
+            }
+            want = atan2(tx - c.x, tz - c.z)
+            // a siege platform, not a brawler: never closer than about 46 m
+            push = world.clampf((dist - 46.0) / 34.0, -1.0, 1.0)
+            c.spd = world.lerp(c.spd, push * 13.0, world.minf(1.0, dt * 1.5))
+            if push < -0.2 { want = want + PI }
+            c.yaw = world.lerp_angle(c.yaw, want, world.minf(1.0, dt * 2.2))
+            // never drive into a standing block: probe 14 m ahead
+            nx = c.x + sin(c.yaw) * 14.0
+            nz = c.z + cos(c.yaw) * 14.0
+            j = 0
+            blocked = false
+            while j < list.size(w.blocks) && !blocked {
+                b = world.block(w, j)
+                if b.alive && b.sh >= 0.35 && world.absf(nx - b.x) < b.w / 2.0 + 2.5 && world.absf(nz - b.z) < b.d / 2.0 + 2.5 { blocked = true }
+                j = j + 1
+            }
+            if blocked { c.spd = c.spd * 0.86 }
+            c.x = c.x + sin(c.yaw) * c.spd * dt
+            c.z = c.z + cos(c.yaw) * c.spd * dt
+            if c.axis == 1 { c.z = world.lerp(c.z, hz, world.minf(1.0, dt * 3.0)) } else { c.x = world.lerp(c.x, vx, world.minf(1.0, dt * 3.0)) }
+            c.x = world.clampf(c.x, 0.0 - world.CITY + 14.0, world.CITY - 14.0)
+            c.z = world.clampf(c.z, 0.0 - world.CITY + 14.0, world.CITY - 14.0)
+            c.wob = world.maxf(0.0, c.wob - dt * 2.0)
+            c.rack = world.lerp_angle(c.rack, atan2(dx, dz) - c.yaw, world.minf(1.0, dt * 1.6))
+            if c.flash > 0.0 { c.flash = world.maxf(0.0, c.flash - dt * 4.0) }
+            // the salvo
+            c.cool = c.cool - dt
+            if c.cool <= 0.0 && dist < 150.0 {
+                c.cool = world.rnd(w, 6.5, 9.5) / w.dtm * 0.9
+                c.salvo = 3
+                c.salvo_t = 0.1
+                world.tell(w, "HAULER SALVO - MISSILES AWAY")
+            }
+            if c.salvo > 0 {
+                c.salvo_t = c.salvo_t - dt
+                if c.salvo_t <= 0.0 {
+                    c.salvo_t = 0.34
+                    c.salvo = c.salvo - 1
+                    sx = c.x - sin(c.yaw) * 1.4 + world.rnd(w, -2.0, 2.0)
+                    sz = c.z - cos(c.yaw) * 1.4
+                    fire_missile(w, sx, 8.3, sz)
+                    world.sound(w, "missile", 1.0)
+                    world.dust(w, sx, 8.3, sz, 6, 6.0, 0x998c80)
+                    world.sparks(w, sx, 8.3, sz, 8, 0xffbb55)
+                }
+            }
+            // the drone bay
+            c.drone_cool = c.drone_cool - dt
+            if c.drone_cool <= 0.0 && world.alive_drones(w) < 9 {
+                c.drone_cool = world.rnd(w, 13.0, 18.0)
+                world.spawn_drones(w, 2)
+                world.sound(w, "wave", 1.0)
+                world.popup(w, "LAUNCHING DRONES", c.x, 15.0, c.z, false)
+            }
+            // a body check, not a meat grinder
+            if dist < 17.0 {
+                world.hurt_hauler(w, c, dt * 190.0)
+                if p.y < 9.0 { world.hurt(w, 11.0 * dt, c.x, c.z, true) }
+                world.sparks(w, c.x + world.rnd(w, -6.0, 6.0), 4.0 + world.rnd(w, 0.0, 3.0), c.z + world.rnd(w, -8.0, 8.0), 3, 0xffcc66)
+                c.wob = 1.0
+                world.shake(w, 0.12)
+            }
+            if world.chance(w, dt * 10.0) { world.dust(w, c.x - sin(c.yaw) * 7.2, 7.2, c.z - cos(c.yaw) * 7.2, 2, 3.0, 0x5c5752) }
+            world.move_mark(c.mark, c.x, c.z)
+        }
+        k = k + 1
+    }
+}
+
+// ── Off-map barrage (R13) ──────────────────────────────────────────────
+
+barrage(w: *Run, dt: float) {
+    p = world.brute(w)
+    if w.barrage_every <= 0.0 || p.dead || w.won { return }
+    w.barrage_t = w.barrage_t - dt
+    if w.barrage_t <= 0.0 && list.size(w.barrages) < 2 {
+        w.barrage_t = w.barrage_every
+        zone = -1
+        z = 0
+        while z < 3 && zone < 0 {
+            if (w.zones_used & (1 << z)) == 0 { zone = z }
+            z = z + 1
+        }
+        if zone >= 0 {
+            w.zones_used = w.zones_used | (1 << zone)
+            b = heap.new(Barrage)
+            b.x = world.clampf(p.x + p.vx * 1.5 + world.rnd(w, -30.0, 30.0), 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+            b.z = world.clampf(p.z + p.vz * 1.5 + world.rnd(w, -30.0, 30.0), 0.0 - world.CITY + 10.0, world.CITY - 10.0)
+            b.r = 15.0
+            b.t = 3.4
+            b.t0 = 3.4
+            b.n = 5
+            b.cd = 9
+            b.zone = zone
+            list.add_raw(w.barrages, b as ptr)
+            world.sound(w, "alarm", 1.0)
+            world.tell(w, "BARRAGE INCOMING - MOVE!")
+            world.shake(w, 0.15)
+        }
+    }
+    k = list.size(w.barrages) - 1
+    while k >= 0 {
+        b = list.get_raw(w.barrages, k) as *Barrage
+        b.t = b.t - dt
+        cd = world.ceil_int(b.t)
+        if cd != b.cd {
+            b.cd = cd
+            if cd <= 3 && cd > 0 { world.popup(w, "${cd}", b.x, 10.0, b.z, true) }
+        }
+        if b.t <= 0.0 {
+            j = 0
+            while j < b.n {
+                incoming(w, b.x + world.rnd(w, 0.0 - b.r * 0.8, b.r * 0.8), b.z + world.rnd(w, 0.0 - b.r * 0.8, b.r * 0.8))
+                j = j + 1
+            }
+            world.sound(w, "missile", 1.0)
+            world.sound(w, "crash", 0.6)
+            w.zones_used = w.zones_used & (7 - (1 << b.zone))
+            heap.free(b)
+            list.remove(w.barrages, k)
+        }
+        k = k - 1
+    }
+}
+
+// ── Marks and fires ────────────────────────────────────────────────────
+
+marks(w: *Run, dt: float) {
+    k = 0
+    while k < world.MARKS {
+        m = world.mark_at(w, k)
+        if m.on {
+            if !m.fixed {
+                m.t = m.t - dt
+                if m.t <= 0.0 {
+                    m.on = false
+                } else {
+                    q = 1.0 - m.t / m.t0
+                    m.scale = m.r * (0.35 + 0.65 * q)
+                    m.alpha = 0.35 + 0.5 * world.absf(sin(m.t * 9.0))
+                }
+            } else {
+                m.scale = m.r
+                m.alpha = 0.45
+            }
+        }
+        k = k + 1
+    }
+}
+
+fires(w: *Run, dt: float) {
+    k = list.size(w.fires) - 1
+    while k >= 0 {
+        f = list.get_raw(w.fires, k) as *Fire
+        f.t = f.t - dt
+        f.smoke_t = f.smoke_t - dt
+        if f.smoke_t <= 0.0 {
+            f.smoke_t = 0.22
+            world.dust(w, f.x + world.rnd(w, -1.5, 1.5), 1.0, f.z + world.rnd(w, -1.5, 1.5), 1, 3.0, 0x3d3530)
+            world.sparks(w, f.x + world.rnd(w, -1.0, 1.0), 0.8, f.z + world.rnd(w, -1.0, 1.0), 1, 0xff8020)
+        }
+        if f.t <= 0.0 {
+            heap.free(f)
+            list.remove(w.fires, k)
+        }
+        k = k - 1
+    }
+}
+
+// ── A frame of the army ────────────────────────────────────────────────
+
+step(w: *Run, dt: float) {
+    tanks(w, dt)
+    helis(w, dt)
+    silos(w, dt)
+    mech(w, dt)
+    missiles(w, dt)
+    shells(w, dt)
+    jets(w, dt)
+    worms(w, dt)
+    blimps(w, dt)
+    barrage(w, dt)
+    drones(w, dt)
+    haulers(w, dt)
+    marks(w, dt)
+    fires(w, dt)
+    // one unit may lock on at a time
+    w.fire_gate = w.fire_gate - dt
+}

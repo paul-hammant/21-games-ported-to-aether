@@ -1,0 +1,169 @@
+// kaiju.streets: the life of the toy city. Traffic drives the lanes and
+// speeds up in a panic near the monster, and a car it treads on is
+// flattened (it comes back from the city's edge after a while). 110 to 170
+// citizens walk the pavements; the moment the monster is within 36 m they
+// scream and sprint away down the street (R13: SCATTER THE CROWD counts
+// them), and a rush or a roar bowls them over. Pure: numbers on a Run.
+
+import std.list
+import kaiju.world
+import kaiju.world (Run, Brute, Car, Civ)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const PI = 3.14159265358979
+
+cars(w: *Run, dt: float) {
+    p = world.brute(w)
+    k = 0
+    while k < list.size(w.cars_l) {
+        c = world.car_at(w, k)
+        d = world.hypot(world.car_x(c) - p.x, world.car_z(c) - p.z)
+        if c.dead {
+            c.t = c.t - dt
+            if c.t <= 0.0 { world.reset_car(w, c, false) }
+        } else {
+            panic_k = 1.0
+            if d < 34.0 { panic_k = 2.1 }
+            c.spd = world.lerp(c.spd, c.base * panic_k, dt * 3.0)
+            c.pos = c.pos + c.spd * c.dir * dt
+            if c.pos > world.CITY - 2.0 || c.pos < 2.0 - world.CITY {
+                world.reset_car(w, c, false)
+            } else if d < 7.0 && p.y < 6.0 && !p.dead {
+                world.squash_car(w, c)
+            } else if d < 26.0 && world.chance(w, dt * 1.2) {
+                world.sound(w, "honk", 0.5)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// The way a walker faces along its street.
+civ_heading(c: *Civ) -> float {
+    if c.horiz {
+        if c.dir > 0.0 { return PI / 2.0 }
+        return 0.0 - PI / 2.0
+    }
+    if c.dir > 0.0 { return 0.0 }
+    return PI
+}
+
+civilians(w: *Run, dt: float) {
+    p = world.brute(w)
+    spd = p.speed
+    if w.scream_t > 0.0 { w.scream_t = w.scream_t - dt }
+    if w.civ_pop_t > 0.0 { w.civ_pop_t = w.civ_pop_t - dt }
+    k = 0
+    while k < list.size(w.civs) {
+        c = world.civ_at(w, k)
+        cx = world.civ_x(c)
+        cz = world.civ_z(c)
+        d = world.hypot(cx - p.x, cz - p.z)
+        c.bob = 0.0
+        c.tilt = 0.0
+        c.roll = 0.0
+        if c.down > 0.0 {
+            // bowled over: tumble, then up and running
+            c.down = c.down - dt
+            c.spin = c.spin + dt * 13.0
+            along = -1.0
+            if c.pos > p.x { along = 1.0 }
+            c.pos = c.pos + along * dt * 9.0
+            if c.pos > world.CITY - 4.0 || c.pos < 4.0 - world.CITY { world.reset_civ(w, c, false) }
+            c.tilt = 1.35
+            c.roll = sin(c.spin) * 0.5
+            if c.down <= 0.0 {
+                keep = c.counted
+                world.reset_civ(w, c, false)
+                c.counted = keep
+                c.scared = true
+            }
+        } else {
+            if !c.scared && d < 36.0 && !p.dead && !w.won {
+                c.scared = true
+                if !c.counted {
+                    c.counted = true
+                    w.panicked = w.panicked + 1
+                    world.progress(w, "panic", 1)
+                    world.add_rage(w, 0.5)
+                    if w.panicked == 12 || w.panicked == 30 || w.panicked == 60 { world.tell(w, "THE CITY IS IN A PANIC!") }
+                }
+            }
+            if c.scared {
+                c.turn_t = c.turn_t - dt
+                if c.turn_t <= 0.0 {
+                    c.turn_t = 0.45
+                    away = p.z - c.pos
+                    if c.horiz { away = p.x - c.pos }
+                    // run away from the monster along the street
+                    if world.absf(away) > 4.0 {
+                        if away > 0.0 { c.dir = -1.0 } else { c.dir = 1.0 }
+                    }
+                }
+                c.spd = world.lerp(c.spd, 9.5, world.minf(1.0, dt * 4.0))
+                c.pos = c.pos + c.spd * c.dir * dt
+                c.ph = c.ph + dt * 15.0
+                c.yaw = world.lerp_angle(c.yaw, civ_heading(c), world.minf(1.0, dt * 10.0))
+                c.bob = world.absf(sin(c.ph)) * 0.55
+                c.tilt = 0.34
+                if c.pos > world.CITY - 3.0 {
+                    c.pos = world.CITY - 3.0
+                    c.dir = -1.0
+                }
+                if c.pos < 3.0 - world.CITY {
+                    c.pos = 3.0 - world.CITY
+                    c.dir = 1.0
+                }
+                if w.scream_t <= 0.0 && d < 70.0 {
+                    w.scream_t = 0.6
+                    world.sound(w, "panic", 1.0)
+                }
+            } else {
+                c.spd = world.lerp(c.spd, c.base, world.minf(1.0, dt * 2.0))
+                c.pos = c.pos + c.spd * c.dir * dt
+                c.ph = c.ph + dt * 6.0
+                c.yaw = world.lerp_angle(c.yaw, civ_heading(c), world.minf(1.0, dt * 6.0))
+                c.bob = sin(c.ph) * 0.1
+                if c.pos > world.CITY - 3.0 { c.dir = -1.0 }
+                if c.pos < 3.0 - world.CITY { c.dir = 1.0 }
+            }
+            // bowl them over
+            if p.grounded && spd > 7.0 && d < 6.4 && p.y < 4.0 {
+                c.down = 2.4
+                c.spin = world.rnd(w, -1.0, 1.0)
+                world.add_rage(w, 0.9)
+                w.combo = w.combo + 1
+                w.combo_t = 3.2
+                if w.combo > w.best_combo { w.best_combo = w.combo }
+                world.progress(w, "chain", w.combo)
+                if w.civ_pop_t <= 0.0 {
+                    w.civ_pop_t = 0.22
+                    _v = world.add_money(w, 45.0, cx, 3.0, cz, "SCATTERED", false)
+                }
+                world.dust(w, cx, 0.6, cz, 3, 4.0, 0xccc2b3)
+                world.sparks(w, cx, 1.6, cz, 1, 0xffe080)
+            }
+        }
+        k = k + 1
+    }
+}
+
+step(w: *Run, dt: float) {
+    cars(w, dt)
+    civilians(w, dt)
+}
+
+// The street life between levels, behind the menus: traffic only.
+idle(w: *Run, dt: float) {
+    k = 0
+    while k < list.size(w.cars_l) {
+        c = world.car_at(w, k)
+        if !c.dead {
+            c.pos = c.pos + c.base * c.dir * dt
+            if c.pos > world.CITY - 2.0 || c.pos < 2.0 - world.CITY { world.reset_car(w, c, false) }
+        }
+        k = k + 1
+    }
+}

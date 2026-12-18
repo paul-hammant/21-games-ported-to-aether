@@ -1,0 +1,209 @@
+// kaiju.rampage: a frame of a run. The clock slowed by a hit-stop or a
+// beat of slow motion, the monster (kaiju.brute), the streets, the army;
+// the blocks' wobble, flash and collapse, the combo's timer, the rampage
+// meter's drain and FURY's eleven seconds, the reinforcement waves at 45%
+// and 76% of the clock, the boss and the titan on their cues, the clock
+// itself (time up is a loss), endless's waves and rebuilt city. Pure.
+//
+//     dt2 = rampage.step(w, it, dt)     // the game's own step, for the drawing
+
+import std.list
+import kit.juice
+import kit.juice (KitJuice)
+import kaiju.cities
+import kaiju.world
+import kaiju.world (Run, Brute, Breath, Block, Mech, Worm)
+import kaiju.brute
+import kaiju.brute (Intent)
+import kaiju.army
+import kaiju.streets
+
+extern sin(x: float) -> float
+
+// One frame of `dt` real seconds; answers the game's step (slowed).
+step(w: *Run, it: Intent, real_dt: float) -> float {
+    dt = real_dt
+    if w.slowmo > 0.0 {
+        w.slowmo = w.slowmo - real_dt
+        dt = dt * 0.34
+    }
+    dt = juice.scaled(world.fx(w), dt)
+    w.clock = w.clock + dt
+    w.crack_t = w.crack_t - dt
+    w.grind_t = w.grind_t - dt
+    w.pop_gate = w.pop_gate - dt
+    if w.won || w.lost { w.end_t = w.end_t + real_dt }
+    brute.step(w, it, dt)
+    blocks(w, dt)
+    streets.step(w, dt)
+    army.step(w, dt)
+    meters(w, dt)
+    cues(w, dt)
+    clock(w, dt)
+    return dt
+}
+
+// A frame with no play: a menu's diorama, an ended run's card behind.
+idle(w: *Run, real_dt: float) -> float {
+    dt = real_dt
+    w.clock = w.clock + dt
+    if w.won || w.lost { w.end_t = w.end_t + real_dt }
+    brute.decay(w, dt)
+    blocks(w, dt)
+    streets.idle(w, dt)
+    army.marks(w, dt)
+    army.fires(w, dt)
+    return dt
+}
+
+// Wobble, the hit's white flash, the collapse (1.9 a second), the rise.
+blocks(w: *Run, dt: float) {
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        if b.wob > 0.0 {
+            b.wob = world.maxf(0.0, b.wob - dt * 2.6)
+            if b.alive && world.chance(w, dt * 5.0) { world.dust(w, b.x + world.rnd(w, 0.0 - b.w / 2.0, b.w / 2.0), world.rnd(w, 2.0, b.h), b.z, 2, 2.0, 0xb8b0a1) }
+        }
+        if b.flash > 0.0 {
+            b.flash = b.flash - dt * 3.4
+            if b.flash <= 0.0 || !b.alive { b.flash = 0.0 }
+        }
+        if b.rise > 0.0 {
+            // endless: the city grows back
+            b.rise = b.rise - dt * 1.5
+            q = 1.0 - world.clampf(b.rise, 0.0, 1.0)
+            b.sh = world.lerp(0.085, 1.0, q * q * (2.0 - q))
+            if b.rise <= 0.0 {
+                b.rise = 0.0
+                b.sh = 1.0
+            }
+        }
+        if !b.alive && b.anim > 0.0 {
+            b.anim = b.anim - dt * 1.9
+            q = 1.0 - world.clampf(b.anim, 0.0, 1.0)
+            b.sh = world.lerp(1.0, 0.085, q * q)
+            b.tilt_x = b.tx * q
+            b.tilt_z = b.tz * q
+            if world.chance(w, dt * 26.0) { world.dust(w, b.x + world.rnd(w, 0.0 - b.w / 2.0, b.w / 2.0), world.rnd(w, 0.5, b.h * 0.5), b.z + world.rnd(w, 0.0 - b.d / 2.0, b.d / 2.0), 3, 4.0, 0xccbfad) }
+            if b.anim <= 0.0 {
+                b.anim = 0.0
+                b.sh = 0.085
+                b.tilt_x = b.tx
+                b.tilt_z = b.tz
+            }
+        }
+        k = k + 1
+    }
+}
+
+meters(w: *Run, dt: float) {
+    p = world.brute(w)
+    if w.combo_t > 0.0 {
+        w.combo_t = w.combo_t - dt
+        if w.combo_t <= 0.0 { w.combo = 0 }
+    }
+    if w.fury_t > 0.0 {
+        w.fury_t = w.fury_t - dt
+        w.rage = world.maxf(0.0, w.fury_t / world.FURY_T * 100.0)
+        if world.chance(w, dt * 26.0) { world.sparks(w, p.x + world.rnd(w, -6.0, 6.0), world.rnd(w, 0.5, 14.0), p.z + world.rnd(w, -6.0, 6.0), 1, 0xffa640) }
+        // R11: heat rings rolling out of the feet
+        w.fury_ring_t = w.fury_ring_t - dt
+        if w.fury_ring_t <= 0.0 {
+            w.fury_ring_t = 0.34
+            world.ring(w, p.x, p.z, world.rnd(w, 9.0, 13.0), 0xffb040, 3.4)
+            world.ground_ring(w, p.x, p.z, 4.0, 4.0, 3, 0xffb85c)
+        }
+        if w.fury_t <= 0.0 {
+            world.end_fury(w)
+            world.tell(w, "FURY OVER")
+        }
+    } else if w.rage > 0.0 && w.rage < 100.0 {
+        w.rage = world.maxf(0.0, w.rage - dt * 0.55)
+    }
+}
+
+// The army's cues: reinforcement waves, the boss, the titan, a mutator's worms.
+cues(w: *Run, dt: float) {
+    p = world.brute(w)
+    if w.won || p.dead || w.lost { return }
+    if !w.endless {
+        if w.wave == 1 && world.wave_count(w) > 1 && w.elapsed >= w.wave_at1 { world.spawn_wave(w, 1) }
+        if w.wave == 2 && world.wave_count(w) > 2 && w.elapsed >= w.wave_at2 { world.spawn_wave(w, 2) }
+    }
+    if w.mech_at > 0.0 {
+        w.mech_at = w.mech_at - dt
+        if w.mech_at <= 0.0 {
+            w.mech_at = -1.0
+            if w.mech == null { world.spawn_mech(w) }
+        }
+    }
+    if w.titan_at > 0.0 {
+        w.titan_at = w.titan_at - dt
+        if w.titan_at <= 0.0 {
+            w.titan_at = -1.0
+            if !titan_up(w) { world.spawn_worms(w, 1, true) }
+        }
+    }
+    if w.worms_at > 0.0 {
+        w.worms_at = w.worms_at - dt
+        if w.worms_at <= 0.0 {
+            w.worms_at = -1.0
+            world.spawn_worms(w, w.worms_n, false)
+        }
+    }
+    if w.mech != null && (w.mech as *Mech).gone { w.mech = null }
+}
+
+titan_up(w: *Run) -> bool {
+    k = 0
+    while k < list.size(w.worms) {
+        if (list.get_raw(w.worms, k) as *Worm).boss { return true }
+        k = k + 1
+    }
+    return false
+}
+
+clock(w: *Run, dt: float) {
+    p = world.brute(w)
+    if w.won || p.dead || w.lost { return }
+    w.elapsed = w.elapsed + dt
+    w.time_left = w.time_left - dt
+    if w.endless {
+        if w.time_left <= 0.0 { world.endless_wave(w) }
+        if (w.destroyed as float) >= world.maxf(6.0, (w.total as float) * 0.5) { world.rebuild_city(w) }
+    } else if w.time_left <= 0.0 {
+        w.time_left = 0.0
+        world.lose(w, "TIME'S UP!")
+    }
+}
+
+// ── What an ended run is worth ─────────────────────────────────────────
+
+struct Tally {
+    stars: int
+    score: int
+    bonus: int
+    flattened: int          // percent of the city
+    of_target: int          // percent of the target, for a loss
+    left: int               // seconds left
+    all_goals: bool
+}
+
+tally(w: *Run) -> Tally {
+    c = world.city(w)
+    p = world.brute(w)
+    t = Tally { stars: 0, score: w.money, bonus: 0, flattened: 0, of_target: 0, left: 0, all_goals: false }
+    t.flattened = ((w.destroyed as float) / world.maxf(1.0, w.total as float) * 100.0 + 0.5) as int
+    t.of_target = ((w.destroyed as float) / world.maxf(1.0, w.target as float) * 100.0 + 0.5) as int
+    t.left = world.ceil_int(w.time_left)
+    n = list.size(w.objectives)
+    t.all_goals = n > 0 && w.obj_done >= n
+    if w.won && !w.endless {
+        t.stars = cities.stars(n, w.obj_done, p.hp, w.time_left / c.time, w.best_combo)
+        t.bonus = ((w.time_left + 0.5) as int) * 12
+        if t.all_goals { t.bonus = t.bonus + 1500 }
+        t.score = w.money + t.bonus
+    }
+    return t
+}
