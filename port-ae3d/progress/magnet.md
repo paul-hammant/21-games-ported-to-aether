@@ -9,8 +9,8 @@ score with an S/A/B/C operator rating and a saved record a shift. Debug
 variables `MAGNET_*` (`src/magnet/debug`).
 
     ./build.sh magnet
-    ./run_tests.sh magnet                       (3 suites, 86 cases)
-    ./demo.sh magnet 11                         (14 demos: src/magnet/demos)
+    ./run_tests.sh magnet                       (3 suites, 87 cases)
+    ./demo.sh magnet 11                         (16 demos: src/magnet/demos)
     AE3D_ROOT=ext/ae3d ./build/magnet
 
 W A S D or the arrows drive, SPACE or ENTER the magnet, ESC or P pause, R
@@ -29,7 +29,7 @@ paint.
 | 5 | Everything that moves | done: `magnet.pile` (the scrap as rigid bodies), `magnet.fleet` (dozers, demolisher, shunter and track, Grubber, flatbed) |
 | 6 | Chrome and campaign | done: `magnet.panels` (console HUD, board of 26 + endless, pause, report card), `kit.campaign` saves, medals, paints |
 | 7 | Sound | made, never heard: `magnet.sound` (19 sounds and the gantry's hum and the wind) |
-| 8 | Demos, coverage, polish | 14 demos shot on both renderers; mutation runs; polish not done (below) |
+| 8 | Demos, coverage, polish | 16 demos shot on both renderers; coverage run; mutation runs; polish not done (below) |
 
 ## The engine's features used
 
@@ -80,10 +80,11 @@ medals); the autopilot ("A" in the board).
   silent. Feel, balance and every sound are unchecked by a person. The
   pile's physics feel (how heavy a dropped fridge is, how a heap settles)
   was seen in shots only.
-- **Keys were never pressed**: the board's arrows, Enter, S, pause, restart,
-  N, M are written and compiled; hidden runs drive the game by the autopilot
-  and the demos' button table, not the keyboard. No mouse, no touch, no
-  gamepad, no mute key.
+- **Keys were pressed only through `input.inject_key`** (demos 15 and 16:
+  the board's arrows and Enter, and ESC for the pause card); W A S D and
+  SPACE in play are read from the same actions and driven by the demos'
+  table and the autopilot, not by injected keys. S (paint), A (watch), N, M,
+  R and P were never pressed. No mouse, no touch, no gamepad, no mute key.
 - **The look is not matched side by side** with the original: no
   procedural horizon band with tip heads or skyline silhouettes (a ring of
   soft hills hazed by fog instead), no instanced debris fields or
@@ -105,7 +106,12 @@ medals); the autopilot ("A" in the board).
 - Frame rate: 600 frames of shift 22 or 26 on the autopilot take 5.6 to 6.7
   seconds on Vulkan (the whole run, start-up included) and about 10 on
   OpenGL. No frame-time probe was run in a window.
-- `coverage.sh` has not been run.
+- Coverage (`./coverage.sh magnet`): 94.9% of the 7,020 lines of the game and
+  the kit it uses run by the suites and the demos together (83.5% by the
+  suites alone, 74.9% by the demos alone). What neither runs: main's keys
+  for S, A, N, M, R and P, the pause card's first 15 frames' worth of
+  physics (the bodies keep falling under a pause), and the kit's figure
+  modules, which Magnet does not use.
 
 ## Where the port differs from the original, on purpose
 
@@ -155,15 +161,16 @@ Pure modules, no engine: `sim.open(index, seed)`, `sim.begin(r)`,
 
 ## Tests
 
-`./run_tests.sh magnet`: three suites, 86 cases: test_levels (16: the
+`./run_tests.sh magnet`: three suites, 87 cases: test_levels (16: the
 table, eased targets, contracts feasible, scrap kinds, the yard), test_sim
 (52: laying, the button, what a bay pays, what bites, the end of a shift,
-the autopilot over every shift), test_show (18: sounds and bursts the rules
+the autopilot over every shift), test_show (19: sounds and bursts the rules
 ask for over eight shifts' play all exist, the lens's rigs, the HUD's
 words, the pieces' solids, the nine lamps and the looks, and the stage, the
 fleet and the pile of rigid bodies built on a headless engine and followed
 one frame: a piece taken by the magnet is a kinematic body, let go it is
-dynamic, in a bay it is parked).
+dynamic, in a bay it is parked, a new shift's pieces get bodies of their own
+kind and the last shift's leave).
 
 `mutate.sh` was run for 27 mutations of the rules, the table, the stage, the
 pile, the lens and the lights: 7 survived the first suites (the chain's
@@ -178,9 +185,10 @@ only by a running engine and is seen in the shots, not tested.
 `shots/magnet/`, each on Vulkan (`-vk`) and OpenGL (`-gl`): `title` (the
 board over the yard), `play` (the opening), `haul` (the autopilot's third
 load), `win` and `lose` (the report cards over the truck driving off),
-`flat` (the flatbed's bullseye), `demo5` to `demo12` (gusts, the gas skip,
-the bulldozers, the coil's burnout, the shunter, the Grubber, the
-flatbed, the demolisher), `night`, `endless`, `skin`.
+`flat` (the flatbed's bullseye), `board` (the arrows moved over the cards),
+`pause`, `demo5` to `demo12` (gusts, the gas skip, a bulldozer, the coil's
+burnout, the shunter, the Grubber, the flatbed, the demolisher), `night`,
+`endless`, `skin`.
 
 ## Kit wishes
 

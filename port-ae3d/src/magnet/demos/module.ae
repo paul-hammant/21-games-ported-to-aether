@@ -5,6 +5,8 @@
 // (MAGNET_NEEDS=1 prints it): a program cannot set its own environment
 // before it reads it.
 
+import ae3d.platform
+
 const NEVER = -1.0
 
 struct DemoPlan {
@@ -24,7 +26,12 @@ struct DemoPlan {
     press_b: float
     press_c: float
     press_d: float
+    tap_at: ptr                 // float[4]: when a key is tapped (seconds since the engine started)
+    tap_key: ptr                // int[4]: which
+    taps: int
 }
+
+extern calloc(count: int, size: int) -> ptr
 
 var g_plan: ptr = null
 var g_plan_number: int = -1
@@ -37,7 +44,10 @@ plan(number: int) -> *DemoPlan {
     return p
 }
 
-count() -> int { return 14 }
+count() -> int { return 16 }
+
+// Whether a demo starts straight into play (the board's does not).
+starts_playing(n: int) -> bool { return n != 15 }
 
 table(number: int) -> *DemoPlan {
     return demos(number) {
@@ -62,30 +72,43 @@ table(number: int) -> *DemoPlan {
         demo(6, "a CRT swung hard, a gas bottle to the skip") {
             needs("MAGNET_LEVEL=9 MAGNET_AUTO=1", 1800)
         }
-        demo(7, "the bulldozers on their lanes") {
-            needs("MAGNET_LEVEL=10 MAGNET_AUTO=1", 1800)
+        demo(7, "a bulldozer on its lane shoves the magnet and tears the load off") {
+            needs("MAGNET_LEVEL=10 MAGNET_AT=-7,-6", 900)
+            press(0.2)
         }
         demo(8, "the coil cooks: burnout") {
             needs("MAGNET_LEVEL=13 MAGNET_HEAT=0.9", 600)
             press(0.2)
         }
-        demo(9, "the shunter crosses the yard") {
-            needs("MAGNET_LEVEL=17 MAGNET_AUTO=1", 1800)
+        demo(9, "the shunter crosses the yard past the crossing lamps") {
+            needs("MAGNET_LEVEL=17 MAGNET_AT=-10,2", 1500)
         }
-        demo(10, "the Grubber races for the scrap") {
-            needs("MAGNET_LEVEL=18 MAGNET_AUTO=1", 2400)
+        demo(10, "the Grubber works the far side while the gantry looks on") {
+            needs("MAGNET_LEVEL=18 MAGNET_AT=-6,-12", 1500)
         }
         demo(11, "the flatbed rolls in") {
             needs("MAGNET_LEVEL=21 MAGNET_AUTO=1", 2400)
         }
-        demo(12, "the demolisher's ball") {
-            needs("MAGNET_LEVEL=23 MAGNET_AUTO=1", 1800)
+        demo(12, "the demolisher's ball sweeps the carrying lane") {
+            needs("MAGNET_LEVEL=23 MAGNET_AT=-7,-4", 900)
+            press(0.2)
         }
         demo(13, "the clock runs out: the shift failed card") {
             needs("MAGNET_LEVEL=1 MAGNET_AUTO=1 MAGNET_LEFT=4", 600)
         }
         demo(14, "the target reached: the truck drives off, the report") {
             needs("MAGNET_LEVEL=1 MAGNET_AUTO=1 MAGNET_HAUL=1300", 1200)
+        }
+        demo(15, "the board by the keyboard: the arrows choose the second row's card, Enter starts it") {
+            needs("MAGNET_ALL=1", 420)
+            tap(0.3, platform.KEY_RIGHT)
+            tap(0.5, platform.KEY_DOWN)
+            tap(0.7, platform.KEY_DOWN)
+            tap(1.2, platform.KEY_ENTER)
+        }
+        demo(16, "ESC pauses the autopilot's shift: the pause card") {
+            needs("MAGNET_LEVEL=5 MAGNET_AUTO=1 MAGNET_GO=1", 480)
+            tap(3.0, platform.KEY_ESCAPE)
         }
     }
 }
@@ -110,6 +133,8 @@ demos(number: int) -> *DemoPlan {
     p.press_b = NEVER
     p.press_c = NEVER
     p.press_d = NEVER
+    p.tap_at = calloc(4, 8)
+    p.tap_key = calloc(4, 4)
     return p
 }
 
@@ -170,6 +195,17 @@ press(_ctx: ptr, at: float) {
     }
 }
 
+// A key tapped at a moment (up to four a demo), pressed by the game's own
+// input as a player's would be.
+tap(_ctx: ptr, at: float, key: int) {
+    if _ctx == null { return }
+    p = _ctx as *DemoPlan
+    if p.taps >= 4 { return }
+    (p.tap_at as float[])[p.taps] = at
+    (p.tap_key as int[])[p.taps] = key
+    p.taps = p.taps + 1
+}
+
 // ── What the frame asks ────────────────────────────────────────────────
 
 between(t: float, from: float, to: float) -> bool { return from >= 0.0 && t >= from && t < to }
@@ -190,4 +226,14 @@ forward(p: *DemoPlan, t: float) -> float {
 
 presses(p: *DemoPlan, t: float, dt: float) -> bool {
     return at_moment(t, p.press_a, dt) || at_moment(t, p.press_b, dt) || at_moment(t, p.press_c, dt) || at_moment(t, p.press_d, dt)
+}
+
+// The key to press in the frame that passes a tap's moment, or -1.
+key_for(p: *DemoPlan, t: float, dt: float) -> int {
+    k = 0
+    while k < p.taps {
+        if at_moment(t, (p.tap_at as float[])[k], dt) { return (p.tap_key as int[])[k] }
+        k = k + 1
+    }
+    return 0 - 1
 }
