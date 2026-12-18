@@ -182,8 +182,13 @@ end (four steps a frame: CITY SAVED, rank A, 3 stars) · 24 firefighter down.
   (behind, lifted over a tower), the logbook, liveries, the demo table, the
   art.
 
-Mutations tried (one line broken, the suite run, restored): see the commit
-log; each suite has been seen to fail.
+Mutations tried (one line broken in a copy, the suite run): test_rules
+killed the drag, the drain, the soak reach, the soak's ebb, the 3-star
+share, the winch time, the drone's launch range; test_tables the clock of
+mission 1; test_engine the roofs laid, the rubble count, the slump, the
+emitters let go, the wet patch, the boom length, the lens lift, the siege
+always open, NIGHTHAWK's price, the demo's bucket press. One survived:
+the props pool making the wrong model (the suite counts the pool only).
 
 ## Departures, on purpose
 
@@ -200,12 +205,17 @@ log; each suite has been seen to fail.
 - The drop line under the craft is off (FIREHAWK_LINE=1 brings it back):
   it drew far brighter than its colour (engine note).
 - The camera lifts over a tower in the way before it closes in on the
-  craft (NOTES R25's "needs an orbit-around fallback, not a shorter boom").
+  craft (NOTES R25's "needs an orbit-around fallback, not a shorter boom"),
+  and its boom hangs off the craft's own point, not the point leaned to the
+  nearest blaze: with a fire close ahead the original's lens closed to 9 m
+  and the airframe filled the frame. The look still leans to the blaze.
+- The searchlight is a real spot light under the nose, strong at night;
+  its visible cone is not drawn.
 
 ## Not there, against the original
 
 - Mouse picking on the menus (keyboard only), touch.
-- The searchlight spot and its cone at night; the rotor blur disc.
+- The searchlight's visible cone; the rotor blur disc.
 - Per-blaze burn and soot shells on the facade (the tower's windows glow
   with the fire instead), the rescue and tender beams' vertical fades.
 - The bucket's flood patches; the confetti's four colours (one gold).
