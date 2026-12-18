@@ -1,16 +1,70 @@
-// The rampage's rules, pure: the city laid, a block brought down and what
-// it pays, the combo, the rampage meter and fury, the goals, the waves.
+// The rampage's rules, pure: the city laid as the original lays it, a block
+// brought down and what it pays, the combo, the rampage meter and fury, the
+// goals and the win, the monster's moves (trample, rush, leap and slam,
+// roar, breath) and what they do to the city and the army.
 
 import std.spec
 import std.list
 import kit.juice
 import kaiju.cities
 import kaiju.world
-import kaiju.world (Run, Block, Brute)
+import kaiju.world (Run, Block, Brute, Breath, Tank, Objective)
+import kaiju.brute
+import kaiju.brute (Intent)
+
+// A run with the monster on the ground in the plaza, its drop-in over.
+landed(lv: int) -> *Run {
+    w = world.run_new(lv, 1, 7)
+    p = world.brute(w)
+    p.y = 0.0
+    p.vy = 0.0
+    p.grounded = true
+    p.intro = false
+    p.inv = 0.0
+    return w
+}
+
+// The block nearest (x, z).
+nearest(w: *Run, x: float, z: float) -> *Block {
+    best = world.block(w, 0)
+    bd = 1.0e9
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        d = world.hypot(b.x - x, b.z - z)
+        if b.alive && d < bd {
+            bd = d
+            best = b
+        }
+        k = k + 1
+    }
+    return best
+}
+
+hurt_blocks(w: *Run) -> int {
+    n = 0
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        if b.hp < b.max_hp { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+steps(w: *Run, it: Intent, n: int) {
+    k = 0
+    while k < n {
+        brute.step(w, it, 1.0 / 60.0)
+        world.clear_blasts(w)
+        juice.clear(world.fx(w))
+        k = k + 1
+    }
+}
 
 rules(fw: @keep ptr) {
     spec.describe(fw, "the city") {
-        spec.it("is laid from the level's seed, the same twice") callback {
+        spec.it("is laid from the level's seed, as the original lays it") callback {
             a = world.run_new(0, 1, 7)
             b = world.run_new(0, 1, 99)
             spec.assert_eq(list.size(a.blocks), list.size(b.blocks))
@@ -26,6 +80,208 @@ rules(fw: @keep ptr) {
             spec.assert_near(world.block(c, 5).h, 44.8163, 0.001)
             d = world.run_new(21, 1, 7)
             spec.assert_eq(list.size(d.blocks), 127)
+        }
+        spec.it("a block's armour is 44 + 2.6 a metre; the target is the city's share") callback {
+            w = world.run_new(0, 1, 7)
+            b = world.block(w, 3)
+            spec.assert_near(b.max_hp, 44.0 + b.h * 2.6, 0.0001)
+            // 114 blocks x 0.389 = 44.3 -> 45
+            spec.assert_eq(w.target, 45)
+            spec.assert_near(w.time_left, 118.0, 0.001)
+        }
+        spec.it("casual stretches the clock, a mutator cuts it") callback {
+            w = world.run_new(0, 0, 7)
+            spec.assert_near(w.time_left, 118.0 * 1.3, 0.001)
+            // Neon Night is a BLITZ: 136 s x 0.7
+            n = world.run_new(6, 1, 7)
+            spec.assert_near(n.time_left, 136.0 * 0.7, 0.001)
+            spec.assert_near(n.pay, 2.0, 0.0001)
+        }
+    }
+    spec.describe(fw, "a block brought down") {
+        spec.it("pays five a metre under the combo, chains it and fills the meter") callback {
+            w = landed(0)
+            b = world.block(w, 10)
+            world.damage_block(w, b, 1.0e6)
+            spec.assert_false(b.alive)
+            spec.assert_eq(w.destroyed, 1)
+            spec.assert_eq(w.combo, 1)
+            // paid before the chain counts it: the first of a chain is at 0.9 (the original's order)
+            spec.assert_eq(w.money, (b.h * 5.0 * 0.9 + 0.5) as int)
+            spec.assert_near(w.rage, 4.6, 0.0001)
+            spec.assert_true(world.blasts_of(w, world.B_RUBBLE) == 1)
+            // the second within the chain pays in full, the rage grows with it
+            b2 = world.block(w, 11)
+            before = w.money
+            world.damage_block(w, b2, 1.0e6)
+            spec.assert_eq(w.money - before, (b2.h * 5.0 + 0.5) as int)
+            spec.assert_near(w.rage, 4.6 + 4.6 * 1.035, 0.0001)
+        }
+        spec.it("the target with the goals still open asks for the goals") callback {
+            w = landed(0)
+            k = 0
+            while k < w.target {
+                world.damage_block(w, world.block(w, k), 1.0e6)
+                k = k + 1
+            }
+            spec.assert_true(w.target_done)
+            spec.assert_false(w.won)
+            // FLATTEN TRAFFIC: eight cars
+            k = 0
+            while k < 8 {
+                world.squash_car(w, world.car_at(w, k))
+                k = k + 1
+            }
+            spec.assert_true(w.won)
+            spec.assert_eq(w.obj_done, 1)
+        }
+        spec.it("the army escalates at 18% of the city") callback {
+            w = landed(3)
+            t0 = list.size(w.tanks)
+            n = (w.total as float * 0.19) as int + 1
+            k = 0
+            while k < n {
+                world.damage_block(w, world.block(w, k), 1.0e6)
+                k = k + 1
+            }
+            spec.assert_eq(w.alert, 1)
+            spec.assert_eq(list.size(w.tanks), t0 + 1)
+        }
+    }
+    spec.describe(fw, "rampage and fury") {
+        spec.it("E with the meter short says so and does nothing") callback {
+            w = landed(0)
+            w.rage = 40.0
+            spec.assert_false(world.start_fury(w))
+            spec.assert_near(w.fury_t, 0.0, 0.0001)
+        }
+        spec.it("a full meter unleashes eleven seconds of fury") callback {
+            w = landed(0)
+            w.rage = 100.0
+            spec.assert_true(world.start_fury(w))
+            spec.assert_near(w.fury_t, 11.0, 0.0001)
+            spec.assert_near(w.rage, 0.0, 0.0001)
+            spec.assert_eq(w.fury_n, 1)
+        }
+        spec.it("fury halves... no: takes 60% off every hit") callback {
+            w = landed(0)
+            w.fury_t = 5.0
+            world.hurt(w, 10.0, 0.0, 0.0, false)
+            spec.assert_near(world.brute(w).hp, 96.0, 0.0001)
+        }
+    }
+    spec.describe(fw, "the monster hurt") {
+        spec.it("buys 0.75 s of i-frames and breaks the chain") callback {
+            w = landed(0)
+            w.combo = 5
+            world.hurt(w, 12.0, 0.0, 0.0, false)
+            world.hurt(w, 12.0, 0.0, 0.0, false)
+            spec.assert_near(world.brute(w).hp, 88.0, 0.0001)
+            spec.assert_eq(w.combo, 0)
+        }
+        spec.it("the drop-in shield holds four seconds") callback {
+            w = world.run_new(0, 1, 7)
+            world.hurt(w, 12.0, 0.0, 0.0, false)
+            spec.assert_near(world.brute(w).hp, 100.0, 0.0001)
+        }
+        spec.it("at nothing left, the run is lost") callback {
+            w = landed(0)
+            world.hurt(w, 150.0, 0.0, 0.0, false)
+            spec.assert_true(w.lost)
+            spec.assert_true(world.brute(w).dead)
+        }
+    }
+    spec.describe(fw, "the monster's moves") {
+        spec.it("walks along the lens's heading at up to 21 m/s") callback {
+            w = landed(0)
+            w.cam_yaw = 0.0
+            w.cam_target = 0.0
+            it = brute.intent_none()
+            it.iz = 1.0
+            steps(w, it, 120)
+            p = world.brute(w)
+            spec.assert_true(p.z > 20.0)
+            spec.assert_true(p.speed > 19.0 && p.speed < 21.01)
+        }
+        spec.it("the drop-in lands as a stomp: no crater, no free kills") callback {
+            w = world.run_new(0, 1, 7)
+            steps(w, brute.intent_none(), 120)
+            spec.assert_true(world.brute(w).grounded)
+            spec.assert_eq(w.destroyed, 0)
+        }
+        spec.it("a rush costs 32 stamina and bowls through a block") callback {
+            w = landed(0)
+            b = nearest(w, 0.0, 0.0)
+            p = world.brute(w)
+            p.x = b.x - (b.w / 2.0 + 9.0)
+            p.z = b.z
+            p.yaw = 1.5708
+            it = brute.intent_none()
+            it.rush = true
+            brute.step(w, it, 1.0 / 60.0)
+            spec.assert_near(p.stam, 68.0 + 22.0 / 60.0 * 0.0, 0.5)
+            steps(w, brute.intent_none(), 20)
+            spec.assert_true(b.hp < b.max_hp)
+        }
+        spec.it("no rush with too little stamina") callback {
+            w = landed(0)
+            world.brute(w).stam = 20.0
+            spec.assert_false(brute.try_dash(w))
+        }
+        spec.it("leap, then slam: 24 m of everything") callback {
+            w = landed(0)
+            b = nearest(w, 0.0, 0.0)
+            p = world.brute(w)
+            p.x = b.x + b.w / 2.0 + 4.0
+            p.z = b.z
+            it = brute.intent_none()
+            it.leap = true
+            brute.step(w, it, 1.0 / 60.0)
+            spec.assert_false(p.grounded)
+            steps(w, brute.intent_none(), 12)
+            brute.step(w, it, 1.0 / 60.0)
+            spec.assert_true(p.slamming)
+            steps(w, brute.intent_none(), 60)
+            spec.assert_true(p.grounded)
+            spec.assert_true(b.hp < b.max_hp - 150.0 || !b.alive)
+        }
+        spec.it("the roar flattens a tank's armour and comes back in 13 s") callback {
+            w = landed(1)
+            t = list.get_raw(w.tanks, 0) as *Tank
+            t.x = 20.0
+            t.z = 0.0
+            spec.assert_true(brute.roar(w))
+            spec.assert_near(t.hp, 100.0 - 70.0, 0.0001)
+            spec.assert_false(brute.roar(w))
+            spec.assert_near(world.breath(w).roar_cd, 13.0, 0.0001)
+        }
+        spec.it("the breath needs 12 charge and burns what is ahead") callback {
+            w = landed(0)
+            b = world.breath(w)
+            b.charge = 8.0
+            brute.toggle_breath(w)
+            spec.assert_false(b.on)
+            b.charge = 80.0
+            bl = nearest(w, 40.0, 40.0)
+            p = world.brute(w)
+            // face the block from 30 m
+            dx = bl.x - p.x
+            dz = bl.z - p.z
+            l = world.hypot(dx, dz)
+            p.x = bl.x - dx / l * 30.0
+            p.z = bl.z - dz / l * 30.0
+            p.yaw = world.atan2_(dx, dz)
+            brute.toggle_breath(w)
+            spec.assert_true(b.on)
+            it = brute.intent_none()
+            it.breath_held = true
+            steps(w, it, 10)
+            spec.assert_true(b.hits > 0)
+            spec.assert_true(hurt_blocks(w) > 0)
+            spec.assert_near(b.charge, 80.0 - 26.0 * 10.0 / 60.0, 0.01)
+            // let go of F and it stops
+            steps(w, brute.intent_none(), 1)
+            spec.assert_false(b.on)
         }
     }
 }

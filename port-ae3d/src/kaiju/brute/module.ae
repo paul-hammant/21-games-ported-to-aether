@@ -1,0 +1,997 @@
+// kaiju.brute: the monster. Its lumber (WASD, camera-relative), TRAMPLE
+// RUSH (Shift, stamina), the leap (Space, held higher) and the SLAM (Space
+// in the air), the ATOMIC BREATH (F held, or latched by the right button)
+// with R26's auto-aim, the ROAR (Q), and FURY (E, kaiju.world). What the
+// monster does to the city as it goes: trampling blocks, bowling over
+// trees and traffic. Pure: numbers on a kaiju.world Run.
+//
+//     it = brute.intent_none()
+//     it.iz = 1.0                     // W: forward along the lens
+//     brute.step(w, it, dt)
+
+import std.list
+import kit.juice
+import kaiju.world
+import kaiju.world (Run, Brute, Breath, Block, Tank, Heli, Silo, Drone, Blimp, Worm, Hauler, Mech, Car)
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.14159265358979
+
+// What the keys (or a demo, or the autopilot) ask of a frame.
+struct Intent {
+    ix: float               // A/D: -1 left .. 1 right, along the lens
+    iz: float               // W/S: 1 forward .. -1 back
+    leap: bool              // Space pressed this frame
+    leap_held: bool         // Space held (a higher leap)
+    rush: bool              // Shift pressed
+    breath: bool            // F pressed: the breath on or off
+    breath_held: bool       // F held
+    latch: bool             // the right button: on until pressed again
+    roar: bool              // Q
+    fury: bool              // E
+}
+
+intent_none() -> Intent {
+    return Intent { ix: 0.0, iz: 0.0, leap: false, leap_held: false, rush: false, breath: false, breath_held: false, latch: false, roar: false, fury: false }
+}
+
+// ── A frame of the monster ─────────────────────────────────────────────
+
+step(w: *Run, it: Intent, dt: float) {
+    p = world.brute(w)
+    b = world.breath(w)
+    if p.dead || w.won || w.lost {
+        decay(w, dt)
+        p.speed = world.hypot(p.vx, p.vz)
+        return
+    }
+    if it.rush { try_dash(w) }
+    if it.leap { leap_or_slam(w) }
+    if it.roar { roar(w) }
+    if it.fury { world.start_fury(w) }
+    if it.breath {
+        b.latch = false
+        toggle_breath(w)
+    }
+    if it.latch {
+        b.latch = true
+        toggle_breath(w)
+    }
+    // camera-relative input: W runs along the lens's heading
+    cfx = sin(w.cam_yaw)
+    cfz = cos(w.cam_yaw)
+    crx = cos(w.cam_yaw)
+    crz = 0.0 - sin(w.cam_yaw)
+    mx = cfx * it.iz + crx * it.ix
+    mz = cfz * it.iz + crz * it.ix
+    ml = sqrt(mx * mx + mz * mz)
+    moving = ml > 0.0
+    if moving {
+        mx = mx / ml
+        mz = mz / ml
+    }
+    p.moving = moving
+    // trample: crush anything walked into
+    spd0 = world.hypot(p.vx, p.vz)
+    trampling = false
+    k = 0
+    while k < list.size(w.blocks) {
+        bl = world.block(w, k)
+        if bl.alive {
+            dx = p.x - bl.x
+            dz = p.z - bl.z
+            hx = bl.w / 2.0 + 3.2
+            hz = bl.d / 2.0 + 3.2
+            if world.absf(dx) <= hx && world.absf(dz) <= hz {
+                in_air = !p.grounded && p.y < bl.h * 0.8
+                if p.grounded {
+                    if spd0 > 4.0 {
+                        trampling = true
+                        fu = 1.0
+                        if w.fury_t > 0.0 { fu = 2.4 }
+                        world.damage_block(w, bl, dt * (130.0 + spd0 * 9.0) * fu)
+                    }
+                } else if in_air && spd0 > 3.0 {
+                    world.damage_block(w, bl, dt * 90.0)
+                }
+                if trampling && w.grind_t <= 0.0 {
+                    w.grind_t = 0.22
+                    world.sound(w, "grind", 1.0)
+                    world.shake(w, 0.1)
+                    world.dust(w, bl.x + world.rnd(w, 0.0 - bl.w / 2.0, bl.w / 2.0), world.rnd(w, 1.0, world.minf(bl.h, 12.0)), bl.z + world.rnd(w, 0.0 - bl.d / 2.0, bl.d / 2.0), 3, 3.0, 0xd1c7b3)
+                    world.debris(w, bl.x, world.rnd(w, 2.0, 6.0), bl.z, 1, bl.col, 5.0, 4.0)
+                }
+            }
+        }
+        k = k + 1
+    }
+    p.trampling = trampling
+    if p.grounded && spd0 > 5.0 { world.knock_trees(w, p.x, p.z, 9.0) }
+    // move
+    max_spd = 16.0
+    if p.grounded { max_spd = 21.0 }
+    if w.fury_t > 0.0 { max_spd = max_spd * 1.32 }
+    if trampling && p.dash_t <= 0.0 { max_spd = max_spd * 0.62 }
+    if b.on { max_spd = max_spd * 0.5 }
+    if p.dash_cd > 0.0 { p.dash_cd = p.dash_cd - dt }
+    if p.dash_t > 0.0 {
+        dash_step(w, dt)
+    } else if p.stam < 100.0 {
+        regain = 12.0
+        if p.grounded { regain = 22.0 }
+        p.stam = world.minf(100.0, p.stam + regain * dt)
+    }
+    if p.dash_t > 0.0 {
+        // the dash owns the velocity
+    } else if moving {
+        acc = 1.0 - pow(0.0009, dt)
+        p.vx = world.lerp(p.vx, mx * max_spd, acc)
+        p.vz = world.lerp(p.vz, mz * max_spd, acc)
+    } else {
+        fr = pow(0.0006, dt)
+        p.vx = p.vx * fr
+        p.vz = p.vz * fr
+    }
+    p.x = world.clampf(p.x + p.vx * dt, 0.0 - world.CITY + 8.0, world.CITY - 8.0)
+    p.z = world.clampf(p.z + p.vz * dt, 0.0 - world.CITY + 8.0, world.CITY - 8.0)
+    // vertical
+    if !p.grounded {
+        p.air_time = p.air_time + dt
+        g = 46.0
+        if p.slamming { g = 74.0 }
+        if it.leap_held && p.vy > 0.0 && p.hold_t < 0.36 && !p.slamming { g = 20.0 }
+        if g == 20.0 { p.hold_t = p.hold_t + dt }
+        p.vy = p.vy - g * dt
+        p.y = p.y + p.vy * dt
+        if p.slamming {
+            world.shake(w, 0.06)
+            if world.chance(w, dt * 30.0) { world.dust(w, p.x + world.rnd(w, -4.0, 4.0), p.y + world.rnd(w, 0.0, 10.0), p.z + world.rnd(w, -4.0, 4.0), 1, 2.0, 0xd9ccb8) }
+        }
+        if p.y <= 0.0 {
+            p.y = 0.0
+            p.grounded = true
+            if p.air_time > 0.1 {
+                // R26: the drop-in landing is a stomp, not a slam (no free kills)
+                if p.intro {
+                    p.intro = false
+                    intro_impact(w)
+                } else {
+                    slam_impact(w)
+                    p.squash = 1.0
+                    p.crouch = 1.0
+                }
+            }
+            p.slamming = false
+            p.air_time = 0.0
+            p.hold_t = 0.0
+        }
+    }
+    spd = world.hypot(p.vx, p.vz)
+    p.speed = spd
+    // turn and lean
+    if spd > 2.0 {
+        ty = atan2(p.vx, p.vz)
+        prev = p.yaw
+        p.yaw = world.lerp_angle(p.yaw, ty, world.minf(1.0, dt * 9.0))
+        dr = world.wrap(p.yaw - prev)
+        p.lean = world.lerp(p.lean, world.clampf(dr / world.maxf(dt, 0.001) * 0.13, -0.3, 0.3), world.minf(1.0, dt * 8.0))
+    } else {
+        p.lean = world.lerp(p.lean, 0.0, world.minf(1.0, dt * 6.0))
+    }
+    // the lens's heading follows the movement (camTargetYaw), the dash's, the breath's
+    if moving { w.cam_target = atan2(mx, mz) }
+    if p.dash_t > 0.0 { w.cam_target = atan2(p.dash_x, p.dash_z) }
+    if spd > 3.0 { w.cam_target = atan2(p.vx, p.vz) }
+    w.cam_yaw = world.lerp_angle(w.cam_yaw, w.cam_target, world.minf(1.0, dt * 2.6))
+    if b.on {
+        w.cam_yaw = p.yaw
+        w.cam_target = p.yaw
+    }
+    // footsteps
+    if p.grounded && spd > 4.0 {
+        p.step_t = p.step_t - dt * (0.55 + spd / 14.0)
+        if p.step_t <= 0.0 {
+            p.step_t = 0.44
+            world.sound(w, "step", world.clampf(spd / 16.0, 0.4, 1.0))
+            world.shake(w, 0.07)
+            a = world.rnd(w, 0.0, 6.28)
+            world.dust(w, p.x + cos(a) * 4.5, 0.5, p.z + sin(a) * 4.5, 5, 4.5, 0xc7baa3)
+        }
+    }
+    // regeneration after five quiet seconds; the heartbeat when low
+    if p.inv > 0.0 { p.inv = p.inv - dt }
+    w.no_dmg_t = w.no_dmg_t + dt
+    if w.no_dmg_t > 5.0 && p.hp < 100.0 { p.hp = world.minf(100.0, p.hp + 3.2 * dt) }
+    if p.hp < 38.0 {
+        w.beat_t = w.beat_t - dt
+        if w.beat_t <= 0.0 {
+            w.beat_t = 0.42 + p.hp / 90.0
+            world.sound(w, "thump", 1.0)
+        }
+    }
+    // the breath and the roar's cooldown
+    if b.roar_cd > 0.0 {
+        b.roar_cd = b.roar_cd - dt
+        if b.roar_cd < 0.0 { b.roar_cd = 0.0 }
+    }
+    if b.on {
+        if !it.breath_held && !b.latch {
+            end_breath(w)
+        } else if b.charge <= 0.0 {
+            end_breath(w)
+            world.tell(w, "CHARGE DEPLETED")
+        } else {
+            fire_breath(w, dt)
+        }
+    }
+    decay(w, dt)
+}
+
+// The springs of the pose: squash, crouch, the jaw (animateKaiju's first lines).
+decay(w: *Run, dt: float) {
+    p = world.brute(w)
+    // R26: a negative squash is the LAUNCH STRETCH
+    if p.squash > 0.0 {
+        p.squash = world.maxf(0.0, p.squash - dt * 3.6)
+    } else {
+        p.squash = world.minf(0.0, p.squash + dt * 6.5)
+    }
+    p.crouch = world.maxf(0.0, p.crouch - dt * 2.4)
+    floor_jaw = 0.0
+    if world.breath(w).on { floor_jaw = 0.85 }
+    p.jaw = world.maxf(floor_jaw, p.jaw - dt * 1.3)
+    sn = world.clampf(p.speed / 21.0, 0.0, 1.0)
+    p.walk = p.walk + dt * (2.6 + sn * 8.5) * (0.2 + sn)
+    p.roar_punch = world.maxf(0.0, p.roar_punch - dt * 2.0)
+}
+
+// ── TRAMPLE RUSH ───────────────────────────────────────────────────────
+
+try_dash(w: *Run) -> bool {
+    p = world.brute(w)
+    if p.dead || w.won || p.dash_t > 0.0 || p.dash_cd > 0.0 { return false }
+    if p.stam < world.DASH_COST {
+        world.tell(w, "NO STAMINA")
+        world.sound(w, "beep", 1.0)
+        return false
+    }
+    p.stam = p.stam - world.DASH_COST
+    p.dash_t = world.DASH_T
+    p.dash_cd = 0.5
+    // where it is going; standing still, where it faces
+    dx = sin(p.yaw)
+    dz = cos(p.yaw)
+    if world.hypot(p.vx, p.vz) > 2.0 {
+        dx = p.vx
+        dz = p.vz
+    }
+    l = world.hypot(dx, dz)
+    p.dash_x = dx / l
+    p.dash_z = dz / l
+    p.yaw = atan2(p.dash_x, p.dash_z)
+    p.squash = 1.0
+    p.crouch = 1.0
+    world.sound(w, "jump", 1.0)
+    world.sound(w, "grind", 1.0)
+    world.shake(w, 0.45)
+    world.hit_stop(w, 0.045)
+    world.ring(w, p.x, p.z, 9.0, 0xfff0c0, 3.4)
+    world.dust(w, p.x, 1.5, p.z, 20, 14.0, 0x9e9180)
+    world.sparks(w, p.x, 2.0, p.z, 10, 0xffd8a0)
+    world.popup(w, "RUSH!", p.x, p.y + 17.0, p.z, false)
+    return true
+}
+
+dash_step(w: *Run, dt: float) {
+    p = world.brute(w)
+    p.dash_t = p.dash_t - dt
+    k = world.clampf(p.dash_t / world.DASH_T, 0.0, 1.0)
+    p.vx = p.dash_x * world.DASH_SPD * (0.45 + 0.55 * k)
+    p.vz = p.dash_z * world.DASH_SPD * (0.45 + 0.55 * k)
+    // everything bowled over
+    j = 0
+    while j < list.size(w.blocks) {
+        b = world.block(w, j)
+        if b.alive && world.absf(p.x - b.x) <= b.w / 2.0 + 5.0 && world.absf(p.z - b.z) <= b.d / 2.0 + 5.0 {
+            world.damage_block(w, b, dt * 330.0)
+            if w.grind_t <= 0.0 {
+                w.grind_t = 0.16
+                world.sound(w, "grind", 1.0)
+                world.shake(w, 0.12)
+                world.debris(w, b.x, world.rnd(w, 2.0, 8.0), b.z, 2, b.col, 9.0, 5.0)
+            }
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, j) as *Tank
+        if !t.dead && world.hypot(t.x - p.x, t.z - p.z) < 13.0 {
+            t.wob = 1.4
+            t.mode = world.TK_COOL
+            t.cool = world.maxf(t.cool, 1.6)
+            world.sparks(w, t.x, 3.0, t.z, 4, 0xffbb55)
+            world.hurt_tank(w, t, dt * 180.0)
+        }
+        j = j + 1
+    }
+    j = 0
+    while j < list.size(w.cars_l) {
+        c = world.car_at(w, j)
+        if !c.dead && world.hypot(world.car_x(c) - p.x, world.car_z(c) - p.z) < 11.0 { world.squash_car(w, c) }
+        j = j + 1
+    }
+    // RUSH straight through a burrowing worm and gut it before it surfaces
+    j = 0
+    while j < list.size(w.worms) {
+        o = list.get_raw(w.worms, j) as *Worm
+        if !o.dead && world.hypot(o.x - p.x, o.z - p.z) < 13.0 {
+            world.hurt_worm(w, o, dt * 260.0)
+            world.sparks(w, o.x, 2.0, o.z, 5, 0xffbb55)
+        }
+        j = j + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        if world.hypot(m.x - p.x, m.z - p.z) < 13.0 { world.hurt_mech(w, dt * 120.0) }
+    }
+    // a rolling wake of grit and rings behind the heels
+    p.trail_t = p.trail_t - dt
+    if p.trail_t <= 0.0 {
+        p.trail_t = 0.045
+        world.ring(w, p.x - p.dash_x * 4.0, p.z - p.dash_z * 4.0, world.rnd(w, 4.0, 7.0), 0xfff0c8, 4.2)
+        world.dust(w, p.x - p.dash_x * 5.0, 1.2, p.z - p.dash_z * 5.0, 4, 9.0, 0xa89985)
+    }
+    if p.grounded && p.step_t <= 0.0 {
+        p.step_t = 0.18
+        world.sound(w, "step", 1.0)
+        world.shake(w, 0.09)
+    }
+    if p.dash_t <= 0.0 { p.dash_t = 0.0 }
+}
+
+// ── The leap and the SLAM ──────────────────────────────────────────────
+
+leap_or_slam(w: *Run) {
+    p = world.brute(w)
+    if p.dead || w.won { return }
+    if p.grounded {
+        p.vy = 25.0
+        p.grounded = false
+        p.air_time = 0.0
+        p.slamming = false
+        p.hold_t = 0.0
+        p.crouch = 1.0
+        p.squash = -0.85        // R26: LAUNCH STRETCH
+        world.sound(w, "jump", 1.0)
+        world.shake(w, 0.12)
+        world.dust(w, p.x, 0.6, p.z, 16, 7.0, 0x998c7a)
+        world.ground_ring(w, p.x, p.z, 4.0, 10.0, 30, 0x857866)
+        world.ring(w, p.x, p.z, 5.0, 0xffffff, 3.0)
+    } else if !p.slamming {
+        p.slamming = true
+        p.vy = -56.0
+        p.hold_t = 0.0
+        world.sound(w, "slamfall", 1.0)
+        // R26: a target ring where it will land
+        _m = world.add_mark(w, p.x, p.z, 13.0, 0xff5a3c, 1.1)
+        world.dust(w, p.x, p.y + 8.0, p.z, 7, 4.0, 0xdbd1bd)
+    }
+}
+
+// R26: the drop-in stomp. Loud, dirty and cheap: no crater, no damage.
+intro_impact(w: *Run) {
+    p = world.brute(w)
+    world.ground_ring(w, p.x, p.z, 6.0, 14.0, 42, 0x6b6152)
+    world.ground_ring(w, p.x, p.z, 3.0, 7.0, 22, 0x8f826b)
+    world.scorch(w, p.x, p.z, world.rnd(w, 11.0, 14.0))
+    world.ring(w, p.x, p.z, 16.0, 0xffffff, 3.0)
+    world.ring(w, p.x, p.z, 26.0, 0xffc070, 2.2)
+    world.debris(w, p.x, 1.0, p.z, 16, 0x8b8577, 11.0, 11.0)
+    world.sparks(w, p.x, 1.5, p.z, 16, 0xffd48a)
+    world.shock(w, 0.6)
+    world.shake(w, 1.05)
+    world.hit_stop(w, 0.07)
+    world.sound(w, "slam", 1.0)
+    world.sound(w, "roar", 0.8)
+    p.squash = 1.0
+    p.crouch = 1.0
+    p.jaw = 1.0
+    world.knock_trees(w, p.x, p.z, 12.0)
+}
+
+// The SLAM's landing: 24 m of everything.
+slam_impact(w: *Run) {
+    p = world.brute(w)
+    r = 24.0
+    world.ring(w, p.x, p.z, 20.0, 0xffcf60, 1.5)
+    world.ring(w, p.x, p.z, 12.0, 0xffffff, 2.6)
+    world.scorch(w, p.x, p.z, world.rnd(w, 15.0, 19.0))
+    world.ring(w, p.x, p.z, 30.0, 0xffb060, 2.2)
+    world.ring(w, p.x, p.z, 44.0, 0xffffff, 3.4)
+    world.ground_ring(w, p.x, p.z, 7.0, 17.0, 50, 0x665c4d)
+    world.ground_ring(w, p.x, p.z, 3.0, 8.0, 26, 0x8a7d66)
+    world.debris(w, p.x, 1.0, p.z, 20, 0x8b8577, 14.0, 14.0)
+    world.sparks(w, p.x, 1.5, p.z, 22, 0xffd48a)
+    world.shock(w, 0.95)
+    world.shake(w, 1.5)
+    world.hit_stop(w, 0.11)
+    world.sound(w, "slam", 1.0)
+    world.flash(w, 0.2)
+    world.popup(w, "SLAM!", p.x, p.y + 9.0, p.z, true)
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        if b.alive {
+            dx = world.clampf(p.x, b.x - b.w / 2.0, b.x + b.w / 2.0) - p.x
+            dz = world.clampf(p.z, b.z - b.d / 2.0, b.z + b.d / 2.0) - p.z
+            d = world.hypot(dx, dz)
+            if d < r { world.damage_block(w, b, world.lerp(210.0, 80.0, d / r)) }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.cars_l) {
+        c = world.car_at(w, k)
+        if !c.dead && world.hypot(world.car_x(c) - p.x, world.car_z(c) - p.z) < r + 2.0 { world.squash_car(w, c) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead && world.hypot(t.x - p.x, t.z - p.z) < r {
+            world.hurt_tank(w, t, 120.0)
+            if !t.dead {
+                world.sound(w, "boom", 1.0)
+                world.sparks(w, t.x, 3.0, t.z, 10, 0xffaa44)
+                world.popup(w, "ARMOUR!", t.x, 6.0, t.z, false)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead && world.hypot(s.x - p.x, s.z - p.z) < r {
+            s.wob = 1.0
+            world.sparks(w, s.x, 4.0, s.z, 14, 0xffcc66)
+            world.hurt_silo(w, s, 190.0)
+            if !s.dead { world.popup(w, "ARMOUR!", s.x, 9.0, s.z, false) }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        if !h.dead && world.hypot(h.x - p.x, h.z - p.z) < r + 8.0 && h.y < 30.0 {
+            h.wob = 1.4
+            world.hurt_heli(w, h, 60.0)
+            if !h.dead { world.sparks(w, h.x, h.y, h.z, 8, 0xffaa44) }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.drones) {
+        dr = list.get_raw(w.drones, k) as *Drone
+        if !dr.dead && world.hypot(dr.x - p.x, dr.z - p.z) < r + 7.0 && dr.y < 34.0 {
+            dr.wob = 1.5
+            dr.flash = 0.2
+            world.sparks(w, dr.x, dr.y, dr.z, 10, 0x9fe8ff)
+            world.hurt_drone(w, dr, 85.0)
+        }
+        k = k + 1
+    }
+    // a SLAM on the hole shakes the worm out and cracks its armour
+    k = 0
+    while k < list.size(w.worms) {
+        o = list.get_raw(w.worms, k) as *Worm
+        if !o.dead && world.hypot(o.x - p.x, o.z - p.z) < r + 6.0 {
+            if o.st == world.W_BURROW {
+                o.st = world.W_REAR
+                o.t = 0.6
+                o.rise = 0.2
+                world.ring(w, o.x, o.z, 12.0, 0xffcf90, 2.6)
+                world.dust(w, o.x, 1.0, o.z, 18, 12.0, 0x80705c)
+            }
+            world.hurt_worm(w, o, 150.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.haulers) {
+        hl = list.get_raw(w.haulers, k) as *Hauler
+        if !hl.dead && world.hypot(hl.x - p.x, hl.z - p.z) < r + 13.0 {
+            hl.wob = 1.4
+            world.sparks(w, hl.x, 6.0, hl.z, 14, 0xffaa44)
+            world.hurt_hauler(w, hl, 170.0)
+        }
+        k = k + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        if world.hypot(m.x - p.x, m.z - p.z) < r + 6.0 {
+            world.hurt_mech(w, 210.0)
+            world.shake(w, 0.5)
+            world.sparks(w, m.x, 14.0, m.z, 18, 0xffdd88)
+            world.popup(w, "CRIT!", m.x, 20.0, m.z, true)
+        }
+    }
+    world.knock_trees(w, p.x, p.z, r + 4.0)
+}
+
+// ── The ROAR ───────────────────────────────────────────────────────────
+
+// R19: a physical event: a hit-stop, a lens punch, three shockwaves, the
+// crowd flattened, everything near hurt. 13 s to come back.
+roar(w: *Run) -> bool {
+    p = world.brute(w)
+    b = world.breath(w)
+    if p.dead || w.won || w.lost || b.roar_cd > 0.0 { return false }
+    b.roar_cd = 13.0
+    p.jaw = 1.2
+    world.sound(w, "roar", 1.0)
+    world.sound(w, "thump", 1.2)
+    world.shake(w, 1.9)
+    world.hit_stop(w, 0.20)
+    world.flash(w, 0.34)
+    p.roar_punch = 1.0
+    world.shock(w, 1.25)
+    world.ring(w, p.x, p.z, 54.0, 0xffe6a0, 1.1)
+    world.ring(w, p.x, p.z, 34.0, 0xffffff, 2.0)
+    world.ring(w, p.x, p.z, 74.0, 0xff9d3c, 0.7)
+    world.ground_ring(w, p.x, p.z, 11.0, 15.0, 54, 0x706657)
+    world.ground_ring(w, p.x, p.z, 7.0, 7.0, 36, 0x8f826b)
+    world.popup(w, "ROAR!", p.x, p.y + 16.0, p.z, true)
+    k = 0
+    while k < list.size(w.civs) {
+        cv = world.civ_at(w, k)
+        if cv.down <= 0.0 && world.hypot(world.civ_x(cv) - p.x, world.civ_z(cv) - p.z) < 38.0 {
+            cv.down = 2.0
+            cv.spin = world.rnd(w, -1.0, 1.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blocks) {
+        bl = world.block(w, k)
+        if bl.alive {
+            d = world.hypot(bl.x - p.x, bl.z - p.z)
+            if d < 70.0 && world.chance(w, 0.25) { world.debris(w, bl.x, world.rnd(w, 4.0, bl.h * 0.8), bl.z, 2, bl.col, 6.0, 6.0) }
+            if d < 34.0 { world.damage_block(w, bl, 55.0) }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead && world.hypot(t.x - p.x, t.z - p.z) < 40.0 {
+            t.mode = world.TK_COOL
+            t.cool = world.rnd(w, 3.0, 5.0)
+            t.wob = 1.4
+            world.sparks(w, t.x, 3.0, t.z, 10, 0xffbb55)
+            world.hurt_tank(w, t, 70.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead && world.hypot(s.x - p.x, s.z - p.z) < 30.0 { world.hurt_silo(w, s, 90.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        if !h.dead && world.hypot(h.x - p.x, h.z - p.z) < 44.0 {
+            h.wob = 1.6
+            h.ty = world.minf(40.0, h.ty + 6.0)
+            world.hurt_heli(w, h, 55.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blimps) {
+        bp = list.get_raw(w.blimps, k) as *Blimp
+        if !bp.dead && world.hypot(bp.x - p.x, bp.z - p.z) < 70.0 {
+            bp.wob = 1.9
+            bp.cool = world.maxf(bp.cool, 1.4)
+            world.sparks(w, bp.x, bp.y - 5.0, bp.z, 10, 0xffcc66)
+            world.hurt_blimp(w, bp, 70.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.drones) {
+        dr = list.get_raw(w.drones, k) as *Drone
+        if !dr.dead && world.hypot(dr.x - p.x, dr.z - p.z) < 46.0 {
+            dr.wob = 1.8
+            dr.cool = world.maxf(dr.cool, 1.6)
+            dr.flash = 0.2
+            world.sparks(w, dr.x, dr.y, dr.z, 8, 0x9fe8ff)
+            world.hurt_drone(w, dr, 60.0)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.cars_l) {
+        c = world.car_at(w, k)
+        if !c.dead && world.hypot(world.car_x(c) - p.x, world.car_z(c) - p.z) < 30.0 { world.squash_car(w, c) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.haulers) {
+        hl = list.get_raw(w.haulers, k) as *Hauler
+        if !hl.dead && world.hypot(hl.x - p.x, hl.z - p.z) < 52.0 {
+            hl.cool = world.maxf(hl.cool, 2.2)
+            hl.wob = 1.6
+            world.sparks(w, hl.x, 9.0, hl.z, 12, 0xffcc66)
+            world.hurt_hauler(w, hl, 110.0)
+        }
+        k = k + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        if world.hypot(m.x - p.x, m.z - p.z) < 34.0 { world.hurt_mech(w, 90.0) }
+    }
+    return true
+}
+
+// ── The ATOMIC BREATH ──────────────────────────────────────────────────
+
+toggle_breath(w: *Run) {
+    p = world.brute(w)
+    b = world.breath(w)
+    if p.dead || w.won || w.lost { return }
+    if b.on {
+        end_breath(w)
+        return
+    }
+    if b.charge < 12.0 {
+        world.tell(w, "CHARGE TOO LOW")
+        world.sound(w, "beep", 1.0)
+        return
+    }
+    b.on = true
+    p.jaw = 1.0
+    world.tell(w, "ATOMIC BREATH!")
+    world.sound(w, "charge", 1.0)
+    world.flash(w, 0.2)
+    world.shake(w, 0.4)
+    // the lens swings to the side it is already on (a broadside)
+    d = world.wrap((w.cam_orbit) - p.yaw)
+    if d >= 0.0 { b.side = 1.45 } else { b.side = -1.45 }
+    world.ring(w, p.x, p.z, 10.0, 0x9ff0ff, 3.0)
+}
+
+end_breath(w: *Run) {
+    b = world.breath(w)
+    if !b.on { return }
+    b.on = false
+}
+
+// Where the jet leaves: the MOUTH (R26), 18.3 m up, 8.6 m ahead.
+mouth_x(p: *Brute) -> float { return p.x + sin(p.yaw) * 8.6 }
+mouth_y(p: *Brute) -> float { return p.y + 18.3 }
+mouth_z(p: *Brute) -> float { return p.z + cos(p.yaw) * 8.6 }
+
+// R26 AUTO-AIM: the nearest thing worth burning in a 20 degree cone, as the
+// distance along the jet, or -1.
+struct Aim {
+    best: float
+    score: float
+}
+
+scan(a: Aim, mx: float, mz: float, fx: float, fz: float, x: float, z: float, rad: float) -> Aim {
+    dx = x - mx
+    dz = z - mz
+    along = dx * fx + dz * fz
+    if along < 5.0 || along > 74.0 { return a }
+    perp = world.absf(dx * fz - dz * fx)
+    if perp > rad + along * 0.36 { return a }
+    s = along + perp * 2.2
+    if s < a.score { return Aim { best: along, score: s } }
+    return a
+}
+
+aim(w: *Run) -> float {
+    p = world.brute(w)
+    mx = mouth_x(p)
+    mz = mouth_z(p)
+    fx = sin(p.yaw)
+    fz = cos(p.yaw)
+    a = Aim { best: -1.0, score: 1.0e9 }
+    k = 0
+    while k < list.size(w.blocks) {
+        b = world.block(w, k)
+        if b.alive {
+            dx = b.x - mx
+            dz = b.z - mz
+            if dx * dx + dz * dz <= 6400.0 { a = scan(a, mx, mz, fx, fz, b.x, b.z, world.maxf(b.w, b.d) * 0.55) }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead { a = scan(a, mx, mz, fx, fz, t.x, t.z, 5.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        a = scan(a, mx, mz, fx, fz, h.x, h.z, 6.0)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead { a = scan(a, mx, mz, fx, fz, s.x, s.z, 5.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.haulers) {
+        hl = list.get_raw(w.haulers, k) as *Hauler
+        if !hl.dead { a = scan(a, mx, mz, fx, fz, hl.x, hl.z, 14.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blimps) {
+        bp = list.get_raw(w.blimps, k) as *Blimp
+        if !bp.dead { a = scan(a, mx, mz, fx, fz, bp.x, bp.z, 13.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.drones) {
+        dr = list.get_raw(w.drones, k) as *Drone
+        if !dr.dead { a = scan(a, mx, mz, fx, fz, dr.x, dr.z, 5.0) }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.worms) {
+        o = list.get_raw(w.worms, k) as *Worm
+        if !o.dead && o.rise > 0.25 { a = scan(a, mx, mz, fx, fz, o.x, o.z, 4.0 + o.sc * 3.0) }
+        k = k + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        a = scan(a, mx, mz, fx, fz, m.x, m.z, 8.0)
+    }
+    return a.best
+}
+
+// The height of the jet `along` metres out.
+beam_y(w: *Run, along: float) -> float {
+    p = world.brute(w)
+    return mouth_y(p) + world.breath(w).slope * along
+}
+
+// A frame of the breath: aimed, every thing in its line burned.
+fire_breath(w: *Run, dt: float) {
+    p = world.brute(w)
+    b = world.breath(w)
+    mx = mouth_x(p)
+    my = mouth_y(p)
+    mz = mouth_z(p)
+    fx = sin(p.yaw)
+    fz = cos(p.yaw)
+    len = 70.0
+    tgt = aim(w)
+    if tgt >= 0.0 {
+        // aim at the middle of what was found
+        by = 0.0
+        n = 0
+        k = 0
+        while k < list.size(w.blocks) {
+            bl = world.block(w, k)
+            if bl.alive {
+                dx = bl.x - mx
+                dz = bl.z - mz
+                if world.absf(dx * fx + dz * fz - tgt) <= 7.0 && world.absf(dx * fz - dz * fx) <= world.maxf(bl.w, bl.d) * 0.6 + 7.0 {
+                    by = by + world.minf(bl.h, 26.0) * 0.5
+                    n = n + 1
+                }
+            }
+            k = k + 1
+        }
+        if n == 0 { by = my - 4.0 } else { by = by / (n as float) }
+        hz = world.maxf(6.0, tgt)
+        b.slope = world.clampf((by - my) / hz, -0.7, 0.55)
+        len = world.minf(80.0, hz * world.hypot(1.0, b.slope) + 7.0)
+    } else {
+        b.slope = 0.0 - world.BEAMDROP / len
+    }
+    hits = 0
+    hit_dist = 999.0
+    if w.fury_t <= 0.0 { b.charge = world.maxf(0.0, b.charge - 26.0 * dt) }
+    k = 0
+    while k < list.size(w.blocks) {
+        bl = world.block(w, k)
+        if bl.alive {
+            dx = bl.x - mx
+            dz = bl.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len {
+                perp = world.absf(dx * fz - dz * fx)
+                if perp <= world.maxf(bl.w, bl.d) * 0.62 + 3.5 {
+                    hits = hits + 1
+                    hit_dist = world.minf(hit_dist, along)
+                    if world.chance(w, dt * 24.0) { world.dust(w, bl.x + world.rnd(w, -2.0, 2.0), world.rnd(w, 2.0, world.minf(bl.h, 16.0)), bl.z + world.rnd(w, -2.0, 2.0), 2, 3.0, 0xf2e6b3) }
+                    world.damage_block(w, bl, dt * (240.0 - along * 1.1))
+                }
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.tanks) {
+        t = list.get_raw(w.tanks, k) as *Tank
+        if !t.dead {
+            dx = t.x - mx
+            dz = t.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 5.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                t.wob = 1.0
+                if world.chance(w, dt * 30.0) { world.sparks(w, t.x, 3.0, t.z, 3, 0xffcc66) }
+                world.hurt_tank(w, t, dt * 260.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.helis) {
+        h = list.get_raw(w.helis, k) as *Heli
+        if !h.dead {
+            dx = h.x - mx
+            dz = h.z - mz
+            along = dx * fx + dz * fz
+            // BEAM_SLOPE is the one truth for the drop (R26)
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 7.0 && world.absf(h.y - beam_y(w, along)) <= 9.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                h.wob = 1.2
+                if world.chance(w, dt * 30.0) { world.sparks(w, h.x, h.y, h.z, 3, 0xffcc66) }
+                world.hurt_heli(w, h, dt * 190.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.silos) {
+        s = list.get_raw(w.silos, k) as *Silo
+        if !s.dead {
+            dx = s.x - mx
+            dz = s.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 6.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                if world.chance(w, dt * 30.0) { world.sparks(w, s.x, 4.0, s.z, 3, 0x9ff0ff) }
+                world.hurt_silo(w, s, dt * 300.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.haulers) {
+        hl = list.get_raw(w.haulers, k) as *Hauler
+        if !hl.dead {
+            dx = hl.x - mx
+            dz = hl.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 13.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                if world.chance(w, dt * 40.0) { world.sparks(w, hl.x + world.rnd(w, -5.0, 5.0), 7.0, hl.z + world.rnd(w, -9.0, 9.0), 3, 0xffcc66) }
+                world.hurt_hauler(w, hl, dt * 300.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.blimps) {
+        bp = list.get_raw(w.blimps, k) as *Blimp
+        if !bp.dead {
+            dx = bp.x - mx
+            dz = bp.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 13.0 && world.absf(bp.y - beam_y(w, along)) <= 16.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                bp.wob = 1.0
+                if world.chance(w, dt * 34.0) { world.sparks(w, bp.x, bp.y, bp.z, 3, 0xffcc66) }
+                world.hurt_blimp(w, bp, dt * 200.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.worms) {
+        o = list.get_raw(w.worms, k) as *Worm
+        if !o.dead && o.rise >= 0.25 {
+            dx = o.x - mx
+            dz = o.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 4.0 + o.sc * 3.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                if world.chance(w, dt * 34.0) { world.sparks(w, o.x, o.tall * o.rise * 0.5, o.z, 3, 0xffcc66) }
+                world.hurt_worm(w, o, dt * 300.0)
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(w.drones) {
+        dr = list.get_raw(w.drones, k) as *Drone
+        if !dr.dead {
+            dx = dr.x - mx
+            dz = dr.z - mz
+            along = dx * fx + dz * fz
+            if along >= 2.0 && along <= len && world.absf(dx * fz - dz * fx) <= 5.0 && world.absf(dr.y - beam_y(w, along)) <= 11.0 {
+                hits = hits + 1
+                hit_dist = world.minf(hit_dist, along)
+                dr.wob = 1.3
+                dr.flash = 0.15
+                if world.chance(w, dt * 30.0) { world.sparks(w, dr.x, dr.y, dr.z, 3, 0x9fe8ff) }
+                world.hurt_drone(w, dr, dt * 230.0)
+            }
+        }
+        k = k + 1
+    }
+    if world.mech_alive(w) {
+        m = w.mech as *Mech
+        dx = m.x - mx
+        dz = m.z - mz
+        along = dx * fx + dz * fz
+        if along < 2.0 && along > -8.0 { along = 2.0 }
+        if along > 0.0 && along < len && world.absf(dx * fz - dz * fx) < 7.0 {
+            hits = hits + 1
+            hit_dist = world.minf(hit_dist, along)
+            world.hurt_mech(w, dt * 280.0)
+        }
+    }
+    impact = len
+    if hits > 0 { impact = world.minf(len, hit_dist) }
+    b.len = len
+    b.hits = hits
+    b.hit_dist = hit_dist
+    b.ix = mx + fx * impact
+    b.iz = mz + fz * impact
+    b.iy = world.maxf(0.5, my + b.slope * impact)
+    // R11/R26: embers, a steam column, a scorch and a street wake
+    b.imp_t = b.imp_t - dt
+    if world.chance(w, dt * 30.0) { world.sparks(w, b.ix + world.rnd(w, -4.0, 4.0), world.rnd(w, 1.0, 11.0), b.iz + world.rnd(w, -4.0, 4.0), 3, 0x9fdcff) }
+    if world.chance(w, dt * 34.0) { world.say(w, world.B_STEAM, b.ix + world.rnd(w, -3.0, 3.0), 1.0, b.iz + world.rnd(w, -3.0, 3.0), 0.0, 0.0, 2, 0xeef6ff) }
+    b.gate = b.gate - dt
+    if b.gate <= 0.0 {
+        b.gate = 0.09
+        a = 10.0
+        while a < impact {
+            if beam_y(w, a) <= 7.5 { world.dust(w, mx + fx * a + world.rnd(w, -4.0, 4.0), 1.2, mz + fz * a + world.rnd(w, -4.0, 4.0), 1, 4.0, 0xdbd1bd) }
+            a = a + 13.0
+        }
+    }
+    if hits > 0 && b.imp_t <= 0.0 {
+        b.imp_t = 0.45
+        world.scorch(w, b.ix, b.iz, world.rnd(w, 9.0, 13.0))
+        world.ring(w, b.ix, b.iz, 10.0, 0xbdf6ff, 3.6)
+        world.debris(w, b.ix, 2.0, b.iz, 5, 0x8a8f99, 7.0, 1.0)
+    }
+    b.hit_t = b.hit_t - dt
+    if hits > 0 {
+        juice.rumble(world.fx(w), dt * 2.2)
+    } else {
+        juice.rumble(world.fx(w), dt * 0.9)
+    }
+    if hits > 0 && b.hit_t <= 0.0 {
+        b.hit_t = 0.24
+        world.sound(w, "beam", 1.0)
+    }
+}
