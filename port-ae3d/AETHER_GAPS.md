@@ -139,3 +139,9 @@ function name and a parameter name); the diagnostics say so clearly.
   *Fig { return p as *Fig }`) needs `@keep` (E0902), and so does every
   function it passes `p` to; a stamping helper taking `*Fig` instead is the
   way out.
+
+## Bumper: gap 2 again (a game module named `sparks` hid kit.sparks)
+
+`bumper.sparks` importing `kit.sparks` could not call `sparks.kind`
+("Undefined function"). Renamed `bumper.bursts`. A fourth sighting; an
+import alias would settle it.

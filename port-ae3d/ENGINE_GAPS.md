@@ -244,3 +244,20 @@ the torso and the arms are moved by the same offset.
   light a model takes (or the sky light's own saturation) would let a game keep
   the sunset in the sky only. Worked round by lowering the exposure and
   washing the key light toward white.
+
+## Bumper: the engine's sea draws no body until a shore is set
+
+`water.simulation_new` + `simulation_build` with only a colour set draws a
+pale, colourless sheet (the sky behind it, a lilac white at noon) whatever
+the colour, reflection or exposure: `depth_fade` starts at 0, and the sea
+shader's body cover (`opacity * (1 - exp(-below / depth_fade))`) comes out
+as nothing over open water with nothing drawn under it. Lakefish never saw
+it because it sets a shore.
+
+- **Smallest program:** a 150 m `simulation_new(150.0, 0.06)`, colour
+  (0.01, 0.17, 0.48), opacity 1, built and added at y = 0, hour 14, the
+  camera 30 m off looking down: a uniform pale sheet on both renderers
+  (build/bumper.tmp/w.ae while it lasted); `simulation_set_shore(sea, 0.4,
+  0.0)` makes it blue.
+- **Workaround (src/bumper/island):** always `simulation_set_shore`.
+- **In ae3d:** a default depth fade that draws the body over open water.

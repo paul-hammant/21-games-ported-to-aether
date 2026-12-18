@@ -38,12 +38,35 @@ hazards; MOJO only on the five-toy cups).
    `bumper.sim` (the cars' motion, collisions, every hazard, crates, bomb,
    surf, seat, crown, heat, crowd, rounds, the cup, sudden death, score
    attack), `bumper.brain` (the toys' driving), `bumper.bout` (the frame).
-3. The place: next.
-4. The player:
-5. Everything that moves:
-6. Chrome and campaign:
-7. Sound:
-8. Demos, coverage, polish:
+3. The place: done. `bumper.art` paints the playmat (round 27's repaint),
+   the danger stripe and every hazard's picture in code; `bumper.island`
+   lays the mat as a disc whose rim follows the sinking floor with the print
+   pinned to the world, the stripe, coping, circus skirt, belly and knob,
+   the engine's sea (ae3d.water, its ripples for splashes), the crowd on
+   rafts, balls, ducks, boats, clouds under the island, the light and look.
+   Shots `p3-menu`, `p3-play`, `p3-cup5`, `p3-cup8`.
+4. The player: done. `bumper.toys` (the five toys as kit.parts models in
+   clear-coated plastic, each role's kit, paints), keys and the pilot,
+   `bumper.rig` (the original's box-fitting camera: the lip, the base and
+   every car in the HUD-safe rect, out at once and in gently, the death cam,
+   spectating when out, the C close camera, the title's orbit beside the
+   menu). Demos 2-5, 22.
+5. Everything that moves: done. `bumper.props` draws posts, the bar, oil,
+   pads, the ball, fans (lamps by state, floor arrows), planks and holes,
+   gulls and shadows, the crab, crates by kind with letters, the bomb, the
+   seat, the surf's crest and lane, the crown, your floor ring, ring pulses.
+   Demos 6-10, 13, 14, 20, 24.
+6. Chrome and campaign: done. `bumper.panels` (round box, cards, chips,
+   gauges, carried crates, the EDGE bar, the out chip, the countdown, the
+   receipt, the danger vignette, the YOU tag; the menu with modes, cups,
+   roster, paints, difficulty; the cup's end with grade and stars; pause),
+   `bumper.saves` (kit.campaign plus difficulty, knockouts, high score).
+   Demos 1, 11, 12, 16-19, 21, 23; `p6-menu`, `p6-play`.
+7. Sound: done (`bumper.sound`: every sfx of the original, your engine,
+   the toy-fair tune). Never heard: every run is hidden.
+8. Demos, coverage, polish: 24 demos (`./demo.sh bumper n`). Frame rate on
+   SEAGULL SHORE round 4 with the pilot, 1280x720: Vulkan 120, OpenGL 112.
+   `coverage.sh` not run.
 
 ## How the shove is held to the original
 
@@ -80,7 +103,7 @@ committed; it lived in `build/bumper.tmp/oracle/`.
 
 ## Tests
 
-`./run_tests.sh bumper`: 4 suites, 41 cases, all passing.
+`./run_tests.sh bumper`: 6 suites, 55 cases, all passing.
 
 - `test_cups` (13): the tables, par and grades, stars, the sink's floor.
 - `test_match` (1 case, 15 scenes): the motion against the original's.
@@ -92,11 +115,57 @@ committed; it lived in `build/bumper.tmp/oracle/`.
   surf, a fan, a plank, the gull, the crab, crates, SLAM, the shield, the
   bounty, overdrive, the cooling gauge, the crowd surge.
 
+- `test_saves` (7): the save's rules and round trip, the demo table.
+- `test_scene` (7, headless engine): the mat and stripe following the
+  floor with the print pinned, a toy where its car is and gone in the sea,
+  a new paint, posts and bar where the sim has them, a ring pulse's life,
+  the camera keeping the lip and cars on screen under the cards, the title
+  island right of the menu.
+
 Shown to fail by breaking the code (mutate.sh): the restitution, the teeter
 time, the posts' bounce, the aggressor's kick, the bar's push, the oil's
 grip, the bomb's fresh fuse, a plank's heat rate, the clean-round bonus,
 the bounty times the combo, the seat's goal, the lives, the gull's tier.
 
+## Keys and debug starts
+
+Play: WASD or arrows drive, SPACE boost (clutch save while falling, crowd
+surge while out), SHIFT drift, E overdrive, C close camera, P/ESC pause,
+ENTER fast-forward when out, M mute. Title: ENTER/SPACE/a drive key start,
+1-8 cup, TAB mode, F1-F3 difficulty, K paint, or click. End: ENTER/R
+replay, N next cup, ESC title.
+
+Environment: `BUMPER_CUP`, `BUMPER_ROUND`, `BUMPER_MODE=attack|seat`,
+`BUMPER_PLAY`, `BUMPER_SD`, `BUMPER_WIN`, `BUMPER_LOSE`, `BUMPER_PAUSE`,
+`BUMPER_DIFF`, `BUMPER_ALL`, `BUMPER_SKIN`, `BUMPER_PILOT`, `BUMPER_DEMO`
+(+`BUMPER_NEEDS`), `BUMPER_SEED`, `BUMPER_SAVE`, `BUMPER_LOG`,
+`BUMPER_MUTE`, `BUMPER_CAM`, `BUMPER_EXPOSURE`, `BUMPER_BLOOM`, `BUMPER_SUN`.
+
+## Not ported / different
+
+- Touch and gamepad (desktop port). The ink outlines (inverted hulls) on
+  the toys; the googly eyes do not jiggle; the squash spring is a uniform
+  sink and swell (kit.parts resizes uniformly); wheels do not turn.
+- Floor decals (skid marks, splats, scrape stamps) and the painted contact
+  blobs: the engine's own shadows ground the toys instead.
+- The grade pass's flash and vignette are kit.chrome's flash; speed streaks
+  are not drawn. The menu is a single sheet (no roster role words, no cup
+  hint line). Pop-ups use kit.chrome (no per-word colours or sizes).
+- The countdown digits and the round banner show together (the original
+  held the banner until after GO!).
+- Stars on the cup cards are drawn polygons; the engine's glyphs are ASCII.
+
+## Gaps written up
+
+- ENGINE_GAPS.md "Bumper: the engine's sea draws no body until a shore is
+  set".
+- AETHER_GAPS.md "Bumper: gap 2 again" (`bumper.sparks` hid kit.sparks).
+
 ## Kit wishes
 
-(none yet)
+- A raster painter on kit.paint drafts (anti-aliased discs, rings, arcs,
+  bands, stars, boxes, a 5x7 glyph): `bumper.art` has it; the playmat and
+  the crates' letters need it.
+- kit.parts: a non-uniform resize (a squash) and an alpha per part.
+- A shared box-fit camera solver (`bumper.rig.solve`): points in, the pivot
+  and distance that fit them in a safe rect out; golf and marble fit too.
