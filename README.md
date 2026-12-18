@@ -1,6 +1,6 @@
 # The Qwen4 games, ported to Aether and ae3d
 
-These 21 games were built, and then improved round by round, by the **Qwen4-35B-A3B** model for the [Code Bear](https://www.youtube.com/@thecodebear) channel: each one HTML file on three.js, with no build step. The git history keeps every one of those rounds (`Round N (Qwen4): ...`), and Code Bear's README is kept in full [below](#the-original-readme). The originals in `games/` are untouched.
+These 21 games were built, and then improved round by round, by the **Qwen4-35B-A3B** model for the [Code Bear](https://www.youtube.com/@thecodebear) channel: each one HTML file on three.js, with no build step. The git history keeps every one of those rounds (`Round N (Qwen4): ...`), and Code Bear's README is kept in full on the [`upstream` branch](https://github.com/paul-hammant/21-games-ported-to-aether/blob/upstream/README.md). The originals in `games/` are untouched.
 
 This branch ports all 21 to [ae3d](https://github.com/aether-lang-dev/ae3d), a 3D engine written in [Aether](https://github.com/aether-lang-dev/aether), as native programs under [`port-ae3d/`](port-ae3d/), sharing one kit of modules.
 
@@ -80,60 +80,3 @@ AE3D_ROOT=ext/ae3d ./build/marble
 
 Each game's name is its folder under `games/`. `AE3D_API=opengl` uses OpenGL, `./run_tests.sh <game>` runs its suites, `./demo.sh <game> <n>` plays a scripted demo, and each game's progress file lists its debug variables. [`port-ae3d/README.md`](port-ae3d/README.md) has the layout; [`ENGINE_GAPS.md`](port-ae3d/ENGINE_GAPS.md) has what the engine lacked.
 
----
-
-# The original README
-
-# Qwen4 Games
-
-21 browser games built and then improved round by round by **Qwen4-35B-A3B**, made for the [Code Bear](https://www.youtube.com/@thecodebear) channel.
-
-**Play them here: https://realcodebear.github.io/qwen4-games/**
-
-Each game is one HTML file using [three.js](https://threejs.org) (r187, in `vendor/`). There is no build step.
-
-## The games
-
-| Game | Folder | Play |
-|---|---|---|
-| Harvest Day | `games/harvest` | [play](https://realcodebear.github.io/qwen4-games/games/harvest/) |
-| Hay Run | `games/hayrun` | [play](https://realcodebear.github.io/qwen4-games/games/hayrun/) |
-| Marble Labyrinth | `games/marble` | [play](https://realcodebear.github.io/qwen4-games/games/marble/) |
-| Neon Drift | `games/neon` | [play](https://realcodebear.github.io/qwen4-games/games/neon/) |
-| Bumper Brawl | `games/bumper` | [play](https://realcodebear.github.io/qwen4-games/games/bumper/) |
-| Ember Winds | `games/balloon` | [play](https://realcodebear.github.io/qwen4-games/games/balloon/) |
-| Sheepdog Round-Up | `games/sheep` | [play](https://realcodebear.github.io/qwen4-games/games/sheep/) |
-| Moon Mini Golf | `games/golf` | [play](https://realcodebear.github.io/qwen4-games/games/golf/) |
-| Surf Rush | `games/surf` | [play](https://realcodebear.github.io/qwen4-games/games/surf/) |
-| Ghosthunt | `games/ghosthunt` | [play](https://realcodebear.github.io/qwen4-games/games/ghosthunt/) |
-| Firehawk | `games/firehawk` | [play](https://realcodebear.github.io/qwen4-games/games/firehawk/) |
-| Dive | `games/dive` | [play](https://realcodebear.github.io/qwen4-games/games/dive/) |
-| Sandcastle Defense | `games/sandcastle` | [play](https://realcodebear.github.io/qwen4-games/games/sandcastle/) |
-| Kaiju! | `games/kaiju` | [play](https://realcodebear.github.io/qwen4-games/games/kaiju/) |
-| Powder | `games/powder` | [play](https://realcodebear.github.io/qwen4-games/games/powder/) |
-| Crypt Cleaver | `games/dungeon` | [play](https://realcodebear.github.io/qwen4-games/games/dungeon/) |
-| Iron Horse | `games/ironhorse` | [play](https://realcodebear.github.io/qwen4-games/games/ironhorse/) |
-| Lakefish | `games/lakefish` | [play](https://realcodebear.github.io/qwen4-games/games/lakefish/) |
-| Rapids | `games/rapids` | [play](https://realcodebear.github.io/qwen4-games/games/rapids/) |
-| Skyhook | `games/skyhook` | [play](https://realcodebear.github.io/qwen4-games/games/skyhook/) |
-| Magnet | `games/magnet` | [play](https://realcodebear.github.io/qwen4-games/games/magnet/) |
-
-Each game folder also has a `NOTES.md`: the model's own notes from the improvement rounds.
-
-## History
-
-The git history keeps every improvement round for every game (`Round N (Qwen4): ...` commits), so you can see each game change over time.
-
-## Run locally
-
-The games load three.js as ES modules, so serve the folder rather than opening the file:
-
-```bash
-python3 -m http.server 8000
-```
-
-Then open http://localhost:8000.
-
-## Licence
-
-three.js is © three.js authors, MIT licence (`vendor/LICENSE`).
