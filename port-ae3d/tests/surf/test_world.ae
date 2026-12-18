@@ -1,0 +1,348 @@
+// Surf Rush's modules over the engine, headless (engine.engine_new(), never
+// run): the wave's hooks build and their SPIR-V is the one for them, the
+// device's wave is surf.swell's, the ocean is laid in chunks the cluster cut
+// leaves alone, the figures fill their pools as the ride has things on the
+// wave, the rider poses, the shore lays its props, the sounds and the sparks
+// know every name the rules say, the keys read, the lens frames the rider,
+// the HUD hears its words, the demos' table holds.
+//
+//     ./run_tests.sh surf
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.input
+import ae3d.platform
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaderlib (vec3, vec4)
+import kit.juice
+import kit.juice (KitJuice, KitEvent)
+import kit.sfx
+import kit.sparks
+import surf.swell
+import surf.beaches
+import surf.game
+import surf.game (Ride, Thing, Controls)
+import surf.things
+import surf.ride
+import surf.pilot
+import surf.wavehooks
+import surf.wavespirv
+import surf.ocean
+import surf.ocean (Ocean)
+import surf.figs
+import surf.figs (Figs)
+import surf.cast
+import surf.cast (Cast)
+import surf.rider
+import surf.rider (Rider)
+import surf.shore
+import surf.shore (Shore)
+import surf.stage
+import surf.stage (Stage)
+import surf.sound
+import surf.sound (Sounds)
+import surf.keys
+import surf.lens
+import surf.lens (Lens)
+import surf.panels
+import surf.panels (Panels)
+import surf.demos
+import surf.demos (Plan)
+
+extern fabs(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+wave(fw: @keep ptr) {
+    spec.describe(fw, "the wave's hooks") {
+        spec.it("build with nothing refused") callback {
+            o = ocean.ocean(null)
+            spec.assert_str_eq(lithooks.hooks_error(ocean.hooks_of(o)), "")
+        }
+        spec.it("the SPIR-V in surf.wavespirv was made for these hooks (run the generator after a change)") callback {
+            o = ocean.ocean(null)
+            q = wavespirv.surfwave()
+            spec.assert_true(q.hash == lithooks.hash(ocean.hooks_of(o)))
+        }
+        spec.it("the device's swell is surf.swell's") callback {
+            ok = true
+            z = 0.0
+            while z < 4000.0 {
+                if !near(wavehooks.swell_env(z), swell.env(z), 0.00001) { ok = false }
+                z = z + 13.7
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("the device's cross-section is surf.swell's, beach to open sea") callback {
+            ok = true
+            h = 14.0
+            r = swell.roll(h)
+            u = 0.0
+            while u <= 1.0 {
+                q = wavehooks.sea_section(u, h, r, 0.7)
+                if !near(q.x, swell.section_x(u, h), 0.001) { ok = false }
+                if !near(q.y, swell.section_y(u, h, 0.7), 0.001) { ok = false }
+                if !near(q.z, swell.section_fp(u), 0.0001) { ok = false }
+                u = u + 0.0037
+            }
+            spec.assert_true(ok)
+        }
+        spec.it("a barrel hollows the wave where it is, and nowhere far from it") callback {
+            b = vec4(vec3(50.0, 1.0, 20.0), 0.0)
+            spec.assert_true(near(wavehooks.bar_at(50.0, b), 1.0, 0.0001))
+            spec.assert_true(wavehooks.bar_at(70.0, b) < 0.3)
+            spec.assert_true(wavehooks.bar_at(150.0, b) < 0.0001)
+            spec.assert_true(wavehooks.bar_at(50.0, vec4(vec3(50.0, 0.0, 20.0), 0.0)) == 0.0)
+        }
+        spec.it("lays the ocean in chunks the cluster cut leaves alone (each under 8,192 triangles)") callback {
+            o = ocean.ocean(null)
+            n = list.size(o.sea)
+            spec.assert_eq(n, 23)
+            rows = 0
+            k = 0
+            while k < n {
+                m = list.get_raw(o.sea, k) as *Model
+                tris = core.mesh_index_count(m.mesh) / 3
+                spec.assert_true(tris < 8192)
+                rows = rows + tris / (ocean.NA * 2)
+                k = k + 1
+            }
+            spec.assert_eq(rows, ocean.NZ)
+            l = o.lip as *Model
+            spec.assert_true(core.mesh_index_count(l.mesh) / 3 < 8192)
+        }
+        spec.it("hooks every chunk and the lip, the lip drawn see-through") callback {
+            o = ocean.ocean(null)
+            m = list.get_raw(o.sea, 5) as *Model
+            spec.assert_true(core.model_has_lit_hooks(m))
+            spec.assert_true(core.model_has_lit_hooks(o.lip as *Model))
+            spec.assert_eq((o.lip as *Model).blend, core.BLEND_ALPHA)
+        }
+    }
+}
+
+world(fw: @keep ptr) {
+    e = engine.engine_new()
+    spec.describe(fw, "the things and the rider") {
+        spec.it("stamps every thing on the wave into the shared pools") callback {
+            f = figs.figs_new(e)
+            c = cast.cast(f)
+            r = ride.open(beaches.get(0), juice.new(), 7, false, 0)
+            kind = 0
+            while kind < game.KINDS {
+                _o = things.put(r, kind, 40.0 + (kind as float) * 6.0, 0.6)
+                kind = kind + 1
+            }
+            figs.begin(f)
+            cast.draw(c, f, r, 0.0, 5.0, -10.0)
+            figs.finish(f)
+            spec.assert_true(f.stamped > 150)
+        }
+        spec.it("leaves out what would fill the lens") callback {
+            f = figs.figs_new(e)
+            c = cast.cast(f)
+            r = ride.open(beaches.get(0), juice.new(), 7, false, 0)
+            k = 0
+            while k < game.thing_count(r) {
+                game.thing_at(r, k).on = false
+                k = k + 1
+            }
+            o = things.put(r, game.ROCK, -6.0, 0.6)
+            figs.begin(f)
+            cast.draw(c, f, r, o.x, o.y, o.z - 2.0)
+            spec.assert_eq(f.stamped, 0)
+        }
+        spec.it("poses the rider: a board and a body, and on a wipeout the board flies off") callback {
+            f = figs.figs_new(e)
+            rr = rider.rider(1, 2)
+            r = ride.open(beaches.get(0), juice.new(), 7, false, 0)
+            figs.begin(f)
+            rider.draw(rr, f, r, 1.0 / 60.0)
+            n = f.stamped
+            spec.assert_true(n >= 25)
+            r.inv = 0.0
+            game.wipe_out(r, "rock")
+            k = 0
+            while k < 30 {
+                figs.begin(f)
+                rider.draw(rr, f, r, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(rr.fly)
+            spec.assert_true(rr.fy > game.wave_y(r, r.fp))
+        }
+        spec.it("lays two sets of props a kilometre long and scrolls them") callback {
+            f = figs.figs_new(e)
+            s = shore.shore(e, f, 0xf2dda6, 3, 0)
+            spec.assert_eq(list.size(s.props), 2 * (26 + 40 + 22 + 5 + 4 + 16 + 4 + 12 + 1))
+            figs.begin(f)
+            shore.draw(s, f, 0.0, -10.0)
+            a = f.stamped
+            figs.begin(f)
+            shore.draw(s, f, 700.0, -10.0)
+            spec.assert_true(a > 300)
+            spec.assert_true(f.stamped > 300)
+        }
+        spec.it("opens every beach's look") callback {
+            st = stage.stage(e, 0, 0)
+            k = 0
+            while k < beaches.LEVELS {
+                stage.open(st, k)
+                k = k + 4
+            }
+            spec.assert_eq(st.beach, 20)
+        }
+    }
+    spec.describe(fw, "the words the rules say") {
+        spec.it("every sound and every burst a ride asks for has been made") callback {
+            snd = sound.build(null)
+            st = stage.stage(null, 0, 0)
+            sp = stage.sparks_of(st)
+            missing_sound = ""
+            missing_burst = ""
+            li = 0
+            while li < beaches.LEVELS {
+                fx = juice.new()
+                r = ride.open(beaches.get(li), fx, 11, false, 100)
+                p = pilot.pilot()
+                k = heap.new(Controls)
+                f = 0
+                while f < 60 * 40 && r.mode == game.PLAY {
+                    pilot.fly(p, r, k, 1.0 / 60.0)
+                    ride.frame(r, k, 1.0 / 60.0)
+                    i = 0
+                    while i < juice.count(fx) {
+                        ev = juice.event(fx, i)
+                        if ev.kind == juice.SOUND && ev.text != "duck_on" && ev.text != "duck_off" && sfx.find(sound.kit_of(snd), ev.text) == null { missing_sound = ev.text }
+                        if ev.kind == juice.BURST && sparks.find(sp, ev.text) == null { missing_burst = ev.text }
+                        i = i + 1
+                    }
+                    juice.clear(fx)
+                    f = f + 1
+                }
+                li = li + 3
+            }
+            spec.assert_str_eq(missing_sound, "")
+            spec.assert_str_eq(missing_burst, "")
+        }
+        spec.it("the HUD keeps the last four pops and the banner a moment") callback {
+            p = panels.panels()
+            panels.reset(p, 0)
+            fx = juice.new()
+            juice.banner(fx, "WIPEOUT", "rock")
+            k = 0
+            while k < 6 {
+                juice.popup(fx, "+${k}", 0.0, 0.0, 0.0, 0xffffff)
+                k = k + 1
+            }
+            panels.hear(p, fx)
+            spec.assert_eq(panels.pop_count(p), 4)
+            spec.assert_true(panels.banner_on(p))
+            spec.assert_str_eq(panels.pop_at(p, 3).text, "+5")
+            panels.step(p, 2.0)
+            spec.assert_eq(panels.pop_count(p), 0)
+            spec.assert_true(!panels.banner_on(p))
+        }
+    }
+    spec.describe(fw, "the keys and the lens") {
+        ks = engine.engine_input(e)
+        keys.bind(ks)
+        spec.it("binds carve, pump, launch, again, menu, pause and mute") callback {
+            spec.assert_true(input.action_named(ks, "sr_carve") != null)
+            spec.assert_true(input.action_named(ks, "sr_pump") != null)
+            spec.assert_true(input.action_named(ks, "sr_launch") != null)
+            spec.assert_true(input.action_named(ks, "sr_again") != null)
+            spec.assert_true(input.action_named(ks, "sr_menu") != null)
+            spec.assert_true(input.action_named(ks, "sr_pause") != null)
+            spec.assert_true(input.action_named(ks, "sr_mute") != null)
+        }
+        spec.it("A carves up the face, W pumps, Space launches") callback {
+            input.inject_key(ks, platform.KEY_A, true)
+            input.inject_key(ks, platform.KEY_W, true)
+            input.inject_key(ks, platform.KEY_SPACE, true)
+            input.poll_frame(ks, 0.016)
+            k = heap.new(Controls)
+            keys.read(ks, k)
+            spec.assert_true(k.left)
+            spec.assert_true(!k.right)
+            spec.assert_true(k.up)
+            spec.assert_true(k.jump)
+            input.inject_key(ks, platform.KEY_A, false)
+            input.inject_key(ks, platform.KEY_W, false)
+            input.inject_key(ks, platform.KEY_SPACE, false)
+            input.inject_key(ks, platform.KEY_S, true)
+            input.inject_key(ks, platform.KEY_RIGHT, true)
+            input.poll_frame(ks, 0.016)
+            keys.read(ks, k)
+            spec.assert_true(k.down && k.right && !k.left && !k.jump)
+            input.inject_key(ks, platform.KEY_S, false)
+            input.inject_key(ks, platform.KEY_RIGHT, false)
+            input.poll_frame(ks, 0.016)
+        }
+        spec.it("the chase lens stands behind the rider, above the water, outboard of the lip") callback {
+            r = ride.open(beaches.get(0), juice.new(), 7, false, 0)
+            l = lens.lens()
+            lens.update(l, r, 1.0 / 60.0, false)
+            spec.assert_true(l.pz < -9.0)
+            spec.assert_true(l.py > r.y)
+            spec.assert_true(l.px >= swell.LIP_X + 4.2)
+            spec.assert_true(l.lz > 20.0)
+        }
+        spec.it("in the air it climbs with the rider; in the tube it tucks in low") callback {
+            r = ride.open(beaches.get(0), juice.new(), 7, false, 0)
+            l = lens.lens()
+            lens.update(l, r, 1.0 / 60.0, false)
+            chase_z = l.pz
+            r.air = true
+            r.y = r.y + 5.0
+            lens.update(l, r, 1.0 / 60.0, false)
+            spec.assert_true(l.pz > chase_z)
+            spec.assert_true(l.py > r.y - 2.0)
+            r.air = false
+            r.y = game.wave_y(r, r.fp)
+            r.tube = true
+            lens.update(l, r, 1.0 / 60.0, false)
+            spec.assert_true(near(l.pz, -4.4 + num_push(r), 0.6))
+        }
+    }
+    spec.describe(fw, "the demos") {
+        spec.it("thirty-seven, each on a beach that exists, each saying what it wants") callback {
+            spec.assert_eq(demos.count(), 37)
+            k = 1
+            while k <= demos.count() {
+                p = demos.plan(k)
+                spec.assert_true(p.beach >= 0 && p.beach < beaches.LEVELS)
+                spec.assert_true(p.frames >= 100)
+                k = k + 1
+            }
+            spec.assert_str_eq(demos.needs(demos.plan(5)), "300 SURF_DEMO=5")
+        }
+        spec.it("stages a plan: the rider set down, the wave cleared, its things put") callback {
+            p = demos.plan(5)
+            r = ride.open(beaches.get(p.beach), juice.new(), 7, false, 0)
+            demos.stage(p, r)
+            spec.assert_true(near(r.fp, 0.86, 0.0001))
+            spec.assert_true(near(r.dist, 260.0, 0.0001))
+            spec.assert_eq(game.live(r, game.SHELL), 0)
+            spec.assert_true(game.barrel_count(r) >= 1)
+        }
+    }
+}
+
+// How far the lens's pull-back with speed moves it (the lens's own sum).
+num_push(r: *Ride) -> float {
+    p = (r.spd - game.beach_of(r).speed) * 0.30
+    if p < -0.6 { p = -0.6 }
+    if p > 2.4 { p = 2.4 }
+    return 0.0 - p
+}
+
+main() {
+    fw = spec.init()
+    wave(fw)
+    world(fw)
+    return spec.run_summary(fw)
+}
