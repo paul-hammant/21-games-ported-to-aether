@@ -94,7 +94,30 @@ BLITZ · 31 rubble · 32 a portrait of the army.
 6. Chrome and campaign: done. Shots `demo24` .. `demo28`, `demo1`.
 7. Sound: written, never heard (hidden runs play on the headless mixer). A
    person has to play it with sound on.
-8. Demos, coverage, polish: 32 demos shot on both renderers.
+8. Demos, coverage, polish: 32 demos shot on both renderers (`demoN-vk`,
+   `demoN-gl`); `coverage.sh` run (below); frame rate measured: Iron Tide
+   (the heaviest city, the autopilot, 1280x720, hidden) ran 1,200 frames in
+   11 s on Vulkan (about 110 a second) and 20 s on OpenGL (about 60),
+   start-up included.
+
+Both renderers gave the same picture in every pair looked at.
+
+## Coverage (coverage.sh kaiju, the suites and the 32 demos)
+
+| Module | lines | suites | demos | either |
+|---|---|---|---|---|
+| army | 914 | 83% | 96% | 97% |
+| blasts | 491 | 85% | 98% | 99% |
+| brute | 841 | 75% | 89% | 91% |
+| world | 1656 | 81% | 88% | 91% |
+| game | 492 | 0% | 84% | 84% |
+| menus, panels, noises, mood | | 0% | 95-100% | 95-100% |
+| saves | 79 | 62% | 57% | 81% |
+| all of kaiju and the kit it uses | 11012 | 73% | 83% | 94% |
+
+What neither ran, then: a worm, a hauler or a blimp killed (now held by
+`test_army`), parts of the breath's and the roar's hits on rarer units,
+the screens' clicks (a person's), the save's file path on a hand run.
 
 ## How the port is held to the original
 
@@ -105,7 +128,7 @@ places and heights for cities 1, 9 and 22 (`test_rules`), which the port
 reproduces exactly (the original's Park-Miller generator, seeded by the
 level, ported as it is; `int` overflowed it at first: it is a `long`).
 
-## Tests (tests/kaiju), all passing (75 cases in 4 suites)
+## Tests (tests/kaiju), all passing (81 cases in 4 suites)
 
 - `test_tables` (12): the campaign, mutators, skins, difficulty, ranks,
   medals, the star rule. Pure.
@@ -115,13 +138,15 @@ level, ported as it is; `int` overflowed it at first: it is a `long`).
   asking for the goals and the goal winning it, the alert, fury, the
   monster hurt (i-frames, the spawn shield, death), walking, the drop-in,
   the rush, the leap and slam, the roar, the breath. Pure.
-- `test_army` (23): each unit's mind against a still monster (a tank's
+- `test_army` (29): each unit's mind against a still monster (a tank's
   aim and shell, the fire gate, a gunship's missile, a silo's shell, a
   jet's run, a worm's rear and slam, a drone's burst, a SKY SLAM, a
   hauler's salvo on the roads, the mech's shells, stomp and overdrive, a
   barrage), the crowd and the traffic, the waves, the boss's cue, time up,
-  the tally, fury's eleven seconds, endless's waves and the rebuilt city.
-  Pure.
+  the tally, fury's eleven seconds, endless's waves, its mutator director,
+  its wave pay and the rebuilt city; a worm, the titan, a hauler and a
+  blimp brought down (what each pays under the chain and the mutator, the
+  goal counted, the corpse sinking, the blimp crashing). Pure.
 - `test_engine` (21): a headless engine: the keys, every city laid in its
   window grids, the monster's rig, height, skins and slam pose, every unit
   laid into the shared pools (a dead one not), the rubble, debris and
@@ -138,11 +163,19 @@ roar's cooldown, the breath's charge floor, a tank's aim time, the fire
 gate, a worm's rearing reach, the SKY SLAM, the mech's overdrive, the
 second wave's cue, the rebuild at half the city, the panic radius, the
 facade's bays, the lens parting, the save's endless wave, a dead tank
-drawn. The suite also found two faults: the car-top pool was capped at 60
+drawn, endless's mutator wave, its wave's heal, a worm's pay, a blimp's
+fall. The suite also found two faults: the car-top pool was capped at 60
 (of 88: half the cars had no roof) and the lens's first frame anchored to
 a body yaw of 0.
 
 ## Not there, against the original
+
+- Not verified by a person: the game has never been played by hand nor
+  heard (every run was hidden and silent), the gamepad and the mouse's
+  latch never pressed, the title's skin and difficulty choices never
+  clicked.
+- The R6 objective arrows and R10's RAMPAGE BEACON over a goal block, the
+  options row (bloom, shake), the `#msg` plates.
 
 - The beam is a solid tapered tube of three layers lit by nothing; the
   original's shader wobble (a serpentine bend down its length) and its
