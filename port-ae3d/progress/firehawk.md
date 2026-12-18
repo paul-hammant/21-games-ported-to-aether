@@ -169,13 +169,24 @@ end (four steps a frame: CITY SAVED, rank A, 3 stars) · 24 firefighter down.
 6. Chrome and campaign: done. Shots `p6-hud`, `p6-title`, demos 19 to 24.
 7. Sound: written, never heard (hidden runs play on the headless mixer).
    A person has to play it with sound on.
-8. Demos, coverage, polish: 24 demos shot on both renderers; coverage not run.
+8. Demos, coverage, polish: 24 demos shot on both renderers (the last
+   batch at commit 2170099). Frame rate, hidden, untimed frames (so as fast
+   as it goes, start-up included): Meltdown with the autopilot, 600 frames
+   in 6.5 s on Vulkan (about 92 a second) and 13.3 s on OpenGL (about 45).
+   Not measured on a visible window.
+   `coverage.sh firehawk`: 94 % of the lines of src/firehawk and the kit it
+   compiles are run by the suites or the demos (69 % by the suites, 77 % by
+   the demos). What neither ran then: the airship's bombs (now a case), the
+   lens's march when the lift fails, parts of the autopilot, the walls'
+   bump, the select's keys. The run's gcov moves met another game's in the
+   shared directory (`mv` complaints in the log); the table came out whole.
 
 ## Tests (tests/firehawk), all passing
 
 - `test_tables` (9): the missions and palettes. Pure.
-- `test_rules` (55): the city, flying, the water, the blazes, threats,
-  stars, ranks, the siege, the autopilot clearing mission 1. Pure.
+- `test_rules` (56): the city, flying, the water, the blazes, threats
+  (the airship's bombs too), stars, ranks, the siege, the autopilot
+  clearing mission 1. Pure.
 - `test_engine` (18): a headless engine: towers and roofs drawn, a fallen
   tower's roof gone and its rubble, the slump, traffic, the blazes'
   emitters made and let go, scorches, fire lights, props pooled, the lens
