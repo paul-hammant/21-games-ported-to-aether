@@ -1,0 +1,82 @@
+// sandcastle.flats: many flat things on the sand drawn through one instanced
+// quad a kind (the original's dozens of pooled CircleGeometry meshes):
+// contact shadows, threat auras, burst rings, damp decals, slicks, pads,
+// worn lane prints, the range ring. Each batch is filled afresh each frame
+// (begin, put, put, ..., finish) and draws only what was put.
+//
+// Alpha batches fade by colour toward the sand (per-instance alpha is not
+// kept the same by both renderers, ENGINE_GAPS: Lakefish); additive ones
+// fade by dimming their colour.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+
+extern pow(x: float, y: float) -> float
+
+struct Flats {
+    m: ptr                      // *Model
+    n: int
+    cap: int
+    add: bool
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+// A batch of up to `cap` quads painted with `picture`, alpha-blended or
+// added, unlit, at a height over what it lies on.
+batch(e: *Engine, picture: string, cap: int, additive: bool, name: string) -> *Flats {
+    b = heap.new(Flats)
+    m = loader.quad(1.0, 1.0)
+    core.model_set_name(m, name)
+    core.model_set_texture(m, picture)
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, 10.01)
+    mode = core.BLEND_ALPHA
+    if additive { mode = core.BLEND_ADD }
+    core.model_set_blend(m, mode)
+    core.model_set_alpha(m, 1.0)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), mode)
+    core.model_set_casts_shadow(m, false)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    if e != null { engine.engine_add_model(e, m) }
+    core.model_set_instance_draw_count(m, 0)
+    b.m = m as ptr
+    b.cap = cap
+    b.add = additive
+    return b
+}
+
+begin(b: *Flats) { b.n = 0 }
+
+finish(b: *Flats) { core.model_set_instance_draw_count(b.m as *Model, b.n) }
+
+// One quad: at (x, y, z), `w` by `d` across, turned `spin` about up, a
+// colour (sRGB hex) at strength `k` (an additive one dimmed by it).
+put(b: *Flats, x: float, y: float, z: float, w: float, d: float, spin: float, hex: int, k: float) {
+    if b.n >= b.cap { return }
+    m = b.m as *Model
+    core.model_set_instance_transform(m, b.n, core.vec3(x, y, z), core.vec3(w, 1.0, d), core.quat_rotate(spin, core.vec3(0.0, 1.0, 0.0)))
+    s = 1.0
+    if b.add { s = k }
+    core.model_set_instance_color(m, b.n, lin(hex, 16) * s, lin(hex, 8) * s, lin(hex, 0) * s)
+    b.n = b.n + 1
+}
+
+// A round one: `size` across.
+disc(b: *Flats, x: float, y: float, z: float, size: float, hex: int, k: float) { put(b, x, y, z, size, size, 0.0, hex, k) }
+
+// A colour between two, by t (for an alpha flat fading to the sand).
+blend_hex(a: int, b: int, t: float) -> int {
+    tt = t
+    if tt < 0.0 { tt = 0.0 }
+    if tt > 1.0 { tt = 1.0 }
+    r = (((a >> 16) & 255) as float + ((((b >> 16) & 255) - ((a >> 16) & 255)) as float) * tt) as int
+    g = (((a >> 8) & 255) as float + ((((b >> 8) & 255) - ((a >> 8) & 255)) as float) * tt) as int
+    bl = ((a & 255) as float + (((b & 255) - (a & 255)) as float) * tt) as int
+    return (r << 16) | (g << 8) | bl
+}
+
+count(b: *Flats) -> int { return b.n }

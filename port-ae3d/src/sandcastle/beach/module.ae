@@ -1,0 +1,533 @@
+// sandcastle.beach: the island made in code and laid for a beach: the sand
+// (one mesh to 23 m, the dunes and the shore face from sandcastle.isle,
+// painted by sandcastle.art), the engine's water round it with its shore
+// foam and the tide that comes in with each wave and goes out in the build,
+// the sky and the sun (kit.look), the castle in three tiers with its towers,
+// flags and gate (its sand cracking as it is hurt), the seven palms, the
+// burrows (a mound with a dark slit and a berm, its warning ring glowing as
+// the next wave is due from it), the build pads, the worn lanes the crabs
+// walk (each burrow's way along the flow field), shells and starfish.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import ae3d.water
+import ae3d.water (Simulation)
+import ae3d.nav
+import ae3d.nav (Path)
+import kit.look
+import kit.num
+import kit.parts
+import kit.parts (KitModel)
+import kit.shapes
+import kit.rng
+import sandcastle.tables
+import sandcastle.isle
+import sandcastle.isle (Spot)
+import sandcastle.art
+import sandcastle.flats
+import sandcastle.flats (Flats)
+import sandcastle.fight
+import sandcastle.fight (Fight)
+import sandcastle.battle
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const TERR_OUT = 23.0
+const TERR_RINGS = 76
+const TERR_SEG = 132
+const MOST_HOLES = 12
+const SEA_SIZE = 260.0
+
+struct Beach {
+    e: ptr
+    sand: ptr                   // *Model
+    sea: ptr                    // *Simulation
+    sea_model: ptr
+    castle: ptr                 // *KitModel
+    flag: ptr                   // *KitModel: the keep's big flag
+    palms: ptr                  // list of *KitModel
+    holes: ptr                  // list of *KitModel, MOST_HOLES of them
+    hole_warn: ptr              // *Flats: their warning rings (added)
+    hole_shade: ptr             // *Flats: the damp shade under each
+    pads: ptr                   // *Flats
+    pad_glow: ptr               // *Flats (added)
+    lanes: ptr                  // *Flats
+    decor: ptr                  // *KitModel: shells and starfish
+    castle_shade: ptr           // *Flats
+    lanes_ver: int
+    tide: float                 // the sea's rise over its mean, metres
+    t: float
+    hole_glow: ptr              // float[MOST_HOLES]
+    hp_shown: float
+}
+
+lin(hex: int) -> Vec3 { return look.colour(hex) }
+
+// ── Made once ──────────────────────────────────────────────────────────
+
+build(e: *Engine) -> *Beach {
+    art.make_all()
+    b = heap.new(Beach)
+    b.e = e as ptr
+    b.palms = list.new()
+    b.holes = list.new()
+    b.hole_glow = core_calloc(MOST_HOLES)
+    b.hp_shown = 100.0
+    b.lanes_ver = 0 - 1
+    sky(e)
+    b.sand = sand_mesh(e) as ptr
+    sea(e, b)
+    b.castle_shade = flats.batch(e, art.SOFT, 2, false, "castle shade") as ptr
+    b.lanes = flats.batch(e, art.LANE, 700, false, "lanes") as ptr
+    b.pads = flats.batch(e, art.PAD, 24, false, "pads") as ptr
+    b.pad_glow = flats.batch(e, art.GLOW, 24, true, "pad glow") as ptr
+    b.hole_shade = flats.batch(e, art.SOFT, MOST_HOLES, false, "burrow shade") as ptr
+    b.hole_warn = flats.batch(e, art.RING, MOST_HOLES, true, "burrow warn") as ptr
+    castle(e, b)
+    palms(e, b)
+    burrows(e, b)
+    decor(e, b)
+    return b
+}
+
+extern calloc(count: int, size: int) -> ptr
+core_calloc(n: int) -> ptr { return calloc(n, 8) }
+
+sky(e: *Engine) {
+    _k = look.set(e) {
+        hour(14.2)
+        exposure(0.05)
+        bloom(1.1, 0.25)
+        fog(60.0, 260.0, 0x9fd3ea)
+        haze(0.0, 0.01, 0.15)
+        clouds(0.35, 0.8)
+        contact(0.6, 1.0)
+        shadows(60.0)
+        wind(1.0, 0.4, 0.5, 0.3)
+    }
+}
+
+// The sand: a disc of rings out to 23 m, denser near the middle, heights
+// from the island's shape, the picture laid flat over it.
+sand_mesh(e: *Engine) -> *Model {
+    m = core.model_new()
+    core.mesh_reserve(m.mesh, 1 + (TERR_RINGS + 1) * TERR_SEG, TERR_SEG * 3 + TERR_RINGS * TERR_SEG * 6)
+    span = art.SPAN
+    centre = core.mesh_push_vertex(m.mesh, core.vec3(0.0, isle.terrain_y(0.0, 0.0), 0.0), 0.5, 0.5, core.vec3(0.0, 1.0, 0.0))
+    i = 0
+    while i <= TERR_RINGS {
+        t = (i as float) / (TERR_RINGS as float)
+        r = pow(t, 1.22) * TERR_OUT
+        if i == 0 { r = 0.12 }
+        j = 0
+        while j < TERR_SEG {
+            a = (j as float) / (TERR_SEG as float) * 6.283185307
+            x = cos(a) * r
+            z = sin(a) * r
+            y = isle.terrain_y(x, z)
+            // the normal from the slope
+            h = 0.08
+            dx = isle.terrain_y(x + h, z) - isle.terrain_y(x - h, z)
+            dz = isle.terrain_y(x, z + h) - isle.terrain_y(x, z - h)
+            n = core.v3_normalize(core.vec3(0.0 - dx, 2.0 * h, 0.0 - dz))
+            _v = core.mesh_push_vertex(m.mesh, core.vec3(x, y, z), 0.5 + x / span, 0.5 + z / span, n)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    j = 0
+    while j < TERR_SEG {
+        core.mesh_push_triangle(m.mesh, centre, 1 + (j + 1) % TERR_SEG, 1 + j)
+        j = j + 1
+    }
+    i = 0
+    while i < TERR_RINGS {
+        b0 = 1 + i * TERR_SEG
+        b1 = 1 + (i + 1) * TERR_SEG
+        j = 0
+        while j < TERR_SEG {
+            j2 = (j + 1) % TERR_SEG
+            core.mesh_push_triangle(m.mesh, b0 + j, b1 + j2, b1 + j)
+            core.mesh_push_triangle(m.mesh, b0 + j, b0 + j2, b1 + j2)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_set_name(m, "Island")
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_texture(m, art.ISLAND)
+    core.model_set_pbr(m, 0.0, 0.93)
+    core.model_set_detail(m, 3.0, 0.35, 0.6)
+    core.model_set_glitter(m, 0.06, 400.0, 0.6)
+    core.model_set_casts_shadow(m, false)
+    engine.engine_add_model(e, m)
+    return m
+}
+
+sea(e: *Engine, b: *Beach) {
+    s = water.simulation_new(SEA_SIZE, 0.05)
+    water.simulation_set_wave_scale(s, 70.0)
+    water.simulation_set_color(s, 0.02, 0.22, 0.30)
+    water.simulation_set_sky_capture(s, true)
+    water.simulation_set_reflection(s, 0.45)
+    water.simulation_set_normal_strength(s, 1.6)
+    water.simulation_set_opacity(s, 0.82)
+    water.simulation_set_shore(s, 0.9, 1.0)
+    water.simulation_set_foam(s, true, 0.7)
+    water.simulation_set_caustics(s, true, 0.6, 1.2)
+    surface = water.simulation_build(s, 256)
+    if surface != null {
+        core.model_set_position(surface, 0.0, isle.SEA_Y, 0.0)
+        engine.engine_add_model(e, surface)
+        b.sea = s as ptr
+        b.sea_model = surface as ptr
+    }
+}
+
+// The keep: a sand skirt, three tiers each with a lip, a blue trim and
+// crenels, four corner towers with domed caps and pennants, a gate; the
+// big flag on its pole, apart, so it can wave.
+castle(e: *Engine, b: *Beach) {
+    s = 0.92
+    b.castle = parts.model(e, "Castle") {
+        jitter(0.03)
+        shape(shapes.frustum(3.65, 4.05, 0.4, 32), 0.0, 0.2 * s, 0.0, s, s, s, 0xb2814a)
+        // tier one
+        shape(shapes.frustum(3.15, 3.21, 1.4, 28), 0.0, 1.1 * s, 0.0, s, s, s, 0xefd49b)
+        shape(shapes.torus(3.09, 0.1, 28, 6), 0.0, 1.74 * s, 0.0, s, s, s, 0xefd49b)
+        shape(shapes.torus(3.17, 0.075, 30, 6), 0.0, 0.56 * s, 0.0, s, s, s, 0x1fa9c4)
+        crenels(2.95 * s, 1.8 * s, 11, 0.46 * s, 0xefd49b)
+        // tier two
+        shape(shapes.frustum(2.3, 2.35, 1.3, 28), 0.0, 2.45 * s, 0.0, s, s, s, 0xfff3da)
+        shape(shapes.torus(2.24, 0.1, 28, 6), 0.0, 3.04 * s, 0.0, s, s, s, 0xfff3da)
+        shape(shapes.torus(2.32, 0.075, 30, 6), 0.0, 1.96 * s, 0.0, s, s, s, 0x1fa9c4)
+        crenels(2.12 * s, 3.1 * s, 8, 0.42 * s, 0xfff3da)
+        // tier three
+        shape(shapes.frustum(1.55, 1.58, 1.2, 28), 0.0, 3.7 * s, 0.0, s, s, s, 0xefd49b)
+        shape(shapes.torus(1.49, 0.1, 28, 6), 0.0, 4.24 * s, 0.0, s, s, s, 0xefd49b)
+        shape(shapes.torus(1.57, 0.075, 30, 6), 0.0, 3.26 * s, 0.0, s, s, s, 0x1fa9c4)
+        crenels(1.4 * s, 4.3 * s, 6, 0.38 * s, 0xefd49b)
+        // four corner towers
+        k = 0
+        while k < 4 {
+            a = (k as float) / 4.0 * 6.283185 + 0.785398
+            tx = cos(a) * 2.75 * s
+            tz = sin(a) * 2.75 * s
+            shape(shapes.frustum(0.5, 0.62, 2.0, 14), tx, 1.0 * s, tz, s, s, s, 0xfff3da)
+            blob(tx, 1.98 * s, tz, 0.56 * s, 0.5 * s, 0.56 * s, 0xefd49b)
+            cyl(tx, 2.6 * s, tz, 0.03 * s, 0.62 * s, 0xf0f2f5)
+            box(tx + 0.2 * s, 2.76 * s, tz, 0.4 * s, 0.24 * s, 0.03, 0x2f9dff)
+            k = k + 1
+        }
+        // the gate, facing +z (the camera)
+        box(0.0, 0.45 * s, 3.17 * s, 1.24 * s, 0.9 * s, 0.1, 0x6b4520)
+        cyl_z(0.0, 0.9 * s, 3.18 * s, 0.62 * s, 0.1, 0x6b4520)
+        shape(shapes.torus(0.78, 0.19, 18, 7), 0.0, 0.85 * s, 3.2 * s, s, s, s, 0xfff3da)
+        box(-0.78 * s, 0.65 * s, 3.2 * s, 0.34 * s, 1.35 * s, 0.34 * s, 0xfff3da)
+        box(0.78 * s, 0.65 * s, 3.2 * s, 0.34 * s, 1.35 * s, 0.34 * s, 0xfff3da)
+        box(0.0, 1.66 * s, 3.18 * s, 2.2 * s, 0.34 * s, 0.5 * s, 0xefd49b)
+        // the pole
+        cyl(0.0, 5.15 * s, 0.0, 0.055 * s, 1.7 * s, 0xa8adbb)
+    } as ptr
+    b.flag = parts.model(e, "Flag") {
+        group("cloth", 0.0, 5.65 * s, 0.0) {
+            box(0.3, 0.0, 0.0, 0.6, 0.62 * s, 0.04, 0x2f9dff)
+            box(0.8, 0.0, 0.0, 0.5, 0.56 * s, 0.04, 0x2f9dff)
+        }
+    } as ptr
+    // the gate faces the camera: the castle as the original shows it
+    tex_meshes(b.castle as *KitModel)
+}
+
+// Sand on every solid of the castle but its trim, flags and gate.
+tex_meshes(m: *KitModel) {
+    k = 0
+    while k < 20 {
+        mesh = parts.mesh_of(m, k)
+        if mesh != null {
+            core.model_set_texture(mesh, art.CASTLE)
+            core.model_set_pbr(mesh, 0.0, 0.88)
+        }
+        k = k + 1
+    }
+}
+
+// Crenels round a tier: `count` small rounded blocks at `radius`.
+crenels(_ctx: ptr, radius: float, y: float, count: int, size: float, hex: int) {
+    k = 0
+    while k < count {
+        a = ((k as float) + 0.5) / (count as float) * 6.283185
+        parts.box_turned(_ctx, cos(a) * radius, y + size * 0.36, sin(a) * radius, size, size * 0.82, size, hex, 0.0, 0.0 - a, 0.0)
+        k = k + 1
+    }
+}
+
+// Seven palms on the back-beach: a curved trunk of rings, nuts, fronds.
+palms(e: *Engine, b: *Beach) {
+    k = 0
+    while k < isle.PALMS {
+        px = isle.palm_x(k)
+        pz = isle.palm_z(k)
+        sc = isle.palm_size(k)
+        lean = 0.35 + 0.1 * ((k % 3) as float)
+        m = parts.model(e, "Palm ${k}") {
+            jitter(0.05)
+            seg = 0
+            while seg < 8 {
+                t = (seg as float) / 8.0
+                h = t * 4.2
+                off = lean * h * h * 0.12
+                cyl_turned(off, h + 0.3, 0.0, 0.17 - t * 0.06, 0.6, 0x8a6a42, 0.0, 0.0, 0.0 - lean * t * 0.5)
+                seg = seg + 1
+            }
+            top = 4.2
+            tx = lean * top * top * 0.12
+            ball(tx, top + 0.25, 0.15, 0.2, 0x5a3e1e)
+            ball(tx - 0.12, top + 0.18, -0.12, 0.2, 0x5a3e1e)
+            ball(tx + 0.14, top + 0.2, -0.1, 0.19, 0x6a4a22)
+            f = 0
+            while f < 7 {
+                fa = (f as float) / 7.0 * 6.283185 + 0.3
+                droop = 0.35 + 0.15 * ((f % 2) as float)
+                box_turned(tx + cos(fa) * 1.2, top + 0.15 - droop * 0.6, sin(fa) * 1.2, 2.6, 0.04, 0.55, 0x3f8a3a, 0.0, 0.0 - fa, 0.0 - droop)
+                f = f + 1
+            }
+        }
+        facing = core.quat_rotate(atan2(px, pz), core.vec3(0.0, 1.0, 0.0))
+        parts.resize(m, sc)
+        parts.place(m, core.vec3(px, isle.terrain_y(px, pz) - 0.1, pz), facing)
+        list.add_raw(b.palms, m as ptr)
+        k = k + 1
+    }
+}
+
+// The burrows: a heap of sand off its middle, a berm of dug sand on the
+// outward side with clods, a long dark slit on top.
+burrows(e: *Engine, b: *Beach) {
+    k = 0
+    while k < MOST_HOLES {
+        m = parts.model(e, "Burrow ${k}") {
+            jitter(0.04)
+            blob(0.0, -0.24, 0.0, 1.7, 0.82, 1.6, 0xe9c98f)
+            blob(0.44, -0.32, 0.58, 1.02, 0.5, 0.92, 0xe9c98f)
+            blob(-0.32, -0.36, -0.72, 0.84, 0.42, 0.76, 0xe9c98f)
+            c = 0
+            while c < 7 {
+                aa = -1.20 + (c as float) * 0.40
+                rr = 1.30 + ((c % 3) as float) * 0.13
+                blob(sin(aa) * rr, 0.04, cos(aa) * rr, 0.14, 0.08, 0.14, 0xcfa463)
+                c = c + 1
+            }
+            blob(0.0, 0.12, 1.05, 0.95, 0.16, 0.28, 0xcfa463)
+            blob(0.06, 0.55, -0.12, 0.28, 0.12, 0.92, 0x33200c)
+            blob(0.32, 0.48, -0.46, 0.19, 0.1, 0.28, 0x33200c)
+        }
+        parts.show(m, false)
+        list.add_raw(b.holes, m as ptr)
+        k = k + 1
+    }
+}
+
+// Shells and starfish scattered over the back-beach, fixed.
+decor(e: *Engine, b: *Beach) {
+    g = rng.seeded(901)
+    b.decor = parts.model(e, "Shells") {
+        jitter(0.12)
+        k = 0
+        while k < 46 {
+            a = rng.between(g, 0.0, 6.2832)
+            cr = isle.coast_r(a)
+            r = rng.between(g, cr - 3.6, cr - 0.9)
+            x = cos(a) * r
+            z = sin(a) * r
+            y = isle.terrain_y(x, z)
+            kind = k % 4
+            if kind == 0 {
+                // a starfish: five arms
+                arm = 0
+                while arm < 5 {
+                    aa = (arm as float) / 5.0 * 6.283 + a
+                    box_turned(x + cos(aa) * 0.13, y + 0.03, z + sin(aa) * 0.13, 0.26, 0.05, 0.08, 0xff7a4a, 0.0, 0.0 - aa, 0.0)
+                    arm = arm + 1
+                }
+            } else if kind == 1 {
+                blob(x, y + 0.03, z, 0.14, 0.06, 0.11, 0xfff1e0)
+            } else if kind == 2 {
+                cone_turned(x, y + 0.05, z, 0.07, 0.2, 0xf6d6c8, 1.4, a, 0.0)
+            } else {
+                blob(x, y + 0.02, z, 0.09, 0.05, 0.08, 0xffc9b0)
+            }
+            k = k + 1
+        }
+    } as ptr
+}
+
+// ── Laid for a beach ───────────────────────────────────────────────────
+
+lay(b: *Beach, f: *Fight) {
+    k = 0
+    while k < MOST_HOLES {
+        m = list.get_raw(b.holes, k) as *KitModel
+        if k < f.hole_n {
+            x = fight.hole_x(f, k)
+            z = fight.hole_z(f, k)
+            a = atan2(x, z)
+            parts.place(m, core.vec3(x, isle.terrain_y(x, z), z), core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)))
+        } else {
+            parts.show(m, false)
+        }
+        (b.hole_glow as float[])[k] = 0.0
+        k = k + 1
+    }
+    b.lanes_ver = 0 - 1
+    b.hp_shown = f.castle_hp
+}
+
+// ── A frame ────────────────────────────────────────────────────────────
+
+// The tide: in for a wave, out for the build, a slow swell over both.
+tide_for(f: *Fight, t: float) -> float {
+    base = -0.12
+    if f != null && f.phase == fight.WAVE { base = 0.16 }
+    return base + 0.05 * sin(t * 0.21)
+}
+
+frame(b: *Beach, f: *Fight, dt: float, show_pads: bool, hover_pad: int) {
+    b.t = b.t + dt
+    want = tide_for(f, b.t)
+    b.tide = b.tide + (want - b.tide) * num.least(1.0, dt * 0.25)
+    if b.sea != null {
+        water.simulation_update(b.sea as *Simulation, dt)
+        core.model_set_position(b.sea_model as *Model, 0.0, isle.SEA_Y + b.tide, 0.0)
+    }
+    // the flag waves
+    fl = b.flag as *KitModel
+    parts.turn(fl, "cloth", core.quat_rotate(sin(b.t * 2.3) * 0.35, core.vec3(0.0, 1.0, 0.0)))
+    hurt = 0.0
+    if f != null { hurt = f.castle_shake }
+    parts.place(fl, core.vec3(sin(b.t * 40.0) * hurt * 0.1, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+    cm = b.castle as *KitModel
+    parts.place(cm, core.vec3(sin(b.t * 40.0) * hurt * 0.12, 0.0, 0.0), core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)))
+    cs = b.castle_shade as *Flats
+    flats.begin(cs)
+    flats.disc(cs, 0.0, 0.022, 0.0, 7.6, 0x000000, 1.0)
+    flats.finish(cs)
+    if f == null { return }
+    holes(b, f, dt)
+    lanes(b, f)
+    pads(b, f, show_pads, hover_pad)
+}
+
+holes(b: *Beach, f: *Fight, dt: float) {
+    warn = b.hole_warn as *Flats
+    shade = b.hole_shade as *Flats
+    flats.begin(warn)
+    flats.begin(shade)
+    glow = b.hole_glow as float[]
+    shk = f.hole_shake as float[]
+    building = f.phase == fight.BUILD
+    soon = building && f.count_t <= 4.0
+    k = 0
+    while k < f.hole_n {
+        x = fight.hole_x(f, k)
+        z = fight.hole_z(f, k)
+        y = isle.terrain_y(x, z)
+        n = 0
+        if building { n = battle.plan_from(f, k) }
+        hot = shk[k] > 0.0
+        want = 0.0
+        if hot {
+            want = 0.9
+        } else if soon && n > 0 {
+            want = 0.6 + sin(b.t * 13.0) * 0.4
+        } else if building && n > 0 {
+            want = 0.3 + num.least(0.4, (n as float) * 0.06) + sin(b.t * 5.0) * 0.14
+        } else if building {
+            want = 0.35 + sin(b.t * 4.0) * 0.25
+        }
+        glow[k] = glow[k] + (want - glow[k]) * num.least(1.0, dt * 6.0)
+        hex = 0xffa03c
+        if hot || (soon && n > 0) { hex = 0xff4a2c } else if n > 0 { hex = 0xffb03c }
+        sc = 1.0
+        if hot { sc = 1.0 + (1.0 - shk[k]) * 1.1 } else if soon && n > 0 { sc = 1.3 + sin(b.t * 13.0) * 0.16 }
+        flats.disc(warn, x, y + 0.06, z, 3.08 * sc, hex, glow[k] * 0.55)
+        flats.disc(shade, x, y + 0.015, z, 3.7, 0x000000, 1.0)
+        // a rumbling hole shakes its mound
+        m = list.get_raw(b.holes, k) as *KitModel
+        jig = shk[k] * 0.08 * sin(b.t * 60.0 + (k as float))
+        parts.place(m, core.vec3(x + jig, y, z), core.quat_rotate(atan2(x, z), core.vec3(0.0, 1.0, 0.0)))
+        k = k + 1
+    }
+    flats.finish(warn)
+    flats.finish(shade)
+}
+
+// The worn lanes: damp prints along each burrow's walk to the castle, laid
+// again whenever the walks change (a tower went up or came down).
+lanes(b: *Beach, f: *Fight) {
+    if b.lanes_ver == f.lanes_ver { return }
+    b.lanes_ver = f.lanes_ver
+    ln = b.lanes as *Flats
+    flats.begin(ln)
+    i = 0
+    while i < fight.lane_count(f) {
+        pa = fight.lane_at(f, i)
+        if pa != null && pa.count >= 2 {
+            c = 0
+            while c < pa.count - 1 {
+                ax = nav.path_point_x(pa, c)
+                az = nav.path_point_z(pa, c)
+                bx = nav.path_point_x(pa, c + 1)
+                bz = nav.path_point_z(pa, c + 1)
+                dl = num.hypot(bx - ax, bz - az)
+                steps = num.most_int(1, (dl / 0.34) as int)
+                yaw = atan2(bx - ax, bz - az)
+                s = 0
+                while s < steps {
+                    t = ((s as float) + 0.5) / (steps as float)
+                    x = ax + (bx - ax) * t
+                    z = az + (bz - az) * t
+                    if num.hypot(x, z) > 3.4 {
+                        k = (s + c * 7 + i * 13) as float
+                        sc = 0.42 + sin(k * 2.7) * 0.05
+                        wig = sin(k * 1.3) * 0.12
+                        flats.put(ln, x + cos(yaw) * wig, isle.terrain_y(x, z) + 0.028, z - sin(yaw) * wig, sc * 1.05, sc * 1.9, yaw, 0x5c4526, 1.0)
+                    }
+                    s = s + 1
+                }
+                c = c + 1
+            }
+        }
+        i = i + 1
+    }
+    flats.finish(ln)
+}
+
+pads(b: *Beach, f: *Fight, show_pads: bool, hover_pad: int) {
+    pd = b.pads as *Flats
+    pg = b.pad_glow as *Flats
+    flats.begin(pd)
+    flats.begin(pg)
+    if show_pads {
+        k = 0
+        while k < battle.pad_count(f) {
+            if !battle.pad_taken(f, k) {
+                s = battle.pad_at(f, k)
+                y = isle.terrain_y(s.x, s.z) + 0.03
+                flats.disc(pd, s.x, y, s.z, 3.1, 0xffffff, 1.0)
+                if k == hover_pad { flats.disc(pg, s.x, y + 0.01, s.z, 4.4, 0xffd07a, 0.55 + 0.2 * sin(b.t * 6.0)) }
+            }
+            k = k + 1
+        }
+    }
+    flats.finish(pd)
+    flats.finish(pg)
+}

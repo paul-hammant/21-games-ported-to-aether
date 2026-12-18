@@ -1,0 +1,1029 @@
+// sandcastle.figures: everything on the beach that moves, drawn through a
+// handful of instanced solids shared by all of it: the seventeen foes (the
+// original's makeCrabMesh and its siblings, simplified to the shapes that
+// read from the play camera), the seven towers with their level pips, the
+// shots in the air, the sun ray's beam. Each figure is described once in a
+// block; a limb's parts turn with the thing's state (a crab's claws pinch
+// and its legs step, a gull's wings beat, a jelly's bell pumps, a bucket's
+// spout follows its aim, a mortar's ball leaves when it fires, a trap's jaw
+// snaps, an urchin's crown spins). Under each foe a soft shadow, round a
+// rule-breaker its threat ring (R19), over a warded one its shield bubble.
+//
+//     fg = figures.build(e)
+//     figures.draw(fg, f, t)
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.loader
+import kit.num
+import kit.shapes
+import sandcastle.tables
+import sandcastle.tables (FoeKind, Tower)
+import sandcastle.fight
+import sandcastle.fight (Fight, Foe, Post, Shot, Slick)
+import sandcastle.isle
+import sandcastle.art
+import sandcastle.flats
+import sandcastle.flats (Flats)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern pow(x: float, y: float) -> float
+extern calloc(count: int, size: int) -> ptr
+
+// Solids.
+const S_BOX = 0
+const S_BALL = 1
+const S_CYL = 2
+const S_CONE = 3
+const S_RING = 4
+const S_GEM = 5
+const SOLIDS = 6
+// Glows: unlit, the same shapes.
+const G_BALL = 7
+const G_CYL = 8
+const G_GEM = 9
+const BATCHES = 10
+
+// Limbs.
+const L_BODY = 0
+const L_CLAW_L = 1
+const L_CLAW_R = 2
+const L_LEGS_L = 3
+const L_LEGS_R = 4
+const L_WING_L = 5
+const L_WING_R = 6
+const L_PUMP = 7
+const L_TURRET = 8
+const L_SPIN = 9
+const L_JAW = 10
+const L_BALL = 11
+const LIMBS = 12
+
+const CAP = 2400
+const GLOW_CAP = 600
+const FLAT_CAP = 260
+
+struct Part {
+    batch: int
+    limb: int
+    x: float
+    y: float
+    z: float
+    sx: float
+    sy: float
+    sz: float
+    q: Quat
+    r: float
+    g: float
+    b: float
+    glow: bool
+    tint: bool                  // takes the thing's flash and status tints
+}
+
+struct Figure {
+    parts: ptr                  // list of *Part
+    pivots: ptr                 // float[LIMBS * 3]
+}
+
+struct Scope {
+    fig: ptr
+    limb: int
+}
+
+struct Batch {
+    m: ptr
+    n: int
+    cap: int
+}
+
+struct Figures {
+    foes: ptr                   // list of *Figure by foe kind
+    towers: ptr                 // list of *Figure by tower kind
+    batches: ptr                // list of *Batch
+    shadows: ptr                // *Flats
+    auras: ptr                  // *Flats (added)
+    slicks: ptr                 // *Flats
+    bubble: ptr                 // *Batch: the warden's shield bubbles (alpha)
+    beam: ptr                   // *Batch: sun ray beams (glow)
+    drawn: int
+}
+
+lin(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+euler(rx: float, ry: float, rz: float) -> Quat {
+    qx = core.quat_rotate(rx, core.vec3(1.0, 0.0, 0.0))
+    qy = core.quat_rotate(ry, core.vec3(0.0, 1.0, 0.0))
+    qz = core.quat_rotate(rz, core.vec3(0.0, 0.0, 1.0))
+    return core.quat_mul(qy, core.quat_mul(qx, qz))
+}
+
+up_turn(a: float) -> Quat { return core.quat_rotate(a, core.vec3(0.0, 1.0, 0.0)) }
+
+// ── The figure's block ─────────────────────────────────────────────────
+
+fig_new() -> ptr {
+    fg = heap.new(Figure)
+    fg.parts = list.new()
+    fg.pivots = calloc(LIMBS * 3, 8)
+    s = heap.new(Scope)
+    s.fig = fg as ptr
+    s.limb = L_BODY
+    return s as ptr
+}
+
+fig_of(_ctx: ptr) -> *Figure { return (_ctx as *Scope).fig as *Figure }
+
+add(_ctx: ptr, batch: int, x: float, y: float, z: float, sx: float, sy: float, sz: float, q: Quat, hex: int) {
+    p = heap.new(Part)
+    p.batch = batch
+    p.limb = (_ctx as *Scope).limb
+    p.x = x
+    p.y = y
+    p.z = z
+    p.sx = sx
+    p.sy = sy
+    p.sz = sz
+    p.q = q
+    p.r = lin(hex, 16)
+    p.g = lin(hex, 8)
+    p.b = lin(hex, 0)
+    p.glow = batch >= G_BALL
+    p.tint = !p.glow
+    list.add_raw(fig_of(_ctx).parts, p as ptr)
+}
+
+box(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int) { add(_ctx, S_BOX, x, y, z, w, h, d, euler(0.0, 0.0, 0.0), hex) }
+box_t(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, d: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, S_BOX, x, y, z, w, h, d, euler(rx, ry, rz), hex) }
+ball(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) { add(_ctx, S_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+blob(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) { add(_ctx, S_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, euler(0.0, 0.0, 0.0), hex) }
+blob_t(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int, ax: float, ay: float, az: float) { add(_ctx, S_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, euler(ax, ay, az), hex) }
+cyl(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) { add(_ctx, S_CYL, x, y, z, r * 2.0, h, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+cyl_t(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, S_CYL, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex) }
+cone(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int) { add(_ctx, S_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+cone_t(_ctx: ptr, x: float, y: float, z: float, r: float, h: float, hex: int, rx: float, ry: float, rz: float) { add(_ctx, S_CONE, x, y, z, r * 2.0, h, r * 2.0, euler(rx, ry, rz), hex) }
+torus(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int, rx: float) { add(_ctx, S_RING, x, y, z, r, r, r, euler(rx, 0.0, 0.0), hex) }
+gem(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, hex: int) { add(_ctx, S_GEM, x, y, z, w, h, w, euler(0.0, 0.0, 0.0), hex) }
+glow(_ctx: ptr, x: float, y: float, z: float, r: float, hex: int) { add(_ctx, G_BALL, x, y, z, r * 2.0, r * 2.0, r * 2.0, euler(0.0, 0.0, 0.0), hex) }
+glow_blob(_ctx: ptr, x: float, y: float, z: float, rx: float, ry: float, rz: float, hex: int) { add(_ctx, G_BALL, x, y, z, rx * 2.0, ry * 2.0, rz * 2.0, euler(0.0, 0.0, 0.0), hex) }
+glow_gem(_ctx: ptr, x: float, y: float, z: float, w: float, h: float, hex: int) { add(_ctx, G_GEM, x, y, z, w, h, w, euler(0.0, 0.0, 0.0), hex) }
+
+// A limb: its parts turn about (x, y, z) with the thing's state.
+limb(_ctx: @into ptr, which: int, x: float, y: float, z: float) -> ptr {
+    fg = fig_of(_ctx)
+    pv = fg.pivots as float[]
+    pv[which * 3] = x
+    pv[which * 3 + 1] = y
+    pv[which * 3 + 2] = z
+    s = heap.new(Scope)
+    s.fig = fg as ptr
+    s.limb = which
+    return s as ptr
+}
+
+builder figure() with fig_new -> *Figure {
+    return fig_of(_builder)
+}
+
+// ── The foes ───────────────────────────────────────────────────────────
+
+// Six legs, three a side, on their limbs.
+legs(_ctx: ptr, spread: float, y: float, len: float, hex: int) {
+    lg = limb(L_LEGS_L, 0.0 - spread * 0.5, y, 0.0)
+    i = 0
+    while i < 3 {
+        cyl_t(lg, 0.0 - spread * 0.45, 0.0 - 0.06, 0.42 - (i as float) * 0.42, 0.06, len, hex, ((i as float) - 1.0) * 0.25, 0.0, 0.95)
+        i = i + 1
+    }
+    rg = limb(L_LEGS_R, spread * 0.5, y, 0.0)
+    i = 0
+    while i < 3 {
+        cyl_t(rg, spread * 0.45, 0.0 - 0.06, 0.42 - (i as float) * 0.42, 0.06, len, hex, ((i as float) - 1.0) * 0.25, 0.0, 0.0 - 0.95)
+        i = i + 1
+    }
+}
+
+// Two claws on arms, pinching on their limbs.
+claws(_ctx: ptr, w: float, y: float, z: float, size: float, body: int, dark: int) {
+    l = limb(L_CLAW_L, 0.0 - w, y, z)
+    cyl_t(l, 0.0, 0.0, 0.0 - 0.15, 0.09, 0.55, dark, 1.2, 0.0, 0.0)
+    blob(l, 0.0, 0.05, 0.22, size, size * 0.75, size * 1.25, body)
+    cone_t(l, 0.0, 0.05, 0.22 + size * 1.25, size * 0.45, size * 0.9, dark, 1.5707, 0.0, 0.0)
+    r = limb(L_CLAW_R, w, y, z)
+    cyl_t(r, 0.0, 0.0, 0.0 - 0.15, 0.09, 0.55, dark, 1.2, 0.0, 0.0)
+    blob(r, 0.0, 0.05, 0.22, size, size * 0.75, size * 1.25, body)
+    cone_t(r, 0.0, 0.05, 0.22 + size * 1.25, size * 0.45, size * 0.9, dark, 1.5707, 0.0, 0.0)
+}
+
+// Eyes on stalks.
+stalks(_ctx: ptr, w: float, y: float, z: float, h: float, dark: int) {
+    cyl(0.0 - w, y + h * 0.5, z, 0.045, h, dark)
+    cyl(w, y + h * 0.5, z, 0.045, h, dark)
+    ball(0.0 - w, y + h, z, 0.11, 0xfdfdf6)
+    ball(w, y + h, z, 0.11, 0xfdfdf6)
+    ball(0.0 - w, y + h + 0.02, z + 0.09, 0.055, 0x141414)
+    ball(w, y + h + 0.02, z + 0.09, 0.055, 0x141414)
+}
+
+// The common crab: a wide flat body, a darker carapace, claws, eyes, legs.
+crab_base(_ctx: ptr, body: int, dark: int) {
+    blob(0.0, 0.72, 0.0, 0.96, 0.45, 0.73, body)
+    blob(0.0, 0.86, 0.0, 0.72, 0.2, 0.52, dark)
+    k = 0
+    while k < 5 {
+        a = ((k as float) - 2.0) * 0.5
+        blob(sin(a) * 0.78, 0.95, cos(a) * 0.30 - 0.1, 0.085, 0.045, 0.085, 0xffd9b0)
+        k = k + 1
+    }
+    claws(0.62, 0.62, 0.62, 0.26, body, dark)
+    stalks(0.22, 0.95, 0.5, 0.3, dark)
+    legs(1.4, 0.45, 0.75, dark)
+}
+
+foe_figure(kind: int) -> *Figure {
+    d = tables.foe_at(kind)
+    c0 = d.c0
+    c1 = d.c1
+    if kind == tables.CRAB {
+        return figure() { crab_base(0xff5a3c, 0x9e2418) }
+    }
+    if kind == tables.KING {
+        return figure() {
+            crab_base(0xd8321f, 0x7d1a10)
+            k = 0
+            while k < 5 {
+                a = (k as float) / 5.0 * 6.283
+                cone(cos(a) * 0.3, 1.3, sin(a) * 0.3, 0.09, 0.4, 0xffd94e)
+                k = k + 1
+            }
+            cyl(0.0, 1.12, 0.0, 0.36, 0.14, 0xffd94e)
+            glow_gem(0.0, 1.18, 0.34, 0.12, 0.18, 0xff3b28)
+            k = 0
+            while k < 6 {
+                a = (k as float) / 6.0 * 3.14 + 0.25
+                cone_t(cos(a) * 0.8, 0.95, 0.0 - 0.2, 0.08, 0.32, 0xffd94e, 0.0, 0.0, 0.0 - cos(a) * 0.8)
+                k = k + 1
+            }
+        }
+    }
+    if kind == tables.HERMIT {
+        return figure() {
+            blob(0.0, 0.42, 0.6, 0.42, 0.34, 0.48, c0)
+            blob(0.0, 0.74, 0.0 - 0.16, 0.84, 0.79, 0.86, 0xf7d49b)
+            torus(0.0, 0.76, 0.0 - 0.28, 0.68, 0xa9662f, 1.53)
+            torus(0.0, 0.81, 0.0 - 0.26, 0.48, 0xd08a4e, 1.53)
+            torus(0.0, 0.86, 0.0 - 0.24, 0.28, 0xa9662f, 1.53)
+            ball(0.0, 1.0, 0.0 - 0.4, 0.17, 0x8a5227)
+            claws(0.32, 0.36, 0.86, 0.21, c0, 0xd8721f)
+            stalks(0.17, 0.72, 0.78, 0.23, 0xd8721f)
+            legs(0.84, 0.3, 0.55, 0xd8721f)
+        }
+    }
+    if kind == tables.SHELL {
+        return figure() {
+            crab_base(0x6f8ea6, 0x3f5568)
+            blob(0.0, 1.02, 0.0 - 0.05, 0.86, 0.36, 0.66, 0xd6e6f0)
+            blob(0.0, 1.16, 0.0 - 0.05, 0.6, 0.24, 0.46, 0x8fb6cf)
+            k = 0
+            while k < 4 {
+                a = ((k as float) - 1.5) * 0.45
+                gem(sin(a) * 0.55, 1.18, cos(a) * 0.25, 0.14, 0.22, 0xbfd4e2)
+                k = k + 1
+            }
+        }
+    }
+    if kind == tables.BROOD {
+        return figure() {
+            crab_base(c0, 0x5a3a90)
+            blob(0.0, 1.08, 0.0 - 0.15, 0.8, 0.42, 0.62, c1)
+            k = 0
+            while k < 6 {
+                a = (k as float) / 6.0 * 6.283
+                glow(cos(a) * 0.48, 1.32, sin(a) * 0.34 - 0.15, 0.16, 0xe9d6ff)
+                k = k + 1
+            }
+        }
+    }
+    if kind == tables.SPITTER {
+        return figure() {
+            crab_base(c0, c1)
+            limb(L_PUMP, 0.0, 1.05, 0.0 - 0.2) {
+                glow_blob(0.0, 0.2, 0.0, 0.46, 0.4, 0.46, 0xc8f04a)
+                ball(0.0, 0.52, 0.12, 0.12, 0x5f9b23)
+            }
+        }
+    }
+    if kind == tables.MEDIC {
+        return figure() {
+            crab_base(c0, c1)
+            cyl_t(0.0, 1.25, 0.0 - 0.2, 0.05, 0.8, 0x2a8a70, 0.3, 0.0, 0.0)
+            limb(L_PUMP, 0.0, 1.7, 0.0 - 0.35) {
+                glow(0.0, 0.0, 0.0, 0.26, 0x7effe0)
+                torus(0.0, 0.0, 0.0, 0.3, 0x39c9a4, 1.57)
+            }
+        }
+    }
+    if kind == tables.RIPPER {
+        return figure() {
+            box_t(0.0, 0.22, 0.0, 0.9, 0.1, 2.4, 0xfff3d6, 0.0, 0.0, 0.0)
+            box_t(0.0, 0.28, 0.0, 0.12, 0.02, 2.2, 0x0e8fa8, 0.0, 0.0, 0.0)
+            blob(0.0, 0.7, 0.0, 0.7, 0.4, 0.62, c0)
+            blob(0.0, 0.84, 0.0 - 0.1, 0.5, 0.18, 0.42, c1)
+            claws(0.48, 0.6, 0.55, 0.22, c0, c1)
+            stalks(0.2, 0.9, 0.45, 0.28, c1)
+            cone_t(0.0, 1.0, 0.0 - 0.45, 0.16, 0.5, 0xffffff, 0.0 - 0.6, 0.0, 0.0)
+        }
+    }
+    if kind == tables.VEIL {
+        return figure() {
+            crab_base(c0, c1)
+            limb(L_PUMP, 0.0, 0.8, 0.0) { glow_blob(0.0, 0.0, 0.0, 1.15, 0.6, 0.9, 0x2a5a78) }
+        }
+    }
+    if kind == tables.HOPPER {
+        return figure() {
+            blob(0.0, 0.6, 0.0, 0.42, 0.36, 0.62, c0)
+            blob(0.0, 0.48, 0.0, 0.36, 0.2, 0.55, c1)
+            ball(0.0, 0.78, 0.5, 0.2, c0)
+            ball(0.0 - 0.1, 0.86, 0.66, 0.07, 0x141414)
+            ball(0.1, 0.86, 0.66, 0.07, 0x141414)
+            cyl_t(0.0 - 0.1, 1.05, 0.55, 0.02, 0.5, c1, 0.0 - 0.6, 0.0, 0.3)
+            cyl_t(0.1, 1.05, 0.55, 0.02, 0.5, c1, 0.0 - 0.6, 0.0, 0.0 - 0.3)
+            limb(L_LEGS_L, 0.0 - 0.35, 0.6, 0.0 - 0.2) { cyl_t(0.0 - 0.15, 0.0 - 0.1, 0.0 - 0.2, 0.07, 0.8, c1, 0.9, 0.0, 0.5) }
+            limb(L_LEGS_R, 0.35, 0.6, 0.0 - 0.2) { cyl_t(0.15, 0.0 - 0.1, 0.0 - 0.2, 0.07, 0.8, c1, 0.9, 0.0, 0.0 - 0.5) }
+        }
+    }
+    if kind == tables.GULL {
+        return figure() {
+            blob(0.0, 0.0, 0.0, 0.32, 0.3, 0.72, 0xffffff)
+            ball(0.0, 0.16, 0.62, 0.24, 0xffffff)
+            cone_t(0.0, 0.12, 0.92, 0.07, 0.34, 0xffa63c, 1.5707, 0.0, 0.0)
+            ball(0.0 - 0.12, 0.24, 0.72, 0.045, 0x141414)
+            ball(0.12, 0.24, 0.72, 0.045, 0x141414)
+            box_t(0.0, 0.05, 0.0 - 0.72, 0.42, 0.06, 0.4, 0xdfe7ee, 0.2, 0.0, 0.0)
+            limb(L_WING_L, 0.0 - 0.25, 0.08, 0.0) {
+                box_t(0.0 - 0.75, 0.0, 0.0, 1.5, 0.06, 0.58, 0xffffff, 0.0, 0.0, 0.0)
+                box_t(0.0 - 1.55, 0.0, 0.0 - 0.1, 0.4, 0.05, 0.44, 0x5c6670, 0.0, 0.0, 0.0)
+            }
+            limb(L_WING_R, 0.25, 0.08, 0.0) {
+                box_t(0.75, 0.0, 0.0, 1.5, 0.06, 0.58, 0xffffff, 0.0, 0.0, 0.0)
+                box_t(1.55, 0.0, 0.0 - 0.1, 0.4, 0.05, 0.44, 0x5c6670, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+    if kind == tables.WORM {
+        return figure() {
+            limb(L_PUMP, 0.0, 0.0, 0.0) {
+                k = 0
+                while k < 6 {
+                    s = 0.42 - (k as float) * 0.04
+                    hx = c0
+                    if k % 2 == 1 { hx = c1 }
+                    blob(0.0, 0.3, 0.0 - (k as float) * 0.5 + 0.3, s, s * 0.9, s * 0.9, hx)
+                    k = k + 1
+                }
+                blob(0.0, 0.32, 0.62, 0.28, 0.24, 0.12, 0x2a1408)
+                k = 0
+                while k < 6 {
+                    a = (k as float) / 6.0 * 6.283
+                    cone_t(cos(a) * 0.3, 0.3 + sin(a) * 0.3, 0.68, 0.05, 0.22, 0xf0e0c0, 1.5707, 0.0, 0.0)
+                    k = k + 1
+                }
+            }
+        }
+    }
+    if kind == tables.JELLY {
+        return figure() {
+            limb(L_PUMP, 0.0, 0.2, 0.0) {
+                blob(0.0, 0.25, 0.0, 0.78, 0.5, 0.78, c0)
+                glow_blob(0.0, 0.18, 0.0, 0.42, 0.3, 0.42, 0xffb3f0)
+                torus(0.0, 0.0, 0.0, 0.72, c1, 1.5707)
+            }
+            k = 0
+            while k < 7 {
+                a = (k as float) / 7.0 * 6.283
+                cyl_t(cos(a) * 0.45, 0.0 - 0.45, sin(a) * 0.45, 0.04, 0.95, 0xd7a6ff, 0.1 * sin(a), 0.0, 0.1 * cos(a))
+                k = k + 1
+            }
+            cyl(0.0, 0.0 - 0.5, 0.0, 0.1, 0.9, c1)
+        }
+    }
+    if kind == tables.SQUID {
+        return figure() {
+            limb(L_PUMP, 0.0, 0.7, 0.0) {
+                cone_t(0.0, 0.25, 0.0 - 0.2, 0.46, 1.3, c0, 0.0 - 1.2, 0.0, 0.0)
+                blob(0.0, 0.0, 0.25, 0.42, 0.38, 0.45, c0)
+                ball(0.0 - 0.22, 0.1, 0.55, 0.12, 0xfdfdf6)
+                ball(0.22, 0.1, 0.55, 0.12, 0xfdfdf6)
+                ball(0.0 - 0.22, 0.1, 0.64, 0.06, 0x141414)
+                ball(0.22, 0.1, 0.64, 0.06, 0x141414)
+                glow(0.0, 0.0 - 0.1, 0.0 - 0.1, 0.2, 0x6a2fd0)
+            }
+            limb(L_WING_L, 0.0 - 0.4, 0.9, 0.0 - 0.7) { box_t(0.0 - 0.22, 0.0, 0.0, 0.45, 0.05, 0.4, c1, 0.0, 0.0, 0.0) }
+            limb(L_WING_R, 0.4, 0.9, 0.0 - 0.7) { box_t(0.22, 0.0, 0.0, 0.45, 0.05, 0.4, c1, 0.0, 0.0, 0.0) }
+            k = 0
+            while k < 6 {
+                a = (k as float) / 6.0 * 6.283
+                cyl_t(cos(a) * 0.25, 0.45, 0.75 + sin(a) * 0.15, 0.05, 0.7, c1, 1.2, 0.0, cos(a) * 0.2)
+                k = k + 1
+            }
+        }
+    }
+    if kind == tables.LEECH {
+        return figure() {
+            limb(L_PUMP, 0.0, 0.0, 0.0) {
+                blob(0.0, 0.38, 0.0, 0.55, 0.38, 0.95, c0)
+                blob(0.0, 0.62, 0.0, 0.12, 0.08, 0.8, c1)
+                glow_blob(0.0, 0.42, 0.0 - 0.2, 0.25, 0.2, 0.4, 0xff5fa2)
+            }
+            torus(0.0, 0.38, 0.92, 0.22, 0xff5fa2, 0.0)
+            blob(0.0, 0.38, 0.92, 0.16, 0.16, 0.05, 0x1a0a14)
+        }
+    }
+    if kind == tables.WARDEN {
+        return figure() {
+            cyl(0.0, 0.3, 0.0, 0.62, 0.6, c0)
+            cyl(0.0, 0.85, 0.0, 0.46, 0.5, c1)
+            cyl(0.0, 1.3, 0.0, 0.36, 0.45, c0)
+            ball(0.0 - 0.15, 1.35, 0.33, 0.07, 0x141414)
+            ball(0.15, 1.35, 0.33, 0.07, 0x141414)
+            limb(L_WING_L, 0.0 - 0.45, 0.9, 0.0) { cone_t(0.0 - 0.3, 0.2, 0.0, 0.1, 0.7, c0, 0.0, 0.0, 1.0) }
+            limb(L_WING_R, 0.45, 0.9, 0.0) { cone_t(0.3, 0.2, 0.0, 0.1, 0.7, c0, 0.0, 0.0, 0.0 - 1.0) }
+            limb(L_PUMP, 0.0, 2.05, 0.0) {
+                glow(0.0, 0.0, 0.0, 0.3, 0x8ff0ff)
+                torus(0.0, 0.0, 0.0, 0.42, 0xffd6e0, 1.5707)
+            }
+        }
+    }
+    if kind == tables.NEST {
+        return figure() {
+            blob(0.0, 0.35, 0.0, 1.1, 0.6, 1.0, c0)
+            blob(0.0, 0.7, 0.0, 0.8, 0.45, 0.72, c1)
+            k = 0
+            while k < 7 {
+                a = (k as float) / 7.0 * 6.283
+                cone_t(cos(a) * 0.7, 1.0, sin(a) * 0.62, 0.12, 0.9, c0, sin(a) * 0.4, 0.0, 0.0 - cos(a) * 0.4)
+                ball(cos(a) * 0.86, 1.45, sin(a) * 0.76, 0.1, 0xffffff)
+                k = k + 1
+            }
+            limb(L_PUMP, 0.0, 1.05, 0.0) { glow_blob(0.0, 0.0, 0.0, 0.42, 0.25, 0.42, 0xff8fae) }
+        }
+    }
+    return figure() { crab_base(c0, c1) }
+}
+
+// ── The towers ─────────────────────────────────────────────────────────
+
+tower_figure(kind: int) -> *Figure {
+    if kind == tables.WALL {
+        return figure() {
+            box(0.0, 0.5, 0.0, 2.7, 1.0, 1.0, 0xb98544)
+            box(0.0, 1.02, 0.0, 2.6, 0.12, 0.92, 0xc79c60)
+            k = 0
+            while k < 4 {
+                box(0.0 - 0.99 + (k as float) * 0.66, 1.25, 0.0, 0.42, 0.36, 0.86, 0xc79c60)
+                k = k + 1
+            }
+            blob(0.0 - 1.3, 0.3, 0.0, 0.3, 0.35, 0.55, 0xa8834c)
+            blob(1.3, 0.3, 0.0, 0.3, 0.35, 0.55, 0xa8834c)
+        }
+    }
+    if kind == tables.BUCKET {
+        return figure() {
+            cyl(0.0, 0.2, 0.0, 0.95, 0.4, 0xa8834c)
+            limb(L_TURRET, 0.0, 0.4, 0.0) {
+                add(S_CYL, 0.0, 0.75, 0.0, 1.3, 1.5, 1.3, euler(0.0, 0.0, 0.0), 0x2f6fd8)
+                torus(0.0, 1.5, 0.0, 0.66, 0x5aa9ff, 1.5707)
+                torus(0.0, 0.25, 0.0, 0.66, 0x1f4fa8, 1.5707)
+                glow_blob(0.0, 1.46, 0.0, 0.56, 0.04, 0.56, 0x6fe0ff)
+                torus(0.0, 1.85, 0.0, 0.55, 0xd0d6e0, 0.0)
+                cyl_t(0.0, 1.1, 0.75, 0.16, 0.7, 0x2f6fd8, 1.5707, 0.0, 0.0)
+                cyl_t(0.0, 1.1, 1.08, 0.2, 0.1, 0x5aa9ff, 1.5707, 0.0, 0.0)
+            }
+            box_t(0.0, 2.4, 0.0 - 0.3, 0.04, 0.6, 0.04, 0xf0f2f5, 0.0, 0.0, 0.0)
+            box(0.18, 2.6, 0.0 - 0.3, 0.32, 0.2, 0.03, 0xffd94e)
+        }
+    }
+    if kind == tables.BALL {
+        return figure() {
+            blob(0.0, 0.3, 0.0, 1.0, 0.5, 1.0, 0xc79c60)
+            limb(L_TURRET, 0.0, 0.6, 0.0) {
+                cyl_t(0.0, 0.5, 0.15, 0.5, 1.1, 0x6b4a2a, 0.0 - 0.45, 0.0, 0.0)
+                torus(0.0, 1.0, 0.38, 0.5, 0xffd94e, 1.12)
+            }
+            limb(L_BALL, 0.0, 1.46, 0.36) {
+                ball(0.0, 0.0, 0.0, 0.42, 0xff5a5a)
+                torus(0.0, 0.0, 0.0, 0.43, 0xffffff, 0.0)
+                torus(0.0, 0.0, 0.0, 0.43, 0x2f9dff, 1.5707)
+            }
+        }
+    }
+    if kind == tables.PARA {
+        return figure() {
+            cyl(0.0, 0.15, 0.0, 0.5, 0.3, 0xa8834c)
+            cyl(0.0, 1.5, 0.0, 0.06, 3.0, 0xf6efe4)
+            limb(L_SPIN, 0.0, 2.9, 0.0) {
+                k = 0
+                while k < 8 {
+                    a = (k as float) / 8.0 * 6.283
+                    hx = 0xff5a5a
+                    if k % 2 == 1 { hx = 0xfff6e8 }
+                    box_t(cos(a) * 0.75, 0.0 - 0.2, sin(a) * 0.75, 1.5, 0.06, 0.62, hx, 0.0, 0.0 - a, 0.0 - 0.38)
+                    k = k + 1
+                }
+                cone(0.0, 0.25, 0.0, 0.35, 0.3, 0xff5a5a)
+                ball(0.0, 0.42, 0.0, 0.09, 0xfff6e8)
+            }
+        }
+    }
+    if kind == tables.SUN {
+        return figure() {
+            cyl_t(0.0 - 0.35, 0.8, 0.0 - 0.2, 0.06, 1.7, 0xb8892c, 0.2, 0.0, 0.3)
+            cyl_t(0.35, 0.8, 0.0 - 0.2, 0.06, 1.7, 0xb8892c, 0.2, 0.0, 0.0 - 0.3)
+            cyl_t(0.0, 0.8, 0.35, 0.06, 1.7, 0xb8892c, 0.0 - 0.3, 0.0, 0.0)
+            cyl(0.0, 0.12, 0.0, 0.8, 0.24, 0xa8834c)
+            limb(L_TURRET, 0.0, 1.7, 0.0) {
+                torus(0.0, 0.0, 0.0, 0.62, 0xffc93c, 0.0)
+                glow_blob(0.0, 0.0, 0.0, 0.55, 0.55, 0.08, 0xfff0b0)
+                cyl_t(0.0, 0.0, 0.0 - 0.35, 0.2, 0.5, 0xb8892c, 1.5707, 0.0, 0.0)
+                cone_t(0.0, 0.62, 0.0, 0.12, 0.3, 0xffc93c, 0.0, 0.0, 0.0)
+            }
+        }
+    }
+    if kind == tables.TRAP {
+        return figure() {
+            box(0.0, 0.1, 0.0, 1.3, 0.2, 1.3, 0x7a5230)
+            k = 0
+            while k < 4 {
+                a = (k as float) / 4.0 * 6.283 + 0.785
+                cyl(cos(a) * 0.58, 0.3, sin(a) * 0.58, 0.05, 0.4, 0x5a3a20)
+                k = k + 1
+            }
+            glow(0.0, 0.3, 0.0, 0.14, 0x9bf05a)
+            limb(L_JAW, 0.0, 0.34, 0.0) {
+                blob(0.0 - 0.32, 0.0, 0.0, 0.32, 0.12, 0.5, 0xf0e6d0)
+                blob(0.32, 0.0, 0.0, 0.32, 0.12, 0.5, 0xf0e6d0)
+                k = 0
+                while k < 4 {
+                    cone_t(0.0 - 0.06, 0.08, 0.0 - 0.36 + (k as float) * 0.24, 0.04, 0.16, 0xffffff, 0.0, 0.0, 0.0 - 1.4)
+                    cone_t(0.06, 0.08, 0.0 - 0.36 + (k as float) * 0.24, 0.04, 0.16, 0xffffff, 0.0, 0.0, 1.4)
+                    k = k + 1
+                }
+            }
+        }
+    }
+    // the urchin snare
+    return figure() {
+        cyl(0.0, 0.2, 0.0, 0.85, 0.4, 0xa8834c)
+        cyl(0.0, 0.6, 0.0, 0.5, 0.5, 0x5a3a8a)
+        limb(L_SPIN, 0.0, 1.35, 0.0) {
+            ball(0.0, 0.0, 0.0, 0.5, 0x8a4fe0)
+            k = 0
+            while k < 10 {
+                a = (k as float) / 10.0 * 6.283
+                el = 0.6 * sin((k as float) * 1.7)
+                cone_t(cos(a) * cos(el) * 0.5, sin(el) * 0.5, sin(a) * cos(el) * 0.5, 0.07, 0.5, 0xd8b6ff, 0.0, 0.0 - a, 1.5707 - el)
+                k = k + 1
+            }
+            glow(0.0, 0.0, 0.0, 0.2, 0xb36bff)
+        }
+    }
+}
+
+// ── The models ─────────────────────────────────────────────────────────
+
+solid_mesh(k: int) -> *Model {
+    match k {
+        0 -> { return loader.cube(1.0) }
+        1 -> { return loader.sphere(0.5, 14, 10) }
+        2 -> { return shapes.frustum(0.5, 0.5, 1.0, 12) }
+        3 -> { return shapes.cone(0.5, 1.0, 10) }
+        4 -> { return shapes.torus(1.0, 0.1, 20, 6) }
+        _ -> { return shapes.octahedron(0.5) }
+    }
+}
+
+new_batch(e: *Engine, m: *Model, cap: int, name: string, shadow: bool) -> *Batch {
+    b = heap.new(Batch)
+    core.model_set_name(m, name)
+    core.model_set_casts_shadow(m, shadow)
+    _ok = core.model_enable_instancing(m, cap)
+    _c = core.model_enable_instance_colors(m)
+    if e != null { engine.engine_add_model(e, m) }
+    core.model_set_instance_draw_count(m, 0)
+    b.m = m as ptr
+    b.cap = cap
+    return b
+}
+
+glowing(m: *Model, bright: float, mode: int) -> *Model {
+    core.model_matte(m, 1.0, 1.0, 1.0)
+    core.model_set_exposure(m, bright * 10.0 + 0.01)
+    core.model_set_blend(m, mode)
+    core.model_set_alpha(m, 1.0)
+    core.model_ensure_material(m)
+    core.material_set_blend(core.model_material_at(m, 0), mode)
+    return m
+}
+
+build(e: *Engine) -> *Figures {
+    fg = heap.new(Figures)
+    fg.foes = list.new()
+    k = 0
+    while k < tables.FOES {
+        list.add_raw(fg.foes, foe_figure(k) as ptr)
+        k = k + 1
+    }
+    fg.towers = list.new()
+    k = 0
+    while k < tables.TOWERS {
+        list.add_raw(fg.towers, tower_figure(k) as ptr)
+        k = k + 1
+    }
+    fg.batches = list.new()
+    k = 0
+    while k < BATCHES {
+        if k < SOLIDS {
+            m = solid_mesh(k)
+            core.model_matte(m, 1.0, 1.0, 1.0)
+            core.model_set_pbr(m, 0.05, 0.5)
+            list.add_raw(fg.batches, new_batch(e, m, CAP, "beach solids ${k}", true) as ptr)
+        } else {
+            src = S_BALL
+            if k == G_CYL { src = S_CYL }
+            if k == G_GEM { src = S_GEM }
+            m = glowing(solid_mesh(src), 1.5, core.BLEND_ADD)
+            list.add_raw(fg.batches, new_batch(e, m, GLOW_CAP, "beach glows ${k}", false) as ptr)
+        }
+        k = k + 1
+    }
+    fg.shadows = flats.batch(e, art.SOFT, FLAT_CAP, false, "foe shadows") as ptr
+    fg.auras = flats.batch(e, art.RING, FLAT_CAP, true, "threat rings") as ptr
+    fg.slicks = flats.batch(e, art.SLICK, 40, false, "slicks") as ptr
+    bm = loader.sphere(0.5, 16, 12)
+    core.model_matte(bm, 0.6, 0.9, 1.0)
+    core.model_set_alpha(bm, 0.28)
+    core.model_set_blend(bm, core.BLEND_ALPHA)
+    core.model_ensure_material(bm)
+    core.material_set_blend(core.model_material_at(bm, 0), core.BLEND_ALPHA)
+    fg.bubble = new_batch(e, bm, 120, "shield bubbles", false) as ptr
+    fg.beam = new_batch(e, glowing(shapes.frustum(0.5, 0.5, 1.0, 8), 2.0, core.BLEND_ADD), 40, "sun beams", false) as ptr
+    return fg
+}
+
+batch_at(fg: *Figures, k: int) -> *Batch { return list.get_raw(fg.batches, k) as *Batch }
+foe_fig(fg: *Figures, kind: int) -> *Figure { return list.get_raw(fg.foes, kind) as *Figure }
+tower_fig(fg: *Figures, kind: int) -> *Figure { return list.get_raw(fg.towers, kind) as *Figure }
+
+put(b: *Batch, at: Vec3, size: Vec3, q: Quat, r: float, g: float, bl: float) {
+    if b.n >= b.cap { return }
+    m = b.m as *Model
+    core.model_set_instance_transform(m, b.n, at, size, q)
+    core.model_set_instance_color(m, b.n, r, g, bl)
+    b.n = b.n + 1
+}
+
+mix(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// The state that bends a figure's limbs and tints it, for one draw.
+struct Pose {
+    t: float
+    phase: float
+    wob: float
+    yaw_turret: float           // the turret's turn from the body (radians)
+    spin: float
+    pump: float
+    jaw: float
+    ball_gone: bool
+    tint: int                   // -1 none
+    tk: float
+    glow_k: float               // the glows' strength
+}
+
+limb_turn(p: Pose, which: int) -> Quat {
+    match which {
+        1 -> { return core.quat_rotate(0.0 - (sin(p.phase * 2.0) * 0.2 + p.wob * 0.9) * 0.5, core.vec3(0.0, 1.0, 0.0)) }
+        2 -> { return core.quat_rotate((sin(p.phase * 2.0) * 0.2 + p.wob * 0.9) * 0.5, core.vec3(0.0, 1.0, 0.0)) }
+        3 -> { return core.quat_rotate(sin(p.phase * 2.0) * 0.4, core.vec3(1.0, 0.0, 0.0)) }
+        4 -> { return core.quat_rotate(sin(p.phase * 2.0 + 1.7) * 0.4, core.vec3(1.0, 0.0, 0.0)) }
+        5 -> { return core.quat_rotate(sin(p.phase * 4.0) * 0.75, core.vec3(0.0, 0.0, 1.0)) }
+        6 -> { return core.quat_rotate(0.0 - sin(p.phase * 4.0) * 0.75, core.vec3(0.0, 0.0, 1.0)) }
+        8 -> { return core.quat_rotate(p.yaw_turret, core.vec3(0.0, 1.0, 0.0)) }
+        9 -> { return core.quat_rotate(p.spin, core.vec3(0.0, 1.0, 0.0)) }
+        10 -> { return core.quat_rotate(p.jaw, core.vec3(0.0, 0.0, 1.0)) }
+        _ -> { return core.quat_rotate(0.0, core.vec3(0.0, 1.0, 0.0)) }
+    }
+}
+
+// A figure drawn at `at`, turned `yaw`, scaled `sc`, in a pose.
+draw_fig(fg: *Figures, fig: *Figure, at: Vec3, yaw: float, sc: float, p: Pose) {
+    face = up_turn(yaw)
+    pv = fig.pivots as float[]
+    n = list.size(fig.parts)
+    j = 0
+    while j < n {
+        pt = list.get_raw(fig.parts, j) as *Part
+        local = core.vec3(pt.x, pt.y, pt.z)
+        q = pt.q
+        size = core.vec3(pt.sx, pt.sy, pt.sz)
+        skip = false
+        if pt.limb != L_BODY {
+            pivot = core.vec3(pv[pt.limb * 3], pv[pt.limb * 3 + 1], pv[pt.limb * 3 + 2])
+            if pt.limb == L_PUMP {
+                sq = p.pump
+                local = core.v3_add(pivot, core.vec3(pt.x * sq, pt.y / sq, pt.z * sq))
+                size = core.vec3(pt.sx * sq, pt.sy / sq, pt.sz * sq)
+            } else if pt.limb == L_BALL {
+                local = core.v3_add(pivot, local)
+                if p.ball_gone { skip = true }
+            } else {
+                lq = limb_turn(p, pt.limb)
+                local = core.v3_add(pivot, core.quat_apply(lq, local))
+                q = core.quat_mul(lq, q)
+            }
+        }
+        if !skip {
+            world = core.v3_add(at, core.quat_apply(face, core.v3_mul(local, sc)))
+            r = pt.r
+            g = pt.g
+            bl = pt.b
+            if pt.glow {
+                r = r * p.glow_k
+                g = g * p.glow_k
+                bl = bl * p.glow_k
+            } else if p.tint >= 0 {
+                r = mix(r, lin(p.tint, 16), p.tk)
+                g = mix(g, lin(p.tint, 8), p.tk)
+                bl = mix(bl, lin(p.tint, 0), p.tk)
+            }
+            put(batch_at(fg, pt.batch), world, core.v3_mul(size, sc), core.quat_mul(face, q), r, g, bl)
+        }
+        j = j + 1
+    }
+}
+
+pose() -> Pose { return Pose { t: 0.0, phase: 0.0, wob: 0.0, yaw_turret: 0.0, spin: 0.0, pump: 1.0, jaw: 0.0, ball_gone: false, tint: 0 - 1, tk: 0.0, glow_k: 1.0 } }
+
+// ── Drawing a frame ────────────────────────────────────────────────────
+
+begin(fg: *Figures) {
+    k = 0
+    while k < BATCHES {
+        batch_at(fg, k).n = 0
+        k = k + 1
+    }
+    flats.begin(fg.shadows as *Flats)
+    flats.begin(fg.auras as *Flats)
+    flats.begin(fg.slicks as *Flats)
+    (fg.bubble as *Batch).n = 0
+    (fg.beam as *Batch).n = 0
+}
+
+finish(fg: *Figures) {
+    n = 0
+    k = 0
+    while k < BATCHES {
+        b = batch_at(fg, k)
+        core.model_set_instance_draw_count(b.m as *Model, b.n)
+        n = n + b.n
+        k = k + 1
+    }
+    fg.drawn = n
+    flats.finish(fg.shadows as *Flats)
+    flats.finish(fg.auras as *Flats)
+    flats.finish(fg.slicks as *Flats)
+    bb = fg.bubble as *Batch
+    core.model_set_instance_draw_count(bb.m as *Model, bb.n)
+    bm = fg.beam as *Batch
+    core.model_set_instance_draw_count(bm.m as *Model, bm.n)
+}
+
+// Every foe, tower, shot and slick of the beach.
+draw(fg: *Figures, f: *Fight, t: float) {
+    begin(fg)
+    if f != null {
+        k = 0
+        while k < fight.slick_count(f) {
+            s = fight.slick_at(f, k)
+            grow = num.least(1.0, (s.dur - s.t) * 3.0)
+            fade = num.least(1.0, s.t / 1.2)
+            flats.disc(fg.slicks as *Flats, s.x, isle.terrain_y(s.x, s.z) + 0.05, s.z, s.r * 2.0 * (0.55 + 0.45 * grow), flats.blend_hex(0xffffff, 0xd8b070, 1.0 - fade), 1.0)
+            k = k + 1
+        }
+        k = 0
+        while k < fight.post_count(f) {
+            draw_post(fg, f, fight.post_at(f, k), t)
+            k = k + 1
+        }
+        k = 0
+        while k < fight.foe_count(f) {
+            draw_foe(fg, f, fight.foe_at(f, k), t)
+            k = k + 1
+        }
+        k = 0
+        while k < fight.shot_count(f) {
+            draw_shot(fg, fight.shot_at(f, k), t)
+            k = k + 1
+        }
+    }
+    finish(fg)
+}
+
+draw_foe(fg: *Figures, f: *Fight, e: *Foe, t: float) {
+    d = tables.foe_at(e.kind)
+    sc = e.scale
+    if e.pop > 0.0 { sc = sc * (1.0 + sin(e.pop * 8.0) * e.pop * 0.35) }
+    ground = isle.terrain_y(e.x, e.z)
+    y = ground + e.y
+    yaw = e.yaw
+    if e.dead {
+        sc = sc * num.most(0.0, 1.0 - e.dead_t * 2.6)
+        y = y - e.dead_t * 2.4
+        if sc <= 0.01 { return }
+    }
+    p = pose()
+    p.t = t
+    p.phase = e.phase
+    p.wob = e.wob
+    p.pump = 1.0
+    if d.floats { p.pump = 1.0 + sin(e.phase * 3.2) * 0.17 }
+    if e.kind == tables.SQUID { p.pump = 1.0 + sin(e.phase * 3.4) * 0.14 }
+    if e.kind == tables.LEECH { p.pump = 1.0 + sin(e.phase * 4.0) * 0.1 }
+    if e.kind == tables.WORM { p.pump = 1.0 + sin(e.phase * 2.4) * 0.06 }
+    if d.heal || d.ward_range > 0.0 || d.nest_every > 0.0 { p.pump = 1.0 + e.pulse * 0.6 }
+    if e.kind == tables.SPITTER { p.pump = 1.0 + num.most(0.0, 1.0 - e.atk_t * 0.6) * 0.3 }
+    if e.kind == tables.VEIL {
+        p.pump = 0.94 + 0.06 * sin(t * 3.0)
+        p.glow_k = 0.25
+        if e.veiled { p.glow_k = 1.0 }
+    }
+    if d.fly { yaw = yaw }
+    if e.stun > 0.0 { p.wob = 0.0 }
+    if !d.fly && !d.floats && !d.tunnel && e.kind != tables.SQUID { y = y + num.abs(sin(e.phase)) * 0.14 }
+    // the tints: a hit's flash, snared icy, burning hot, veiled pale
+    if e.snare > 0.0 {
+        p.tint = 0x6fa8ff
+        p.tk = 0.45
+    }
+    if e.burn > 0.0 {
+        p.tint = 0xff7a2e
+        p.tk = 0.45
+    }
+    if e.veiled {
+        p.tint = 0xd8f6ff
+        p.tk = 0.55
+    }
+    if e.flash > 0.0 {
+        p.tint = 0xffffff
+        p.tk = 0.7
+    }
+    if e.dead {
+        p.tint = 0x000000
+        p.tk = 0.2
+    }
+    if e.burrowed > 0.0 {
+        // a worm under the sand: only a moving mound of it shows
+        b = batch_at(fg, S_BALL)
+        put(b, core.vec3(e.x, ground + 0.05, e.z), core.vec3(1.2, 0.35 + 0.08 * sin(e.phase * 3.0), 1.6), up_turn(yaw), lin(0xc9a35f, 16), lin(0xc9a35f, 8), lin(0xc9a35f, 0))
+        return
+    }
+    fig = foe_fig(fg, e.kind)
+    draw_fig(fg, fig, core.vec3(e.x, y, e.z), yaw, sc, p)
+    if e.dead { return }
+    // the contact shadow, softer and wider the higher it flies
+    lift = e.y
+    sh = (d.r * 1.1 + lift * 0.12) * 2.0 * sc
+    flats.disc(fg.shadows as *Flats, e.x, ground + 0.045, e.z, sh, 0x000000, 1.0)
+    if d.ring != 0 {
+        pu = 0.5 + 0.5 * sin(t * 4.2 + e.phase)
+        flats.disc(fg.auras as *Flats, e.x, ground + 0.07, e.z, sc * d.r * 2.7 * (0.94 + pu * 0.12), d.ring, 0.30 + pu * 0.30)
+    }
+    if e.sh > 0.0 {
+        fr = num.clamp(e.sh / num.most(1.0, e.sh_max), 0.15, 1.0)
+        br = d.r * sc * 1.55 * 2.0 * (1.0 + sin(t * 4.0 + e.phase) * 0.03)
+        by = ground + 1.0 * sc
+        if tables.airborne(d) { by = y + 0.4 }
+        put(fg.bubble as *Batch, core.vec3(e.x, by, e.z), core.vec3(br, br, br), up_turn(0.0), 0.5 + fr * 0.3, 0.85, 1.0)
+    }
+}
+
+draw_post(fg: *Figures, f: *Fight, p: *Post, t: float) {
+    tw = tables.tower_at(p.kind)
+    ground = isle.terrain_y(p.x, p.z)
+    sc = 1.3
+    if p.kind == tables.TRAP { sc = 1.3 * 0.95 }
+    if p.pop > 0.0 { sc = sc * (1.0 - p.pop * p.pop * 0.6 + sin(p.pop * 12.0) * p.pop * 0.12) }
+    y = ground
+    if p.dead {
+        sc = sc * num.most(0.0, 1.0 - p.dead_t * 3.4)
+        y = y - p.dead_t * 1.2
+        if sc <= 0.01 { return }
+    }
+    body_yaw = atan2(0.0 - p.x, 0.0 - p.z)
+    if p.kind == tables.WALL { body_yaw = atan2(0.0 - p.x, 0.0 - p.z) }
+    ps = pose()
+    ps.t = t
+    ps.yaw_turret = num.wrap_angle(p.yaw - body_yaw)
+    ps.spin = t * 0.6 + p.phase
+    if p.kind == tables.URCHIN { ps.spin = t * (1.2 + p.recoil * 8.0) + p.phase }
+    ps.jaw = p.snap * 1.2
+    ps.ball_gone = p.recoil > 0.55
+    if p.kind == tables.SUN { ps.glow_k = 0.5 + p.heat }
+    if p.kind == tables.TRAP && p.charges <= 0 {
+        ps.tint = 0xb9b1a4
+        ps.tk = 0.6
+        ps.glow_k = 0.1
+    }
+    if p.slick {
+        ps.tint = 0x8fd8f0
+        ps.tk = 0.25
+    }
+    if p.ink > 0.0 {
+        ps.tint = 0x2a1445
+        ps.tk = 0.6
+        y = y - num.least(0.16, p.ink * 0.04)
+        ps.glow_k = 0.2
+    }
+    if p.flash > 0.0 {
+        ps.tint = 0xffffff
+        ps.tk = 0.6
+    }
+    // a bucket squashes as it fires
+    draw_fig(fg, tower_fig(fg, p.kind), core.vec3(p.x, y, p.z), body_yaw, sc, ps)
+    flats.disc(fg.shadows as *Flats, p.x, ground + 0.02, p.z, 3.5, 0x000000, 1.0)
+    // the level's pips: blue at two, gold at three
+    if p.lvl >= 2 && !p.dead {
+        hex = 0x5aa9ff
+        if p.lvl >= 3 { hex = 0xffd94e }
+        k = 0
+        while k < p.lvl - 1 {
+            off = ((k as float) - ((p.lvl - 2) as float) * 0.5) * 0.8
+            pp = core.v3_add(core.vec3(p.x, y, p.z), core.quat_apply(up_turn(body_yaw), core.vec3(off, 3.3, 0.0)))
+            if p.kind == tables.WALL { pp = core.v3_add(core.vec3(p.x, y, p.z), core.quat_apply(up_turn(body_yaw), core.vec3(off * 1.4, 2.1, 0.0))) }
+            put(batch_at(fg, G_GEM), pp, core.vec3(0.4, 0.55, 0.4), up_turn(t * 2.0), lin(hex, 16), lin(hex, 8), lin(hex, 0))
+            k = k + 1
+        }
+    }
+    // the sun ray's beam, from its lens to its target
+    if p.beam_on && p.ink <= 0.0 {
+        hx = p.x
+        hy = y + 1.7 * sc
+        hz = p.z
+        dx = p.beam_x - hx
+        dy = (isle.terrain_y(p.beam_x, p.beam_z) + p.beam_y) - hy
+        dz = p.beam_z - hz
+        len = sqrt(dx * dx + dy * dy + dz * dz)
+        if len > 0.1 {
+            mid = core.vec3(hx + dx * 0.5, hy + dy * 0.5, hz + dz * 0.5)
+            dir = core.v3_normalize(core.vec3(dx, dy, dz))
+            q = core.quat_from_to(core.vec3(0.0, 1.0, 0.0), dir)
+            w = 0.18 + p.heat * 0.14
+            k2 = 0.6 + p.heat * 0.6
+            put(fg.beam as *Batch, mid, core.vec3(w, len, w), q, 1.0 * k2, 0.75 * k2, 0.3 * k2)
+            put(fg.beam as *Batch, mid, core.vec3(w * 0.4, len, w * 0.4), q, 1.0 * k2, 1.0 * k2, 0.8 * k2)
+        }
+    }
+}
+
+draw_shot(fg: *Figures, s: *Shot, t: float) {
+    if s.kind == fight.SHOT_DROP {
+        put(batch_at(fg, G_BALL), core.vec3(s.x, s.y, s.z), core.vec3(0.42, 0.6, 0.42), up_turn(0.0), lin(0x8fe8ff, 16), lin(0x8fe8ff, 8), lin(0x8fe8ff, 0))
+        return
+    }
+    ground = isle.terrain_y(s.x, s.z)
+    if s.kind == fight.SHOT_BALL {
+        q = euler(t * 9.0, 0.0, t * 4.0)
+        put(batch_at(fg, S_BALL), core.vec3(s.x, s.y, s.z), core.vec3(0.84, 0.84, 0.84), q, lin(0xff5a5a, 16), lin(0xff5a5a, 8), lin(0xff5a5a, 0))
+        put(batch_at(fg, S_RING), core.vec3(s.x, s.y, s.z), core.vec3(0.43, 0.43, 0.43), q, 1.0, 1.0, 1.0)
+        flats.disc(fg.shadows as *Flats, s.x, ground + 0.06, s.z, num.clamp(1.3 - s.y * 0.09, 0.5, 1.3) * 0.9, 0x000000, 1.0)
+        // where it will land
+        flats.disc(fg.auras as *Flats, s.x1, isle.terrain_y(s.x1, s.z1) + 0.06, s.z1, s.aoe * 2.0, 0xffd06a, 0.15 + 0.12 * num.abs(sin(s.t * 14.0)))
+        return
+    }
+    if s.kind == fight.SHOT_NET {
+        put(batch_at(fg, S_GEM), core.vec3(s.x, s.y, s.z), core.vec3(0.7, 0.7, 0.7), euler(t * 6.0, t * 3.0, 0.0), lin(0x8a4fe0, 16), lin(0x8a4fe0, 8), lin(0x8a4fe0, 0))
+        flats.disc(fg.shadows as *Flats, s.x, ground + 0.06, s.z, 0.8, 0x000000, 1.0)
+        flats.disc(fg.auras as *Flats, s.x1, isle.terrain_y(s.x1, s.z1) + 0.06, s.z1, s.aoe * 2.0, 0xc8a4ff, 0.15 + 0.12 * num.abs(sin(s.t * 14.0)))
+        return
+    }
+    hex = 0xc8f04a
+    if s.kind == fight.SHOT_INK { hex = 0x6a2fd0 }
+    put(batch_at(fg, G_BALL), core.vec3(s.x, s.y, s.z), core.vec3(0.6, 0.6, 0.6), up_turn(0.0), lin(hex, 16), lin(hex, 8), lin(hex, 0))
+}
+
+// A tower shown where it would go (pulsing; red where it cannot), its reach.
+draw_ghost(fg: *Figures, kind: int, x: float, z: float, ok: bool, t: float) {
+    ps = pose()
+    ps.tint = 0xffffff
+    ps.tk = 0.35 + 0.15 * sin(t * 6.0)
+    if !ok {
+        ps.tint = 0xff4a2c
+        ps.tk = 0.6
+    }
+    draw_fig(fg, tower_fig(fg, kind), core.vec3(x, isle.terrain_y(x, z), z), atan2(0.0 - x, 0.0 - z), 1.3, ps)
+}
+
+drawn(fg: *Figures) -> int { return fg.drawn }

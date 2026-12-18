@@ -1,0 +1,91 @@
+// sandcastle.view: the game on the engine (first cut: the place).
+
+import std.os
+import std.string
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import kit.juice
+import kit.juice (KitJuice)
+import sandcastle.tables
+import sandcastle.fight
+import sandcastle.fight (Fight)
+import sandcastle.battle
+import sandcastle.beach
+import sandcastle.beach (Beach)
+import sandcastle.rig
+import sandcastle.rig (Rig)
+import sandcastle.debug
+import sandcastle.figures
+import sandcastle.figures (Figures)
+
+struct View {
+    e: ptr
+    beach: ptr
+    rig: ptr
+    fight: ptr
+    figs: ptr
+    juice: ptr
+    gen: ptr
+    t: float
+}
+
+view(e: *Engine) -> *View {
+    v = heap.new(View)
+    v.e = e as ptr
+    cam = engine.engine_camera(e)
+    core.camera_set_near(cam, 0.1)
+    core.camera_set_far(cam, 1500.0)
+    v.beach = beach.build(e) as ptr
+    v.rig = rig.rig() as ptr
+    v.figs = figures.build(e) as ptr
+    v.juice = juice.new() as ptr
+    v.gen = rng.seeded(77) as ptr
+    lv = num.most_int(1, debug.level()) - 1
+    f = battle.begin(lv, false, false, null, debug.seed(), v.juice as *KitJuice)
+    v.fight = f as ptr
+    beach.lay(v.beach as *Beach, f)
+    if debug.screen() == "cast" { cast(f) }
+    rig.settle(v.rig as *Rig)
+    return v
+}
+
+frame(v: *View, e: *Engine, dt: float) {
+    v.t = v.t + dt
+    f = v.fight as *Fight
+    battle.step(f, dt)
+    fight.take_marks(f)
+    juice.clear(v.juice as *KitJuice)
+    beach.frame(v.beach as *Beach, f, dt, true, 0 - 1)
+    figures.draw(v.figs as *Figures, f, v.t)
+    g = v.rig as *Rig
+    rig.update(g, f, rig.PLAY, dt, 0.0, null)
+    cam = engine.engine_camera(e)
+    core.camera_set_position(cam, core.vec3(g.px, g.py, g.pz))
+    core.camera_look_at(cam, core.vec3(g.lx, g.ly, g.lz))
+    core.camera_set_fov(cam, g.fov)
+}
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+// The whole cast stood on the beach for a look (SANDCASTLE_SCREEN=cast).
+cast(f: *Fight) {
+    k = 0
+    while k < tables.TOWERS && k < battle.pad_count(f) {
+        s = battle.pad_at(f, k)
+        _p = fight.raise(f, k, s.x, s.z, 0)
+        k = k + 1
+    }
+    k = 0
+    while k < tables.FOES {
+        a = (k as float) / (tables.FOES as float) * 6.283
+        e = fight.emerge(f, k, 0, 1.0, true, cos(a) * 9.5, sin(a) * 9.5)
+        e.scale = tables.foe_at(k).size
+        e.hatchling = false
+        k = k + 1
+    }
+    f.count_t = 1000.0
+}

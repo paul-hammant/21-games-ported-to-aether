@@ -1,0 +1,150 @@
+// sandcastle.rig: the camera, a function of the beach: a 31-degree pitch
+// from the south (R14: the island then fills the width of the frame), the
+// focus drifting a little toward the pack (R16 halved it: a strong drift
+// made the island swim), a one-second glance toward the burrows a wave
+// comes out of (R21), a short settle at the start of a beach (R26), the
+// zoom (wheel or Z and -), a punch on big hits, shake. On the menus a slow
+// turn round the island; on the end card the island slides to the right of
+// the card.
+
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+import sandcastle.fight
+import sandcastle.fight (Fight)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+
+const PLAY = 0
+const MENU = 1
+const END = 2
+
+const EL_PLAY = 0.545
+const FIT = 24.0
+const ZOOM_MIN = 0.58
+const ZOOM_MAX = 1.22
+
+struct Rig {
+    px: float
+    py: float
+    pz: float
+    lx: float
+    ly: float
+    lz: float
+    fov: float
+    dist: float
+    el: float
+    az: float
+    fx: float
+    fz: float
+    zoom: float
+    zoom_want: float
+    intro: float
+    t: float
+}
+
+rig() -> *Rig {
+    g = heap.new(Rig)
+    g.dist = 44.0
+    g.el = EL_PLAY
+    g.zoom = 1.0
+    g.zoom_want = 1.0
+    g.fov = 46.0
+    return g
+}
+
+// A beach begun: the short settle.
+settle(g: *Rig) {
+    g.intro = 0.55
+    g.dist = FIT
+    g.el = EL_PLAY
+    g.az = 0.0
+    g.fx = 0.0
+    g.fz = 0.0
+    g.zoom = 1.0
+    g.zoom_want = 1.0
+}
+
+nudge_zoom(g: *Rig, d: float) { g.zoom_want = num.clamp(g.zoom_want + d, ZOOM_MIN, ZOOM_MAX) }
+
+update(g: *Rig, f: *Fight, mode: int, dt: float, sway: float, r: *KitRng) {
+    g.t = g.t + dt
+    want_d = FIT
+    want_el = EL_PLAY
+    want_az = 0.0
+    tx = 0.0
+    tz = 0.0
+    lift = 2.2
+    if mode == MENU {
+        want_d = 39.0
+        want_el = 0.55
+        want_az = g.t * 0.05
+        lift = -2.5
+    } else if mode == END {
+        want_d = 41.0
+        want_el = 0.6
+        want_az = 0.25 + sin(g.t * 0.1) * 0.05
+        tx = -9.0
+        lift = 0.0
+    } else if f != null {
+        // drift toward the pack, a little
+        n = 0
+        sx = 0.0
+        sz = 0.0
+        k = 0
+        while k < fight.foe_count(f) {
+            e = fight.foe_at(f, k)
+            if !e.dead {
+                n = n + 1
+                sx = sx + e.x
+                sz = sz + e.z
+            }
+            k = k + 1
+        }
+        if n > 0 {
+            sx = sx / (n as float)
+            sz = sz / (n as float)
+            l = num.hypot(sx, sz)
+            kk = num.least(1.0, l / 8.0) * 0.16
+            tx = sx * kk
+            tz = sz * kk
+            fl = num.hypot(tx, tz)
+            if fl > 2.2 {
+                tx = tx * 2.2 / fl
+                tz = tz * 2.2 / fl
+            }
+        }
+        if f.glance_t > 0.0 {
+            w = num.least(1.0, f.glance_t / 0.45)
+            tx = num.lerp(tx, f.glance_x, w)
+            tz = num.lerp(tz, f.glance_z, w)
+        }
+        tx = tx * 0.55
+        tz = tz * 0.55
+        g.zoom = num.lerp(g.zoom, g.zoom_want, 1.0 - exp(0.0 - dt * 7.0))
+        want_d = FIT * g.zoom * (1.0 + g.intro * g.intro * 0.28) * (1.0 - f.zoom_punch * 0.010)
+        want_el = EL_PLAY + g.intro * 0.22
+        g.intro = num.most(0.0, g.intro - dt * 0.85)
+    }
+    kf = 1.0 - exp(0.0 - dt * 0.85)
+    if mode != PLAY { kf = 1.0 - exp(0.0 - dt * 2.0) }
+    g.fx = num.lerp(g.fx, tx, kf)
+    g.fz = num.lerp(g.fz, tz, kf)
+    g.dist = num.lerp(g.dist, want_d, 1.0 - exp(0.0 - dt * 3.2))
+    g.el = num.lerp(g.el, want_el, 1.0 - exp(0.0 - dt * 3.2))
+    g.az = g.az + num.wrap_angle(want_az - g.az) * (1.0 - exp(0.0 - dt * 2.0))
+    fy = 1.2
+    g.lx = g.fx + sin(g.az) * lift
+    g.ly = fy
+    g.lz = g.fz + cos(g.az) * lift
+    g.px = g.lx + sin(g.az) * cos(g.el) * g.dist
+    g.py = g.ly + sin(g.el) * g.dist
+    g.pz = g.lz + cos(g.az) * cos(g.el) * g.dist
+    if sway > 0.0 && r != null {
+        g.px = g.px + (rng.unit(r) - 0.5) * sway
+        g.py = g.py + (rng.unit(r) - 0.5) * sway * 0.8
+        g.pz = g.pz + (rng.unit(r) - 0.5) * sway
+    }
+}
