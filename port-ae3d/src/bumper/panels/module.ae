@@ -1,0 +1,805 @@
+// bumper.panels: the original's DOM and CSS, drawn with ae3d.hudvg in
+// points. Everything is a printed toy sticker: a cream card with a chunky
+// ink outline and a hard drop shadow.
+//
+//   play:   the round box (the cup, ROUND n / 5, its pips, the score and
+//           the best), the toys' cards across the top (a face in each
+//           toy's colour, its round wins, its knockouts; YOU on yours; out
+//           cards greyed), the trophies and the legend of what is on the
+//           floor, the chips (combo, bounty, the bomb, the surf, the seat),
+//           the boost and HEAT gauges, the crates you carry, the red EDGE
+//           bar with its draining deadline, the out chip, the countdown,
+//           the round's receipt, the danger vignette, the YOU tag.
+//   menu:   BUMPER BRAWL, the keys, the three modes, the eight cups with
+//           their stars, grades and locks, the roster, the paints, the
+//           trophies, the difficulty, the start button.
+//   end:    CHAMPION (or not), the score against par and its grade, the
+//           stars, and NEXT CUP / REPLAY / CUP SELECT.
+//   pause:  RESUME / RESTART ROUND / CUP SELECT.
+// Buttons are hit-tested here so the frame and the drawing agree.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.chrome
+import kit.chrome (KitScreen)
+import bumper.cups
+import bumper.cups (Cup, Pow, Skin, Role)
+import bumper.sim
+import bumper.sim (Sim, Car)
+import bumper.saves
+import bumper.saves (Saves)
+
+extern sin(x: float) -> float
+extern fabs(x: float) -> float
+
+const B_NONE = 0 - 1
+const B_START = 0
+const B_BRAWL = 1
+const B_ATTACK = 2
+const B_HOTSEAT = 3
+const B_NEXT = 4
+const B_REPLAY = 5
+const B_MENU = 6
+const B_RESUME = 7
+const B_RESTART = 8
+const B_CUP = 20            // + the cup's index
+const B_SKIN = 40           // + the paint's index
+const B_DIFF = 50           // + the difficulty
+
+struct Ui {
+    hover: int
+    mode: int               // the menu's chosen mode (sim.BRAWL ...)
+    t: float
+    go_t: float             // GO! showing
+    last_intro: int
+    close_cam: bool
+}
+
+new_ui() -> *Ui {
+    u = heap.new(Ui)
+    u.hover = B_NONE
+    u.last_intro = 0 - 1
+    return u
+}
+
+// ── Colours ────────────────────────────────────────────────────────────
+
+hexc(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+ink() -> Vec4 { return hexc(0x2b2118, 1.0) }
+cream() -> Vec4 { return hexc(0xfffdf6, 1.0) }
+cream2() -> Vec4 { return hexc(0xffefd2, 1.0) }
+tomato() -> Vec4 { return hexc(0xff5a4d, 1.0) }
+gold() -> Vec4 { return hexc(0xffc72e, 1.0) }
+blue() -> Vec4 { return hexc(0x1b6fd8, 1.0) }
+green() -> Vec4 { return hexc(0x2b9e57, 1.0) }
+faded_ink() -> Vec4 { return hexc(0x2b2118, 0.55) }
+
+struct Rect {
+    x: float
+    y: float
+    w: float
+    h: float
+}
+
+inside(r: Rect, x: float, y: float) -> bool { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h }
+
+say(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.colour(t as ptr, col)
+}
+
+say_c(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+say_r(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.right(t as ptr)
+    hudvg.colour(t as ptr, col)
+}
+
+say_co(_ctx: ptr, x: float, y: float, size: float, words: string, col: Vec4) {
+    t = hudvg.text(_ctx, x, y, size, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, col)
+    hudvg.outline(t as ptr, 3.0, ink())
+}
+
+// A printed sticker: cream with a dot print, an ink rim, a hard shadow.
+sticker(_ctx: ptr, x: float, y: float, w: float, h: float) -> ptr {
+    n = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(n as ptr, 14.0)
+    hudvg.fill(n as ptr, cream())
+    hudvg.gradient(n as ptr, cream2(), 0.25)
+    hudvg.stroke(n as ptr, 3.5, ink())
+    hudvg.shadow(n as ptr, 0.0, 5.0, 2.0, hexc(0x2b2118, 0.40))
+    return n as ptr
+}
+
+chip(_ctx: ptr, x: float, y: float, w: float, back: Vec4, words: string, size: float, inkc: Vec4) {
+    h = size * 2.0
+    n = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(n as ptr, h * 0.5)
+    hudvg.fill(n as ptr, back)
+    hudvg.stroke(n as ptr, 2.5, ink())
+    hudvg.shadow(n as ptr, 0.0, 3.0, 1.0, hexc(0x2b2118, 0.35))
+    t = hudvg.text(n as ptr, 12.0, h * 0.5 - size * 0.6, size, words)
+    hudvg.colour(t as ptr, inkc)
+}
+
+button(_ctx: ptr, r: Rect, words: string, hot: bool, lead: bool) {
+    p = hudvg.panel(_ctx, r.x, r.y, r.w, r.h)
+    hudvg.radius(p as ptr, r.h * 0.5)
+    if lead {
+        hudvg.fill(p as ptr, hexc(0xffd23f, 1.0))
+        hudvg.gradient(p as ptr, hexc(0xffa82e, 1.0), 0.25)
+    } else {
+        hudvg.fill(p as ptr, cream())
+    }
+    hudvg.stroke(p as ptr, 3.0, ink())
+    if hot { hudvg.shadow(p as ptr, 0.0, 2.0, 1.0, hexc(0x2b2118, 0.5)) } else { hudvg.shadow(p as ptr, 0.0, 5.0, 1.0, hexc(0x2b2118, 0.45)) }
+    t = hudvg.text(p as ptr, r.w * 0.5, r.h * 0.5 - 9.0, 17.0, words)
+    hudvg.centre(t as ptr)
+    hudvg.colour(t as ptr, ink())
+}
+
+// A toy's face: its colour, two googly eyes, a smile.
+face(_ctx: ptr, cx: float, cy: float, size: float, hex: int, grey: bool) {
+    col = hexc(hex, 1.0)
+    if grey { col = hexc(0xb8b0a6, 1.0) }
+    c = hudvg.circle(_ctx, cx, cy, size * 0.5)
+    hudvg.fill(c as ptr, col)
+    hudvg.stroke(c as ptr, 2.5, ink())
+    e1 = hudvg.circle(_ctx, cx - size * 0.17, cy - size * 0.08, size * 0.15)
+    hudvg.fill(e1 as ptr, hexc(0xffffff, 1.0))
+    hudvg.stroke(e1 as ptr, 1.5, ink())
+    e2 = hudvg.circle(_ctx, cx + size * 0.17, cy - size * 0.08, size * 0.15)
+    hudvg.fill(e2 as ptr, hexc(0xffffff, 1.0))
+    hudvg.stroke(e2 as ptr, 1.5, ink())
+    p1 = hudvg.circle(_ctx, cx - size * 0.15, cy - size * 0.05, size * 0.07)
+    hudvg.fill(p1 as ptr, ink())
+    p2 = hudvg.circle(_ctx, cx + size * 0.19, cy - size * 0.05, size * 0.07)
+    hudvg.fill(p2 as ptr, ink())
+    m = hudvg.panel(_ctx, cx - size * 0.16, cy + size * 0.18, size * 0.32, size * 0.07)
+    hudvg.radius(m as ptr, size * 0.035)
+    hudvg.fill(m as ptr, ink())
+}
+
+// n of `of` stars (gold) and the rest dim, as five-point stars, from
+// (x, y) the first's top left, `size` across.
+stars_row(_ctx: ptr, x: float, y: float, n: int, of: int, size: float) {
+    i = 0
+    while i < of {
+        cx = x + (i as float) * size * 1.1 + size * 0.5
+        cy = y + size * 0.52
+        g = hudvg.polygon(_ctx)
+        k = 0
+        while k < 10 {
+            a = 0.0 - 1.5707963 + (k as float) * 0.62831853
+            rr = size * 0.5
+            if k % 2 == 1 { rr = size * 0.21 }
+            hudvg.point(g as ptr, cx + cos_of(a) * rr, cy + sin(a) * rr)
+            k = k + 1
+        }
+        hudvg.closed(g as ptr)
+        if i < n { hudvg.fill(g as ptr, hexc(0xffb21f, 1.0)) } else { hudvg.fill(g as ptr, hexc(0x2b2118, 0.14)) }
+        hudvg.stroke(g as ptr, 1.5, ink())
+        i = i + 1
+    }
+}
+
+cos_of(a: float) -> float { return sin(a + 1.5707963) }
+
+meter(_ctx: ptr, x: float, y: float, w: float, h: float, share: float, col: Vec4) {
+    s = share
+    if s < 0.0 { s = 0.0 }
+    if s > 1.0 { s = 1.0 }
+    tr = hudvg.panel(_ctx, x, y, w, h)
+    hudvg.radius(tr as ptr, h * 0.5)
+    hudvg.fill(tr as ptr, hexc(0x2b2118, 0.12))
+    hudvg.stroke(tr as ptr, 2.0, ink())
+    if s > 0.01 {
+        b = hudvg.panel(_ctx, x + 2.0, y + 2.0, (w - 4.0) * s, h - 4.0)
+        hudvg.radius(b as ptr, (h - 4.0) * 0.5)
+        hudvg.fill(b as ptr, col)
+    }
+}
+
+thousands(n: int) -> string {
+    if n < 0 { return "-${thousands(0 - n)}" }
+    if n < 1000 { return "${n}" }
+    r = n % 1000
+    pad = "${r}"
+    if r < 10 { pad = "00${r}" } else if r < 100 { pad = "0${r}" }
+    return "${thousands(n / 1000)},${pad}"
+}
+
+tenths(v: float) -> string {
+    t = ((v * 10.0) + 0.5) as int
+    if t < 0 { t = 0 }
+    return "${t / 10}.${t % 10}"
+}
+
+lower(s: string) -> string { return s }
+
+// ── The play screen ────────────────────────────────────────────────────
+
+card_rect(i: int, n: int, sw: float) -> Rect {
+    w = 86.0
+    gap = 8.0
+    x0 = sw * 0.5 - ((n as float) * w + ((n - 1) as float) * gap) * 0.5
+    return Rect { x: x0 + (i as float) * (w + gap), y: 26.0, w: w, h: 74.0 }
+}
+
+hazard_words(hz: int) -> ptr {
+    l = list.new()
+    if hz >= 2 { list.add(l, "spinning bar") }
+    if hz >= 1 { list.add(l, "bumper posts") }
+    if hz >= 3 { list.add(l, "oil slick") }
+    if hz >= 4 { list.add(l, "beach ball") }
+    if hz >= 4 && hz < 6 { list.add(l, "launch pads") }
+    if hz >= 5 && hz < 7 { list.add(l, "gust fans") }
+    if hz >= 6 && hz < 7 { list.add(l, "weak planks") }
+    if hz >= 7 { list.add(l, "seagull - dodge the dive") }
+    if hz >= 8 { list.add(l, "pinch - ram him hard") }
+    return l
+}
+
+play(u: *Ui, e: *Engine, s: *Sim, sv: *Saves, dt: float) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    u.t = u.t + dt
+    p = sim.player(s)
+    cp = sim.cup_of(s)
+    // the countdown
+    if s.st == sim.INTRO { u.last_intro = s.intro_n }
+    if s.st == sim.PLAY && u.last_intro >= 0 {
+        u.last_intro = 0 - 1
+        u.go_t = 0.75
+    }
+    if u.go_t > 0.0 { u.go_t = u.go_t - dt }
+    cam = engine.engine_camera(e)
+    // the round box's words
+    round_no = "ROUND ${s.round} / 5"
+    round_sub = "first to 3 round wins"
+    cup_words = "${cp.name} CUP"
+    if s.mode == sim.HOTSEAT { round_sub = "hold the seat - 10 s takes the round" }
+    if s.sudden {
+        round_no = "SUDDEN DEATH"
+        round_sub = "one ko wins it"
+    }
+    if s.mode == sim.ATTACK {
+        secs = (s.atk_time + 0.999) as int
+        if secs < 10 { round_no = "0:0${secs}" } else { round_no = "0:${secs}" }
+        lives = ""
+        j = 0
+        while j < 3 {
+            if j < p.lives { lives = "${lives}O" } else { lives = "${lives}-" }
+            j = j + 1
+        }
+        round_sub = "lives ${lives} - kos ${p.kos}"
+        cup_words = "${cp.name} - SCORE ATTACK"
+    }
+    bst = saves.best(sv, s.cup)
+    score_words = "SCORE ${thousands(p.score)}"
+    if bst > p.score && bst > 0 { score_words = "${score_words}   best ${thousands(bst)}" }
+    else if bst > 0 && p.score >= bst { score_words = "${score_words}   NEW BEST!" }
+    hz = sim.tier_now(s)
+    legend = hazard_words(hz)
+    danger = 0.0
+    if s.st == sim.PLAY && p.alive && !p.falling {
+        danger = sim.clamp(1.0 - p.edge / 1.9, 0.0, 1.0)
+    }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            // the danger vignette: red at the edges as you near the lip
+            if danger > 0.05 {
+                a = danger * danger * 0.55
+                panel(0.0, 0.0, sw, 60.0) { fill(hexc(0xff2a1a, a)) gradient(hexc(0xff2a1a, 0.0), 0.5) }
+                panel(0.0, sh - 60.0, sw, 60.0) { fill(hexc(0xff2a1a, 0.0)) gradient(hexc(0xff2a1a, a), 0.5) }
+                panel(0.0, 0.0, 60.0, sh) { fill(hexc(0xff2a1a, a)) gradient(hexc(0xff2a1a, 0.0), 0.25) }
+                panel(sw - 60.0, 0.0, 60.0, sh) { fill(hexc(0xff2a1a, 0.0)) gradient(hexc(0xff2a1a, a), 0.25) }
+            }
+            // the round box
+            rb = sticker(14.0, 14.0, 230.0, 118.0)
+            say(rb, 14.0, 9.0, 12.0, cup_words, faded_ink())
+            say(rb, 14.0, 26.0, 24.0, round_no, ink())
+            if s.mode != sim.ATTACK && !s.sudden {
+                j = 0
+                while j < 5 {
+                    c = hudvg.circle(rb, 20.0 + (j as float) * 18.0, 64.0, 6.0)
+                    if j < s.round - 1 { hudvg.fill(c as ptr, gold()) }
+                    else if j == s.round - 1 { hudvg.fill(c as ptr, tomato()) }
+                    else { hudvg.fill(c as ptr, hexc(0x2b2118, 0.12)) }
+                    hudvg.stroke(c as ptr, 2.0, ink())
+                    j = j + 1
+                }
+            }
+            say(rb, 14.0, 74.0, 12.0, round_sub, faded_ink())
+            say(rb, 14.0, 93.0, 14.0, score_words, ink())
+            // the chips under it
+            cy = 146.0
+            mult = sim.combo_of(p)
+            if mult > 1 && p.combo_t > 0.0 {
+                chip(14.0, cy, 160.0, hexc(0xff8a4d, 1.0), "COMBO x${mult}  ${tenths(p.combo_t)}s", 13.0, ink())
+                cy = cy + 34.0
+            }
+            if s.bounty != sim.NOBODY {
+                chip(14.0, cy, 270.0, hexc(0xffe27a, 1.0), "CROWN  ${sim.car(s, s.bounty).name} - ko for +250", 13.0, ink())
+                cy = cy + 34.0
+            }
+            if s.pot_on {
+                if s.pot_car == 0 { chip(14.0, cy, 270.0, hexc(0xff6b5a, 1.0), "BOMB  YOU HAVE IT - ram a rival!", 13.0, ink()) }
+                else { chip(14.0, cy, 270.0, hexc(0xffb0a0, 1.0), "BOMB  ram ${sim.car(s, s.pot_car).name} to pass it", 13.0, ink()) }
+                cy = cy + 34.0
+            }
+            if s.surge_on && s.surge_st == sim.WARN {
+                chip(14.0, cy, 270.0, hexc(0x9fe8ff, 1.0), "SURF INCOMING - get out of the lane", 13.0, ink())
+                cy = cy + 34.0
+            }
+            if s.seat_on && s.st == sim.PLAY {
+                left = tenths(sim.most(0.0, sim.SEAT_GOAL - s.seat_hold))
+                words = "SEAT IS FREE - park on it - ${left}s holds it"
+                if s.seat_holder == 0 { words = "YOU HOLD THE SEAT - ${left}s to win" }
+                else if s.seat_holder != sim.NOBODY { words = "${sim.car(s, s.seat_holder).name} HAS THE SEAT - knock him off!" }
+                chip(14.0, cy, 330.0, hexc(0xff9cc2, 1.0), words, 13.0, ink())
+                cy = cy + 34.0
+            }
+            // the toys' cards
+            n = s.ncars
+            i = 0
+            while i < n {
+                c = sim.car(s, i)
+                r = card_rect(i, n, sw)
+                out = !c.alive
+                cd = sticker(r.x, r.y, r.w, r.h)
+                if i == 0 { hudvg.stroke(cd, 3.5, blue()) }
+                face(cd, r.w * 0.5, 22.0, 30.0, c.hex, out)
+                nm = hudvg.text(cd, r.w * 0.5, 38.0, 12.0, c.name)
+                hudvg.centre(nm)
+                hudvg.colour(nm as ptr, ink())
+                j = 0
+                while j < 3 {
+                    pc = hudvg.circle(cd, r.w * 0.5 - 18.0 + (j as float) * 12.0, 61.0, 4.5)
+                    if j < c.wins { hudvg.fill(pc as ptr, gold()) } else { hudvg.fill(pc as ptr, hexc(0x2b2118, 0.12)) }
+                    hudvg.stroke(pc as ptr, 1.5, ink())
+                    j = j + 1
+                }
+                if c.kos > 0 {
+                    kt = hudvg.text(cd, r.w - 8.0, 6.0, 12.0, "KO ${c.kos}")
+                    hudvg.right(kt)
+                    hudvg.colour(kt as ptr, tomato())
+                }
+                if out && s.st != sim.MENU {
+                    so = hudvg.text(cd, r.w * 0.5, 48.0, 12.0, "SPLASH")
+                    hudvg.centre(so)
+                    hudvg.colour(so as ptr, blue())
+                }
+                if i == 0 {
+                    tag = hudvg.panel(cd, r.w * 0.5 - 24.0, 0.0 - 14.0, 48.0, 19.0)
+                    hudvg.radius(tag as ptr, 7.0)
+                    hudvg.fill(tag as ptr, blue())
+                    hudvg.stroke(tag as ptr, 2.0, ink())
+                    tt = hudvg.text(tag, 20.0, 2.0, 12.0, "YOU")
+                    hudvg.centre(tt)
+                    hudvg.colour(tt as ptr, hexc(0xffffff, 1.0))
+                }
+                i = i + 1
+            }
+            // the trophies and the floor's legend
+            st = sticker(sw - 150.0, 14.0, 136.0, 40.0)
+            stars_row(st, 12.0, 8.0, 1, 1, 22.0)
+            say(st, 42.0, 9.0, 18.0, "${saves.total_stars(sv)} / ${cups.count() * 3}", ink())
+            if list.size(legend) > 0 {
+                lh = 30.0 + (list.size(legend) as float) * 18.0
+                lg = sticker(sw - 220.0, 64.0, 206.0, lh)
+                say(lg, 12.0, 8.0, 12.0, "ON THE FLOOR", faded_ink())
+                j = 0
+                while j < list.size(legend) {
+                    w, _err = list.get_string(legend, j)
+                    say(lg, 12.0, 26.0 + (j as float) * 18.0, 13.0, w, ink())
+                    j = j + 1
+                }
+            }
+            // the boost gauge
+            bb = sticker(14.0, sh - 92.0, 230.0, 78.0)
+            say(bb, 14.0, 9.0, 12.0, "SPACE  boost", ink())
+            ready = p.boost_cd <= 0.0
+            if ready { say_r(bb, 216.0, 9.0, 12.0, "READY", green()) }
+            else { say_r(bb, 216.0, 9.0, 12.0, "${tenths(p.boost_cd)}s", hexc(0xb34a1c, 1.0)) }
+            meter(bb, 14.0, 30.0, 202.0, 14.0, 1.0 - p.boost_cd / sim.BOOST_CD, hexc(0x5fd98a, 1.0))
+            say(bb, 14.0, 52.0, 11.0, "WASD drive - SHIFT drift - E overdrive", faded_ink())
+            // the heat gauge
+            hb = sticker(256.0, sh - 92.0, 200.0, 78.0)
+            heat_words = "${(s.heat + 0.5) as int}%"
+            share = s.heat / sim.HEAT_MAX
+            hc = hexc(0xff9a3d, 1.0)
+            if s.ovr_t > 0.0 {
+                heat_words = "OVERDRIVE ${tenths(s.ovr_t)}s"
+                share = s.ovr_t / sim.OVER_T
+                hc = hexc(0xffb43d, 1.0)
+            } else if s.heat >= sim.HEAT_MAX {
+                heat_words = "PRESS E!"
+            }
+            say(hb, 14.0, 9.0, 12.0, "E  heat", ink())
+            say_r(hb, 186.0, 9.0, 12.0, heat_words, hexc(0xc2410c, 1.0))
+            meter(hb, 14.0, 30.0, 172.0, 14.0, share, hc)
+            if s.heat >= sim.HEAT_MAX && s.ovr_t <= 0.0 {
+                say(hb, 14.0, 52.0, 11.0, "full! fires itself soon", hexc(0xc2410c, 1.0))
+            } else {
+                say(hb, 14.0, 52.0, 11.0, "land shoves to fill it", faded_ink())
+            }
+            // the crates you carry
+            px = sw - 14.0
+            kk = cups.SHL + 1
+            while kk >= 0 {
+                pleft = sim.pow_left(p, kk)
+                if pleft > 0.0 && kk != cups.SLAM && kk != cups.GOO {
+                    pw = cups.pow(kk)
+                    px = px - 112.0
+                    chip(px, sh - 52.0, 104.0, hexc(pw.hex, 1.0), "${pw.label} ${(pleft + 0.999) as int}", 13.0, ink())
+                }
+                kk = kk - 1
+            }
+            if p.p_goo > 0.0 { chip(sw * 0.5 - 60.0, sh * 0.62, 120.0, hexc(0xb14dff, 1.0), "GOO! ${tenths(p.p_goo)}", 13.0, hexc(0xffffff, 1.0)) }
+            // the edge: climb back before it drains
+            if danger > 0.35 || (p.teeter_t > 0.0 && p.alive && !p.falling) {
+                eb = hudvg.panel(sw * 0.5 - 190.0, sh - 120.0, 380.0, 44.0)
+                hudvg.radius(eb as ptr, 22.0)
+                hudvg.fill(eb as ptr, hexc(0xff4436, 1.0))
+                hudvg.stroke(eb as ptr, 3.0, ink())
+                et = hudvg.text(eb, 190.0, 6.0, 15.0, "EDGE! hold a drive key - climb back!")
+                hudvg.centre(et)
+                hudvg.colour(et as ptr, hexc(0xffffff, 1.0))
+                if p.teeter_t > 0.0 {
+                    meter(eb, 30.0, 28.0, 320.0, 10.0, 1.0 - p.teeter_t / sim.TEETER_T, hexc(0xffffff, 1.0))
+                }
+            }
+            if s.is_out && (s.st == sim.PLAY || s.st == sim.ROUND_END) {
+                ob = hudvg.panel(sw * 0.5 - 230.0, sh - 64.0, 460.0, 40.0)
+                hudvg.radius(ob as ptr, 20.0)
+                hudvg.fill(ob as ptr, cream())
+                hudvg.stroke(ob as ptr, 3.0, ink())
+                ot = hudvg.text(ob, 230.0, 11.0, 14.0, "you're out!  SPACE crowd surge (${s.surge_charges})  -  ENTER skip")
+                hudvg.centre(ot)
+                hudvg.colour(ot as ptr, ink())
+            }
+            // the YOU tag over your toy
+            if p.alive && !p.in_sea {
+                at = core.camera_world_to_screen(cam, core.vec3(p.x, p.y + 4.4 * p.scl, p.z), sw as int, sh as int)
+                if at.w > 0.001 {
+                    yt = hudvg.panel(at.x - 24.0, at.y - 12.0, 48.0, 22.0)
+                    hudvg.radius(yt as ptr, 8.0)
+                    hudvg.fill(yt as ptr, cream())
+                    hudvg.stroke(yt as ptr, 2.5, tomato())
+                    tt = hudvg.text(yt, 24.0, 3.0, 13.0, "YOU")
+                    hudvg.centre(tt)
+                    hudvg.colour(tt as ptr, ink())
+                }
+            }
+            // the countdown, GO!
+            if s.st == sim.INTRO && s.intro_n > 0 {
+                text(sw * 0.5, sh * 0.40, 120.0, "${s.intro_n}") { centre() colour(hexc(0xffd23f, 1.0)) outline(6.0, ink()) }
+            }
+            if u.go_t > 0.0 {
+                text(sw * 0.5, sh * 0.40, 120.0, "GO!") { centre() colour(hexc(0x8ef0b6, 1.0)) outline(6.0, ink()) }
+            }
+            // the round's receipt
+            if s.st == sim.ROUND_END && s.state_t > 0.3 {
+                rc = sticker(sw * 0.5 - 170.0, sh * 0.52, 340.0, 150.0)
+                if s.winner == 0 {
+                    say_c(rc, 170.0, 10.0, 20.0, "ROUND ${s.round} WON!", green())
+                    receipt_row(rc, 40.0, "+${s.rc_total}", "round total", true)
+                    receipt_row(rc, 64.0, "+${s.rc_fight}", "in the fight", false)
+                    kw = "${s.rc_kos}"
+                    if s.rc_kos > 0 { kw = "${s.rc_kos}  +${s.rc_kos * 70}" }
+                    receipt_row(rc, 88.0, kw, "knockouts", false)
+                    receipt_row(rc, 112.0, sim.cup_standing(s), "cup standing", false)
+                } else {
+                    title = "ROUND LOST"
+                    if s.winner == sim.NOBODY && !sim.others_alive(s) { title = "NOBODY SCORED" }
+                    say_c(rc, 170.0, 10.0, 20.0, title, tomato())
+                    receipt_row(rc, 40.0, "${p.kos}", "your knockouts", false)
+                    receipt_row(rc, 64.0, sim.cup_standing(s), "cup standing", false)
+                    rleft = cups.MAX_ROUNDS - s.round
+                    if rleft < 0 { rleft = 0 }
+                    receipt_row(rc, 88.0, "${rleft}", "rounds left", false)
+                }
+            }
+        }
+    }
+}
+
+receipt_row(_ctx: ptr, y: float, big: string, label: string, hi: bool) {
+    a = hudvg.text(_ctx, 150.0, y, 17.0, big)
+    hudvg.right(a as ptr)
+    if hi { hudvg.colour(a as ptr, green()) } else { hudvg.colour(a as ptr, ink()) }
+    b = hudvg.text(_ctx, 164.0, y + 3.0, 13.0, label)
+    hudvg.colour(b as ptr, faded_ink())
+}
+
+// ── The menu ───────────────────────────────────────────────────────────
+
+const SHEET_X = 22.0
+const SHEET_W = 440.0
+
+mode_rect(i: int) -> Rect { return Rect { x: SHEET_X + 16.0 + (i as float) * 138.0, y: 146.0, w: 130.0, h: 48.0 } }
+cup_rect(i: int) -> Rect {
+    c = i % 2
+    r = i / 2
+    return Rect { x: SHEET_X + 16.0 + (c as float) * 206.0, y: 224.0 + (r as float) * 60.0, w: 200.0, h: 55.0 }
+}
+skin_rect(i: int, sh: float) -> Rect { return Rect { x: SHEET_X + 16.0 + (i as float) * 46.0, y: sh - 162.0, w: 40.0, h: 40.0 } }
+diff_rect(i: int, sh: float) -> Rect { return Rect { x: SHEET_X + 256.0 + (i as float) * 58.0, y: sh - 162.0, w: 54.0, h: 40.0 } }
+start_rect(sh: float) -> Rect { return Rect { x: SHEET_X + 16.0, y: sh - 106.0, w: SHEET_W - 32.0, h: 56.0 } }
+
+menu_hit(sh: float, x: float, y: float) -> int {
+    if inside(start_rect(sh), x, y) { return B_START }
+    i = 0
+    while i < 3 {
+        if inside(mode_rect(i), x, y) { return B_BRAWL + i }
+        if inside(diff_rect(i, sh), x, y) { return B_DIFF + i }
+        i = i + 1
+    }
+    i = 0
+    while i < cups.count() {
+        if inside(cup_rect(i), x, y) { return B_CUP + i }
+        i = i + 1
+    }
+    i = 0
+    while i < cups.SKINS {
+        if inside(skin_rect(i, sh), x, y) { return B_SKIN + i }
+        i = i + 1
+    }
+    return B_NONE
+}
+
+menu(u: *Ui, e: *Engine, s: *Sim, sv: *Saves) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    ts = saves.total_stars(sv)
+    cp = sim.cup_of(s)
+    start_words = "START ${cp.name} CUP"
+    if u.mode == sim.ATTACK { start_words = "START SCORE ATTACK" }
+    if u.mode == sim.HOTSEAT { start_words = "START HOT SEAT - ${cp.name}" }
+    sub = "Shove the other toy cars into the sea - last car rolling wins the round!"
+    if u.mode == sim.ATTACK { sub = "60 seconds on one floor, three lives: knock every toy into the sea." }
+    if u.mode == sim.HOTSEAT { sub = "Park on the hopping cushion: hold it 10 seconds to take the round." }
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            sh0 = sticker(SHEET_X, 18.0, SHEET_W, sh - 36.0)
+            say(sh0, 18.0, 12.0, 44.0, "BUMPER", ink())
+            say(sh0, 214.0, 12.0, 44.0, "BRAWL", tomato())
+            say(sh0, 18.0, 66.0, 12.5, sub, ink())
+            say(sh0, 18.0, 89.0, 12.0, "WASD drive   SPACE boost   SHIFT drift   E overdrive   P pause", faded_ink())
+            say(sh0, 18.0, 106.0, 12.0, "At the lip: hold a drive key to climb back on.", faded_ink())
+            // the modes
+            i = 0
+            while i < 3 {
+                r = mode_rect(i)
+                on = u.mode == i
+                p = hudvg.panel(r.x, r.y, r.w, r.h)
+                hudvg.radius(p as ptr, 12.0)
+                if on { hudvg.fill(p as ptr, hexc(0xffd23f, 1.0)) } else { hudvg.fill(p as ptr, cream()) }
+                hudvg.stroke(p as ptr, 2.5, ink())
+                if u.hover == B_BRAWL + i { hudvg.shadow(p as ptr, 0.0, 3.0, 1.0, hexc(0x2b2118, 0.4)) }
+                name = "BRAWL"
+                small = "best of 5 - last rolling"
+                if i == 1 {
+                    name = "SCORE ATTACK"
+                    small = "60 s - 3 lives"
+                }
+                if i == 2 {
+                    name = "HOT SEAT"
+                    small = "hold the cushion 10 s"
+                }
+                t1 = hudvg.text(p as ptr, 10.0, 7.0, 13.0, name)
+                hudvg.colour(t1 as ptr, ink())
+                t2 = hudvg.text(p as ptr, 10.0, 26.0, 12.0, small)
+                hudvg.colour(t2 as ptr, faded_ink())
+                i = i + 1
+            }
+            say(sh0, 18.0, 186.0, 12.0, "PICK A CUP - KEYS 1 TO 8 - TAB THE MODE", faded_ink())
+            // the cups
+            i = 0
+            while i < cups.count() {
+                r = cup_rect(i)
+                c = cups.get(i)
+                open = saves.unlocked(sv, i)
+                sel = i == s.cup
+                p = hudvg.panel(r.x, r.y, r.w, r.h)
+                hudvg.radius(p as ptr, 10.0)
+                if sel { hudvg.fill(p as ptr, hexc(0xffe9a8, 1.0)) } else if open { hudvg.fill(p as ptr, cream()) } else { hudvg.fill(p as ptr, hexc(0xe8dccb, 1.0)) }
+                if sel { hudvg.stroke(p as ptr, 3.5, tomato()) } else { hudvg.stroke(p as ptr, 2.0, ink()) }
+                t1 = hudvg.text(p as ptr, 10.0, 6.0, 13.0, "${i + 1}. ${c.name}")
+                if open { hudvg.colour(t1 as ptr, ink()) } else { hudvg.colour(t1 as ptr, faded_ink()) }
+                if open {
+                    t2 = hudvg.text(p as ptr, 10.0, 21.0, 12.0, c.sub)
+                    hudvg.colour(t2 as ptr, faded_ink())
+                    stars_row(p as ptr, 10.0, 36.0, saves.stars(sv, i), 3, 14.0)
+                    b = saves.best(sv, i)
+                    if b > 0 {
+                        g = cups.grade(b, cups.par(i))
+                        t3 = hudvg.text(p as ptr, r.w - 10.0, 37.0, 12.0, "best ${thousands(b)} - ${g}")
+                        hudvg.right(t3 as ptr)
+                        hudvg.colour(t3 as ptr, ink())
+                    } else {
+                        t3 = hudvg.text(p as ptr, r.w - 10.0, 37.0, 12.0, "par ${thousands(cups.par(i))}")
+                        hudvg.right(t3 as ptr)
+                        hudvg.colour(t3 as ptr, faded_ink())
+                    }
+                    if saves.hard(sv, i) {
+                        t4 = hudvg.text(p as ptr, r.w - 10.0, 6.0, 12.0, "HARD")
+                        hudvg.right(t4 as ptr)
+                        hudvg.colour(t4 as ptr, tomato())
+                    }
+                } else {
+                    t2 = hudvg.text(p as ptr, 10.0, 26.0, 12.0, "LOCKED - win cup ${i} to open")
+                    hudvg.colour(t2 as ptr, faded_ink())
+                }
+                i = i + 1
+            }
+            // the roster
+            ry = 224.0 + 4.0 * 60.0 + 4.0
+            i = 0
+            while i < cups.TOYS {
+                ro = cups.role(i)
+                x = SHEET_X + 16.0 + 41.0 + (i as float) * 82.0
+                hex = ro.hex
+                if i == 0 { hex = cups.skin(saves.skin(sv)).hex }
+                face(x, ry + 14.0, 26.0, hex, i >= cp.cars)
+                t1 = hudvg.text(x, ry + 34.0, 12.0, ro.name)
+                hudvg.centre(t1 as ptr)
+                if i >= cp.cars { hudvg.colour(t1 as ptr, faded_ink()) } else { hudvg.colour(t1 as ptr, ink()) }
+                i = i + 1
+            }
+            // the paints
+            say(sh0, 18.0, sh - 200.0, 12.0, "PAINT (K) - STARS UNLOCK", faded_ink())
+            i = 0
+            while i < cups.SKINS {
+                r = skin_rect(i, sh)
+                sk = cups.skin(i)
+                open = cups.skin_open(i, ts, sv.everything)
+                dot = hudvg.circle(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.46)
+                hudvg.fill(dot as ptr, hexc(sk.hex, 1.0))
+                if i == saves.skin(sv) { hudvg.stroke(dot as ptr, 4.0, ink()) } else { hudvg.stroke(dot as ptr, 2.0, ink()) }
+                if !open {
+                    lk = hudvg.circle(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.46)
+                    hudvg.fill(lk as ptr, hexc(0xffffff, 0.6))
+                    lt = hudvg.text(r.x + r.w * 0.5, r.y + r.h * 0.5 - 7.0, 11.0, "${sk.stars}*")
+                    hudvg.centre(lt as ptr)
+                    hudvg.colour(lt as ptr, ink())
+                }
+                i = i + 1
+            }
+            // the difficulty
+            say(sh0, 256.0, sh - 200.0, 12.0, "DIFFICULTY (F1 F2 F3)", faded_ink())
+            i = 0
+            while i < 3 {
+                r = diff_rect(i, sh)
+                d = cups.diff(i)
+                p = hudvg.panel(r.x, r.y, r.w, r.h)
+                hudvg.radius(p as ptr, 10.0)
+                if i == s.diff {
+                    if i == 2 { hudvg.fill(p as ptr, hexc(0xff8a6a, 1.0)) } else if i == 0 { hudvg.fill(p as ptr, hexc(0x9fe8b8, 1.0)) } else { hudvg.fill(p as ptr, hexc(0xffe27a, 1.0)) }
+                } else {
+                    hudvg.fill(p as ptr, cream())
+                }
+                hudvg.stroke(p as ptr, 2.0, ink())
+                t1 = hudvg.text(p as ptr, r.w * 0.5, 12.0, 12.0, d.name)
+                hudvg.centre(t1 as ptr)
+                hudvg.colour(t1 as ptr, ink())
+                i = i + 1
+            }
+            say(sh0, 18.0, ry - 18.0 + 58.0, 12.0, "TROPHIES ${ts} / ${cups.count() * 3}  -  KNOCKOUTS ${sv.kos}  -  HIGH ${thousands(sv.hi)}", ink())
+            button(start_rect(sh), start_words, u.hover == B_START, true)
+        }
+    }
+}
+
+// ── The cup's end ──────────────────────────────────────────────────────
+
+end_rect(i: int, sw: float, sh: float) -> Rect {
+    return Rect { x: sw * 0.5 - 300.0 + (i as float) * 205.0, y: sh * 0.5 + 150.0, w: 190.0, h: 50.0 }
+}
+
+end_hit(sw: float, sh: float, x: float, y: float, next_ok: bool) -> int {
+    if next_ok && inside(end_rect(0, sw, sh), x, y) { return B_NEXT }
+    if inside(end_rect(1, sw, sh), x, y) { return B_REPLAY }
+    if inside(end_rect(2, sw, sh), x, y) { return B_MENU }
+    return B_NONE
+}
+
+struct Ending {
+    title: string
+    sub: string
+    score: int
+    best: int
+    new_best: bool
+    stars: int
+    grade: string
+    par: int
+    kos: int
+    won: bool
+    next_ok: bool
+    attack: bool
+}
+
+end_card(u: *Ui, e: *Engine, s: *Sim, en: *Ending) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(hexc(0x0b2a44, 0.25)) }
+            c = sticker(sw * 0.5 - 320.0, sh * 0.5 - 220.0, 640.0, 440.0)
+            if en.won { say_co(c, 320.0, 22.0, 46.0, en.title, hexc(0xff9a1f, 1.0)) }
+            else { say_co(c, 320.0, 22.0, 46.0, en.title, tomato()) }
+            say_c(c, 320.0, 84.0, 15.0, en.sub, ink())
+            // the numbers
+            say_c(c, 150.0, 130.0, 12.0, "SCORE", faded_ink())
+            say_c(c, 150.0, 148.0, 34.0, thousands(en.score), ink())
+            say_c(c, 320.0, 130.0, 12.0, "KNOCKOUTS", faded_ink())
+            say_c(c, 320.0, 148.0, 34.0, "${en.kos}", ink())
+            if !en.attack {
+                say_c(c, 490.0, 130.0, 12.0, "GRADE vs PAR ${thousands(en.par)}", faded_ink())
+                say_c(c, 490.0, 148.0, 34.0, en.grade, blue())
+                stars_row(c, 250.0, 214.0, en.stars, 3, 44.0)
+            }
+            bw = "best ${thousands(en.best)}"
+            if en.new_best { bw = "NEW BEST!" }
+            say_c(c, 320.0, 278.0, 15.0, bw, green())
+            if en.next_ok { button(end_rect(0, sw, sh), "NEXT CUP ->", u.hover == B_NEXT, true) }
+            button(end_rect(1, sw, sh), "REPLAY (R)", u.hover == B_REPLAY, !en.next_ok)
+            button(end_rect(2, sw, sh), "CUP SELECT", u.hover == B_MENU, false)
+        }
+    }
+}
+
+// ── Paused ─────────────────────────────────────────────────────────────
+
+pause_rect(i: int, sw: float, sh: float) -> Rect { return Rect { x: sw * 0.5 - 110.0, y: sh * 0.5 - 40.0 + (i as float) * 60.0, w: 220.0, h: 48.0 } }
+
+pause_hit(sw: float, sh: float, x: float, y: float) -> int {
+    if inside(pause_rect(0, sw, sh), x, y) { return B_RESUME }
+    if inside(pause_rect(1, sw, sh), x, y) { return B_RESTART }
+    if inside(pause_rect(2, sw, sh), x, y) { return B_MENU }
+    return B_NONE
+}
+
+paused(u: *Ui, e: *Engine) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    k = sc.k
+    sw = sc.w
+    sh = sc.h
+    hudvg.draw(ui) {
+        group() {
+            scale(k, k)
+            panel(0.0, 0.0, sw, sh) { fill(hexc(0x0b2a44, 0.35)) }
+            c = sticker(sw * 0.5 - 150.0, sh * 0.5 - 130.0, 300.0, 300.0)
+            say_c(c, 150.0, 18.0, 34.0, "PAUSED", ink())
+            button(pause_rect(0, sw, sh), "RESUME", u.hover == B_RESUME, true)
+            button(pause_rect(1, sw, sh), "RESTART ROUND", u.hover == B_RESTART, false)
+            button(pause_rect(2, sw, sh), "CUP SELECT", u.hover == B_MENU, false)
+        }
+    }
+}

@@ -1,0 +1,101 @@
+// bumper.saves: what Bumper Brawl keeps between runs (the original's
+// localStorage `bumperBrawl.save.v1`): each cup's stars and best score, the
+// cups cleared on HARD (kit.campaign's goals), the paint in use, the cup
+// reached; and a line of its own for the difficulty, the knockouts ever
+// and the high score. A file `bumper.save` beside the program; a hidden
+// run writes none unless BUMPER_SAVE names one.
+//
+// A cup is open if it is the first or the one before it has a star.
+
+import std.fs
+import std.string
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import bumper.cups
+
+struct Saves {
+    c: ptr                  // *KitCampaign
+    diff: int
+    kos: int
+    hi: int
+    path: string
+    everything: bool        // BUMPER_ALL: every cup open
+}
+
+open(path: string) -> *Saves {
+    s = heap.new(Saves)
+    s.c = campaign.fresh("bumper", cups.count()) as ptr
+    s.diff = 1
+    s.path = path
+    if path != "" {
+        text, err = fs.read(path)
+        if err == "" { read(s, text) }
+    }
+    return s
+}
+
+camp(s: *Saves) -> *KitCampaign { return s.c as *KitCampaign }
+
+stars(s: *Saves, i: int) -> int { return campaign.stars(camp(s), i) }
+best(s: *Saves, i: int) -> int { return campaign.best(camp(s), i) }
+hard(s: *Saves, i: int) -> bool { return campaign.goals(camp(s), i) > 0 }
+total_stars(s: *Saves) -> int { return campaign.total_stars(camp(s)) }
+skin(s: *Saves) -> int { return camp(s).skin }
+
+unlocked(s: *Saves, i: int) -> bool {
+    if s.everything || i == 0 { return true }
+    return stars(s, i - 1) > 0
+}
+
+// A cup played out: its stars (0 when lost) and the score; a win on HARD
+// marks it. Answers what changed (for the paints a new star opened).
+record(s: *Saves, i: int, won_stars: int, score: int, on_hard: bool) -> KitRecord {
+    met = 0
+    if on_hard && won_stars > 0 { met = 1 }
+    r = campaign.record(camp(s), i, won_stars, score, 0.0, met)
+    if score > s.hi { s.hi = score }
+    return r
+}
+
+// Every cup cleared with three stars on HARD (BUMPER_ALL with made-up
+// scores, for shots of the menu).
+all_done(s: *Saves) {
+    i = 0
+    while i < cups.count() {
+        _r = campaign.record(camp(s), i, 3, cups.par(i) + 400, 0.0, 1)
+        i = i + 1
+    }
+}
+
+write(s: *Saves) -> string {
+    return "${campaign.write(camp(s))}extra ${s.diff} ${s.kos} ${s.hi}\n"
+}
+
+read(s: *Saves, text: string) {
+    _ok = campaign.read(camp(s), text)
+    lines = string.split(text, "\n")
+    k = 0
+    while k < string.array_size(lines) {
+        ln = string.array_get(lines, k)
+        if string.starts_with(ln, "extra ") == 1 {
+            parts = string.split(ln, " ")
+            if string.array_size(parts) >= 4 {
+                d, e1 = string.to_int(string.array_get(parts, 1))
+                ko, e2 = string.to_int(string.array_get(parts, 2))
+                hi, e3 = string.to_int(string.array_get(parts, 3))
+                if e1 == "" && d >= 0 && d <= 2 { s.diff = d }
+                if e2 == "" { s.kos = ko }
+                if e3 == "" { s.hi = hi }
+            }
+            string.array_free(parts)
+        }
+        k = k + 1
+    }
+    string.array_free(lines)
+}
+
+save(s: *Saves) -> bool {
+    if s.path == "" { return false }
+    err = fs.write(s.path, write(s))
+    return err == ""
+}

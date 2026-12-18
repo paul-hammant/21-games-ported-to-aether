@@ -1,0 +1,196 @@
+// The picture's modules over a headless engine (made, never run): the
+// island following the floor as it shrinks, the toys where the sim's cars
+// are, the hazards drawn where the sim has them, and the camera's fit.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.parts
+import kit.parts (KitModel, KitPool, KitPart)
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.cups
+import bumper.sim
+import bumper.sim (Sim, Car)
+import bumper.bout
+import bumper.island
+import bumper.island (Island)
+import bumper.toys
+import bumper.toys (Toy)
+import bumper.props
+import bumper.props (Props, Pulse)
+import bumper.rig
+import bumper.rig (Rig)
+
+extern tan(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+run(s: *Sim, seconds: float) {
+    t = 0.0
+    while t < seconds {
+        bout.step(s, 1.0 / 60.0, bout.no_hands())
+        juice.clear(s.fx as *KitJuice)
+        t = t + 1.0 / 60.0
+    }
+}
+
+struct Seen {
+    x: float
+    y: float
+    z: float
+}
+
+// Where a point lands on the screen (NDC) from the rig's camera.
+seen(r: *Rig, x: float, y: float, z: float, aspect: float) -> Seen {
+    fx = r.lx - r.px
+    fy = r.ly - r.py
+    fz = r.lz - r.pz
+    fl = sim.hyp(sim.hyp(fx, fy), fz)
+    fx = fx / fl
+    fy = fy / fl
+    fz = fz / fl
+    rx = 0.0 - fz
+    rz = fx
+    rl = sim.hyp(rx, rz)
+    rx = rx / rl
+    rz = rz / rl
+    ux = 0.0 - rz * fy
+    uy = rz * fx - rx * fz
+    uz = rx * fy
+    vx = x - r.px
+    vy = y - r.py
+    vz = z - r.pz
+    d = vx * fx + vy * fy + vz * fz
+    th = tan(r.fov * 3.14159265 / 360.0)
+    return Seen { x: (vx * rx + vz * rz) / (d * th * aspect), y: (vx * ux + vy * uy + vz * uz) / (d * th), z: d }
+}
+
+scene_cases(fw: @keep ptr, e: *Engine) {
+    spec.describe(fw, "the island") {
+        spec.it("the mat's rim and the stripe follow the floor as it shrinks; the print stays put") callback {
+            pl = island.build(e)
+            island.frame(pl, 9.2, 0.0, 0.0, 1.0 / 60.0)
+            m = pl.mat as *Model
+            rim = core.mesh_position(m.mesh, 1)
+            spec.assert_near(rim.x, 9.2, 0.001)
+            u, v = core.mesh_uv_at(m.mesh, 1)
+            // the picture is pinned to the world: 9.2 out of the 13 the picture spans
+            spec.assert_near(u, 0.5 + 9.2 / 26.0, 0.0001)
+            st = pl.stripe as *Model
+            inner = core.mesh_position(st.mesh, 0)
+            spec.assert_near(inner.x, 9.2 - 1.84, 0.001)
+            island.frame(pl, 5.25, 0.0, 0.0, 1.0 / 60.0)
+            rim2 = core.mesh_position(m.mesh, 1)
+            spec.assert_near(rim2.x, 5.25, 0.001)
+            spec.assert_near(pl.drawn_r, 5.25, 0.0001)
+        }
+    }
+    spec.describe(fw, "the toys") {
+        spec.it("a toy sits where its car is and is gone once it is in the sea") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            run(s, 3.0)
+            c = sim.car(s, 2)
+            t = toys.build(e, c.hex, c.role)
+            toys.pose(t, c)
+            m = t.m as *KitModel
+            spec.assert_near(m.at.x, c.x, 0.0001)
+            spec.assert_near(m.at.z, c.z, 0.0001)
+            spec.assert_true(t.shown)
+            c.alive = false
+            c.in_sea = true
+            toys.pose(t, c)
+            spec.assert_true(!t.shown)
+        }
+        spec.it("a new paint moves every shade of the old one") callback {
+            t = toys.build(e, 0xff5a4d, cups.PLAYER)
+            toys.repaint(t, 0x9d5cff)
+            spec.assert_eq(t.hex, 0x9d5cff)
+            m = t.m as *KitModel
+            // the bumper ring is the first part, in the full colour
+            p = list.get_raw(m.parts, 0) as *KitPart
+            spec.assert_near(p.r, parts.channel(0x9d5cff, 16), 0.0001)
+            spec.assert_near(p.b, parts.channel(0x9d5cff, 0), 0.0001)
+        }
+    }
+    spec.describe(fw, "the hazards") {
+        spec.it("the posts and the bar are drawn where the sim has them") callback {
+            s = sim.new_sim(1, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            sim.begin_round(s, 3)
+            run(s, 3.0)
+            p = props.build(e)
+            props.frame(p, s, 1.0, 1.0 / 60.0)
+            spec.assert_eq(list.size(s.posts), 3)
+            pm = list.get_raw(p.posts, 0) as *KitModel
+            ps = sim.post_at(s, 0)
+            spec.assert_near(pm.at.x, ps.x, 0.0001)
+            spec.assert_near(pm.at.z, ps.z, 0.0001)
+            arm = p.bar_arm as *Model
+            spec.assert_near(arm.scale.y, s.bar_len, 0.0001)
+            tip = p.bar_tip_a as *Model
+            spec.assert_near(tip.position.x, cos(s.bar_angle) * s.bar_len * 0.5, 0.0001)
+            spec.assert_near(tip.position.z, sin(s.bar_angle) * s.bar_len * 0.5, 0.0001)
+        }
+        spec.it("a ring pulse grows from where the sim said, and fades") callback {
+            s = sim.new_sim(0, 1, 3)
+            p = props.build(e)
+            sim.rings_clear(s)
+            sim.ring(s, 2.0, 3.0, 0xffd23f, 1.0, 5.0, 0.5, 0.06)
+            props.frame(p, s, 0.0, 0.25)
+            q = list.get_raw(p.pulses, 0) as *Pulse
+            spec.assert_near(q.x, 2.0, 0.0001)
+            spec.assert_near(q.age, 0.25, 0.0001)
+            sim.rings_clear(s)
+            props.frame(p, s, 0.0, 0.3)
+            spec.assert_true(q.age >= q.dur)
+        }
+    }
+    spec.describe(fw, "the camera") {
+        spec.it("in play every car and the whole lip are inside the screen, clear of the HUD's top band") callback {
+            s = sim.new_sim(0, 1, 3)
+            sim.start_match(s, sim.BRAWL)
+            run(s, 4.0)
+            r = rig.new_rig()
+            t = 0.0
+            while t < 1.5 {
+                rig.step(r, s, false, 16.0 / 9.0, 1.0 / 60.0)
+                t = t + 1.0 / 60.0
+            }
+            k = 0
+            while k < 24 {
+                a = (k as float) / 24.0 * 6.2831853
+                q = seen(r, cos(a) * s.r, 0.15, sin(a) * s.r, 16.0 / 9.0)
+                spec.assert_true(q.x > 0.0 - 1.0 && q.x < 1.0)
+                // the top 14% of the screen is the toys' cards
+                spec.assert_true(q.y < 1.0 - 0.14 * 2.0 + 0.02 && q.y > 0.0 - 1.0)
+                k = k + 1
+            }
+        }
+        spec.it("on the title the island sits right of the menu sheet") callback {
+            s = sim.new_sim(0, 1, 3)
+            r = rig.new_rig()
+            rig.step(r, s, true, 16.0 / 9.0, 1.0 / 60.0)
+            q = seen(r, 0.0, 0.0, 0.0, 16.0 / 9.0)
+            // the middle of the island lands in the free area, x from 0.40 to 0.96 of the width
+            spec.assert_true(q.x > 0.40 * 2.0 - 1.0 && q.x < 0.96 * 2.0 - 1.0)
+            k = 0
+            while k < 24 {
+                a = (k as float) / 24.0 * 6.2831853
+                w = seen(r, cos(a) * (s.r + 1.5), 0.15, sin(a) * (s.r + 1.5), 16.0 / 9.0)
+                spec.assert_true(w.x > 0.40 * 2.0 - 1.0 - 0.03)
+                k = k + 1
+            }
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("bumper scene")
+    e = engine.engine_new()
+    scene_cases(fw, e)
+    return spec.run_summary(fw)
+}

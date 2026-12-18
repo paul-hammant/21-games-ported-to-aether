@@ -1,0 +1,240 @@
+// bumper.sound: the original's Web Audio as ae3d.synth voices, through
+// kit.sfx: the honk (two squares a third apart), the BONK (a sine falling
+// under a triangle and a band of noise, higher the harder), the splash, the
+// boost's rising saw, the boing, the pickup's four-note arpeggio and the
+// goo's squelch, the thud, the crumble, the whoosh, SLAM, the bomb, the
+// crowd's cheer, the losing slide, OVERDRIVE, the heat blip, the beeps;
+// your engine (a saw and a square through a resonant lowpass, its pitch and
+// filter following your speed); and the toy-fair tune (I-V-vi-IV at 126 bpm:
+// an oom-pah bass, a plucked arpeggio, a melody every other bar, a shaker),
+// quieter on the menu, fuller in a round. M mutes everything. A hidden run
+// makes no sound.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.synth
+import kit.sfx
+import kit.sfx (KitSfx)
+import kit.juice
+import kit.juice (KitJuice)
+import bumper.sim
+import bumper.sim (Sim, Car)
+
+extern pow(x: float, y: float) -> float
+
+const STEP = 0.11904761904761904    // a sixteenth at 126 bpm
+
+struct Sounds {
+    fx: ptr                 // *KitSfx
+    engine: ptr             // *SynthVoice, always running
+    bass: ptr
+    arp: ptr
+    tune: ptr
+    hat: ptr
+    muted: bool
+    clock: float            // the tune's time, in sixteenths
+    step: int
+    level: float
+}
+
+voices(e: *Engine) -> *Sounds {
+    o = heap.new(Sounds)
+    s = sfx.start(e)
+    o.fx = s as ptr
+    m = sfx.mixer(s)
+    sfx.add(s, "honk", 0.14, 1.0, 0.0, synth.voice(m, "world") {
+        square(430.0, 0.5)  sweep(0.965, 0.13)
+        square(320.0, 0.4)  sweep(0.94, 0.16)
+        lowpass(2400.0, 0.7)
+        adsr(0.008, 0.15, 0.0, 0.04)  gain(0.12)
+    })
+    sfx.add(s, "bonk", 0.2, 0.7, 0.3, synth.voice(m, "world") {
+        sine(180.0)  sweep(0.33, 0.22)
+        triangle(520.0, 0.5)  sweep(0.27, 0.1)
+        white(0.5)  bandpass(1200.0, 1.1)
+        adsr(0.004, 0.22, 0.0, 0.06)  gain(0.36)
+    })
+    sfx.add(s, "splash", 0.6, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)  lowpass(4200.0, 0.7)  sweep(0.1, 0.55)
+        sine(900.0, 0.2)  sweep(0.3, 0.4)
+        adsr(0.01, 0.6, 0.0, 0.1)  gain(0.4)
+    })
+    sfx.add(s, "boost", 0.3, 1.0, 0.0, synth.voice(m, "world") {
+        saw(180.0)  sweep(4.2, 0.3)
+        bandpass(900.0, 2.0)
+        adsr(0.02, 0.3, 0.0, 0.08)  gain(0.22)
+    })
+    sfx.add(s, "boing", 0.24, 0.85, 0.15, synth.voice(m, "world") {
+        sine(220.0)  sweep(3.2, 0.06)
+        sine(440.0, 0.25)  sweep(1.2, 0.22)
+        adsr(0.006, 0.24, 0.0, 0.06)  gain(0.28)
+    })
+    sfx.add(s, "pickup", 0.24, 1.0, 0.0, synth.voice(m, "ui") {
+        square(520.0, 0.6)  sweep(2.0, 0.22)
+        lowpass(3000.0, 0.7)
+        adsr(0.004, 0.24, 0.0, 0.05)  gain(0.11)
+    })
+    sfx.add(s, "pickup_bad", 0.42, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)  bandpass(1400.0, 3.0)  sweep(0.13, 0.4)
+        saw(300.0, 0.4)  sweep(0.3, 0.35)
+        adsr(0.01, 0.42, 0.0, 0.08)  gain(0.3)
+    })
+    sfx.add(s, "thud", 0.14, 1.0, 0.0, synth.voice(m, "world") {
+        sine(150.0)  sweep(0.47, 0.14)
+        adsr(0.004, 0.14, 0.0, 0.05)  gain(0.22)
+    })
+    sfx.add(s, "crumble", 1.3, 1.0, 0.0, synth.voice(m, "world") {
+        white(1.0)  lowpass(1400.0, 0.7)  sweep(0.13, 1.3)
+        brown(0.6)
+        triangle(140.0, 0.3)  sweep(0.45, 0.6)
+        adsr(0.12, 1.3, 0.0, 0.1)  gain(0.3)
+    })
+    sfx.add(s, "whoosh", 1.1, 0.6, 0.4, synth.voice(m, "world") {
+        white(1.0)  bandpass(300.0, 0.8)  sweep(8.6, 0.28)
+        adsr(0.16, 1.0, 0.0, 0.1)  gain(0.28)
+    })
+    sfx.add(s, "slam", 0.5, 1.0, 0.0, synth.voice(m, "world") {
+        sine(120.0)  sweep(0.28, 0.5)
+        square(300.0, 0.3)  sweep(0.3, 0.2)
+        white(0.6)  highpass(1200.0, 0.7)
+        adsr(0.005, 0.5, 0.0, 0.1)  gain(0.45)
+    })
+    sfx.add(s, "boom", 0.75, 1.0, 0.0, synth.voice(m, "world") {
+        sine(150.0)  sweep(0.17, 0.75)
+        triangle(420.0, 0.4)  sweep(0.14, 0.3)
+        white(1.0)  lowpass(5200.0, 0.7)  sweep(0.06, 0.6)
+        adsr(0.004, 0.75, 0.0, 0.15)  gain(0.55)
+    })
+    sfx.add(s, "cheer", 1.9, 0.8, 0.2, synth.voice(m, "ambience") {
+        white(1.0)  bandpass(1500.0, 0.7)
+        lfo(11.0, 0.3)
+        square(392.0, 0.15)  sweep(1.6, 0.42)
+        adsr(0.25, 1.1, 0.7, 0.8)  gain(0.26)
+    })
+    sfx.add(s, "lose", 0.7, 1.0, 0.0, synth.voice(m, "ui") {
+        saw(330.0, 0.6)  sweep(0.55, 0.68)
+        lowpass(1600.0, 0.8)
+        adsr(0.01, 0.7, 0.0, 0.1)  gain(0.12)
+    })
+    sfx.add(s, "overdrive", 0.6, 1.0, 0.0, synth.voice(m, "world") {
+        saw(196.0, 0.6)  sweep(2.5, 0.3)
+        square(784.0, 0.3)  sweep(1.5, 0.5)
+        white(0.6)  bandpass(400.0, 1.1)  sweep(10.0, 0.5)
+        adsr(0.03, 0.6, 0.0, 0.1)  gain(0.22)
+    })
+    sfx.add(s, "heat", 0.09, 1.0, 0.0, synth.voice(m, "ui") {
+        triangle(660.0)  sweep(1.5, 0.09)
+        adsr(0.004, 0.09, 0.0, 0.03)  gain(0.06)
+    })
+    sfx.add(s, "beep", 0.12, 0.59, 0.41, synth.voice(m, "ui") {
+        square(880.0, 0.6)
+        lowpass(3500.0, 0.7)
+        adsr(0.004, 0.12, 0.0, 0.04)  gain(0.12)
+    })
+    sfx.add(s, "go", 0.3, 1.0, 0.0, synth.voice(m, "ui") {
+        square(880.0, 0.6)  square(1320.0, 0.3)
+        lowpass(4000.0, 0.7)
+        adsr(0.004, 0.3, 0.0, 0.1)  gain(0.14)
+    })
+    // your engine: running always, its pitch, filter and level set each frame
+    o.engine = synth.voice(m, "world") {
+        saw(55.0)  tag("a")
+        square(27.0, 0.6)  tag("b")
+        lowpass(430.0, 5.0)  tag("tone")
+        gain(0.0)  tag("level")
+        glide(0.08)
+    } as ptr
+    synth.trigger(o.engine as *SynthVoice, 1000000.0)
+    // the tune's voices
+    o.bass = synth.voice(m, "music") {
+        triangle(130.81)
+        adsr(0.012, 0.17, 0.0, 0.05)  gain(0.10)
+    } as ptr
+    o.arp = synth.voice(m, "music") {
+        square(261.63, 0.6)
+        lowpass(3000.0, 0.7)
+        adsr(0.012, 0.13, 0.0, 0.04)  gain(0.035)
+    } as ptr
+    o.tune = synth.voice(m, "music") {
+        triangle(261.63)
+        adsr(0.012, 0.22, 0.0, 0.05)  gain(0.05)
+    } as ptr
+    o.hat = synth.voice(m, "music") {
+        white(1.0)  highpass(6200.0, 0.7)
+        adsr(0.004, 0.055, 0.0, 0.02)  gain(0.04)
+    } as ptr
+    return o
+}
+
+kit(o: *Sounds) -> *KitSfx { return o.fx as *KitSfx }
+
+// What the rules asked for this frame.
+hear(o: *Sounds, fx: *KitJuice) {
+    if !o.muted { sfx.hear(kit(o), fx) }
+}
+
+// I-V-vi-IV: each bar's root, and its four chord tones.
+root(bar: int) -> float {
+    match bar {
+        0 -> { return 130.81 }
+        1 -> { return 98.0 }
+        2 -> { return 110.0 }
+        _ -> { return 87.31 }
+    }
+}
+
+tone(bar: int, k: int) -> float {
+    a = [261.63, 329.63, 392.0, 523.25, 246.94, 293.66, 392.0, 493.88, 261.63, 329.63, 440.0, 523.25, 261.63, 349.23, 440.0, 523.25]
+    return a[bar * 4 + k]
+}
+
+hit(v: ptr, hz: float, base: float, hold: float) {
+    sv = v as *SynthVoice
+    synth.set_pitch(sv, hz / base)
+    synth.trigger(sv, hold)
+}
+
+// The engine and the tune, a frame at a time.
+frame(o: *Sounds, s: *Sim, dt: float) {
+    ev = o.engine as *SynthVoice
+    p = sim.player(s)
+    sp = sim.hyp(p.vx, p.vz)
+    on = s.st == sim.PLAY && p.alive && !p.falling && !p.in_sea && !o.muted
+    boost = 0.0
+    if p.boost_t > 0.0 { boost = 1.0 }
+    synth.set(ev, "a", 54.0 + sp * 8.5 + boost * 42.0)
+    synth.set(ev, "b", 27.0 + sp * 4.2)
+    synth.set(ev, "tone", 380.0 + sp * 46.0)
+    lv = 0.0
+    if on { lv = 0.016 + sim.clamp(sp / 12.0, 0.0, 1.0) * 0.05 + boost * 0.035 }
+    synth.set(ev, "level", lv * 3.0)
+    // the tune: thinner on the menu, full in a round
+    want = 0.55
+    if s.st == sim.MENU { want = 0.30 }
+    if s.st == sim.PLAY || s.st == sim.INTRO { want = 1.0 }
+    if o.muted || s.st == sim.PAUSED { want = 0.0 }
+    o.level = o.level + (want - o.level) * 0.06
+    if o.level < 0.02 { return }
+    rate = 1.0
+    if s.diff == 2 { rate = 1.07 }
+    o.clock = o.clock + dt * rate / STEP
+    while (o.step as float) < o.clock {
+        st = o.step % 64
+        bar = (st >> 4) & 3
+        in_bar = st & 15
+        if in_bar == 0 || in_bar == 8 || (in_bar == 14 && bar == 3) { hit(o.bass, root(bar) * 0.5, 130.81, 0.17) }
+        if in_bar % 2 == 0 {
+            arp = [0, 2, 1, 3, 2, 1, 3, 2]
+            hit(o.arp, tone(bar, arp[(in_bar >> 1) & 7]), 261.63, 0.13)
+        }
+        if bar % 2 == 1 && (in_bar == 4 || in_bar == 12) { hit(o.tune, tone(bar, 3) * 0.5, 261.63, 0.22) }
+        if in_bar % 2 == 1 || in_bar == 0 { synth.trigger(o.hat as *SynthVoice, 0.05) }
+        o.step = o.step + 1
+    }
+    synth.set_level(o.bass as *SynthVoice, o.level)
+    synth.set_level(o.arp as *SynthVoice, o.level)
+    synth.set_level(o.tune as *SynthVoice, o.level)
+    synth.set_level(o.hat as *SynthVoice, o.level)
+}
+
+toggle(o: *Sounds) { o.muted = !o.muted }

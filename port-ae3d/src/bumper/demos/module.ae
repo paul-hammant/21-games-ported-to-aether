@@ -1,0 +1,269 @@
+// bumper.demos: scripted plays of parts of the game, with no keyboard, as
+// a builder table. A demo says where it starts (the title, a round of a
+// cup, score attack, the hot seat, a cup's end, the pause), what the
+// player's hands do and when (or the pilot drives), what it pokes into the
+// game at a moment (the bomb on you, a surf, a full heat gauge, a crate on
+// your nose, the floor at its last, you in the sea), and how many frames
+// its shot wants.
+//
+//     demo(3, "BOOST RAM: full throttle, then SPACE into BRUISER") {
+//         cup(1)  round(1)  frames(150)
+//         hold(0.0, 3.0, 1.0, 0.0)       // from, to: throttle, steer
+//         tap(1.2, "boost")
+//     }
+//
+// BUMPER_DEMO=n plays one; BUMPER_DEMO=n BUMPER_NEEDS=1 prints the frames
+// for demo.sh.
+
+import std.list
+
+const START_MENU = 0
+const START_ROUND = 1
+const START_ATTACK = 2
+const START_SEAT = 3
+const START_WIN = 4
+const START_LOSE = 5
+const START_PAUSE = 6
+const START_SUDDEN = 7
+
+struct Hold {
+    from: float
+    to: float
+    thr: float
+    steer: float
+    drift: bool
+}
+
+struct Tap {
+    at: float
+    key: string             // "boost", "over", "skip", "pause"
+    done: bool
+}
+
+struct Poke {
+    at: float
+    what: string            // "bomb", "surf", "heat", "slam", "big", "goo", "sink", "out", "place", "drop"
+    x: float
+    z: float
+    h: float
+    done: bool
+}
+
+struct Plan {
+    number: int
+    words: string
+    start: int
+    cup: int                // 1-based
+    round: int
+    diff: int
+    frames: int
+    pilot: bool
+    all: bool
+    seed: int
+    holds: ptr              // list of *Hold
+    taps: ptr               // list of *Tap
+    pokes: ptr              // list of *Poke
+}
+
+table() -> ptr { return list.new() }
+
+blank() -> *Plan {
+    p = heap.new(Plan)
+    p.words = ""
+    p.cup = 1
+    p.round = 1
+    p.diff = 1
+    p.frames = 240
+    p.seed = 20261217
+    p.holds = list.new()
+    p.taps = list.new()
+    p.pokes = list.new()
+    return p
+}
+
+demo(_ctx: ptr, number: int, words: string) -> ptr {
+    p = blank()
+    p.number = number
+    p.words = words
+    p.start = START_ROUND
+    if _ctx != null { list.add_raw(_ctx, p as ptr) }
+    return p as ptr
+}
+
+menu(_ctx: ptr) { (_ctx as *Plan).start = START_MENU }
+attack(_ctx: ptr) { (_ctx as *Plan).start = START_ATTACK }
+seat(_ctx: ptr) { (_ctx as *Plan).start = START_SEAT }
+won(_ctx: ptr) { (_ctx as *Plan).start = START_WIN }
+lost(_ctx: ptr) { (_ctx as *Plan).start = START_LOSE }
+paused(_ctx: ptr) { (_ctx as *Plan).start = START_PAUSE }
+sudden(_ctx: ptr) { (_ctx as *Plan).start = START_SUDDEN }
+cup(_ctx: ptr, n: int) { (_ctx as *Plan).cup = n }
+round(_ctx: ptr, n: int) { (_ctx as *Plan).round = n }
+diff(_ctx: ptr, n: int) { (_ctx as *Plan).diff = n }
+frames(_ctx: ptr, n: int) { (_ctx as *Plan).frames = n }
+pilot(_ctx: ptr) { (_ctx as *Plan).pilot = true }
+all(_ctx: ptr) { (_ctx as *Plan).all = true }
+seed(_ctx: ptr, n: int) { (_ctx as *Plan).seed = n }
+
+hold(_ctx: ptr, from: float, to: float, thr: float, steer: float) {
+    h = heap.new(Hold)
+    h.from = from
+    h.to = to
+    h.thr = thr
+    h.steer = steer
+    list.add_raw((_ctx as *Plan).holds, h as ptr)
+}
+
+drift(_ctx: ptr, from: float, to: float, thr: float, steer: float) {
+    h = heap.new(Hold)
+    h.from = from
+    h.to = to
+    h.thr = thr
+    h.steer = steer
+    h.drift = true
+    list.add_raw((_ctx as *Plan).holds, h as ptr)
+}
+
+tap(_ctx: ptr, at: float, key: string) {
+    t = heap.new(Tap)
+    t.at = at
+    t.key = key
+    list.add_raw((_ctx as *Plan).taps, t as ptr)
+}
+
+poke(_ctx: ptr, at: float, what: string) { poke_at(_ctx, at, what, 0.0, 0.0, 0.0) }
+
+// A poke with a place: "place" puts your car at (x, z) facing h.
+poke_at(_ctx: ptr, at: float, what: string, x: float, z: float, h: float) {
+    k = heap.new(Poke)
+    k.at = at
+    k.what = what
+    k.x = x
+    k.z = z
+    k.h = h
+    list.add_raw((_ctx as *Plan).pokes, k as ptr)
+}
+
+hold_at(p: *Plan, i: int) -> *Hold { return list.get_raw(p.holds, i) as *Hold }
+tap_at(p: *Plan, i: int) -> *Tap { return list.get_raw(p.taps, i) as *Tap }
+poke_of(p: *Plan, i: int) -> *Poke { return list.get_raw(p.pokes, i) as *Poke }
+
+var g_all: ptr = null
+
+all_demos() -> ptr {
+    if g_all == null { g_all = build_all() }
+    return g_all
+}
+
+count() -> int { return list.size(all_demos()) }
+
+// Demo n, or an empty plan (number 0).
+plan(n: int) -> *Plan {
+    t = all_demos()
+    i = 0
+    while i < list.size(t) {
+        p = list.get_raw(t, i) as *Plan
+        if p.number == n { return p }
+        i = i + 1
+    }
+    return blank()
+}
+
+build_all() -> ptr {
+    return table() {
+        demo(1, "THE TITLE: the toys parade round the PLAYSET") {
+            menu()  frames(240)
+        }
+        demo(2, "FIRST ROUND: the pilot drives you on the PLAYSET") {
+            cup(1)  round(1)  frames(600)  pilot()
+        }
+        demo(3, "BOOST RAM: full throttle at WOBBLES, SPACE just before") {
+            cup(1)  round(1)  frames(250)
+            poke_at(2.2, "place", 0.0, 3.5, 3.1416)
+            hold(2.2, 6.0, 1.0, 0.0)
+            tap(2.6, "boost")
+        }
+        demo(4, "THE TEETER: over the lip, then hold a key and scramble back") {
+            cup(1)  round(1)  frames(250)
+            poke_at(2.2, "place", 0.0, 4.0, 0.0)
+            hold(2.2, 2.9, 1.0, 0.0)
+            hold(3.7, 4.5, 0.0, 1.0)
+        }
+        demo(5, "SPLASH: over the lip with nothing held, into the sea") {
+            cup(1)  round(1)  frames(420)
+            poke_at(2.2, "place", 0.0, 4.0, 0.0)
+            hold(2.2, 2.9, 1.0, 0.0)
+        }
+        demo(6, "HOT POTATO: the bomb lands on you on HARBOUR; ram someone") {
+            cup(2)  round(2)  frames(360)  pilot()
+            poke(2.4, "bomb")
+        }
+        demo(7, "SURF: the lane is painted, then the wave rolls across STORM BAY") {
+            cup(3)  round(2)  frames(420)  pilot()
+            poke(2.3, "surf")
+        }
+        demo(8, "GALE DOCK: a gust fan and the weak planks, five toys") {
+            cup(6)  round(5)  frames(480)  pilot()
+        }
+        demo(9, "SEAGULL SHORE: the gull dives, PINCH the crab scuttles") {
+            cup(8)  round(4)  frames(540)  pilot()
+        }
+        demo(10, "MAYHEM PIER: launch pads and the beach ball") {
+            cup(5)  round(3)  frames(480)  pilot()
+        }
+        demo(11, "SCORE ATTACK: a minute, three lives") {
+            attack()  cup(3)  frames(600)  pilot()
+        }
+        demo(12, "HOT SEAT: park on the hopping cushion") {
+            seat()  cup(1)  frames(600)  pilot()
+        }
+        demo(13, "OVERDRIVE: the gauge full, E, six seconds of gold") {
+            cup(2)  round(1)  frames(330)  pilot()
+            poke(2.3, "heat")
+            tap(2.6, "over")
+        }
+        demo(14, "SLAM: a crate on your nose throws everything near") {
+            cup(2)  round(1)  frames(300)
+            poke_at(2.2, "place", 0.0, 1.0, 0.0)
+            poke(2.3, "slam")
+            hold(2.6, 3.2, 1.0, 0.0)
+        }
+        demo(15, "THE FLOOR SINKS: nearest the middle wins") {
+            cup(1)  round(1)  frames(720)  pilot()
+            poke(2.3, "sink")
+        }
+        demo(16, "ROUND WON: the receipt") {
+            cup(1)  round(1)  frames(420)  pilot()
+            poke(2.6, "win")
+        }
+        demo(17, "CHAMPION: the PLAYSET cup won 3-0") {
+            won()  cup(1)  frames(150)
+        }
+        demo(18, "THE CUP LOST") {
+            lost()  cup(4)  frames(150)
+        }
+        demo(19, "PAUSED") {
+            paused()  cup(2)  frames(200)
+        }
+        demo(20, "SUDDEN DEATH: 2-2 after five, a tiny floor") {
+            sudden()  cup(3)  frames(420)  pilot()
+        }
+        demo(21, "OUT: you splash, the crowd surges for you") {
+            cup(1)  round(1)  frames(420)  pilot()
+            poke(2.4, "out")
+            tap(4.6, "boost")
+        }
+        demo(22, "CLUTCH SAVE: falling, SPACE pulls you back") {
+            cup(1)  round(1)  frames(420)
+            poke_at(2.2, "place", 0.0, 4.0, 0.0)
+            hold(2.2, 2.9, 1.0, 0.0)
+            tap(6.0, "boost")
+        }
+        demo(23, "THE MENU, every cup won, HARD badges, paints open") {
+            menu()  all()  frames(120)
+        }
+        demo(24, "TSUNAMI TOYBOX on HARD: surf and bomb, five toys") {
+            cup(7)  round(4)  diff(2)  frames(540)  pilot()
+        }
+    }
+}

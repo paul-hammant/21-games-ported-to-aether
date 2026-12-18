@@ -1,17 +1,43 @@
 // Bumper Brawl on ae3d. Toy-plastic sumo with bumper cars: shove the other
 // toys off the round island into the sea; last car rolling wins the round,
-// first to three rounds takes the cup.
+// first to three rounds takes the cup. Eight cups, three modes (BRAWL,
+// SCORE ATTACK, HOT SEAT), three difficulties, five paints.
 //
 //     ./build.sh bumper && ./shoot.sh bumper <name> [BUMPER_...=...]
+//
+// Keys. Play: W A S D or the arrows drive, SPACE boosts (a clutch save
+// while falling, a crowd surge while you are out), SHIFT drifts, E fires
+// OVERDRIVE, C the close camera, P or ESC pause, ENTER fast-forwards when
+// you are out, M mutes. Title: ENTER, SPACE or a drive key starts, 1-8
+// pick a cup, TAB the mode, F1 F2 F3 the difficulty, K the paint; or click.
+// The cup's end: ENTER or R replays (N the next cup), ESC the title.
+//
+// Debug starts (environment): BUMPER_CUP=n (1-8), BUMPER_ROUND=n (a round
+// of the cup), BUMPER_MODE=attack|seat (that mode), BUMPER_PLAY=1 (a cup
+// from round 1), BUMPER_SD=1 (sudden death), BUMPER_WIN=1 / BUMPER_LOSE=1
+// (a cup's end with made-up numbers), BUMPER_PAUSE=1, BUMPER_DIFF=0..2,
+// BUMPER_ALL=1 (every cup won), BUMPER_SKIN=n, BUMPER_PILOT=1 (the brain
+// drives you), BUMPER_DEMO=n (bumper.demos; BUMPER_NEEDS=1 prints its
+// frames), BUMPER_SEED=n, BUMPER_SAVE=path, BUMPER_LOG=1, BUMPER_MUTE=1,
+// BUMPER_CAM=x,y,z,lx,ly,lz, BUMPER_EXPOSURE, BUMPER_BLOOM, BUMPER_SUN.
 
 import std.os
+import std.string
+import std.list
 import ae3d.core
 import ae3d.engine
 import ae3d.input
 import ae3d.platform
 import kit.juice
 import kit.juice (KitJuice)
+import kit.chrome
+import kit.chrome (KitChrome, KitScreen)
+import kit.sparks
+import kit.sparks (KitSparks)
+import kit.rng (KitRng)
+import kit.campaign (KitRecord, KitCampaign)
 import bumper.cups
+import bumper.cups (Cup)
 import bumper.sim
 import bumper.sim (Sim, Car)
 import bumper.bout
@@ -24,53 +50,497 @@ import bumper.rig
 import bumper.rig (Rig)
 import bumper.props
 import bumper.props (Props)
+import bumper.panels
+import bumper.panels (Ui, Ending)
+import bumper.saves
+import bumper.saves (Saves)
+import bumper.sound
+import bumper.sound (Sounds)
+import bumper.bursts
+import bumper.demos
+import bumper.demos (Plan, Hold, Tap, Poke)
 
 extern calloc(count: int, size: int) -> ptr
+extern sin(x: float) -> float
+extern cos(x: float) -> float
 
 struct Game {
-    s: ptr
-    pl: ptr
+    s: ptr                  // *Sim
+    pl: ptr                 // *Island
     rig: ptr
     props: ptr
     toys: ptr               // ptr[5] of *Toy
+    ui: ptr                 // *Ui
+    kc: ptr                 // *KitChrome
+    sv: ptr                 // *Saves
+    snd: ptr
+    sparks: ptr
+    plan: ptr               // *Plan
     time: float
+    play_t: float           // since the demo's start
+    ended: bool             // the cup's end recorded
+    ending: ptr             // *Ending
+    log: bool
+    frames: int
+    close_cam: bool
 }
 
 var g_game: ptr = null
 
 gm() -> *Game { return g_game as *Game }
-
+sim_of(g: *Game) -> *Sim { return g.s as *Sim }
+sv_of(g: *Game) -> *Saves { return g.sv as *Saves }
+ui_of(g: *Game) -> *Ui { return g.ui as *Ui }
 toy(g: *Game, k: int) -> *Toy { return (g.toys as ptr[])[k] as *Toy }
+ending(g: *Game) -> *Ending { return g.ending as *Ending }
+
+// ── The controls ───────────────────────────────────────────────────────
+
+controls(e: *Engine) {
+    i = engine.engine_input(e)
+    input.unbind(i, "forward")
+    input.unbind(i, "strafe")
+    input.unbind(i, "rise")
+    input.unbind(i, "look")
+    input.bind_key(i, "up", platform.KEY_W)
+    input.bind_key(i, "up", platform.KEY_UP)
+    input.bind_key(i, "down", platform.KEY_S)
+    input.bind_key(i, "down", platform.KEY_DOWN)
+    input.bind_key(i, "left", platform.KEY_A)
+    input.bind_key(i, "left", platform.KEY_LEFT)
+    input.bind_key(i, "right", platform.KEY_D)
+    input.bind_key(i, "right", platform.KEY_RIGHT)
+    input.bind_key(i, "boost", platform.KEY_SPACE)
+    input.bind_key(i, "drift", platform.KEY_LEFT_SHIFT)
+    input.bind_key(i, "drift", platform.KEY_RIGHT_SHIFT)
+    input.bind_key(i, "over", platform.KEY_E)
+    input.bind_key(i, "camera", platform.KEY_C)
+    input.bind_key(i, "pause", platform.KEY_P)
+    input.bind_key(i, "back", platform.KEY_ESCAPE)
+    input.bind_key(i, "enter", platform.KEY_ENTER)
+    input.bind_key(i, "mute", platform.KEY_M)
+    input.bind_key(i, "replay", platform.KEY_R)
+    input.bind_key(i, "next", platform.KEY_N)
+    input.bind_key(i, "mode", platform.KEY_TAB)
+    input.bind_key(i, "skin", platform.KEY_K)
+    input.bind_key(i, "easy", platform.KEY_F1)
+    input.bind_key(i, "normal", platform.KEY_F2)
+    input.bind_key(i, "hard", platform.KEY_F3)
+    k = 0
+    while k < 8 {
+        input.bind_key(i, "cup${k + 1}", platform.KEY_1 + k)
+        k = k + 1
+    }
+    input.bind_mouse(i, "click", platform.MOUSE_LEFT)
+}
+
+// The hands from the keys, the demo's script, or the pilot.
+hands(g: *Game, keys: *Input) -> Hands {
+    h = bout.no_hands()
+    plan = g.plan as *Plan
+    if input.held(keys, "up") { h.thr = h.thr + 1.0 }
+    if input.held(keys, "down") { h.thr = h.thr - 1.0 }
+    if input.held(keys, "left") { h.steer = h.steer + 1.0 }
+    if input.held(keys, "right") { h.steer = h.steer - 1.0 }
+    h.drift = input.held(keys, "drift")
+    h.boost = input.pressed(keys, "boost")
+    h.over = input.pressed(keys, "over")
+    h.skip = input.held(keys, "enter")
+    if plan.pilot || core.env_int("BUMPER_PILOT", 0) != 0 { h.pilot = true }
+    if plan.number > 0 {
+        t = g.play_t
+        i = 0
+        while i < list.size(plan.holds) {
+            hd = demos.hold_at(plan, i)
+            if t >= hd.from && t < hd.to {
+                h.thr = hd.thr
+                h.steer = hd.steer
+                h.drift = hd.drift
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < list.size(plan.taps) {
+            tp = demos.tap_at(plan, i)
+            if !tp.done && t >= tp.at {
+                tp.done = true
+                if tp.key == "boost" { h.boost = true }
+                if tp.key == "over" { h.over = true }
+                if tp.key == "skip" { h.skip = true }
+            }
+            i = i + 1
+        }
+    }
+    return h
+}
+
+// What a demo pokes into the game at its moments.
+pokes(g: *Game) {
+    plan = g.plan as *Plan
+    s = sim_of(g)
+    i = 0
+    while i < list.size(plan.pokes) {
+        pk = demos.poke_of(plan, i)
+        if !pk.done && g.play_t >= pk.at {
+            pk.done = true
+            poke(g, s, pk)
+        }
+        i = i + 1
+    }
+}
+
+poke(g: *Game, s: *Sim, pk: *Poke) {
+    p = sim.player(s)
+    w = pk.what
+    if w == "place" {
+        p.x = pk.x
+        p.z = pk.z
+        p.h = pk.h
+        p.vx = 0.0
+        p.vz = 0.0
+    } else if w == "bomb" {
+        s.pot_car = 0
+        s.pot_on = true
+        s.pot_t = sim.POT_FUSE
+        s.pot_cool = 0.6
+        sim.banner(s, "HOT POTATO!", "ram someone - do NOT hold it!")
+    } else if w == "surf" {
+        sim.start_surge(s)
+        s.surge_dx = 0.0
+        s.surge_dz = 0.0 - 1.0
+    } else if w == "heat" {
+        sim.add_heat(s, sim.HEAT_MAX)
+    } else if w == "slam" {
+        sim.spawn_crate(s, cups.SLAM, p.x + sin(p.h) * 2.5, p.z + cos(p.h) * 2.5)
+        last = sim.crate_at(s, list.size(s.crates) - 1)
+        last.y = 3.0
+    } else if w == "sink" {
+        s.round_time = s.sink_at - 0.1
+    } else if w == "out" {
+        p.falling = true
+        p.vy = 1.4
+        p.vx = 0.0
+        p.vz = 0.0
+        p.last_hit = 1
+    } else if w == "win" {
+        k = 1
+        while k < cups.TOYS {
+            c = sim.car(s, k)
+            if c.alive && !c.falling {
+                c.falling = true
+                c.vy = 1.4
+                c.last_hit = 0
+            }
+            k = k + 1
+        }
+    }
+}
+
+// ── Starting things ────────────────────────────────────────────────────
+
+skin_on(g: *Game) {
+    t = toy(g, 0)
+    toys.repaint(t, cups.skin(saves.skin(sv_of(g))).hex)
+    sim.player(sim_of(g)).hex = t.hex
+}
+
+to_title(g: *Game) {
+    s = sim_of(g)
+    sim.show_menu(s)
+    rig.cut(g.rig as *Rig)
+    chrome.reset(g.kc as *KitChrome)
+    g.ended = false
+}
+
+start(g: *Game, mode: int) {
+    s = sim_of(g)
+    if !saves.unlocked(sv_of(g), s.cup) { return }
+    sim.start_match(s, mode)
+    rig.cut(g.rig as *Rig)
+    chrome.reset(g.kc as *KitChrome)
+    g.ended = false
+}
+
+pick_cup(g: *Game, i: int) {
+    s = sim_of(g)
+    if i < 0 || i >= cups.count() { return }
+    if !saves.unlocked(sv_of(g), i) {
+        sim.toast(s, "win ${cups.get(i - 1).name} first", 1.4)
+        sim.sound(s, "lose", 1.0)
+        return
+    }
+    s.cup = i
+    sim.show_menu(s)
+    c = cups.get(i)
+    sim.toast(s, "${c.name} - ${c.sub}", 1.8)
+    sim.sound(s, "beep", 1.0)
+}
+
+// The cup's end: the saves, the card's numbers.
+finish(g: *Game) {
+    s = sim_of(g)
+    sv = sv_of(g)
+    p = sim.player(s)
+    en = ending(g)
+    en.score = p.score
+    en.best = saves.best(sv, s.cup)
+    en.new_best = p.score > en.best && p.score > 0
+    en.par = cups.par(s.cup)
+    en.kos = p.kos
+    en.attack = s.mode == sim.ATTACK
+    won = s.match_winner == 0 && s.mode != sim.ATTACK
+    en.won = won
+    en.stars = s.stars_won
+    en.grade = cups.grade(p.score, en.par)
+    en.sub = ""
+    cp = sim.cup_of(s)
+    if s.mode == sim.ATTACK {
+        en.title = "TIME'S UP!"
+        if p.lives <= 0 { en.title = "OUT OF LIVES!" }
+        en.sub = "You knocked ${p.kos} toys into the sea with ${p.lives} lives to spare."
+        en.won = en.new_best
+        en.stars = 0
+    } else if won {
+        en.title = "CHAMPION OF THE ${cp.name}!"
+        en.sub = "${p.wins} round wins - ${s.lost_rounds} lost - ${en.stars} stars"
+    } else if s.match_draw {
+        en.title = "A DRAW!"
+        en.sub = "nobody took the ${cp.name} cup"
+    } else {
+        en.title = "THE CUP IS LOST"
+        if s.match_winner != sim.NOBODY { en.sub = "${sim.car(s, s.match_winner).name} takes the ${cp.name} cup" }
+    }
+    rec = saves.record(sv, s.cup, en.stars, p.score, s.diff == 2 && won)
+    sv.kos = sv.kos + p.kos
+    if paint_earned(rec) { sim.toast(s, "a new paint is open!", 2.0) }
+    en.next_ok = won && s.cup < cups.count() - 1 && saves.unlocked(sv, s.cup + 1)
+    _w = saves.save(sv)
+    if won { sim.sound(s, "cheer", 1.4) } else { sim.sound(s, "lose", 1.0) }
+    g.ended = true
+}
+
+paint_earned(r: KitRecord) -> bool {
+    k = 0
+    while k < cups.SKINS {
+        if cups.skin(k).stars > r.stars_before && cups.skin(k).stars <= r.stars_after { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// ── The frame ──────────────────────────────────────────────────────────
 
 update(state: ptr, go: *GameObject, delta: float) {
     e = engine.of(go)
     g = gm()
-    s = g.s as *Sim
+    s = sim_of(g)
+    u = ui_of(g)
+    keys = engine.engine_input(e)
+    sc = chrome.screen(e)
+    mx = input.mouse_frame_x(keys) / sc.k
+    my = input.mouse_frame_y(keys) / sc.k
+    click = input.pressed(keys, "click")
     dt = delta
     if dt > 0.05 { dt = 0.05 }
     g.time = g.time + dt
-    h = bout.no_hands()
-    if core.env_int("BUMPER_PILOT", 0) != 0 { h.pilot = true }
+    g.play_t = g.play_t + dt
+    snd = g.snd as *Sounds
+    if input.pressed(keys, "mute") { sound.toggle(snd) }
+    h = hands(g, keys)
+    if s.st == sim.MENU {
+        menu_input(g, keys, mx, my, sc.h, click)
+    } else if s.st == sim.MATCH_END {
+        if !g.ended { finish(g) }
+        en = ending(g)
+        u.hover = panels.end_hit(sc.w, sc.h, mx, my, en.next_ok)
+        if (click && u.hover == panels.B_NEXT) || (input.pressed(keys, "next") && en.next_ok) {
+            s.cup = s.cup + 1
+            start(g, s.mode)
+        } else if (click && u.hover == panels.B_REPLAY) || input.pressed(keys, "replay") || input.pressed(keys, "enter") {
+            start(g, s.mode)
+        } else if (click && u.hover == panels.B_MENU) || input.pressed(keys, "back") {
+            to_title(g)
+        }
+    } else if s.st == sim.PAUSED {
+        u.hover = panels.pause_hit(sc.w, sc.h, mx, my)
+        if (click && u.hover == panels.B_RESUME) || input.pressed(keys, "pause") || input.pressed(keys, "back") { bout.pause(s) }
+        else if (click && u.hover == panels.B_RESTART) || input.pressed(keys, "replay") {
+            bout.pause(s)
+            sim.begin_round(s, s.round)
+        } else if click && u.hover == panels.B_MENU { to_title(g) }
+    } else {
+        if input.pressed(keys, "pause") || input.pressed(keys, "back") { bout.pause(s) }
+        if input.pressed(keys, "camera") {
+            g.close_cam = !g.close_cam
+            if g.close_cam { sim.toast(s, "close camera", 1.2) } else { sim.toast(s, "wide camera", 1.2) }
+        }
+    }
+    if s.st != sim.PAUSED { pokes(g) }
+    fx = s.fx as *KitJuice
+    // the title's keys are not the brawl's
+    if s.st == sim.MENU {
+        h.boost = false
+        h.over = false
+    }
     bout.step(s, dt, h)
-    island.frame(g.pl as *Island, s.r, g.time, s.cheer, dt)
-    juice.clear(s.fx as *KitJuice)
+    // what happened, seen and heard
+    kc = g.kc as *KitChrome
+    chrome.hear(kc, fx)
+    chrome.step(kc, dt)
+    sound.hear(snd, fx)
+    sound.frame(snd, s, dt)
+    bursts.hear(g.sparks as *KitSparks, fx)
+    pl = g.pl as *Island
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BURST && ev.text == "debris" { island.crumble(pl, s.r, (ev.amount + 0.5) as int, s.dice as *KitRng) }
+        if ev.kind == juice.BURST && ev.text == "splash" { island.splash(pl, ev.x, ev.z, 2.0) }
+        k = k + 1
+    }
+    if g.log { log_events(fx) }
+    island.frame(pl, s.r, g.time, s.cheer, dt)
     k = 0
     while k < cups.TOYS {
         toys.pose(toy(g, k), sim.car(s, k))
         k = k + 1
     }
     props.frame(g.props as *Props, s, g.time, dt)
+    sway = juice.sway(fx)
+    juice.clear(fx)
+    // the camera
     r = g.rig as *Rig
-    rig.step(r, s, s.st == sim.MENU, 1280.0 / 720.0, dt)
+    r.close = g.close_cam
+    rig.step(r, s, s.st == sim.MENU, sc.w / sc.h, dt)
     cam = engine.engine_camera(e)
     core.camera_set_fov(cam, r.fov)
-    core.camera_set_position(cam, core.vec3(r.px, r.py, r.pz))
+    core.camera_set_position(cam, core.vec3(r.px + sin(g.time * 61.0) * sway, r.py + cos(g.time * 53.0) * sway * 0.7, r.pz + sin(g.time * 47.0) * sway))
     core.camera_look_at(cam, core.vec3(r.lx, r.ly, r.lz))
+    debug_camera(cam)
+    // the screens
+    if s.st == sim.MENU {
+        panels.menu(u, e, s, sv_of(g))
+        chrome.overlays(kc, e)
+    } else if s.st == sim.MATCH_END {
+        panels.end_card(u, e, s, ending(g))
+    } else {
+        panels.play(u, e, s, sv_of(g), dt)
+        chrome.overlays(kc, e)
+        if s.st == sim.PAUSED { panels.paused(u, e) }
+    }
+    if g.log {
+        g.frames = g.frames + 1
+        if g.frames % 240 == 0 { println("bumper: ${(engine.engine_fps(e) + 0.5) as int} fps, state ${s.st}, round ${s.round}, r ${s.r}") }
+    }
 }
 
-start(state: ptr, go: *GameObject) {
+menu_input(g: *Game, keys: *Input, mx: float, my: float, sh: float, click: bool) {
+    s = sim_of(g)
+    u = ui_of(g)
+    sv = sv_of(g)
+    u.hover = panels.menu_hit(sh, mx, my)
+    k = 0
+    while k < 8 {
+        if input.pressed(keys, "cup${k + 1}") { pick_cup(g, k) }
+        k = k + 1
+    }
+    if input.pressed(keys, "mode") { u.mode = (u.mode + 1) % 3 }
+    if input.pressed(keys, "easy") { set_diff(g, 0) }
+    if input.pressed(keys, "normal") { set_diff(g, 1) }
+    if input.pressed(keys, "hard") { set_diff(g, 2) }
+    if input.pressed(keys, "skin") { next_skin(g, saves.skin(sv) + 1) }
+    if click {
+        hv = u.hover
+        if hv == panels.B_START { start(g, u.mode) }
+        else if hv >= panels.B_BRAWL && hv <= panels.B_HOTSEAT { u.mode = hv - panels.B_BRAWL }
+        else if hv >= panels.B_CUP && hv < panels.B_CUP + cups.count() { pick_cup(g, hv - panels.B_CUP) }
+        else if hv >= panels.B_SKIN && hv < panels.B_SKIN + cups.SKINS { next_skin(g, hv - panels.B_SKIN) }
+        else if hv >= panels.B_DIFF && hv < panels.B_DIFF + 3 { set_diff(g, hv - panels.B_DIFF) }
+    }
+    any = input.pressed(keys, "enter") || input.pressed(keys, "boost") || input.pressed(keys, "up") || input.pressed(keys, "down") || input.pressed(keys, "left") || input.pressed(keys, "right")
+    if any { start(g, u.mode) }
+}
+
+set_diff(g: *Game, d: int) {
+    s = sim_of(g)
+    s.diff = d
+    sv_of(g).diff = d
+    _w = saves.save(sv_of(g))
+    sim.toast(s, "${cups.diff(d).name}: ${cups.diff(d).sub}", 1.4)
+}
+
+next_skin(g: *Game, i: int) {
+    s = sim_of(g)
+    sv = sv_of(g)
+    k = i % cups.SKINS
+    if !cups.skin_open(k, saves.total_stars(sv), sv.everything) {
+        sim.toast(s, "earn ${cups.skin(k).stars} stars to unlock the ${cups.skin(k).name} paint", 1.7)
+        return
+    }
+    camp = saves.camp(sv)
+    camp.skin = k
+    skin_on(g)
+    _w = saves.save(sv)
+}
+
+log_events(fx: *KitJuice) {
+    k = 0
+    while k < juice.count(fx) {
+        ev = juice.event(fx, k)
+        if ev.kind == juice.BANNER { println("bumper: banner ${ev.text} - ${ev.sub}") }
+        if ev.kind == juice.TOAST { println("bumper: toast ${ev.text}") }
+        if ev.kind == juice.POPUP { println("bumper: popup ${ev.text}") }
+        k = k + 1
+    }
+}
+
+// BUMPER_CAM=x,y,z,lx,ly,lz: the camera held there, for a close shot.
+debug_camera(cam: *Camera) {
+    text = os.getenv("BUMPER_CAM")
+    if text == null { return }
+    parts = string.split(text, ",")
+    if string.array_size(parts) == 6 {
+        v = calloc(6, 8)
+        k = 0
+        while k < 6 {
+            f, _err = string.to_float(string.array_get(parts, k))
+            (v as float[])[k] = f
+            k = k + 1
+        }
+        a = v as float[]
+        core.camera_set_position(cam, core.vec3(a[0], a[1], a[2]))
+        core.camera_look_at(cam, core.vec3(a[3], a[4], a[5]))
+    }
+    string.array_free(parts)
+}
+
+// A cup's end with made-up numbers, for its shot.
+made_up_end(g: *Game, won: bool) {
+    s = sim_of(g)
+    sim.start_match(s, sim.BRAWL)
+    p = sim.player(s)
+    if won {
+        p.wins = 3
+        p.kos = 7
+        p.score = 2460
+        s.lost_rounds = 0
+    } else {
+        p.wins = 1
+        p.kos = 2
+        p.score = 640
+        sim.car(s, 1).wins = 3
+        s.lost_rounds = 3
+    }
+    s.round = 4
+    s.st = sim.ROUND_END
+    s.state_t = 3.0
+    sim.finish_round(s)
+}
+
+begin(state: ptr, go: *GameObject) {
     e = engine.of(go)
     g = gm()
+    controls(e)
     g.pl = island.build(e) as ptr
     g.toys = calloc(cups.TOYS, 8)
     k = 0
@@ -81,27 +551,97 @@ start(state: ptr, go: *GameObject) {
     }
     g.rig = rig.new_rig() as ptr
     g.props = props.build(e) as ptr
-    s = g.s as *Sim
-    if core.env_int("BUMPER_PLAY", 0) != 0 { sim.start_match(s, sim.BRAWL) }
-    rd = core.env_int("BUMPER_ROUND", 0)
-    if rd > 0 {
-        sim.start_match(s, sim.BRAWL)
-        sim.begin_round(s, rd)
+    g.ui = panels.new_ui() as ptr
+    g.kc = chrome.new() as ptr
+    g.snd = sound.voices(e) as ptr
+    if core.env_int("BUMPER_MUTE", 0) != 0 { sound.toggle(g.snd as *Sounds) }
+    g.sparks = bursts.build(e) as ptr
+    skin_on(g)
+    s = sim_of(g)
+    plan = g.plan as *Plan
+    if plan.number > 0 {
+        st = plan.start
+        if st == demos.START_MENU { return }
+        if st == demos.START_ATTACK { start(g, sim.ATTACK) }
+        else if st == demos.START_SEAT { start(g, sim.HOTSEAT) }
+        else if st == demos.START_WIN || st == demos.START_LOSE { made_up_end(g, st == demos.START_WIN) }
+        else if st == demos.START_SUDDEN {
+            start(g, sim.BRAWL)
+            sim.car(s, 0).wins = 2
+            sim.car(s, 1).wins = 2
+            sim.begin_sudden_death(s)
+        } else {
+            start(g, sim.BRAWL)
+            if plan.round > 1 { sim.begin_round(s, plan.round) }
+            if st == demos.START_PAUSE { bout.pause(s) }
+        }
+        g.play_t = 0.0
+        return
     }
+    mode = os.getenv("BUMPER_MODE")
+    rd = core.env_int("BUMPER_ROUND", 0)
+    if core.env_int("BUMPER_WIN", 0) != 0 || core.env_int("BUMPER_LOSE", 0) != 0 {
+        made_up_end(g, core.env_int("BUMPER_WIN", 0) != 0)
+    } else if core.env_int("BUMPER_SD", 0) != 0 {
+        start(g, sim.BRAWL)
+        sim.car(s, 0).wins = 2
+        sim.car(s, 1).wins = 2
+        sim.begin_sudden_death(s)
+    } else if mode != null && mode == "attack" {
+        start(g, sim.ATTACK)
+    } else if mode != null && mode == "seat" {
+        start(g, sim.HOTSEAT)
+    } else if core.env_int("BUMPER_PLAY", 0) != 0 || rd > 0 {
+        start(g, sim.BRAWL)
+        if rd > 1 { sim.begin_round(s, rd) }
+    }
+    if core.env_int("BUMPER_PAUSE", 0) != 0 && s.st != sim.MENU { bout.pause(s) }
 }
 
 main() {
     g = heap.new(Game)
+    g.ending = heap.new(Ending) as ptr
+    ending(g).title = ""
+    ending(g).sub = ""
+    ending(g).grade = ""
+    g.log = core.env_int("BUMPER_LOG", 0) != 0
+    plan = demos.plan(core.env_int("BUMPER_DEMO", 0))
+    g.plan = plan as ptr
+    if plan.number > 0 && core.env_int("BUMPER_NEEDS", 0) != 0 {
+        println("${plan.frames}")
+        return 0
+    }
+    if plan.number > 0 { println("bumper: demo ${plan.number}: ${plan.words}") }
+    path = os.getenv("BUMPER_SAVE")
+    sp = ""
+    if path != null { sp = path }
+    scripted = core.env_int("AE3D_HIDDEN", 0) != 0
+    if sp == "" && !scripted { sp = "bumper.save" }
+    sv = saves.open(sp)
+    g.sv = sv as ptr
+    if core.env_int("BUMPER_ALL", 0) != 0 || plan.all {
+        sv.everything = true
+        saves.all_done(sv)
+    }
+    sk = core.env_int("BUMPER_SKIN", 0 - 1)
+    if sk >= 0 && sk < cups.SKINS { saves.camp(sv).skin = sk }
     cup = core.env_int("BUMPER_CUP", 1) - 1
-    g.s = sim.new_sim(cup, 1, core.env_int("BUMPER_SEED", 20261217)) as ptr
+    if plan.number > 0 { cup = plan.cup - 1 }
+    if cup < 0 { cup = 0 }
+    if cup >= cups.count() { cup = cups.count() - 1 }
+    diff = core.env_int("BUMPER_DIFF", sv.diff)
+    if plan.number > 0 && plan.diff != 1 { diff = plan.diff }
+    seed = core.env_int("BUMPER_SEED", plan.seed)
+    g.s = sim.new_sim(cup, diff, seed) as ptr
     g_game = g as ptr
     e = engine.engine_new()
     engine.engine_set_size(e, 1280, 720)
     engine.engine_set_title(e, "Bumper Brawl")
     engine.engine_set_camera_input(e, false)
     holder = engine.object(e, "Bumper", null)
-    engine.script(holder, "bumper", null, start, update)
+    engine.script(holder, "bumper", null, begin, update)
     engine.engine_run(e)
+    _w = saves.save(sv)
     engine.engine_free(e)
     return 0
 }
