@@ -116,15 +116,82 @@ capacity) { colour size speed life fall cone spread glow drag }`,
 `throw(s, name, x, y, z, count)`, `hear(s, fx)`, `thrown`, `find`; `unknown`
 as kit.sfx.
 
+## kit.figs, kit.figart
+
+Figures of a few solids, each solid an instance in a pool shared by every
+figure, so a road or a sea of a hundred things is some twenty draws. One
+module for what `neon.figs`, `ironhorse.figs` and `balloon.figs` each copied:
+`figs_new(e)` (null in a suite), `figure(f, name) { box solid glow haze halo
+turned tag spin }`, `pose(x, y, z, yaw)` (then `.scale .pitch .roll .a1 .a2
+.k .flag .bright .tint`), `begin(f)`, `stamp(f, fig, pose)`, `put(f, shape,
+mode, at, size, q, r, g, b)` (one solid by itself), `finish(f)`, `dim(hex,
+f)` (an sRGB colour scaled in linear light), `skin(f, shape, name)` (a game's
+own picture for HALO, TOWER, SLAB, FLAME or PUFF), `part_count`,
+`pool_count(f, shape, mode)`, `pool_total`. Shapes `BOX CYL CONE BALL TORUS
+RING DISC OCTA ICO QUAD HALO WEDGE TOWER SLAB FLAME PUFF`, drawn `LIT`,
+`GLOW` or `ADD`; pose tags `T_SPIN1 T_SPIN2 T_ROLL1 T_ROLL2 T_PITCH1 T_SHOW
+T_HIDE T_GROW`. Numbered as the games' copies were (0 to 12 as neon and
+ironhorse, 13 to 15 as balloon), so switching is a changed import.
+Differences from the copies: the pictures are the kit's (`kit.figart`, named
+`kit://figs/...`; `skin` swaps one), and `FLAME` and `PUFF` are truly upright
+quads facing +z (balloon's copy used the flat `loader.quad`, and nothing in
+balloon stamps them). `QUAD` lies flat, as in neon (stand it up with
+`turned(PI / 2.0, 0.0, 0.0)`); `HALO`'s billboard flag only turns point
+instances, so a stamped halo lies flat too (not yet written up in ENGINE_GAPS, which the kit does not own: stand a halo up with `turned` and a pose yaw, or use `FLAME`/`PUFF`).
+
+## kit.records
+
+Bests where lower is better, beside `kit.campaign` (whose format is fixed):
+`open(game, slots)` / `fresh`, `record(r, i, value) -> KitBest` (`new_best`,
+`first`, `beat_by`, `best`), `best`, `played`, `count`, `write`, `read`,
+`save`; kept in `<game>.records` to a thousandth.
+
+## kit.rig
+
+Cameras as numbers. A chase boom: `chase_new()`, `want(back, up)` (then
+`.ahead .side .drop .fov .roll` and the four rates), `chase_settle`,
+`chase_step(c, x, y, z, heading, want, dt)`, `apply(c, e, sway, dice)`. A fit:
+`points_new()`, `add(p, x, y, z)`, `points_clear`, `fit(p, tx, ty, tz, d,
+pitch, fov, aspect, left, top, right, bottom) -> *KitFit` (`tx ty tz d`),
+`project` for a suite.
+
+## Added to older modules
+
+`kit.juice`: `RING` and `ring(j, x, y, z, hex, radius)`. `kit.parts`:
+`release(model, e) -> int` and `release_pool(pool, e) -> int` (null-safe, a
+second release frees nothing).
+
+## Who could switch to what
+
+| Game | Could use |
+|---|---|
+| neon | `kit.figs` for `neon.figs` (keep `neon.pictures` for its own halo with `skin`, or take the kit's; `dim` is there too); `juice.ring` for its ring (kind 20) |
+| ironhorse | `kit.figs` for `ironhorse.figs`; `juice.ring` for its ring (kind 20) |
+| balloon | `kit.figs` for `balloon.figs` |
+| hayrun | `kit.records` for its track records; `kit.rig` chase for `hayrun.view`'s boom |
+| golf | `kit.records` for `golf.saves`' fewest-strokes bests |
+| powder, sheep | `parts.release`, `parts.release_pool` for `powder.props.release_model` and `sheep.cast`'s hand removal |
+| bumper, dungeon, golf, marble | `rig.fit` for their box-fitting solvers (bumper's is this one) |
+| harvest | `kit.rig` chase for `harvest.view`'s boom |
+
 ## Not there yet
 
-Wishes left where they are: Marble's grid Dijkstra (one game so far);
-Skyhook's count of an engine's pending models (the engine's to give).
-
+Left because one game wants them or the wish is not a function yet: a banner
+queue (Ironhorse only: `kit.chrome` shows the latest banner; Ironhorse's
+`panels.banner` queues), `neon.heavens` / `ironhorse.heavens` (the sky
+painter, two games but different pictures, wants its own design), a "duck"
+event (Neon), Neon's road hooks (three runners share the vertex half, none
+written down), Rapids' course by kind, Hay Run's lane module, a raster
+painter on kit.paint (Bumper, Dungeon, Ghosthunt, Marble each paint their
+own, the strokes differ; wants a design pass), `kit.parts` alpha per part and
+squash (Powder, Bumper, Hay Run: touches parts' instancing, left for a
+deliberate change), a crowd of figures (Dungeon), Golf's per-colour passes,
+Lakefish's two-section pose, Sheep's ring pool (kit.figs `RING` in `ADD`
+does it), Marble's grid Dijkstra (one game), Skyhook's count of an engine's
+pending models (the engine's to give).
 
 `kit.controls` (a game binds `ae3d.input` actions itself, as
-`src/harvest/main.ae` does), `kit.rig` (Harvest Day's camera is
-`harvest.view`; it wants a second game before it is shared), `kit.debug`
+`src/harvest/main.ae` does), `kit.debug`
 (each game has its own `<game>.debug`; the shared convention is
 `<GAME>_DEMO=n` with `<GAME>_NEEDS=1` printing `"<frames> ENV=value ..."`,
 which `demo.sh` and `coverage.sh` rely on).

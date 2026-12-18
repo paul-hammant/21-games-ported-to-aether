@@ -1,0 +1,262 @@
+// kit.rig: cameras as numbers, with no window. Two shapes the games each
+// wrote for themselves (harvest.view, hayrun.view, dungeon.view,
+// bumper.rig): a chase boom that follows something with a heading, and a
+// fit that finds the pivot and distance which put a set of points inside a
+// safe part of the screen. Both are pure; `apply` hands a chase to the
+// engine's camera.
+//
+//     c = rig.chase_new()
+//     rig.chase_settle(c, x, y, z, heading, 23.0, 10.0)        // straight to its place
+//     w = rig.want(23.0, 8.0)                                  // the boom's wishes this frame
+//     w.ahead = 24.0
+//     rig.chase_step(c, x, y, z, heading, w, dt)               // eased towards them
+//     rig.apply(c, e, juice.sway(fx), dice)                    // onto the engine's camera
+//
+//     pts = rig.points_new()
+//     rig.add(pts, x, y, z)   ...                              // what must be on screen
+//     f = rig.fit(pts, 0.0, 0.7, 0.0, 22.0, 0.8, 41.0, aspect, 0.05, 0.1, 0.95, 0.9)
+//     // f.tx, f.ty, f.tz: the pivot; f.d: the distance, seen from +z at that pitch
+
+import ae3d.core
+import ae3d.engine
+import kit.num
+import kit.rng
+import kit.rng (KitRng)
+
+extern calloc(count: int, size: int) -> ptr
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern tan(x: float) -> float
+
+// ── The chase boom ─────────────────────────────────────────────────────
+
+struct KitChase {
+    px: float               // where the camera is
+    py: float
+    pz: float
+    lx: float               // what it looks at
+    ly: float
+    lz: float
+    yaw: float              // the boom's own heading, eased after the thing's
+    back: float             // its length now
+    fov: float
+    roll: float
+}
+
+// What the boom wants this frame.
+struct KitChaseWant {
+    back: float             // how far behind the thing
+    up: float               // how far above it
+    ahead: float            // the look-at point this far in front of it
+    side: float             // ... and this far to its left (into a bend)
+    drop: float             // ... and this far below its height
+    fov: float
+    roll: float
+    yaw_rate: float         // how fast the boom swings after the heading
+    back_rate: float        // how fast it lengthens
+    pos_rate: float         // how fast the camera follows
+    look_rate: float        // how fast the aim follows
+}
+
+chase_new() -> *KitChase {
+    c = heap.new(KitChase)
+    c.py = 8.0
+    c.pz = 20.0
+    c.yaw = num.PI
+    c.back = 16.0
+    c.fov = 60.0
+    return c
+}
+
+// A boom asking for `back` behind and `up` above, looking 20 ahead, with the
+// rates the games settled on.
+want(back: float, up: float) -> *KitChaseWant {
+    w = heap.new(KitChaseWant)
+    w.back = back
+    w.up = up
+    w.ahead = 20.0
+    w.fov = 60.0
+    w.yaw_rate = 9.0
+    w.back_rate = 3.5
+    w.pos_rate = 6.5
+    w.look_rate = 9.0
+    return w
+}
+
+// Where a thing at (x, y, z) heading `heading` (0 is +z, turning towards +x)
+// is looked at from `back` behind and `up` above, the camera put there at once.
+chase_settle(c: *KitChase, x: float, y: float, z: float, heading: float, back: float, up: float) {
+    c.yaw = heading
+    c.back = back
+    c.px = x - sin(heading) * back
+    c.py = y + up
+    c.pz = z - cos(heading) * back
+    c.lx = x + sin(heading) * 20.0
+    c.ly = y
+    c.lz = z + cos(heading) * 20.0
+}
+
+// One frame: the boom swings after the heading, lengthens or shortens to
+// what is wanted, and the camera and its aim are eased to their places.
+chase_step(c: *KitChase, x: float, y: float, z: float, heading: float, w: *KitChaseWant, dt: float) {
+    c.yaw = c.yaw + num.wrap_angle(heading - c.yaw) * (1.0 - num.damp(1.0, 0.0, w.yaw_rate, dt))
+    c.back = num.damp(c.back, w.back, w.back_rate, dt)
+    tx = x - sin(c.yaw) * c.back
+    tz = z - cos(c.yaw) * c.back
+    ty = y + w.up
+    c.px = num.damp(c.px, tx, w.pos_rate, dt)
+    c.py = num.damp(c.py, ty, w.pos_rate, dt)
+    c.pz = num.damp(c.pz, tz, w.pos_rate, dt)
+    fx = x + sin(heading) * w.ahead + cos(heading) * w.side
+    fz = z + cos(heading) * w.ahead - sin(heading) * w.side
+    c.lx = num.damp(c.lx, fx, w.look_rate, dt)
+    c.ly = num.damp(c.ly, y - w.drop, w.look_rate, dt)
+    c.lz = num.damp(c.lz, fz, w.look_rate, dt)
+    c.fov = num.damp(c.fov, w.fov, 4.0, dt)
+    c.roll = num.damp(c.roll, w.roll, 5.0, dt)
+}
+
+// The engine's camera moved to the boom, shaken by `sway` world units
+// (kit.juice's `sway`); `dice` may be null for no shake.
+apply(c: *KitChase, e: *Engine, sway: float, dice: *KitRng) {
+    cam = engine.engine_camera(e)
+    sx = 0.0
+    sy = 0.0
+    sz = 0.0
+    if dice != null && sway > 0.0 {
+        sx = rng.between(dice, 0.0 - sway, sway)
+        sy = rng.between(dice, 0.0 - sway, sway) * 0.8
+        sz = rng.between(dice, 0.0 - sway, sway)
+    }
+    core.camera_set_fov(cam, c.fov)
+    core.camera_set_position(cam, core.vec3(c.px + sx, c.py + sy, c.pz + sz))
+    core.camera_look_at(cam, core.vec3(c.lx, c.ly, c.lz))
+    core.camera_set_roll(cam, c.roll)
+}
+
+// ── The fit ────────────────────────────────────────────────────────────
+
+struct KitPoints {
+    xyz: ptr                // float[3 * most]
+    n: int
+    most: int
+}
+
+// What the fit answers: the pivot and the distance from it.
+struct KitFit {
+    tx: float
+    ty: float
+    tz: float
+    d: float
+}
+
+fit_of(tx: float, ty: float, tz: float, d: float) -> *KitFit {
+    f = heap.new(KitFit)
+    f.tx = tx
+    f.ty = ty
+    f.tz = tz
+    f.d = d
+    return f
+}
+
+points_new() -> *KitPoints {
+    p = heap.new(KitPoints)
+    p.most = 400
+    p.xyz = calloc(p.most * 3, 8)
+    return p
+}
+
+// Forget the points (each frame sets its own).
+points_clear(p: *KitPoints) { p.n = 0 }
+
+// A point that must stay on screen; past the most (400) it is ignored.
+add(p: *KitPoints, x: float, y: float, z: float) {
+    if p.n >= p.most { return }
+    a = p.xyz as float[]
+    a[p.n * 3] = x
+    a[p.n * 3 + 1] = y
+    a[p.n * 3 + 2] = z
+    p.n = p.n + 1
+}
+
+// The pivot and the distance that put every point inside the safe rectangle
+// (shares of the screen: left, top, right, bottom), the camera looking down
+// at `pitch` radians from the +z side, a field of view `fov` degrees tall:
+// the original's box-fitting solver, a few passes of centring and filling.
+// The start (tx, ty, tz, d) is only where the passes begin; d never answers
+// less than 8.
+fit(p: *KitPoints, tx0: float, ty0: float, tz0: float, d0: float, pitch: float, fov: float, aspect: float, left: float, top: float, right: float, bottom: float) -> *KitFit {
+    tan_h = tan(fov * num.PI / 360.0)
+    sp = sin(pitch)
+    cp = cos(pitch)
+    fy = 0.0 - sp
+    fz = 0.0 - cp
+    uy = cp
+    uz = 0.0 - sp
+    nx0 = left * 2.0 - 1.0
+    nx1 = right * 2.0 - 1.0
+    ny0 = 1.0 - bottom * 2.0
+    ny1 = 1.0 - top * 2.0
+    tx = tx0
+    ty = ty0
+    tz = tz0
+    d = d0
+    if p.n == 0 { return fit_of(tx, ty, tz, d) }
+    a = p.xyz as float[]
+    pass = 0
+    while pass < 6 {
+        ex = tx
+        ey = ty + sp * d
+        ez = tz + cp * d
+        lo_x = 1.0e9
+        hi_x = 0.0 - 1.0e9
+        lo_y = 1.0e9
+        hi_y = 0.0 - 1.0e9
+        k = 0
+        while k < p.n {
+            vx = a[k * 3] - ex
+            vy = a[k * 3 + 1] - ey
+            vz = a[k * 3 + 2] - ez
+            z = vy * fy + vz * fz
+            if z < 0.5 { z = 0.5 }
+            x = vx / (z * tan_h * aspect)
+            y = (vy * uy + vz * uz) / (z * tan_h)
+            if x < lo_x { lo_x = x }
+            if x > hi_x { hi_x = x }
+            if y < lo_y { lo_y = y }
+            if y > hi_y { hi_y = y }
+            k = k + 1
+        }
+        cx = (lo_x + hi_x) * 0.5 - (nx0 + nx1) * 0.5
+        cy = (lo_y + hi_y) * 0.5 - (ny0 + ny1) * 0.5
+        tx = tx + cx * d * tan_h * aspect
+        ty = ty + cy * d * tan_h * uy
+        tz = tz + cy * d * tan_h * uz
+        kx = (hi_x - lo_x) / (nx1 - nx0)
+        ky = (hi_y - lo_y) / (ny1 - ny0)
+        kk = kx
+        if ky > kk { kk = ky }
+        d = d * (0.35 + 0.65 * kk)
+        if d < 8.0 { d = 8.0 }
+        pass = pass + 1
+    }
+    return fit_of(tx, ty, tz, d)
+}
+
+// Where a point lands on the screen from a fit's camera, in NDC (x, y in
+// -1..1): what a suite asks to see that the points fit the rectangle.
+project(f: *KitFit, x: float, y: float, z: float, pitch: float, fov: float, aspect: float, which: int) -> float {
+    tan_h = tan(fov * num.PI / 360.0)
+    sp = sin(pitch)
+    cp = cos(pitch)
+    ex = f.tx
+    ey = f.ty + sp * f.d
+    ez = f.tz + cp * f.d
+    vx = x - ex
+    vy = y - ey
+    vz = z - ez
+    zz = vy * (0.0 - sp) + vz * (0.0 - cp)
+    if zz < 0.5 { zz = 0.5 }
+    if which == 0 { return vx / (zz * tan_h * aspect) }
+    return (vy * cp + vz * (0.0 - sp)) / (zz * tan_h)
+}

@@ -1,0 +1,159 @@
+// kit.rig: a chase boom stepped by hand and the box fit, as numbers.
+
+import std.spec
+import kit.rig
+import kit.rig (KitChase, KitChaseWant, KitPoints, KitFit)
+
+const PI = 3.14159265358979
+
+boom(fw: @keep ptr) {
+    spec.describe(fw, "kit.rig chase") {
+        spec.it("settles straight behind and above a thing, looking ahead of it") callback {
+            c = rig.chase_new()
+            rig.chase_settle(c, 10.0, 2.0, 5.0, 0.0, 20.0, 8.0)
+            spec.assert_near(c.px, 10.0, 0.0001)
+            spec.assert_near(c.py, 10.0, 0.0001)
+            spec.assert_near(c.pz, -15.0, 0.0001)
+            spec.assert_near(c.lz, 25.0, 0.0001)
+            rig.chase_settle(c, 0.0, 0.0, 0.0, PI * 0.5, 10.0, 3.0)
+            spec.assert_near(c.px, -10.0, 0.0001)
+            spec.assert_near(c.pz, 0.0, 0.001)
+        }
+        spec.it("eases to what it wants and no faster than its rates") callback {
+            c = rig.chase_new()
+            rig.chase_settle(c, 0.0, 0.0, 0.0, 0.0, 10.0, 4.0)
+            w = rig.want(20.0, 6.0)
+            w.fov = 70.0
+            rig.chase_step(c, 0.0, 0.0, 0.0, 0.0, w, 0.1)
+            spec.assert_true(c.back > 10.0 && c.back < 20.0)
+            spec.assert_true(c.fov > 60.0 && c.fov < 70.0)
+            k = 0
+            while k < 300 {
+                rig.chase_step(c, 0.0, 0.0, 0.0, 0.0, w, 0.05)
+                k = k + 1
+            }
+            spec.assert_near(c.back, 20.0, 0.001)
+            spec.assert_near(c.py, 6.0, 0.001)
+            spec.assert_near(c.pz, -20.0, 0.001)
+            spec.assert_near(c.fov, 70.0, 0.001)
+            spec.assert_near(c.lz, 20.0, 0.001)
+        }
+        spec.it("swings the short way round to a new heading") callback {
+            c = rig.chase_new()
+            rig.chase_settle(c, 0.0, 0.0, 0.0, 3.0, 10.0, 4.0)
+            w = rig.want(10.0, 4.0)
+            // 3.0 to -3.0 is 0.28 round the back, not 6 the other way
+            rig.chase_step(c, 0.0, 0.0, 0.0, 0.0 - 3.0, w, 0.05)
+            spec.assert_true(c.yaw > 3.0)
+            k = 0
+            while k < 200 {
+                rig.chase_step(c, 0.0, 0.0, 0.0, 0.0 - 3.0, w, 0.05)
+                k = k + 1
+            }
+            spec.assert_near(c.yaw - 2.0 * PI, 0.0 - 3.0, 0.01)
+        }
+        spec.it("the aim goes ahead and to the side, below the thing by the drop") callback {
+            c = rig.chase_new()
+            w = rig.want(10.0, 4.0)
+            w.ahead = 30.0
+            w.side = 5.0
+            w.drop = 2.0
+            w.look_rate = 200.0
+            rig.chase_step(c, 0.0, 10.0, 0.0, 0.0, w, 1.0)
+            spec.assert_near(c.lx, 5.0, 0.001)
+            spec.assert_near(c.ly, 8.0, 0.001)
+            spec.assert_near(c.lz, 30.0, 0.001)
+        }
+        spec.it("a frame of no time moves nothing") callback {
+            c = rig.chase_new()
+            rig.chase_settle(c, 1.0, 1.0, 1.0, 0.5, 10.0, 4.0)
+            before = c.px
+            rig.chase_step(c, 50.0, 1.0, 1.0, 2.0, rig.want(30.0, 9.0), 0.0)
+            spec.assert_near(c.px, before, 0.0)
+        }
+    }
+}
+
+fitting(fw: @keep ptr) {
+    spec.describe(fw, "kit.rig fit") {
+        pitch = 0.8
+        fov = 41.0
+        aspect = 1.7778
+        pts = rig.points_new()
+        rig.add(pts, -9.0, 0.0, -6.0)
+        rig.add(pts, 9.0, 0.0, -6.0)
+        rig.add(pts, -9.0, 0.0, 6.0)
+        rig.add(pts, 9.0, 0.0, 6.0)
+        rig.add(pts, 0.0, 3.0, 0.0)
+        f = rig.fit(pts, 0.0, 0.0, 0.0, 30.0, pitch, fov, aspect, 0.3, 0.1, 0.95, 0.9)
+        spec.it("puts every point inside the safe rectangle") callback {
+            k = 0
+            while k < pts.n {
+                a = pts.xyz as float[]
+                x = rig.project(f, a[k * 3], a[k * 3 + 1], a[k * 3 + 2], pitch, fov, aspect, 0)
+                y = rig.project(f, a[k * 3], a[k * 3 + 1], a[k * 3 + 2], pitch, fov, aspect, 1)
+                // the rectangle in NDC: x from -0.4 to 0.9, y from -0.8 to 0.8
+                spec.assert_true(x >= -0.42 && x <= 0.92)
+                spec.assert_true(y >= -0.82 && y <= 0.82)
+                k = k + 1
+            }
+        }
+        spec.it("and fills it: the box reaches the rectangle's edge") callback {
+            a = pts.xyz as float[]
+            lo = 9.0
+            hi = -9.0
+            k = 0
+            while k < pts.n {
+                x = rig.project(f, a[k * 3], a[k * 3 + 1], a[k * 3 + 2], pitch, fov, aspect, 0)
+                if x < lo { lo = x }
+                if x > hi { hi = x }
+                k = k + 1
+            }
+            spec.assert_true(hi - lo > 1.2)
+        }
+        spec.it("a smaller safe area stands further back") callback {
+            tight = rig.fit(pts, 0.0, 0.0, 0.0, 30.0, pitch, fov, aspect, 0.4, 0.3, 0.6, 0.7)
+            spec.assert_true(tight.d > f.d)
+        }
+        spec.it("a deep, narrow set is fitted by its height on the screen") callback {
+            deep = rig.points_new()
+            rig.add(deep, -1.0, 0.0, -30.0)
+            rig.add(deep, 1.0, 0.0, 30.0)
+            g = rig.fit(deep, 0.0, 0.0, 0.0, 30.0, pitch, fov, aspect, 0.0, 0.0, 1.0, 1.0)
+            a = deep.xyz as float[]
+            y0 = rig.project(g, a[0], a[1], a[2], pitch, fov, aspect, 1)
+            y1 = rig.project(g, a[3], a[4], a[5], pitch, fov, aspect, 1)
+            spec.assert_true(y0 >= -1.02 && y0 <= 1.02)
+            spec.assert_true(y1 >= -1.02 && y1 <= 1.02)
+            spec.assert_true(y1 - y0 > 1.6 || y0 - y1 > 1.6)
+        }
+        spec.it("no points leave the start as it was; the most is kept") callback {
+            empty = rig.points_new()
+            g = rig.fit(empty, 1.0, 2.0, 3.0, 22.0, pitch, fov, aspect, 0.0, 0.0, 1.0, 1.0)
+            spec.assert_near(g.d, 22.0, 0.0)
+            spec.assert_near(g.tz, 3.0, 0.0)
+            k = 0
+            while k < 500 {
+                rig.add(empty, 1.0, 1.0, 1.0)
+                k = k + 1
+            }
+            spec.assert_eq(empty.n, 400)
+            rig.points_clear(empty)
+            spec.assert_eq(empty.n, 0)
+        }
+        spec.it("never comes closer than 8") callback {
+            one = rig.points_new()
+            rig.add(one, 0.0, 0.0, 0.0)
+            g = rig.fit(one, 0.0, 0.0, 0.0, 30.0, pitch, fov, aspect, 0.0, 0.0, 1.0, 1.0)
+            spec.assert_true(g.d >= 8.0)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("kit.rig")
+    boom(fw)
+    fitting(fw)
+    return spec.run_summary(fw)
+}
