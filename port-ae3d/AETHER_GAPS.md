@@ -145,3 +145,12 @@ function name and a parameter name); the diagnostics say so clearly.
 `bumper.sparks` importing `kit.sparks` could not call `sparks.kind`
 ("Undefined function"). Renamed `bumper.bursts`. A fourth sighting; an
 import alias would settle it.
+
+## Sandcastle: small things met
+
+- `send` and `spawn` are reserved (actor keywords) as function names, so a
+  wave table's natural `send(CRAB, 5, 1.5)` setter and a `spawn(...)` for a
+  foe both fail to parse; the compiler names the escape. Renamed `pack` and
+  `emerge`.
+- A `bool` cannot be cast to `int` with `as` (E0200), so `(a == b) as int`
+  as a 0/1 factor in arithmetic is refused; an `if` sets the factor instead.
