@@ -268,3 +268,21 @@ it because it sets a shore.
 - No `model_set_visible`: a single model (the balloon's envelope) is hidden by scaling it to nothing (`balloon.craft.vanish`).
 - `core.model_set_outline` is Vulkan-only and marks eight models a frame, so the original's ink outline on every lethal stone is an ink-coloured slab behind each one instead (`balloon.stage.stone`).
 - kit.sparks kinds take one colour each; a multicoloured burst (the original's per-particle palettes) is several kinds.
+
+## magnet: a shifted or turned `kit.parts` group does nothing until `place`
+
+Not an engine fault but worth knowing: `parts.shift` and `parts.turn` only
+set the group's offset; the instances are written by `parts.place(m, m.at,
+m.facing)`. Magnet's gantry sat at its pivot (the origin) for its first two
+shots because the frame shifted its three groups and never placed the model.
+The kit's header says so; its examples show `place` only for whole-model
+moves.
+
+## magnet: what worked, for the next port with a ghosted part
+
+An instanced model with `model_set_blend(m, BLEND_ALPHA)` and
+`model_set_alpha(m, 0.42)` draws see-through on both Vulkan and OpenGL, with
+its shadow, and is the port's answer to the original's "x-ray" plate girder
+(the girder is between the lens and the hook in nearly every frame). The
+translucent boxes of one instanced mesh do not sort against each other, which
+reads as a glassy lattice, not as a fault, for this one part.

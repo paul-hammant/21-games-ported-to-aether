@@ -1,0 +1,87 @@
+// firehawk.logbook: the pilot's saved progress on kit.campaign: each
+// mission's stars and best score, the most time left at a win, the livery
+// flown (the original's localStorage 'firehawk-save'). Mission n is open
+// when n is 1, the one before has a star, or it is the siege (always open);
+// FIREHAWK_ALL opens them all. A hidden run (a shot, a demo) writes nothing
+// unless FIREHAWK_SAVE names a file; by hand it is build/firehawk.save.
+//
+//     lb = logbook.open()
+//     logbook.won(lb, s)              // a win recorded: answers the liveries it bought
+
+import std.fs
+import std.os
+import ae3d.core
+import kit.campaign
+import kit.campaign (KitCampaign, KitRecord)
+import firehawk.missions
+import firehawk.sortie
+import firehawk.sortie (Sortie)
+import firehawk.heli
+
+struct Logbook {
+    c: ptr                  // *KitCampaign
+    writes: bool
+    all: bool
+}
+
+open() -> *Logbook {
+    lb = heap.new(Logbook)
+    c = campaign.fresh("firehawk", missions.count())
+    path = os.getenv("FIREHAWK_SAVE")
+    lb.writes = path != null || core.env_int("AE3D_HIDDEN", 0) == 0
+    if path == null { path = "build/firehawk.save" }
+    c.path = path
+    if lb.writes {
+        text, err = fs.read(c.path)
+        if err == "" { _ok = campaign.read(c, text) }
+    }
+    lb.c = c as ptr
+    lb.all = core.env_int("FIREHAWK_ALL", 0) != 0
+    return lb
+}
+
+camp(lb: *Logbook) -> *KitCampaign { return lb.c as *KitCampaign }
+
+stars(lb: *Logbook, i: int) -> int { return campaign.stars(camp(lb), i) }
+best(lb: *Logbook, i: int) -> int { return campaign.best(camp(lb), i) }
+total(lb: *Logbook) -> int { return campaign.total_stars(camp(lb)) }
+skin(lb: *Logbook) -> int { return camp(lb).skin }
+
+unlocked(lb: *Logbook, i: int) -> bool {
+    if lb.all || i == 0 { return true }
+    if missions.at(i).endless { return true }
+    return stars(lb, i - 1) > 0
+}
+
+// May livery k be flown? (Its stars earned, or everything open.)
+livery_open(lb: *Logbook, k: int) -> bool { return lb.all || total(lb) >= heli.livery_need(k) }
+
+set_skin(lb: *Logbook, k: int) {
+    camp(lb).skin = k
+    write(lb)
+}
+
+write(lb: *Logbook) {
+    if lb.writes { _ok = campaign.save(camp(lb)) }
+}
+
+// A won mission recorded. The number of the livery it bought, or -1.
+won(lb: *Logbook, s: *Sortie) -> int {
+    r = campaign.record(camp(lb), s.level, s.stars, s.score, s.time_left, sortie.bonus_done(s))
+    write(lb)
+    k = 1
+    while k < heli.LIVERIES {
+        if campaign.earned(r, heli.livery_need(k)) { return k }
+        k = k + 1
+    }
+    return -1
+}
+
+// A lost siege's score kept as a best all the same.
+lost(lb: *Logbook, s: *Sortie) {
+    c = camp(lb)
+    if s.score > campaign.best(c, s.level) {
+        (c.best as int[])[s.level] = s.score
+        write(lb)
+    }
+}

@@ -154,3 +154,25 @@ import alias would settle it.
   `emerge`.
 - A `bool` cannot be cast to `int` with `as` (E0200), so `(a == b) as int`
   as a 0/1 factor in arithmetic is refused; an `if` sets the factor instead.
+
+## Magnet: small things met
+
+- **A struct-valued field is copied when it is read, and nothing says so.**
+  `struct Outer { inner: Inner }`, `o = heap.new(Outer)`, `i = o.inner`,
+  `i.x = 5` compiles with no warning and leaves `o.inner.x` at 0 (`o.inner.x
+  = 7` through the field works). Magnet's first run state held its shunter,
+  Grubber, flatbed and tallies as embedded structs and every rule that read
+  one into a local (`t = r.train`, then `t.hit_cd = 2.2`) changed a copy: 32
+  cases of the rules suite failed in ways that looked like six different
+  bugs. The port keeps them as `*Train` fields made with `heap.new`. A
+  warning on a write through a local that was copied from a field would have
+  found it at once.
+- **A helper called inside a builder block cannot open a nested group.**
+  `parts.group(_ctx, "arm", ...) { ... }` inside a function that was given
+  `_ctx` fills the *outer* model: the group's own context is only named in
+  the block's own scope, and a helper called from that block gets the outer
+  one passed again. Worked round: the model's block calls `group(...) {
+  lay_bridge() }` itself, so the helper's implicit `_ctx` is the group's.
+- A `const` that holds an array literal wants brackets on its name
+  (`const LOOK_MAP[] = [...]`); the error says so, but the plain form reads
+  as the natural one for a table of colours.

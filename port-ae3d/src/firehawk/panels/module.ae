@@ -1,0 +1,739 @@
+// firehawk.panels: the HUD over a sortie (ae3d.hudvg), the original's DOM
+// plates: the mission and its goal with the live chips (a chem plant's
+// countdown, an airship's clock and soak, drones, car fires, rescues, the
+// bonus objectives still open) top left; the score and the combo with its
+// fuse top middle; the clock (the crosswind named on it) and the buildings
+// and airframe left top right; the water tank with the bucket's charges and
+// the overdrive meter bottom middle; the soak bar over it while a blaze is
+// being worked; the tac map bottom left (blocks shaded by height, blazes as
+// light, chem arcs, drones, the tender, smoke banks, the craft and its view
+// cone); markers on the objectives clamped to the screen's edge; the
+// flight brief for the first seconds; the vignette, the smoke veil, the
+// rain veil, the last-building warning, the zone warning, the overdrive
+// banner, the autopilot chip. (Named panels, not hud: ae3d.hud is the
+// engine's.)
+//
+//     pn = panels.panels_new()
+//     panels.draw(pn, e, s, t)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.chrome
+import kit.chrome (KitScreen)
+import kit.num
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire, Civ, Drone, Ship, Bank, Bonus, Haz)
+
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern pow(x: float, y: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const MAP = 196.0
+
+struct Panels {
+    brief_t: float          // the flight brief's seconds left
+    bot: bool               // the autopilot is flying
+    shown_score: float
+}
+
+panels_new() -> *Panels { return heap.new(Panels) }
+
+hexa(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+plate() -> Vec4 { return hud.rgba(0.04, 0.055, 0.09, 0.72) }
+rim() -> Vec4 { return hud.rgba(1.0, 0.75, 0.45, 0.22) }
+ink() -> Vec4 { return hexa(0xffe9c8, 1.0) }
+dim() -> Vec4 { return hexa(0x8fa2c4, 1.0) }
+gold() -> Vec4 { return hexa(0xffd24a, 1.0) }
+warm() -> Vec4 { return hexa(0xff8a3c, 1.0) }
+cyan() -> Vec4 { return hexa(0x6fd8ff, 1.0) }
+bad() -> Vec4 { return hexa(0xff5a3c, 1.0) }
+lime() -> Vec4 { return hexa(0x9bff30, 1.0) }
+
+// A chip: a pill of words on a tinted plate, at (x, y), w wide.
+chip(_ctx: ptr, x: float, y: float, w: float, words: string, back: int, ink_hex: int) {
+    hudvg.panel(_ctx, x, y, w, 24.0) {
+        radius(12.0)
+        fill(hexa(back, 0.62))
+        stroke(1.0, hexa(ink_hex, 0.45))
+        text(12.0, 5.0, 13.5, words) { colour(hexa(ink_hex, 1.0)) }
+    }
+}
+
+// The live chips, most urgent first, four at most and a "+n".
+chips(s: *Sortie) -> ptr {
+    l = list.new()
+    haz_n = 0
+    haz_low = 1.0e9
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if f.haz != null && !f.out {
+            h = sortie.haz_of(f)
+            if !h.safe {
+                haz_n = haz_n + 1
+                if h.t < haz_low { haz_low = h.t }
+            }
+        }
+        k = k + 1
+    }
+    if haz_n > 0 {
+        w = "CHEM ${num.round(num.most(0.0, haz_low))}s"
+        if haz_n > 1 { w = "${w} x${haz_n}" }
+        list.add(l, w)
+    }
+    k = 0
+    while k < list.size(s.ships) {
+        p = sortie.ship_at(s, k)
+        if !p.dead { list.add(l, "AIRSHIP ${num.round(num.most(0.0, p.life))}s · SOAK ${num.round(num.most(0.0, 1.0 - p.hp) * 100.0)}%") }
+        k = k + 1
+    }
+    dn = sortie.drones_live(s)
+    if dn > 0 { list.add(l, "DRONES x${dn}") }
+    wr = sortie.live_wrecks(s)
+    if wr > 0 { list.add(l, "CAR FIRES ${wr}") }
+    cl = sortie.civs_left(s)
+    if cl > 0 { list.add(l, "RESCUE ${cl}") }
+    k = 0
+    while k < list.size(s.bonus) {
+        b = sortie.bonus_at(s, k)
+        show = true
+        if b.id == "flawless" && s.lives < 3 { show = false }
+        if b.id == "fast" { show = false }
+        if b.done && (b.id == "combo" || b.id == "cars" || b.id == "bucket3") { show = false }
+        if show {
+            if b.done { list.add(l, "* ${b.label}") } else { list.add(l, b.label) }
+        }
+        k = k + 1
+    }
+    return l
+}
+
+chip_colour(words: string) -> int {
+    if string.starts_with(words, "CHEM") == 1 { return 0x9bff30 }
+    if string.starts_with(words, "AIRSHIP") == 1 { return 0xffb060 }
+    if string.starts_with(words, "DRONES") == 1 { return 0xff8aa0 }
+    if string.starts_with(words, "RESCUE") == 1 { return 0x6ff0ff }
+    if string.starts_with(words, "CAR") == 1 { return 0xffa050 }
+    if string.starts_with(words, "*") == 1 { return 0xffd24a }
+    return 0xc8d2e6
+}
+
+draw(pn: *Panels, e: *Engine, s: *Sortie, t: float) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    sw = sc.w
+    sh = sc.h
+    m = sortie.mission(s)
+    c = sortie.town(s)
+    cam = engine.engine_camera(e)
+    pn.shown_score = pn.shown_score + ((s.score as float) - pn.shown_score) * 0.25
+    roofs = sortie.live_roofs(s)
+    goal = "DOUSE ${roofs} FIRES"
+    if roofs == 1 { goal = "DOUSE 1 FIRE" }
+    if roofs == 0 && sortie.live_wrecks(s) > 0 { goal = "PUT OUT THE CARS" }
+    if roofs == 0 && sortie.live_wrecks(s) == 0 { goal = "ALL FIRES OUT" }
+    if s.endless { goal = "SURVIVE · WAVE ${s.wave}" }
+    mech = missions.mechanics(m)
+    live = chips(s)
+    tlabel = "TIME LEFT"
+    if m.wind > 0.0 { tlabel = "CROSSWIND ${num.fixed(m.wind, 1)} M/S" }
+    if s.endless { tlabel = "ELAPSED" }
+    tsec = num.ceil_int(num.most(0.0, s.time_left))
+    if s.endless { tsec = num.floor_int(s.elapsed) }
+    tshare = 1.0
+    if !s.endless { tshare = num.clamp(s.time_left / m.time, 0.0, 1.0) }
+    tcol = gold()
+    if !s.endless && s.time_left < 20.0 { tcol = bad() }
+    combo_words = "x1"
+    if s.combo > 1 { combo_words = "x${s.combo}  ${num.round(s.combo_t)}s" }
+    ccol = dim()
+    if s.combo > 2 { ccol = hexa(0xffe066, 1.0) } else if s.combo > 1 { ccol = gold() }
+    water_words = "${num.round(s.tank)}%"
+    if s.tender_near {
+        water_words = "REFILLING"
+        if s.tank > 99.0 { water_words = "FULL" }
+    }
+    od_on = s.od_t > 0.0
+    od_share = s.od / sortie.OD_MAX
+    od_words = "${num.round(od_share * 100.0)}%"
+    if od_share >= 1.0 { od_words = "READY" }
+    if od_on {
+        od_share = s.od_t / sortie.OD_SECONDS
+        od_words = "${num.fixed(s.od_t, 1)}s"
+    }
+    soaking = s.work >= 0
+    soak_p = 0.0
+    if soaking { soak_p = sortie.fire_at(s, s.work).prog }
+    brief = pn.brief_t > 0.0 && !soaking
+    tip = m.tip
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            // the vignette keeps the corners out of the HUD's way
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                radial(hud.rgba(0.0, 0.0, 0.03, 0.42))
+            }
+            if s.smoke_veil > 0.01 {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.11, 0.095, 0.085, s.smoke_veil)) }
+            }
+            if m.rain {
+                panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.30, 0.38, 0.50, 0.10)) }
+            }
+            if od_on {
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.4, 0.9, 1.0, 0.0))
+                    radial(hud.rgba(0.35, 0.85, 1.0, 0.22))
+                }
+                text(sw * 0.5, 112.0, 30.0, "OVERDRIVE  ${num.fixed(s.od_t, 1)}s") { centre() colour(hexa(0x9ff0ff, 1.0)) outline(2.0, hud.rgba(0.0, 0.1, 0.2, 0.7)) }
+            }
+            if s.lives == 1 {
+                pa = 0.42 + 0.30 * sin(t * 5.4)
+                panel(0.0, 0.0, sw, sh) {
+                    fill(hud.rgba(0.6, 0.0, 0.0, 0.0))
+                    radial(hud.rgba(0.75, 0.05, 0.02, pa * 0.6))
+                }
+                text(sw * 0.5, sh - 150.0, 18.0, "LAST BUILDING STANDING: DO NOT LET IT FALL") { centre() colour(hexa(0xff7060, 0.72 + 0.28 * sin(t * 5.4))) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.7)) }
+            }
+            if s.zone_t > 0.02 {
+                za = s.zone_t
+                if za > 1.0 { za = 1.0 }
+                text(sw * 0.5, sh * 0.40, 24.0, "OUT OF THE FIRE ZONE: TURN BACK") { centre() colour(hexa(0xffb060, za)) outline(2.0, hud.rgba(0.0, 0.0, 0.0, 0.7 * za)) }
+            }
+            // the mission, its goal, its live chips
+            ch_n = list.size(live)
+            if ch_n > 4 { ch_n = 4 }
+            mh = 0.0
+            if mech != "" { mh = 18.0 }
+            panel(16.0, 16.0, 372.0, 64.0 + mh) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(14.0, 10.0, 13.0, "MISSION ${m.index + 1} / ${missions.count()} · ${string.to_upper(m.name)}") { colour(dim()) }
+                text(14.0, 30.0, 22.0, goal) {
+                    if roofs == 0 && !s.endless { colour(hexa(0x8ff0a0, 1.0)) } else { colour(ink()) }
+                }
+                if mech != "" { text(14.0, 60.0, 13.0, mech) { colour(hexa(0xffb070, 0.9)) } }
+            }
+            k = 0
+            while k < ch_n {
+                words, _e = list.get_string(live, k)
+                cw = hud.measure_width(ui, words, 13.5 * sc.k) / sc.k + 26.0
+                chip(16.0, 88.0 + mh + (k as float) * 28.0, cw, words, 0x101622, chip_colour(words))
+                k = k + 1
+            }
+            if list.size(live) > 4 {
+                chip(16.0, 88.0 + mh + 4.0 * 28.0, 44.0, "+${list.size(live) - 4}", 0x101622, 0xc8d2e6)
+            }
+            // the score and the combo
+            panel(sw * 0.5 - 120.0, 14.0, 240.0, 66.0) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(16.0, 10.0, 13.0, "SCORE") { colour(dim()) }
+                text(224.0, 4.0, 28.0, num.thousands(num.round(pn.shown_score))) { right() colour(ink()) }
+                text(16.0, 40.0, 13.0, "COMBO") { colour(dim()) }
+                text(84.0, 38.0, 15.0, combo_words) { colour(ccol) }
+                panel(150.0, 45.0, 74.0, 7.0) {
+                    radius(3.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                }
+                if s.combo > 1 {
+                    panel(150.0, 45.0, 74.0 * num.clamp(s.combo_t / 18.0, 0.0, 1.0), 7.0) {
+                        radius(3.5)
+                        fill(gold())
+                    }
+                }
+                tk = 1
+                while tk < 8 {
+                    panel(150.0 + 74.0 * (tk as float) / 8.0, 44.0, 1.0, 9.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.25)) }
+                    tk = tk + 1
+                }
+            }
+            // the clock
+            panel(sw - 252.0, 16.0, 236.0, 58.0) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, rim())
+                text(14.0, 10.0, 13.0, tlabel) {
+                    if m.wind > 0.0 && !s.endless { colour(gold()) } else { colour(dim()) }
+                }
+                text(222.0, 6.0, 22.0, "${tsec}s") { right() colour(tcol) }
+                panel(14.0, 40.0, 208.0, 7.0) {
+                    radius(3.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                }
+                panel(14.0, 40.0, 208.0 * tshare, 7.0) {
+                    radius(3.5)
+                    if s.endless { fill(cyan()) } else if s.time_left < 20.0 { fill(bad()) } else { gradient(warm(), 0.25) fill(gold()) }
+                }
+            }
+            // the buildings and the airframe
+            panel(sw - 252.0, 80.0, 236.0, 70.0) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, rim())
+                bk = 0
+                while bk < 3 {
+                    hx = 18.0 + (bk as float) * 28.0
+                    hc = hexa(0xffb454, 1.0)
+                    if bk >= s.lives { hc = hud.rgba(1.0, 1.0, 1.0, 0.13) }
+                    panel(hx, 16.0, 18.0, 14.0) { fill(hc) }
+                    polygon() {
+                        point(hx - 3.0, 17.0)
+                        point(hx + 9.0, 6.0)
+                        point(hx + 21.0, 17.0)
+                        fill(hc)
+                    }
+                    bk = bk + 1
+                }
+                text(222.0, 13.0, 13.0, "${s.lives} / 3 SAVED") { right() colour(dim()) }
+                hb = 0
+                while hb < 3 {
+                    hcol = hexa(0x6fd8ff, 1.0)
+                    if hb >= s.hull { hcol = hud.rgba(1.0, 1.0, 1.0, 0.13) }
+                    panel(14.0 + (hb as float) * 30.0, 46.0, 24.0, 9.0) {
+                        radius(4.5)
+                        fill(hcol)
+                    }
+                    hb = hb + 1
+                }
+                text(222.0, 43.0, 13.0, "AIRFRAME") { right() colour(dim()) }
+            }
+            // the water, the bucket and overdrive
+            wx = sw * 0.5 - 190.0
+            wy = sh - 94.0
+            panel(wx, wy, 380.0, 80.0) {
+                radius(10.0)
+                fill(plate())
+                stroke(1.0, rim())
+                wl = "WATER TANK"
+                if s.tender_near { wl = "WATER TENDER" }
+                text(14.0, 8.0, 13.0, wl) { colour(dim()) }
+                text(366.0, 6.0, 15.0, water_words) {
+                    right()
+                    if s.tank < 25.0 { colour(bad()) } else { colour(cyan()) }
+                }
+                panel(14.0, 28.0, 352.0, 10.0) {
+                    radius(5.0)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                }
+                panel(14.0, 28.0, 352.0 * num.clamp(s.tank / 100.0, 0.0, 1.0), 10.0) {
+                    radius(5.0)
+                    if s.tank < 25.0 { fill(bad()) } else { gradient(hexa(0x2a7ad0, 1.0), 0.25) fill(cyan()) }
+                }
+                seg = 1
+                while seg < 10 {
+                    panel(14.0 + 35.2 * (seg as float), 28.0, 1.0, 10.0) { fill(hud.rgba(0.0, 0.0, 0.0, 0.35)) }
+                    seg = seg + 1
+                }
+                text(14.0, 50.0, 13.0, "BUCKET [G]") { colour(dim()) }
+                bp = 0
+                while bp < s.bucket_max {
+                    bc = cyan()
+                    if bp >= s.bucket { bc = hud.rgba(1.0, 1.0, 1.0, 0.15) }
+                    circle(104.0 + (bp as float) * 18.0, 57.0, 6.0) { fill(bc) }
+                    bp = bp + 1
+                }
+                text(168.0, 50.0, 13.0, "OVERDRIVE [Q]") { colour(dim()) }
+                panel(276.0, 54.0, 60.0, 7.0) {
+                    radius(3.5)
+                    fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                }
+                panel(276.0, 54.0, 60.0 * num.clamp(od_share, 0.0, 1.0), 7.0) {
+                    radius(3.5)
+                    if od_on || od_share >= 1.0 { fill(hexa(0x9ff0ff, 1.0)) } else { fill(hexa(0x5fa8d8, 1.0)) }
+                }
+                text(366.0, 50.0, 13.0, od_words) {
+                    right()
+                    if od_share >= 1.0 || od_on { colour(hexa(0x9ff0ff, 1.0)) } else { colour(dim()) }
+                }
+            }
+            if soaking {
+                panel(sw * 0.5 - 150.0, sh - 136.0, 300.0, 34.0) {
+                    radius(10.0)
+                    fill(plate())
+                    text(150.0, 4.0, 13.0, "SOAKING BLAZE · ${num.round(soak_p * 100.0)}%") { centre() colour(hexa(0x8ff0d0, 1.0)) }
+                    panel(14.0, 22.0, 272.0, 6.0) {
+                        radius(3.0)
+                        fill(hud.rgba(1.0, 1.0, 1.0, 0.12))
+                    }
+                    panel(14.0, 22.0, 272.0 * soak_p, 6.0) {
+                        radius(3.0)
+                        fill(hexa(0x7fffb0, 1.0))
+                    }
+                }
+            }
+            if brief {
+                panel(16.0, sh * 0.5 - 30.0, 470.0, 86.0) {
+                    radius(10.0)
+                    fill(plate())
+                    stroke(1.0, rim())
+                    text(14.0, 10.0, 13.0, "FLIGHT BRIEF") { colour(warm()) }
+                    text(14.0, 30.0, 15.0, "W/S fly   A/D turn   F spray   G bucket   Q overdrive") { colour(ink()) }
+                    text(14.0, 56.0, 13.0, tip) { colour(dim()) }
+                }
+            }
+            if pn.bot {
+                text(sw * 0.5, 92.0, 14.0, "AUTOPILOT: press any key to take over") { centre() colour(cyan()) outline(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+            }
+        }
+    }
+    tac_map(ui, sc, s, t)
+    markers(ui, sc, cam, s, t)
+}
+
+// ── The tac map ────────────────────────────────────────────────────────
+
+tac_map(ui: *Hud, sc: KitScreen, s: *Sortie, t: float) {
+    c = sortie.town(s)
+    span = c.w
+    if c.d > span { span = c.d }
+    span = span + 27.0
+    pad = 14.0
+    k = (MAP - pad * 2.0) / span
+    x0 = 16.0
+    y0 = sc.h - MAP - 16.0
+    mx = x0 + MAP * 0.5
+    my = y0 + MAP * 0.5
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            panel(x0, y0, MAP, MAP) {
+                radius(8.0)
+                fill(hud.rgba(0.04, 0.055, 0.09, 0.90))
+                stroke(1.0, hexa(0xffaa50, 0.22))
+                text(9.0, 8.0, 13.0, "TAC MAP") { colour(hexa(0xffbe78, 0.6)) }
+                text(MAP * 0.5, 8.0, 13.0, "N") { centre() colour(hexa(0xc8d7f0, 0.7)) }
+            }
+            // blocks, shaded by height
+            b = 0
+            while b < city.bldg_count(c) {
+                bd = city.bldg_at(c, b)
+                hk = num.clamp(bd.h / 34.0, 0.0, 1.0)
+                bc = hud.rgba((40.0 + hk * 44.0) / 255.0, (78.0 + hk * 58.0) / 255.0, (104.0 + hk * 52.0) / 255.0, 0.20 + hk * 0.26)
+                if bd.burned { bc = hud.rgba(48.0 / 255.0, 30.0 / 255.0, 26.0 / 255.0, 0.95) }
+                panel(mx + (bd.x - bd.hw) * k, my + (bd.z - bd.hd) * k, bd.hw * 2.0 * k, bd.hd * 2.0 * k) {
+                    fill(bc)
+                    stroke(1.0, hexa(0x96bef0, 0.12))
+                }
+                b = b + 1
+            }
+            // smoke banks
+            q = 0
+            while q < list.size(s.banks) {
+                bk = sortie.bank_at(s, q)
+                circle(mx + bk.x * k, my + bk.z * k, bk.r * k) { fill(hexa(0xbeb4a8, 0.28)) stroke(1.0, hexa(0xd6ccbe, 0.35)) }
+                q = q + 1
+            }
+            // people
+            q = 0
+            while q < sortie.civ_count(s) {
+                cv = sortie.civ_at(s, q)
+                if !cv.done {
+                    circle(mx + cv.x * k, my + cv.z * k, 3.4 + sin(t * 4.0) * 0.8) { fill(hexa(0x5fe6ff, 1.0)) }
+                    ring(mx + cv.x * k, my + cv.z * k, 6.0 + sin(t * 4.0) * 1.6) { thickness(1.4) colour(hexa(0x5fe6ff, 0.55)) }
+                }
+                q = q + 1
+            }
+            // blazes, as light
+            q = 0
+            while q < sortie.fire_count(s) {
+                f = sortie.fire_at(s, q)
+                if !f.out {
+                    crit = f.heat > 0.72
+                    r = 3.8 + f.heat * 2.8
+                    if f.kind == sortie.WRECK { r = 3.0 + f.heat * 2.8 }
+                    if crit { r = r + sin(t * 12.0) * 1.6 }
+                    fx = mx + f.x * k
+                    fz = my + f.z * k
+                    circle(fx, fz, r * 4.2) {
+                        if crit { fill(hexa(0xff3c14, 0.55)) radial(hexa(0xff781e, 0.0)) } else { fill(hexa(0xff9632, 0.45)) radial(hexa(0xff781e, 0.0)) }
+                    }
+                    if f.haz != null && !sortie.haz_of(f).safe {
+                        plant = sortie.haz_of(f)
+                        hc = lime()
+                        if plant.t < 20.0 { hc = hexa(0xffe23a, 1.0) }
+                        ring(fx, fz, r + 7.5) { thickness(1.0) colour(hexa(0x9bff30, 0.35)) }
+                        ring(fx, fz, r + 7.5) { thickness(2.0) from(0.0) to(num.most(0.02, 1.0 - plant.t / plant.max)) colour(hc) }
+                    }
+                    fc = hexa(0xffbf50, 1.0)
+                    if crit { fc = hexa(0xff5a20, 1.0) }
+                    if f.tank != null { fc = hexa(0xff3a2a, 1.0) }
+                    circle(fx, fz, r) { fill(fc) }
+                    if f.prog > 0.0 {
+                        ring(fx, fz, r + 3.2) { thickness(2.0) from(0.0) to(f.prog) colour(hexa(0x7fffb0, 1.0)) }
+                    }
+                }
+                q = q + 1
+            }
+            // drones
+            q = 0
+            while q < list.size(s.drones) {
+                d = sortie.drone_at(s, q)
+                if !d.dead {
+                    ring(mx + d.x * k, my + d.z * k, 5.0 + sin(t * 16.0) * 1.6) { thickness(1.2) colour(hexa(0xff3050, 0.7)) }
+                    circle(mx + d.x * k, my + d.z * k, 3.0) { fill(hexa(0xff3050, 1.0)) }
+                }
+                q = q + 1
+            }
+            // the airship
+            q = 0
+            while q < list.size(s.ships) {
+                p = sortie.ship_at(s, q)
+                if !p.dead {
+                    panel(mx + p.x * k - 7.0, my + p.z * k - 3.0, 14.0, 6.0) {
+                        radius(3.0)
+                        fill(hexa(0xffb060, 1.0))
+                    }
+                }
+                q = q + 1
+            }
+            // the tender: a blue droplet
+            circle(mx + s.tender_x * k, my + s.tender_z * k, 9.0) { fill(hexa(0x4fb0ff, 0.22)) }
+            circle(mx + s.tender_x * k, my + s.tender_z * k + 1.6, 4.4) { fill(hexa(0x8fd8ff, 1.0)) }
+            polygon() {
+                point(mx + s.tender_x * k, my + s.tender_z * k - 6.0)
+                point(mx + s.tender_x * k + 4.0, my + s.tender_z * k + 1.0)
+                point(mx + s.tender_x * k - 4.0, my + s.tender_z * k + 1.0)
+                fill(hexa(0x8fd8ff, 1.0))
+            }
+            // the craft and its view cone
+            hx = mx + s.x * k
+            hz = my + s.z * k
+            fx2 = sin(s.yaw)
+            fz2 = cos(s.yaw)
+            rx = fz2
+            rz = 0.0 - fx2
+            polygon() {
+                point(hx, hz)
+                point(hx + fx2 * 34.0 + rx * 17.0, hz + fz2 * 34.0 + rz * 17.0)
+                point(hx + fx2 * 34.0 - rx * 17.0, hz + fz2 * 34.0 - rz * 17.0)
+                fill(hexa(0xffdc96, 0.22))
+            }
+            polygon() {
+                point(hx + fx2 * 7.0, hz + fz2 * 7.0)
+                point(hx - fx2 * 6.0 + rx * 5.0, hz - fz2 * 6.0 + rz * 5.0)
+                point(hx - fx2 * 3.0, hz - fz2 * 3.0)
+                point(hx - fx2 * 6.0 - rx * 5.0, hz - fz2 * 6.0 - rz * 5.0)
+                fill(hexa(0xfff3d0, 1.0))
+            }
+        }
+    }
+}
+
+// ── Markers on the objectives ──────────────────────────────────────────
+
+struct Mark {
+    x: float
+    y: float
+    z: float
+    d: float
+    words: string
+    hex: int
+    bar: float              // a progress bar under it, -1 for none
+    rank: int               // the airship 3, critical 2, the rest 1 or 0
+}
+
+markers(ui: *Hud, sc: KitScreen, cam: *Camera, s: *Sortie, t: float) {
+    if s.state != sortie.PLAY { return }
+    l = list.new()
+    order = 0
+    // the blazes, nearest first (three numbered), every critical one
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out {
+            m = heap.new(Mark)
+            m.x = f.x
+            m.y = f.y + 5.0 + 10.0 * (0.5 + f.heat)
+            m.z = f.z
+            m.d = sortie.dist_to(s, f.x, f.z)
+            m.bar = -1.0
+            if f.prog > 0.02 { m.bar = f.prog }
+            hot = f.heat > 0.72
+            m.hex = 0xffa040
+            m.rank = 0
+            if hot {
+                m.hex = 0xff4a28
+                m.rank = 2
+            }
+            if f.haz != null && !sortie.haz_of(f).safe {
+                plant = sortie.haz_of(f)
+                m.words = "CHEM ${num.round(num.most(0.0, plant.t))}s"
+                m.hex = 0x9bff30
+                m.bar = num.clamp(plant.t / 40.0, 0.0, 1.0)
+                if plant.t < 20.0 {
+                    m.rank = 2
+                    m.hex = 0xffe23a
+                }
+            } else if hot {
+                if m.d < 6.0 { m.words = "!! ON IT" } else { m.words = "!! ${num.round(m.d)}m" }
+            } else if m.d < 6.0 {
+                m.words = "SPRAY IT"
+            } else {
+                m.words = "${num.round(m.d)}m"
+            }
+            list.add_raw(l, m as ptr)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < sortie.civ_count(s) {
+        c = sortie.civ_at(s, k)
+        if !c.done {
+            m = heap.new(Mark)
+            m.x = c.x
+            m.y = c.y + 5.0
+            m.z = c.z
+            m.d = sortie.dist_to(s, c.x, c.z)
+            m.hex = 0x6ff0ff
+            m.rank = 1
+            m.bar = c.prog
+            m.words = "RESCUE ${num.round(m.d)}m"
+            if c.prog > 0.01 { m.words = "${num.round(c.prog * 100.0)}% ${num.round(m.d)}m" }
+            list.add_raw(l, m as ptr)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.drones) {
+        d = sortie.drone_at(s, k)
+        if !d.dead {
+            m = heap.new(Mark)
+            m.x = d.x
+            m.y = d.y + 3.0
+            m.z = d.z
+            m.d = sortie.dist_to(s, d.x, d.z)
+            m.hex = 0xff3050
+            m.rank = 1
+            if m.d < 30.0 { m.rank = 2 }
+            m.bar = -1.0
+            m.words = "DRONE ${num.round(m.d)}m"
+            if m.d < 16.0 { m.words = "!! DRONE ${num.round(m.d)}m" }
+            list.add_raw(l, m as ptr)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(s.ships) {
+        p = sortie.ship_at(s, k)
+        if !p.dead {
+            m = heap.new(Mark)
+            m.x = p.x
+            m.y = p.y + 5.0
+            m.z = p.z
+            m.d = sortie.dist_to(s, p.x, p.z)
+            m.hex = 0xffb060
+            if p.life < 20.0 { m.hex = 0xff5a3c }
+            m.rank = 3
+            m.bar = 1.0 - p.hp
+            m.words = "AIRSHIP ${num.ceil_int(p.life)}s · ${num.round(m.d)}m"
+            list.add_raw(l, m as ptr)
+        }
+        k = k + 1
+    }
+    if s.tank < 55.0 && !s.tender_near {
+        m = heap.new(Mark)
+        m.x = s.tender_x
+        m.y = 6.0
+        m.z = s.tender_z
+        m.d = sortie.dist_to(s, s.tender_x, s.tender_z)
+        m.hex = 0x66c8ff
+        m.rank = 1
+        m.bar = -1.0
+        m.words = "TENDER ${num.round(m.d)}m"
+        list.add_raw(l, m as ptr)
+    }
+    // the airship, then the critical, then by distance
+    n = list.size(l)
+    i = 1
+    while i < n {
+        j = i
+        while j > 0 && before(list.get_raw(l, j) as *Mark, list.get_raw(l, j - 1) as *Mark) {
+            tmp = list.get_raw(l, j)
+            list.set(l, j, list.get_raw(l, j - 1))
+            list.set(l, j - 1, tmp)
+            j = j - 1
+        }
+        i = i + 1
+    }
+    w = sc.w
+    h = sc.h
+    plain = 0
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            k = 0
+            shown = 0
+            while k < n && shown < 9 {
+                m = list.get_raw(l, k) as *Mark
+                take = true
+                if m.rank == 0 {
+                    plain = plain + 1
+                    if plain > 3 { take = false }
+                    if take { m.words = "${plain} · ${m.words}" }
+                }
+                if take {
+                    at = core.camera_world_to_screen(cam, core.vec3(m.x, m.y, m.z), w as int, h as int)
+                    px = at.x
+                    py = at.y
+                    off = false
+                    if at.w <= 0.001 {
+                        // behind: flipped to the bottom edge
+                        px = w - at.x
+                        py = h - 120.0
+                        off = true
+                    }
+                    if px < 120.0 || px > w - 120.0 || py < 140.0 || py > h - 130.0 { off = true }
+                    px = num.clamp(px, 240.0, w - 120.0)
+                    if py < 160.0 && px > w - 280.0 { py = 160.0 }
+                    py = num.clamp(py, 140.0, h - 130.0)
+                    if !(m.rank != 3 && m.d < 30.0 && !off && fabs(px - w * 0.5) < 90.0 && fabs(py - h * 0.5) < 90.0) {
+                        a = 0.9
+                        if s.smoke_veil > 0.0 { a = 0.9 * (1.0 - 0.72 * s.smoke_veil) }
+                        polygon() {
+                            point(px, py - 8.0)
+                            point(px + 7.0, py)
+                            point(px, py + 8.0)
+                            point(px - 7.0, py)
+                            fill(hexa(m.hex, a))
+                        }
+                        text(px, py + 12.0, 13.0, m.words) { centre() colour(hexa(m.hex, a)) outline(1.5, hud.rgba(0.0, 0.0, 0.0, 0.7 * a)) }
+                        if m.bar >= 0.0 {
+                            panel(px - 26.0, py + 30.0, 52.0, 4.0) { fill(hud.rgba(1.0, 1.0, 1.0, 0.18)) }
+                            panel(px - 26.0, py + 30.0, 52.0 * num.clamp(m.bar, 0.0, 1.0), 4.0) { fill(hexa(m.hex, a)) }
+                        }
+                        shown = shown + 1
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    k = 0
+    while k < n {
+        heap.free(list.get_raw(l, k) as *Mark)
+        k = k + 1
+    }
+    list.free(l)
+}
+
+before(a: *Mark, b: *Mark) -> bool {
+    if a.rank != b.rank && (a.rank >= 2 || b.rank >= 2) { return a.rank > b.rank }
+    return a.d < b.d
+}

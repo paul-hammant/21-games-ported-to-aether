@@ -1,0 +1,350 @@
+// firehawk.screens: the title (FIREHAWK over the attract orbit round a
+// burning tower, TAKE OFF and WATCH AUTOPILOT), the mission select (23
+// cards: what is new as chips, the stars or the lock, the counts, the best;
+// the livery bar under them, bought with stars), the pause card, and the
+// end card (CITY SAVED with the rank and the stars, the score against the
+// best, the rows, the bonus objectives, a livery unlocked; MISSION FAILED
+// with its reason; FIREFIGHTER DOWN), drawn with ae3d.hudvg. The keys are
+// firehawk.view's.
+//
+//     screens.title(e, t)
+//     screens.select(e, lb, sel, skin, t)
+//     screens.pause(e)
+//     screens.end_card(e, s, lb, unlocked, t)
+
+import std.list
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.hud
+import ae3d.hudvg
+import kit.chrome
+import kit.chrome (KitScreen)
+import kit.num
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Bonus, Fire)
+import firehawk.logbook
+import firehawk.logbook (Logbook)
+import firehawk.heli
+
+extern sin(x: float) -> float
+
+const COLS = 6
+
+hexa(hex: int, a: float) -> Vec4 {
+    return hud.rgba(((hex >> 16) & 255) as float / 255.0, ((hex >> 8) & 255) as float / 255.0, (hex & 255) as float / 255.0, a)
+}
+
+plate() -> Vec4 { return hud.rgba(0.04, 0.055, 0.09, 0.82) }
+ink() -> Vec4 { return hexa(0xffe9c8, 1.0) }
+dim() -> Vec4 { return hexa(0x8fa2c4, 1.0) }
+gold() -> Vec4 { return hexa(0xffcf4d, 1.0) }
+warm() -> Vec4 { return hexa(0xff8a3c, 1.0) }
+
+stars_words(n: int) -> string {
+    s = ""
+    k = 0
+    while k < 3 {
+        if k < n { s = "${s}*" } else { s = "${s}-" }
+        k = k + 1
+    }
+    return s
+}
+
+// A button: a lit pill with its key.
+button(_ctx: ptr, x: float, y: float, w: float, words: string, lit: bool) {
+    hudvg.panel(_ctx, x, y, w, 44.0) {
+        radius(22.0)
+        if lit { fill(hexa(0xd8502a, 0.95)) } else { fill(hud.rgba(1.0, 1.0, 1.0, 0.10)) }
+        stroke(1.5, hexa(0xffb070, 0.6))
+        text(w * 0.5, 13.0, 17.0, words) { centre() colour(ink()) }
+    }
+}
+
+title(e: *Engine, t: float) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    sw = sc.w
+    sh = sc.h
+    pulse = 0.75 + 0.25 * sin(t * 3.0)
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                radial(hud.rgba(0.0, 0.0, 0.02, 0.55))
+            }
+            text(sw * 0.64, sh * 0.16 - 26.0, 15.0, "CITY FIRE & RESCUE · UNIT 07") { centre() colour(hexa(0xffb070, 0.9)) }
+            text(sw * 0.64, sh * 0.16 + 22.0, 86.0, "FIREHAWK") { centre() colour(hexa(0xffe2b0, 1.0)) outline(4.0, hexa(0x5a1404, 0.8)) }
+            text(sw * 0.64, sh * 0.16 + 118.0, 17.0, "The city is burning. Douse every blaze before three buildings come down.") { centre() colour(ink()) outline(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+            panel(sw * 0.64 - 230.0, sh * 0.16 + 152.0, 460.0, 156.0) {
+                radius(12.0)
+                fill(plate())
+                stroke(1.0, hexa(0xffb070, 0.25))
+                text(20.0, 16.0, 15.0, "W / S") { colour(gold()) }
+                text(170.0, 16.0, 15.0, "fly forward / back") { colour(ink()) }
+                text(20.0, 40.0, 15.0, "A / D") { colour(gold()) }
+                text(170.0, 40.0, 15.0, "turn") { colour(ink()) }
+                text(20.0, 64.0, 15.0, "SPACE / SHIFT") { colour(gold()) }
+                text(170.0, 64.0, 15.0, "climb / sink") { colour(ink()) }
+                text(20.0, 88.0, 15.0, "F (or mouse)") { colour(gold()) }
+                text(170.0, 88.0, 15.0, "spray water: hover over a blaze") { colour(ink()) }
+                text(20.0, 112.0, 15.0, "G  bucket drop      Q  overdrive      ESC  pause") { colour(gold()) }
+            }
+            button(sw * 0.64 - 230.0, sh * 0.16 + 326.0, 220.0, "TAKE OFF  [ENTER]", true)
+            button(sw * 0.64 + 10.0, sh * 0.16 + 326.0, 220.0, "WATCH AUTOPILOT  [A]", false)
+            text(sw * 0.64, sh - 40.0, 14.0, "22 missions + endless night siege · 3 stars each · charge OVERDRIVE [Q] for 8s of supercharged water") { centre() colour(hexa(0xc8d2e6, pulse)) outline(1.5, hud.rgba(0.0, 0.0, 0.0, 0.6)) }
+        }
+    }
+}
+
+// The mission select: the cards, the livery bar, the stars.
+select(e: *Engine, lb: *Logbook, sel: int, skin: int, t: float) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    sw = sc.w
+    sh = sc.h
+    n = missions.count()
+    cw = 192.0
+    ch = 112.0
+    gap = 10.0
+    gx = (sw - (COLS as float) * cw - ((COLS - 1) as float) * gap) * 0.5
+    gy = 92.0
+    total = logbook.total(lb)
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            panel(0.0, 0.0, sw, sh) { fill(hud.rgba(0.02, 0.025, 0.05, 0.62)) }
+            text(sw * 0.5, 24.0, 30.0, "SELECT MISSION") { centre() colour(hexa(0xffe2b0, 1.0)) outline(2.0, hexa(0x5a1404, 0.7)) }
+            text(sw * 0.5, 62.0, 14.0, "${total} / ${n * 3} stars collected") { centre() colour(dim()) }
+            i = 0
+            while i < n {
+                m = missions.at(i)
+                open = logbook.unlocked(lb, i)
+                cx = gx + ((i % COLS) as float) * (cw + gap)
+                cy = gy + ((i / COLS) as float) * (ch + gap)
+                st = logbook.stars(lb, i)
+                bs = logbook.best(lb, i)
+                lit = i == sel
+                head = "MISSION ${i + 1}"
+                if m.endless { head = "BONUS MODE" }
+                chips = missions.chips(m)
+                cline = ""
+                k = 0
+                while k < list.size(chips) && k < 2 {
+                    w, _e = list.get_string(chips, k)
+                    if cline == "" { cline = w } else { cline = "${cline} · ${w}" }
+                    k = k + 1
+                }
+                if list.size(chips) > 2 { cline = "${cline} +${list.size(chips) - 2}" }
+                tags = "${m.fires} fires · ${num.round(m.time)}s"
+                if m.endless { tags = "ENDLESS" }
+                if !open { tags = "beat mission ${i} to unlock" }
+                panel(cx, cy, cw, ch) {
+                    radius(10.0)
+                    if lit { fill(hexa(0x3a1a10, 0.92)) } else { fill(plate()) }
+                    if lit { stroke(2.0, hexa(0xffa050, 1.0)) } else { stroke(1.0, hexa(0xffb070, 0.18)) }
+                    text(12.0, 10.0, 13.0, head) { colour(dim()) }
+                    text(12.0, 28.0, 16.0, m.name) {
+                        if open { colour(ink()) } else { colour(hexa(0x8fa2c4, 0.6)) }
+                    }
+                    text(12.0, 50.0, 13.0, cline) { colour(hexa(0xff9a5a, 0.9)) }
+                    if open {
+                        text(12.0, 70.0, 16.0, stars_words(st)) { colour(gold()) }
+                    } else {
+                        text(12.0, 70.0, 14.0, "LOCKED") { colour(hexa(0x8fa2c4, 0.7)) }
+                    }
+                    if open && bs > 0 { text(cw - 12.0, 72.0, 13.0, "BEST ${num.thousands(bs)}") { right() colour(dim()) } }
+                    text(12.0, 90.0, 13.0, tags) { colour(hexa(0xc8d2e6, 0.8)) }
+                }
+                i = i + 1
+            }
+            // the liveries
+            ly = gy + 4.0 * (ch + gap) + 6.0
+            text(gx, ly, 13.0, "HELI LIVERY · EARNED WITH STARS  [L]") { colour(dim()) }
+            k = 0
+            while k < heli.LIVERIES {
+                has = logbook.livery_open(lb, k)
+                lx = gx + 270.0 + (k as float) * 220.0
+                panel(lx, ly - 6.0, 208.0, 30.0) {
+                    radius(15.0)
+                    if k == skin { fill(hexa(0x3a1a10, 0.92)) stroke(2.0, hexa(0xffa050, 1.0)) } else { fill(plate()) }
+                    circle(18.0, 15.0, 7.0) { fill(hexa(heli.livery_a(k), 1.0)) }
+                    circle(32.0, 15.0, 7.0) { fill(hexa(heli.livery_c(k), 1.0)) }
+                    if has {
+                        text(46.0, 8.0, 13.0, heli.livery_name(k)) { colour(ink()) }
+                    } else {
+                        text(46.0, 8.0, 13.0, "${heli.livery_name(k)}  * ${heli.livery_need(k)}") { colour(hexa(0x8fa2c4, 0.7)) }
+                    }
+                }
+                k = k + 1
+            }
+            text(sw * 0.5, sh - 30.0, 14.0, "ARROWS pick · ENTER fly · L livery · ESC back") { centre() colour(dim()) }
+        }
+    }
+}
+
+pause(e: *Engine) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            panel(0.0, 0.0, sc.w, sc.h) { fill(hud.rgba(0.0, 0.0, 0.03, 0.55)) }
+            text(sc.w * 0.5, sc.h * 0.38, 54.0, "PAUSED") { centre() colour(ink()) outline(3.0, hexa(0x5a1404, 0.7)) }
+            text(sc.w * 0.5, sc.h * 0.38 + 70.0, 15.0, "W/S fly · A/D turn · SPACE/SHIFT up-down · F spray · G bucket drop · Q overdrive · R restart · M mute") { centre() colour(dim()) }
+            text(sc.w * 0.5, sc.h * 0.38 + 96.0, 15.0, "press ESC to resume") { centre() colour(gold()) }
+        }
+    }
+}
+
+struct Row {
+    k: string
+    v: string
+    tone: int               // 0 plain, 1 good, 2 bad
+}
+
+add_row(l: ptr, k: string, v: string, tone: int) {
+    r = heap.new(Row)
+    r.k = k
+    r.v = v
+    r.tone = tone
+    list.add_raw(l, r as ptr)
+}
+
+// The end card over the after-action orbit.
+end_card(e: *Engine, s: *Sortie, lb: *Logbook, bought: int, new_best: bool, prev_best: int, t: float) {
+    sc = chrome.screen(e)
+    ui = sc.ui as *Hud
+    sw = sc.w
+    sh = sc.h
+    m = sortie.mission(s)
+    won = sortie.won(s)
+    out = 0
+    tot = sortie.fire_count(s)
+    k = 0
+    while k < tot {
+        if sortie.fire_at(s, k).out && !sortie.fire_at(s, k).lost { out = out + 1 }
+        k = k + 1
+    }
+    resc = sortie.civ_count(s) - sortie.civs_left(s)
+    rows = list.new()
+    head = "MISSION FAILED"
+    if s.endless { head = "SIEGE OVERRUN" }
+    if s.result == sortie.DOWNED { head = "FIREFIGHTER DOWN" }
+    if won {
+        head = "CITY SAVED!"
+        if s.endless { head = "SIEGE HELD!" }
+    }
+    add_row(rows, "FIRES DOUSED", "${out} / ${tot}", 0)
+    if sortie.civ_count(s) > 0 {
+        tone = 0
+        if resc == sortie.civ_count(s) { tone = 1 }
+        add_row(rows, "CIVILIANS RESCUED", "${resc} / ${sortie.civ_count(s)}", tone)
+    }
+    bt = 0
+    if s.lives == 3 { bt = 1 }
+    add_row(rows, "BUILDINGS SAVED", "${s.lives} / 3", bt)
+    ht = 0
+    if s.hull == 3 { ht = 1 }
+    add_row(rows, "AIRFRAME", "${s.hull} / 3", ht)
+    bc = s.combo_max
+    if bc < 1 { bc = 1 }
+    add_row(rows, "BEST COMBO", "x${bc}", 0)
+    if !s.endless { add_row(rows, "TIME LEFT", "${num.ceil_int(num.most(0.0, s.time_left))}s", 0) }
+    if s.endless { add_row(rows, "WAVES SURVIVED", "${s.wave}", 0) }
+    if s.surge_count > 0 { add_row(rows, "FIRE SURGES HANDLED", "${s.surge_count}", 0) }
+    if won {
+        add_row(rows, "TIME BONUS", "+${s.time_bonus}", 0)
+        add_row(rows, "SURVIVOR BONUS", "+${s.survivor_bonus}", 0)
+        if s.bonus_pts > 0 { add_row(rows, "BONUS OBJECTIVES (${sortie.bonus_done(s)}/${list.size(s.bonus)})", "+${s.bonus_pts}", 1) }
+    } else {
+        add_row(rows, "BONUS OBJECTIVES", "${sortie.bonus_done(s)} / ${list.size(s.bonus)}", 0)
+    }
+    nb = list.size(s.bonus)
+    if !won { nb = 0 }
+    h = 150.0 + (list.size(rows) as float) * 24.0 + (nb as float) * 21.0 + 70.0
+    if bought >= 0 { h = h + 40.0 }
+    if !won { h = h + 30.0 }
+    x0 = sw * 0.5 - 250.0
+    y0 = sh * 0.5 - h * 0.5
+    if y0 < 20.0 { y0 = 20.0 }
+    hudvg.draw(ui) {
+        group() {
+            scale(sc.k, sc.k)
+            panel(0.0, 0.0, sw, sh) {
+                fill(hud.rgba(0.0, 0.0, 0.0, 0.0))
+                radial(hud.rgba(0.0, 0.0, 0.03, 0.55))
+            }
+            panel(x0, y0, 500.0, h) {
+                radius(14.0)
+                fill(plate())
+                stroke(1.0, hexa(0xffb070, 0.28))
+                if won {
+                    text(220.0, 18.0, 36.0, head) { centre() colour(hexa(0xffe2b0, 1.0)) outline(2.0, hexa(0x5a1404, 0.7)) }
+                    panel(410.0, 14.0, 46.0, 46.0) {
+                        radius(23.0)
+                        fill(hexa(0xffcf4d, 1.0))
+                        text(23.0, 9.0, 26.0, s.rank) { centre() colour(hexa(0x2a1406, 1.0)) }
+                    }
+                    text(250.0, 66.0, 30.0, stars_words(s.stars)) { centre() colour(gold()) }
+                } else {
+                    text(250.0, 18.0, 36.0, head) { centre() colour(hexa(0xff7a5a, 1.0)) outline(2.0, hexa(0x200404, 0.7)) }
+                    text(250.0, 66.0, 13.0, "NO RATING EARNED · BEAT THIS MISSION TO UNLOCK THE NEXT") { centre() colour(dim()) }
+                }
+                text(250.0, 102.0, 20.0, "SCORE ${num.thousands(s.score)}") { centre() colour(ink()) }
+                if won && new_best { text(250.0, 128.0, 14.0, "NEW BEST!") { centre() colour(gold()) } }
+                if won && !new_best { text(250.0, 128.0, 13.0, "best ${num.thousands(prev_best)}") { centre() colour(dim()) } }
+                y = 150.0
+                if !won {
+                    text(250.0, y, 13.0, s.reason) { centre() colour(hexa(0xffb09a, 1.0)) }
+                    y = y + 30.0
+                }
+                k2 = 0
+                while k2 < list.size(rows) {
+                    r = list.get_raw(rows, k2) as *Row
+                    text(30.0, y, 14.0, r.k) { colour(dim()) }
+                    text(470.0, y - 1.0, 15.0, r.v) {
+                        right()
+                        if r.tone == 1 { colour(hexa(0x8ff0a0, 1.0)) } else if r.tone == 2 { colour(hexa(0xff7a5a, 1.0)) } else { colour(ink()) }
+                    }
+                    y = y + 24.0
+                    k2 = k2 + 1
+                }
+                if nb > 0 {
+                    text(30.0, y + 4.0, 13.0, "BONUS OBJECTIVES") { colour(warm()) }
+                    y = y + 26.0
+                    k2 = 0
+                    while k2 < list.size(s.bonus) {
+                        b = sortie.bonus_at(s, k2)
+                        if b.done {
+                            text(30.0, y, 13.0, "* ${b.full} · +${b.pts}") { colour(gold()) }
+                        } else {
+                            text(30.0, y, 13.0, "- ${b.full}") { colour(dim()) }
+                        }
+                        y = y + 21.0
+                        k2 = k2 + 1
+                    }
+                }
+                if bought >= 0 {
+                    panel(30.0, y + 4.0, 440.0, 30.0) {
+                        radius(8.0)
+                        stroke(1.0, hexa(0xffb454, 0.5))
+                        text(14.0, 8.0, 14.0, "NEW LIVERY UNLOCKED") { colour(hexa(0xffb454, 1.0)) }
+                        text(426.0, 7.0, 15.0, heli.livery_name(bought)) { right() colour(ink()) }
+                    }
+                    y = y + 40.0
+                }
+                text(250.0, y + 20.0, 14.0, "R retry · N next mission · ESC menu") { centre() colour(gold()) }
+            }
+        }
+    }
+    k = 0
+    while k < list.size(rows) {
+        heap.free(list.get_raw(rows, k) as *Row)
+        k = k + 1
+    }
+    list.free(rows)
+}

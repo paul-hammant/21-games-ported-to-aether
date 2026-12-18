@@ -41,6 +41,13 @@ import firehawk.props (Props)
 import firehawk.debug
 import firehawk.demos
 import firehawk.demos (DemoPlan)
+import firehawk.panels
+import firehawk.panels (Panels)
+import firehawk.screens
+import firehawk.logbook
+import firehawk.logbook (Logbook)
+import kit.chrome
+import kit.chrome (KitChrome)
 
 extern sin(x: float) -> float
 extern cos(x: float) -> float
@@ -76,6 +83,16 @@ struct View {
     end_z: float
     hero: int               // the attract shot's blaze
     shake_x: float
+    panels: ptr             // *Panels
+    chrome: ptr             // *KitChrome
+    log_book: ptr           // *Logbook
+    sel: int                // the select's card
+    skin: int
+    bought: int             // the livery the last win bought, -1
+    new_best: bool
+    prev_best: int
+    recorded: bool          // the end has been written to the logbook
+    hud_on: bool
 }
 
 view(e: *Engine) -> *View {
@@ -95,6 +112,12 @@ view(e: *Engine) -> *View {
     v.flames = flamefx.flamefx_new(e) as ptr
     v.fx = fx.fx_new(e) as ptr
     v.props = props.props_new(e) as ptr
+    v.panels = panels.panels_new() as ptr
+    v.chrome = chrome.new() as ptr
+    v.log_book = logbook.open() as ptr
+    v.skin = logbook.skin(v.log_book as *Logbook)
+    v.bought = -1
+    v.hud_on = core.env_int("FIREHAWK_HUD", 1) != 0
     v.log = debug.on("FIREHAWK_LOG")
     v.bot = debug.on("FIREHAWK_BOT")
     v.fast = core.env_int("FIREHAWK_FAST", 1)
@@ -104,7 +127,9 @@ view(e: *Engine) -> *View {
         v.plan = demos.plan(dn) as ptr
         println("firehawk demo ${dn}: ${(v.plan as *DemoPlan).words}")
     }
-    heli.livery(v.heli as *Heli, core.env_int("FIREHAWK_SKIN", 0))
+    sk = core.env_int("FIREHAWK_SKIN", -1)
+    if sk >= 0 { v.skin = sk }
+    heli.livery(v.heli as *Heli, v.skin)
     level = core.env_int("FIREHAWK_LEVEL", 0)
     if level > 0 {
         launch(v, level - 1)
@@ -117,7 +142,67 @@ view(e: *Engine) -> *View {
         v.screen = TITLE
         v.hero = hottest(s)
     }
+    screen_name = debug.text("FIREHAWK_SCREEN")
+    if screen_name == "select" { v.screen = SELECT }
+    if screen_name == "pause" && v.screen == FLY { tick.toggle_pause(sortie_of(v)) }
+    if screen_name == "win" && v.screen == FLY {
+        s = sortie_of(v)
+        k = 0
+        while k < sortie.fire_count(s) {
+            f = sortie.fire_at(s, k)
+            if !f.out { sortie.douse(s, f) }
+            k = k + 1
+        }
+        k = 0
+        while k < sortie.civ_count(s) {
+            sortie.civ_at(s, k).done = true
+            k = k + 1
+        }
+        sortie.check_win(s)
+        ended(v)
+    }
+    if screen_name == "lose" && v.screen == FLY {
+        s = sortie_of(v)
+        k = 0
+        while k < 3 && s.state == sortie.PLAY {
+            f = first_live(s)
+            if f != null { sortie.burns(s, f, true) }
+            k = k + 1
+        }
+        ended(v)
+    }
+    if screen_name == "down" && v.screen == FLY {
+        s = sortie_of(v)
+        sortie.damage(s, 3)
+        ended(v)
+    }
     return v
+}
+
+first_live(s: *Sortie) -> *Fire {
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out && f.kind == sortie.ROOF { return f }
+        k = k + 1
+    }
+    return null
+}
+
+// The sortie just ended: the after-action orbit from here, the logbook.
+ended(v: *View) {
+    s = sortie_of(v)
+    v.end_x = s.x
+    v.end_y = s.y
+    v.end_z = s.z
+    (v.lens as *Lens).blend = 0.0
+    if v.recorded { return }
+    v.recorded = true
+    lb = v.log_book as *Logbook
+    v.prev_best = logbook.best(lb, s.level)
+    v.new_best = s.score > v.prev_best
+    v.bought = -1
+    if sortie.won(s) { v.bought = logbook.won(lb, s) } else if s.endless { logbook.lost(lb, s) }
 }
 
 sortie_of(v: *View) -> *Sortie { return v.s as *Sortie }
@@ -146,6 +231,7 @@ bind(keys: *Input) {
     input.bind_key(keys, "fh_mute", platform.KEY_M)
     input.bind_key(keys, "fh_enter", platform.KEY_ENTER)
     input.bind_key(keys, "fh_next", platform.KEY_N)
+    input.bind_key(keys, "fh_livery", platform.KEY_L)
 }
 
 hottest(s: *Sortie) -> int {
@@ -183,6 +269,9 @@ launch(v: *View, i: int) {
     }
     v.screen = FLY
     v.play_t = 0.0
+    v.recorded = false
+    (v.panels as *Panels).brief_t = 5.0
+    chrome.reset(v.chrome as *KitChrome)
     lens.snap(v.lens as *Lens, s)
     (v.lens as *Lens).blend = 0.0
     flamefx.clear(v.flames as *FlameFx)
@@ -220,11 +309,21 @@ frame(v: *View, e: *Engine, dt0: float) {
 step(v: *View, keys: *Input, dt: float) {
     s = sortie_of(v)
     st = v.st as *Sticks
-    if v.screen != FLY {
-        tick.release(st)
+    tick.release(st)
+    if v.screen == TITLE {
+        if input.pressed(keys, "fh_enter") || input.pressed(keys, "fh_up") {
+            v.screen = SELECT
+            v.sel = 0
+        } else if input.pressed(keys, "fh_left") {
+            v.bot = true
+            launch(v, 0)
+        }
         return
     }
-    tick.release(st)
+    if v.screen == SELECT {
+        menu_keys(v, keys)
+        return
+    }
     if s.state == sortie.PLAY {
         v.play_t = v.play_t + dt
         sticks_from_keys(st, keys)
@@ -244,17 +343,50 @@ step(v: *View, keys: *Input, dt: float) {
             launch(v, s.level)
             return
         }
+        // a person touching the stick takes it back from the autopilot
+        if v.bot && v.plan == null && (input.held(keys, "fh_fwd") || input.held(keys, "fh_spray") || input.held(keys, "fh_left") || input.held(keys, "fh_right")) { v.bot = false }
         sdt = juice.scaled(sortie.fx(s), dt)
         tick.frame(s, st, sdt)
-        if s.state == sortie.END {
-            v.end_x = s.x
-            v.end_y = s.y
-            v.end_z = s.z
-            (v.lens as *Lens).blend = 0.0
-        }
+        if s.state == sortie.END { ended(v) }
     } else if s.state == sortie.PAUSE {
         if input.pressed(keys, "fh_esc") { tick.toggle_pause(s) }
         if input.pressed(keys, "fh_retry") { launch(v, s.level) }
+    } else if s.state == sortie.END {
+        if input.pressed(keys, "fh_retry") { launch(v, s.level) }
+        if input.pressed(keys, "fh_next") && sortie.won(s) && s.level + 1 < missions.count() { launch(v, s.level + 1) }
+        if input.pressed(keys, "fh_esc") {
+            v.screen = SELECT
+            v.sel = s.level
+        }
+    }
+}
+
+// The select's keys: arrows move between cards, Enter flies an open one,
+// L tries the next livery that is earned, Escape goes back to the title.
+menu_keys(v: *View, keys: *Input) {
+    n = missions.count()
+    lb = v.log_book as *Logbook
+    if input.pressed(keys, "fh_right") || input.pressed(keys, "fh_back") && false { v.sel = (v.sel + 1) % n }
+    if input.pressed(keys, "fh_left") { v.sel = (v.sel + n - 1) % n }
+    if input.pressed(keys, "fh_fwd") && v.sel >= 6 { v.sel = v.sel - 6 }
+    if input.pressed(keys, "fh_back") && v.sel + 6 < n { v.sel = v.sel + 6 }
+    if input.pressed(keys, "fh_livery") {
+        k = 1
+        while k <= heli.LIVERIES {
+            c = (v.skin + k) % heli.LIVERIES
+            if logbook.livery_open(lb, c) {
+                v.skin = c
+                k = heli.LIVERIES + 1
+            }
+            k = k + 1
+        }
+        heli.livery(v.heli as *Heli, v.skin)
+        logbook.set_skin(lb, v.skin)
+    }
+    if input.pressed(keys, "fh_esc") { v.screen = TITLE }
+    if (input.pressed(keys, "fh_enter") || input.pressed(keys, "fh_up")) && logbook.unlocked(lb, v.sel) {
+        v.bot = false
+        launch(v, v.sel)
     }
 }
 
@@ -335,7 +467,36 @@ draw(v: *View, e: *Engine, dt: float) {
     core.camera_set_fov(cam, l.fov)
     core.camera_set_roll(cam, l.roll)
     if v.log { log_frame(v, j) }
+    hud_and_screens(v, e, j, dt)
     juice.clear(j)
+}
+
+hud_and_screens(v: *View, e: *Engine, j: *KitJuice, dt: float) {
+    s = sortie_of(v)
+    ch = v.chrome as *KitChrome
+    pn = v.panels as *Panels
+    chrome.hear(ch, j)
+    chrome.step(ch, dt)
+    if !v.hud_on { return }
+    if v.screen == TITLE {
+        screens.title(e, v.t)
+        return
+    }
+    if v.screen == SELECT {
+        screens.select(e, v.log_book as *Logbook, v.sel, v.skin, v.t)
+        return
+    }
+    if s.state == sortie.PLAY || s.state == sortie.PAUSE {
+        if s.state == sortie.PLAY && pn.brief_t > 0.0 { pn.brief_t = pn.brief_t - dt }
+        pn.bot = v.bot || (v.plan != null && demos.bot_on(v.plan as *DemoPlan, v.play_t))
+        panels.draw(pn, e, s, v.t)
+        chrome.overlays(ch, e)
+        if s.state == sortie.PAUSE { screens.pause(e) }
+        return
+    }
+    if s.state == sortie.END {
+        screens.end_card(e, s, v.log_book as *Logbook, v.bought, v.new_best, v.prev_best, v.t)
+    }
 }
 
 log_frame(v: *View, j: *KitJuice) {
