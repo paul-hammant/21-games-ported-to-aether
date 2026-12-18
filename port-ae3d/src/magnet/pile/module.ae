@@ -61,6 +61,7 @@ struct Pile {
     table: ptr                  // list (a kind) of list of *Part
     objects: ptr                // list of *GameObject, a body each
     live: ptr                   // int[MOST_ITEMS]: 1 while the body is in the world
+    made: ptr                   // int[MOST_ITEMS]: 1 + the kind its body was made for, 0 none
     shown: ptr                  // int[MOST_ITEMS + BED_SLOTS]: 1 while its solids are placed
     quats: ptr                  // float[4 * MOST_ITEMS]
     still: ptr                  // float[MOST_ITEMS]: seconds slow
@@ -218,6 +219,7 @@ build(e: *Engine) -> *Pile {
     }
     p.objects = list.new()
     p.live = calloc(run.MOST_ITEMS, 4)
+    p.made = calloc(run.MOST_ITEMS, 4)
     p.shown = calloc(run.MOST_ITEMS + run.BED_SLOTS + 28, 4)
     p.quats = calloc(run.MOST_ITEMS * 4, 8)
     p.still = calloc(run.MOST_ITEMS, 8)
@@ -286,19 +288,55 @@ stand_boxes(p: *Pile, r: *Run) {
     }
 }
 
-// A body for piece k, made when the piece first needs one.
-body_of(p: *Pile, k: int, it: *Item) -> *GameObject {
+// An object for piece k, made when the piece first needs one.
+object_of(p: *Pile, k: int) -> *GameObject {
     while list.size(p.objects) <= k {
         n = list.size(p.objects)
         o = engine.object(p.e as *Engine, "scrap", null)
         behaviour.object_set_position(o, parked(n))
         list.add_raw(p.objects, o as ptr)
-        if n == k {
-            _rb = physics.rigidbody(o, physics.KINEMATIC)
-            body_for(o, it.kind, 1.45 * it.ws)
-        }
     }
     return list.get_raw(p.objects, k) as *GameObject
+}
+
+// Its body, made for the kind of piece it is now: the last shift's piece in
+// that slot may have been another kind, with another collider.
+body_of(p: *Pile, k: int, it: *Item) -> *GameObject {
+    o = object_of(p, k)
+    made = p.made as int[]
+    if made[k] != it.kind + 1 {
+        if made[k] != 0 { physics.rigidbody_remove(o) }
+        behaviour.object_set_position(o, parked(k))
+        _rb = physics.rigidbody(o, physics.KINEMATIC)
+        body_for(o, it.kind, 1.45 * it.ws)
+        made[k] = it.kind + 1
+        (p.live as int[])[k] = 0
+    }
+    return o
+}
+
+// Every piece's body taken out of the world and its solids put away: a new
+// shift's heaps are another set.
+clear(p: *Pile) {
+    live = p.live as int[]
+    k = 0
+    while k < list.size(p.objects) && k < run.MOST_ITEMS {
+        if live[k] == 1 {
+            live[k] = 0
+            rb = physics.rigidbody_of(list.get_raw(p.objects, k) as *GameObject)
+            if rb != null {
+                physics.rigidbody_set_kind(rb, physics.KINEMATIC)
+                physics.rigidbody_place(rb, parked(k), core.quat_ident())
+            }
+        }
+        hide_slots(p, k)
+        k = k + 1
+    }
+    s = 0
+    while s < run.BED_SLOTS + 28 {
+        hide_slots(p, run.MOST_ITEMS + s)
+        s = s + 1
+    }
 }
 
 // ── The frame ──────────────────────────────────────────────────────────
