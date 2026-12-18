@@ -1,0 +1,169 @@
+// surf.dome: a beach's sky painted in code as the engine's sky picture (an
+// equirectangular picture, engine_set_sky): the original's sky shader (the
+// horizon's warm band kept thin, the beach's mid blue, its top deepening
+// overhead), its low warm sun with an inner glow and a wide wash, and the
+// horizon's landmasses: a headland beyond the beach and a chain of far islands
+// out to sea, hazed into the horizon. The sun stands where surf.look puts the
+// key light (low over the beach, a little ahead), so the sky, the water's own
+// sun road and the shadows agree.
+//
+//     name = dome.paint(top, mid, horizon, sun_x, sun_y, sun_z, night)
+
+import ae3d.picture
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern pow(x: float, y: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern sqrt(x: float) -> float
+extern exp(x: float) -> float
+extern floor(x: float) -> float
+extern atan2(y: float, x: float) -> float
+
+const W = 1024
+const H = 512
+const PI = 3.14159265
+
+var g_count: int = 0
+
+ch(hex: int, shift: int) -> float { return pow(((hex >> shift) & 255) as float / 255.0, 2.2) }
+
+smooth(a: float, b: float, x: float) -> float {
+    t = (x - a) / (b - a)
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    return t * t * (3.0 - 2.0 * t)
+}
+
+mixf(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+enc(v: float) -> int {
+    c = v
+    if c < 0.0 { c = 0.0 }
+    if c > 1.0 { c = 1.0 }
+    return (pow(c, 1.0 / 2.2) * 255.0 + 0.5) as int
+}
+
+hash(n: float) -> float {
+    x = sin(n * 127.1) * 43758.5453
+    return x - floor(x)
+}
+
+// The landmasses' height over the horizon (a share of the picture's height)
+// at heading `a` (radians, as atan2(z, x)): a headland behind the beach and
+// islands out to sea; 0 where there is open horizon.
+land(a: float) -> float {
+    h = 0.0
+    // the headland, over the beach (-x)
+    aa = a
+    if aa < 0.0 { aa = 0.0 - aa }
+    hd = 1.0 - smooth(0.45, 1.25, PI - aa)
+    h = 0.030 * hd * (0.75 + 0.25 * sin(a * 9.0 + 1.3) + 0.12 * sin(a * 23.0))
+    // three far islands, out to sea (+x)
+    k = 0
+    while k < 3 {
+        c = 0.0 - 0.55 + (k as float) * 0.62
+        w = 0.10 + (k as float) * 0.04
+        q = (a - c) / w
+        isl = exp(0.0 - q * q * 2.0) * (0.010 + 0.004 * (k as float)) * (0.85 + 0.15 * sin(a * 31.0 + (k as float)))
+        if isl > h { h = isl }
+        k = k + 1
+    }
+    return h
+}
+
+// The sky, painted and registered; its name. `top`, `mid` and `hor` are the
+// beach's sky stops (sRGB hex); (sx, sy, sz) the direction toward the sun.
+paint(top: int, mid: int, hor: int, sx: float, sy: float, sz: float, night: bool) -> string {
+    g_count = g_count + 1
+    name = "surf-sky-${g_count}"
+    sl = sqrt(sx * sx + sy * sy + sz * sz)
+    ux = sx / sl
+    uy = sy / sl
+    uz = sz / sl
+    bytes = calloc(W * H, 4)
+    out = bytes as byte[]
+    y = 0
+    while y < H {
+        v = ((y as float) + 0.5) / (H as float)
+        phi = v * PI - PI * 0.5
+        dy = sin(phi)
+        cp = cos(phi)
+        hh = dy * 1.25 + 0.06
+        if hh > 1.0 { hh = 1.0 }
+        if hh < 0.0 - 1.0 { hh = 0.0 - 1.0 }
+        k1 = smooth(0.0 - 0.03, 0.075, hh)
+        k2 = smooth(0.015, 0.26, hh)
+        k3 = smooth(0.20, 0.75, hh)
+        r = mixf(ch(hor, 16), ch(mid, 16), k1)
+        g = mixf(ch(hor, 8), ch(mid, 8), k1)
+        b = mixf(ch(hor, 0), ch(mid, 0), k1)
+        r = mixf(r, ch(top, 16), k2)
+        g = mixf(g, ch(top, 8), k2)
+        b = mixf(b, ch(top, 0), k2)
+        r = mixf(r, ch(top, 16) * 0.80, k3)
+        g = mixf(g, ch(top, 8) * 0.80, k3)
+        b = mixf(b, ch(top, 0) * 0.80, k3)
+        x = 0
+        while x < W {
+            u = ((x as float) + 0.5) / (W as float)
+            th = u * 2.0 * PI - PI
+            dx = cp * cos(th)
+            dz = cp * sin(th)
+            pr = r
+            pg = g
+            pb = b
+            sd = dx * ux + dy * uy + dz * uz
+            if sd < 0.0 { sd = 0.0 }
+            if night {
+                // a moon, cold and small, and stars
+                pr = pr + 0.70 * pow(sd, 2200.0) * 4.0 + 0.20 * pow(sd, 60.0) * 0.20
+                pg = pg + 0.78 * pow(sd, 2200.0) * 4.0 + 0.24 * pow(sd, 60.0) * 0.20
+                pb = pb + 0.95 * pow(sd, 2200.0) * 4.0 + 0.34 * pow(sd, 60.0) * 0.20
+                if v > 0.56 {
+                    n = hash((x as float) * 1.37 + (y as float) * 91.7)
+                    if n > 0.9975 {
+                        s = (n - 0.9975) * 400.0 * smooth(0.56, 0.7, v)
+                        pr = pr + s * 0.7
+                        pg = pg + s * 0.75
+                        pb = pb + s * 0.9
+                    }
+                }
+            } else {
+                disc = pow(sd, 1400.0) * 6.0
+                inner = pow(sd, 40.0) * 0.30
+                wash = pow(sd, 6.0) * 0.055
+                pr = pr + 1.0 * disc + 1.0 * inner + 1.0 * wash
+                pg = pg + 0.86 * disc + 0.80 * inner + 0.74 * wash
+                pb = pb + 0.60 * disc + 0.48 * inner + 0.46 * wash
+            }
+            // the landmasses: dark against the bright band, hazed toward its colour
+            lh = land(th)
+            if lh > 0.0 && v > 0.495 && v < 0.5 + lh {
+                haze = 0.55 + 0.35 * smooth(0.5, 0.5 + lh, v)
+                lr = 0.12
+                lg = 0.20
+                lb = 0.20
+                if night {
+                    lr = 0.02
+                    lg = 0.03
+                    lb = 0.06
+                }
+                pr = mixf(lr, ch(hor, 16), haze)
+                pg = mixf(lg, ch(hor, 8), haze)
+                pb = mixf(lb, ch(hor, 0), haze)
+            }
+            o = (y * W + x) * 4
+            out[o] = enc(pr) as byte
+            out[o + 1] = enc(pg) as byte
+            out[o + 2] = enc(pb) as byte
+            out[o + 3] = 255 as byte
+            x = x + 1
+        }
+        y = y + 1
+    }
+    _r = picture.register_rgba(name, bytes, W, H)
+    free(bytes)
+    return name
+}

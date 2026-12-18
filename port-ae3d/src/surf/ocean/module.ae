@@ -1,0 +1,204 @@
+// surf.ocean: the wave on screen. Two strips laid once and shaped and
+// painted every frame by surf.wavehooks (a lit hook; its Vulkan SPIR-V is
+// surf.wavespirv): the ocean (96 columns across the cross-section, 900 rows
+// down the line from 90 m behind the rider to 3.3 km ahead, dense near him)
+// and the thrown lip over the near field (13 columns round its half circle,
+// 300 rows), drawn see-through. Each frame the hooks are handed the swell's
+// offset, the set's lift, the curl, the barrels and the clock.
+
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.gpu
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaderlib (vec3, vec4, splat3, splat4)
+import kit.look
+import surf.swell
+import surf.wavehooks
+import surf.wavespirv
+
+const NZ = 900
+const NA = 96
+const LZ = 300
+const LC = 13
+const CHUNK = 40
+const GAIN = 1.0
+
+struct Ocean {
+    sea: ptr             // list of *Model: the ocean's chunks
+    lip: ptr             // *Model
+    hooks: ptr           // *LitHooks
+}
+
+vert(mesh: ptr, u: float, z: float) {
+    core.mesh_push_vertex(mesh, core.vec3(u, 0.0, z), u, 0.0, core.vec3(0.0, 1.0, 0.0))
+}
+
+// The ocean's strip in chunks of CHUNK rows: local x is t across the
+// section, local z the row's z. In chunks because Vulkan's cluster cut takes
+// any mesh of 8,192 triangles or more and simplifies it as it was laid, and
+// laid flat it is a plane, which the cut drops to a few triangles before the
+// hook has shaped it (ENGINE_GAPS: surf). A chunk is also culled on its own.
+sea_chunk(first: int, last: int) -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    i = first
+    while i <= last {
+        z = swell.row_z((i as float) / (NZ as float))
+        j = 0
+        while j <= NA {
+            vert(mesh, (j as float) / (NA as float), z)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    rows = last - first
+    i = 0
+    while i < rows {
+        j = 0
+        while j < NA {
+            a = i * (NA + 1) + j
+            core.mesh_push_triangle(mesh, a, a + 1, a + NA + 1)
+            core.mesh_push_triangle(mesh, a + 1, a + NA + 2, a + NA + 1)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    bounds(mesh, swell.row_z((first as float) / (NZ as float)), swell.row_z((last as float) / (NZ as float)))
+    core.model_set_double_sided(m, true)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// Two loose vertices that widen the bounds to where the hook puts the water
+// between z0 and z1.
+bounds(mesh: ptr, z0: float, z1: float) {
+    core.mesh_push_vertex(mesh, core.vec3(-40.0, -5.0, z0 - 2.0), 0.5, 0.0, core.vec3(0.0, 1.0, 0.0))
+    core.mesh_push_vertex(mesh, core.vec3(640.0, 40.0, z1 + 2.0), 0.5, 0.0, core.vec3(0.0, 1.0, 0.0))
+}
+
+// The lip's strip over the near field: u 2..3 round its half circle.
+lip_model() -> *Model {
+    m = core.model_new()
+    mesh = m.mesh
+    i = 0
+    while i <= LZ {
+        z = swell.row_z((i as float) / (LZ as float) * 0.072)
+        j = 0
+        while j < LC {
+            vert(mesh, 2.0 + (j as float) / ((LC - 1) as float), z)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < LZ {
+        j = 0
+        while j < LC - 1 {
+            a = i * LC + j
+            core.mesh_push_triangle(mesh, a, a + 1, a + LC)
+            core.mesh_push_triangle(mesh, a + 1, a + LC + 1, a + LC)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    bounds(mesh, -92.0, 60.0)
+    core.model_set_double_sided(m, true)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+hooks_new() -> *LitHooks {
+    z = splat4(0.0)
+    c = splat3(0.0)
+    return wavehooks.wave(13.0, 0.0, 1.0, 1.0, 0.0, z, z, z, z, z, z, 0.0, 0.0, c, c, c, c, c, c, 0.0, 1.0, GAIN, 0.0)
+}
+
+ocean(e: *Engine) -> *Ocean {
+    o = heap.new(Ocean)
+    h = hooks_new()
+    err = lithooks.hooks_error(h)
+    if err != "" { println("surf: the wave's hooks: ${err}") }
+    o.hooks = h as ptr
+    chunks = list.new()
+    first = 0
+    while first < NZ {
+        last = first + CHUNK
+        if last > NZ { last = NZ }
+        s = sea_chunk(first, last)
+        core.model_set_name(s, "surf ocean")
+        core.model_matte(s, 0.0, 0.0, 0.0)
+        core.model_set_casts_shadow(s, false)
+        _a = lithooks.attach(s, h, wavespirv.surfwave())
+        list.add_raw(chunks, s as ptr)
+        if e != null { engine.engine_add_model(e, s) }
+        first = last
+    }
+    l = lip_model()
+    core.model_set_name(l, "surf lip")
+    core.model_matte(l, 0.0, 0.0, 0.0)
+    core.model_set_casts_shadow(l, false)
+    core.model_set_blend(l, core.BLEND_ALPHA)
+    core.material_set_blend(core.model_material_at(l, 0), core.BLEND_ALPHA)
+    _b = lithooks.attach(l, h, wavespirv.surfwave())
+    o.sea = chunks
+    o.lip = l as ptr
+    if e != null { engine.engine_add_model(e, l) }
+    return o
+}
+
+hooks_of(o: *Ocean) -> *LitHooks { return o.hooks as *LitHooks }
+
+set3(s: ptr, name: string, hex: int) {
+    c = look.colour(hex)
+    _r = gpu.set_vec3(s, name, c.x, c.y, c.z)
+}
+
+// A beach's palette: its deep, mid and shallow water, its sky and its haze
+// (sRGB hex, as the original's table), and how bright its foam is.
+palette(o: *Ocean, deep: int, mid: int, shallow: int, sky: int, haze: int, foam: float) {
+    s = lithooks.surface_of(hooks_of(o))
+    set3(s as ptr, "deep", deep)
+    set3(s as ptr, "mid", mid)
+    set3(s as ptr, "shallow", shallow)
+    set3(s as ptr, "sky", sky)
+    set3(s as ptr, "haze", haze)
+    _g = gpu.set_float(s, "glow", foam)
+    _k = gpu.set_float(s, "gain", GAIN)
+    _p = gpu.set_float(s, "probe", core.env_float("SURF_PROBE", 0.0))
+}
+
+// The direction toward the sun the water's own shading is lit from.
+sun(o: *Ocean, x: float, y: float, z: float) {
+    s = lithooks.surface_of(hooks_of(o))
+    _r = gpu.set_vec3(s, "sun", x, y, z)
+}
+
+// A frame: the beach's wave, the swell's offset, the lift, the curl and the
+// tube's extra, the clock, the metres ridden, the close-out's wall.
+frame(o: *Ocean, height: float, off: float, mul: float, curl: float, base: float, clock: float, scroll: float, wall: float) {
+    hk = hooks_of(o)
+    v = lithooks.vertex_of(hk)
+    s = lithooks.surface_of(hk)
+    _1 = gpu.set_float(v, "height", height)
+    _2 = gpu.set_float(v, "off", off)
+    _3 = gpu.set_float(v, "mul", mul)
+    _4 = gpu.set_float(v, "curl", curl)
+    _5 = gpu.set_float(v, "base", base)
+    _6 = gpu.set_float(v, "clock", clock)
+    _7 = gpu.set_float(v, "scroll", scroll)
+    _8 = gpu.set_float(s, "clock", clock)
+    _9 = gpu.set_float(s, "scroll", scroll)
+    _10 = gpu.set_float(s, "wall", wall)
+}
+
+// Barrel `k` (0 to 5): where it is down the line, how hard it hollows the
+// wave and half its length; strength 0 for none.
+barrel(o: *Ocean, k: int, z: float, strength: float, half: float) {
+    v = lithooks.vertex_of(hooks_of(o))
+    name = "bar${k}"
+    _r = gpu.set_vec4(v, name, z, strength, half, 0.0)
+}

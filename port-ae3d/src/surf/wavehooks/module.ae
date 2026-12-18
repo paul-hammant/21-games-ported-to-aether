@@ -1,0 +1,475 @@
+// surf.wavehooks: the wave, in the scene's lit shaders (ae3d.lithooks,
+// docs/lit-hooks.md). The original drew its ocean and its thrown lip with two
+// ShaderMaterials over a mesh it rebuilt for every beach; here two strips are
+// laid once (surf.sea) and the vertex hook gives every vertex its place in
+// the wave's cross-section (surf.swell's sums: the shore wash, the
+// whitewater slope, the roll over the top, the face, the open sea) at the
+// height the swell has there now, curls the top over the face where a barrel
+// hollows it, and lays the chop on; the surface hook paints it with the
+// original's water: a dark trough, a jade face with sheets of water sliding
+// down it, the white lip, boils of foam on the back, a lagoon and a surf line
+// at the sand, rolling offshore sets with whitecaps, a sun road and the light
+// through the thin lip. All of it is light of its own on a black surface, as
+// the original's shader was (its own sun, its own sheen); the engine's fog
+// and tone curve are laid over it.
+//
+// A vertex says what it is by its uv's u:
+//   0..1   the ocean: t across the cross-section (0 the beach .. 1 far out)
+//   2..3   the thrown lip: 2 at its root .. 3 at its tip
+// Its local z is metres down the line (the rider stands at 0).
+//
+// After a change here run the generator (the engine refuses SPIR-V made for
+// other hooks, and says so):
+//
+//     ae build src/surf/wavespirv_gen.ae --lib src -o build/surf.tmp/wavespirv_gen && ./build/surf.tmp/wavespirv_gen
+
+import ae3d.gpu
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks)
+import ae3d.shaders.lit (HookVertex, HookSurface)
+import ae3d.shaderlib (vec2, vec3, vec4, splat3, splat4, clamp, smoothstep, sin, cos, fract, floor, mix, mix_v3, max, min, float_of,
+                       abs, exp, pow, sqrt, length_v3, normalize, cross, dot, dfdx, dfdy, dfdx_v3, dfdy_v3)
+
+exports (wave, sea_section, sign_of, swell_env, sea_hash, sea_noise, sea_fbm, ripple_h, bar_at, alias_k)
+
+// surf.swell.env, on the device.
+@quotable
+swell_env(z: float) -> float {
+    a = 0.58 * (0.5 + 0.5 * sin(z * 0.0209440 + 0.9))
+    b = 0.42 * (0.5 + 0.5 * sin(z * 0.0436332 + 2.4))
+    return 0.58 + 0.48 * (a + b) * (0.82 + 0.18 * sin(z * 0.0087266 + 0.3))
+}
+
+@quotable
+sea_hash(x: float, y: float) -> float { return fract(sin(x * 127.1 + y * 311.7) * 43758.5453) }
+
+// Value noise, smoothed between the cells.
+@quotable
+sea_noise(x: float, y: float) -> float {
+    ix = floor(x)
+    iy = floor(y)
+    fx = x - ix
+    fy = y - iy
+    ux = fx * fx * (3.0 - 2.0 * fx)
+    uy = fy * fy * (3.0 - 2.0 * fy)
+    a = sea_hash(ix, iy)
+    b = sea_hash(ix + 1.0, iy)
+    c = sea_hash(ix, iy + 1.0)
+    d = sea_hash(ix + 1.0, iy + 1.0)
+    return mix(mix(a, b, ux), mix(c, d, ux), uy)
+}
+
+// Three octaves of it (the original's fbm).
+@quotable
+sea_fbm(x: float, y: float) -> float {
+    v = sea_noise(x, y) * 0.55
+    v = v + sea_noise(x * 2.07 + 11.3, y * 2.07 + 11.3) * 0.275
+    v = v + sea_noise(x * 4.2849 + 34.69, y * 4.2849 + 34.69) * 0.1375
+    return v
+}
+
+// The fine chop running down the face: the ripple normals and the glitter.
+@quotable
+ripple_h(x: float, y: float) -> float {
+    return sin(x * 2.7 + y * 1.15) * 0.42 + sin(x * 1.31 - y * 2.05 + 1.7) * 0.30 + sin((x + y) * 3.9) * 0.14 + sea_fbm(x * 1.35, y * 1.35) * 0.85
+}
+
+// The cross-section at `u` (0 the beach .. 1 far out) of a wave `h` high
+// with a roll of radius `r`: (x, y, the place on the face). surf.swell's
+// section_x, section_y and section_fp, on the device.
+@quotable
+sea_section(u: float, h: float, r: float, lump: float) -> vec3 {
+    if u < 0.020 {
+        a = u / 0.020
+        return vec3(mix(0.0 - 29.0, 0.0 - 21.5, a), 0.14 - 0.08 * a, 0.0 - 1.0)
+    }
+    if u < 0.135 {
+        a = (u - 0.020) / 0.115
+        x = mix(0.0 - 21.5, 0.0 - 15.0 - r * 0.866, pow(a, 0.9))
+        y = mix(0.06, h - r * 1.5, pow(a, 1.45)) + sin(a * 15.0 + lump) * 0.16 * (1.0 - a * 0.5)
+        return vec3(x, y, mix(0.0 - 0.85, 0.0 - 0.42, a))
+    }
+    if u < 0.185 {
+        a = (u - 0.135) / 0.05
+        phi = mix(2.09, 0.0, a)
+        return vec3(0.0 - 15.0 - r * sin(phi), h - r + r * cos(phi), mix(0.62, 1.0, pow(a, 0.8)))
+    }
+    if u < 0.660 {
+        a = (u - 0.185) / 0.475
+        fp = 1.0 - pow(a, 1.12)
+        return vec3(0.0 - 15.0 + pow(1.0 - fp, 1.5) * 14.0, h * pow(fp, 2.15) - 0.15, fp)
+    }
+    a = (u - 0.660) / 0.340
+    return vec3(0.0 - 1.0 + 620.0 * pow(a, 2.6), 0.0 - 0.18 - 0.5 * a, 0.0)
+}
+
+@quotable
+sign_of(v: float) -> float {
+    if v < 0.0 {
+        return 0.0 - 1.0
+    }
+    return 1.0
+}
+
+// How much one barrel (z, strength, half length) hollows the wave at `z`.
+@quotable
+bar_at(z: float, b: vec4) -> float {
+    if b.y <= 0.001 {
+        return 0.0
+    }
+    d = (z - b.x) / max(b.z, 0.001)
+    return b.y * exp(0.0 - d * d * 1.35)
+}
+
+// The original's aliasFade: a stripe faded out where it turns a whole cycle
+// in a pixel and could only strobe. `w` is how far its phase moves a pixel.
+@quotable
+alias_k(w: float) -> float { return 1.0 - smoothstep(0.55, 1.7, abs(w)) }
+
+// The hooks. Vertex: `height` the beach's wave, `off` the swell's offset down
+// the line, `mul` the set's and the section's lift, `curl` how hard the lip
+// throws, `base` the extra curl of a tube ride, `bar0`..`bar5` the barrels
+// (z, strength, half length), `clock` the water's seconds, `scroll` metres
+// ridden. Surface: the beach's `deep`, `mid`, `shallow`, `sky` and `haze`
+// colours (linear), `sun` the direction toward the sun, `wall` how far up the
+// face the close-out's whitewater has climbed, `glow` the foam's brightness
+// (dim at night), `gain` how bright all of it is.
+wave(height: float, off: float, mul: float, curl: float, base: float, bar0: vec4, bar1: vec4, bar2: vec4, bar3: vec4,
+     bar4: vec4, bar5: vec4, clock: float, scroll: float, deep: vec3, mid: vec3, shallow: vec3, sky: vec3, haze: vec3,
+     sun: vec3, wall: float, glow: float, gain: float, probe: float) -> *LitHooks {
+    return lithooks.hooks("surfwave") {
+        vertex() quote | v: HookVertex | {
+            u = v.uv.x
+            z = v.local.z
+            zz = z + off
+            envz = swell_env(zz)
+            h = height * envz * mul
+            bar = bar_at(z, bar0) + bar_at(z, bar1) + bar_at(z, bar2) + bar_at(z, bar3) + bar_at(z, bar4) + bar_at(z, bar5)
+            bar = clamp(bar, 0.0, 1.5)
+            r = clamp(h * 0.30, 1.6, 4.4)
+            px = 0.0
+            py = 0.0
+            fp = 0.0
+            kind = 0.0
+            lipu = 0.0
+            nx = 0.0
+            ny = 1.0
+            if u > 1.5 {
+                // the thrown lip: a thin half circle of water over the face
+                kind = 1.0
+                lipu = clamp(u - 2.0, 0.0, 1.0)
+                brk = swell_env(zz * 1.7 + 2.1)
+                rl = clamp(h * 0.115, 0.75, 1.85) * (0.58 + 0.42 * envz)
+                phi = mix(0.0 - 0.18, 3.33, pow(lipu, 0.92))
+                au = lipu * (0.55 + 0.45 * brk)
+                px = 0.0 - 15.0 + rl * sin(phi) * (0.52 + 0.22 * brk) + min(bar, 1.4) * 0.55 * au
+                py = h - rl * (1.0 - cos(phi)) - rl * 0.05 + min(bar, 1.4) * 0.9 * au * au
+                py = py + sin((z + clock * 7.0) * 0.55 + px * 1.3) * 0.13 * (0.3 + au)
+                fp = 1.0
+                lipu = au
+            } else {
+                q0 = sea_section(u, h, r, zz * 0.3)
+                du = 0.003
+                if u > 0.99 {
+                    du = 0.0 - 0.003
+                }
+                q1 = sea_section(u + du, h, r, zz * 0.3)
+                px = q0.x
+                py = q0.y
+                fp = q0.z
+                tx = (q1.x - q0.x) * sign_of(du)
+                ty = (q1.y - q0.y) * sign_of(du)
+                nx = 0.0 - ty
+                ny = tx
+            }
+            // the lip always throws a little; a barrel throws it over the face
+            if fp > 0.78 {
+                a2 = smoothstep(0.78, 1.0, fp)
+                if kind > 0.5 {
+                    a2 = 1.0
+                }
+                amt = clamp(max(bar * curl, curl * 0.46) + base, 0.0, 1.0) * a2 * a2
+                if amt > 0.001 {
+                    th = 0.0 - amt * 1.05
+                    cy = h * 0.72
+                    dx = px + 15.0
+                    dy = py - cy
+                    c = cos(th)
+                    s = sin(th)
+                    px = 0.0 - 15.0 + dx * c - dy * s
+                    py = cy + dx * s + dy * c
+                    rnx = nx * c - ny * s
+                    ny = nx * s + ny * c
+                    nx = rnx
+                }
+            }
+            // the chop, and the boil rolling on the back of the wave
+            if kind < 0.5 {
+                zc = z + scroll
+                rch = sin(zc * 0.40 + clock * 2.2 + px * 0.14) * 0.10 + sin(zc * 0.17 - clock * 1.5 + px * 0.33) * 0.16
+                rch = rch + sin((px + zc) * 0.075 + clock * 0.85) * 0.14 + sin(zc * 0.83 + px * 0.5 - clock * 3.1) * 0.045
+                fm = 0.35 + 0.65 * smoothstep(0.0 - 0.3, 0.6, fp)
+                backw = smoothstep(0.0 - 0.20, 0.0 - 0.55, fp)
+                boil = sin(zc * 0.62 - clock * 2.4 + px * 0.30) * 0.22 + sin(zc * 0.24 + clock * 1.1 - px * 0.55) * 0.16
+                boil = boil + sin(zc * 1.35 - clock * 3.6) * 0.07
+                py = py + (rch * fm + boil * backw) * (1.0 - 0.55 * clamp(bar, 0.0, 1.0))
+            }
+            if kind < 0.5 {
+                lipu = envz
+            }
+            nl = sqrt(nx * nx + ny * ny) + 0.000001
+            return HookVertex { position: vec3(px, py, z), normal: vec3(nx / nl, ny / nl, 0.0), uv: v.uv, colour: v.colour, paint: v.paint,
+                                local: v.local, origin: v.origin, extras: v.extras, eye: v.eye, time: v.time,
+                                wind: v.wind, data: vec4(vec3(fp, bar, kind), lipu) }
+        }
+        surface() quote | s: HookSurface | {
+            face = s.data.x
+            bar = s.data.y
+            kind = s.data.z
+            wx = s.position.x
+            wz = s.position.z
+            zc = wz + scroll
+            dist = length_v3(s.position - s.eye)
+            nrm = normalize(s.normal)
+            if kind > 0.5 {
+                nrm = normalize(cross(dfdx_v3(s.position), dfdy_v3(s.position)))
+                if nrm.y < 0.0 {
+                    nrm = splat3(0.0) - nrm
+                }
+            }
+            vv = normalize(s.eye - s.position)
+            ll = normalize(sun)
+            back_sun = pow(max(dot(vv, splat3(0.0) - ll), 0.0), 2.0)
+            col = splat3(0.0)
+            alpha = 1.0
+            if kind > 0.5 {
+                // the lip: thrown water, jade at its thick root, white in the plumes
+                lu = s.data.w
+                lace = sea_fbm(wx * 2.6, wz * 0.62 + scroll * 0.62 - clock * 1.9)
+                lace2 = sea_fbm(wx * 7.0, wz * 1.7 + scroll * 1.7 - clock * 3.4)
+                lace3 = sea_fbm(wx * 4.4 - 2.0, wz * 2.6 + scroll * 2.6 - clock * 4.6)
+                a = 0.66 * (0.30 + 0.95 * smoothstep(0.34, 0.72, lace * 0.52 + lace2 * 0.24 + lace3 * 0.24))
+                a = a * (1.0 - smoothstep(0.42, 1.0, lu) * 0.80)
+                a = a * (1.0 - smoothstep(120.0, 300.0, dist)) * smoothstep(5.0, 19.0, dist)
+                alpha = clamp(a, 0.0, 0.92)
+                col = mix_v3(mix_v3(mid * 0.62, deep, 0.42), vec3(0.80, 0.93, 1.0), smoothstep(0.02, 0.40, lu))
+                col = mix_v3(col, splat3(1.0), smoothstep(0.40, 0.95, lu) * 0.45 + smoothstep(0.42, 0.88, lace2) * 0.35)
+                col = col * (0.62 + 0.62 * smoothstep(0.22, 0.80, lace3))
+                under = smoothstep(0.15, 0.0 - 0.55, nrm.y)
+                col = mix_v3(col, mix_v3(mid, deep, 0.45) * 0.72, under * 0.62)
+                hh = normalize(ll + vv)
+                col = col + vec3(1.0, 0.95, 0.82) * pow(max(dot(nrm, hh), 0.0), 110.0) * 1.1
+                col = mix_v3(col, mix_v3(sky, splat3(1.0), 0.5), pow(1.0 - max(dot(nrm, vv), 0.0), 3.0) * 0.42)
+                col = col * glow
+            } else {
+                det = 1.0 - smoothstep(90.0, 420.0, dist)
+                det2 = 1.0 - smoothstep(9.0, 80.0, dist)
+                // ripple normals, faded out where a ripple is smaller than a pixel
+                rx = wx * 1.05
+                rz = zc * 0.55 - clock * 2.2
+                h0 = ripple_h(rx, rz)
+                hx = ripple_h(rx + 0.085, rz)
+                hz = ripple_h(rx, rz + 0.085)
+                rpx = max(abs(dfdx(rx)) + abs(dfdy(rx)), abs(dfdx(rz)) + abs(dfdy(rz)))
+                rip_fade = 1.0 - smoothstep(0.22, 0.85, rpx)
+                ng = nrm
+                nrm = normalize(nrm + vec3(0.0 - (hx - h0), 0.0, 0.0 - (hz - h0)) * ((3.0 * det + 2.2 * det2) * rip_fade))
+                // the water's colour: pale surf at the sand, a jade face, the deep channel
+                col = mix_v3(shallow * 0.74, mid * 0.94, smoothstep(0.0 - 29.0, 0.0 - 13.0, wx))
+                col = mix_v3(col, deep * 0.92, smoothstep(0.0 - 2.0, 38.0, wx))
+                col = mix_v3(col, mix_v3(deep, mid, 0.42) * 0.86, smoothstep(70.0, 400.0, wx))
+                form = smoothstep(0.0, 0.74, face)
+                on_face = smoothstep(0.004, 0.06, face)
+                shelf = 1.0 - smoothstep(3.0, 34.0, wx)
+                col = col * mix(1.0, 0.26 + 0.96 * form, shelf)
+                col = mix_v3(col, mid * 0.42 + deep * 0.34, smoothstep(0.16, 0.92, face) * 0.80)
+                lam = sin(wx * 1.7 - zc * 0.85 + sea_fbm(wx * 0.5, zc * 0.10) * 5.0)
+                col = col * (1.0 + lam * 0.40 * on_face * det)
+                band2 = sin(wx * 0.62 - zc * 0.30 + sea_fbm(wx * 0.22, zc * 0.05) * 6.0)
+                col = col * (1.0 + band2 * 0.30 * on_face)
+                col = col * (1.0 - 0.34 * smoothstep(0.58, 0.88, face) * (1.0 - smoothstep(0.90, 1.0, face)))
+                // flow streaks fixed in the water, so they stream past the rider
+                streak = sea_fbm(wx * 0.55, zc * 0.062 - clock * 0.22)
+                grain = sea_fbm(wx * 1.9 + clock * 0.2, zc * 0.11 - clock * 0.7)
+                f1 = sea_fbm(wx * 0.42 + 1.7, zc * 0.20)
+                f2 = sea_fbm(wx * 1.10 + 9.2, zc * 0.44)
+                flow = smoothstep(0.40, 0.74, f1 * 0.62 + f2 * 0.38)
+                lace = flow * smoothstep(0.02, 0.18, face)
+                col = mix_v3(col, col * 1.52 + vec3(0.010, 0.095, 0.105), lace * 0.30)
+                col = mix_v3(col, col * 0.52, (1.0 - flow) * 0.56 * on_face)
+                xph = zc * 1.15 + wx * 0.42
+                cross2 = sin(wx * 0.42 + zc * 1.15 - clock * 3.1 + grain * 5.0) * alias_k(abs(dfdx(xph)) + abs(dfdy(xph)))
+                col = col * (1.0 + cross2 * 0.085 * (0.30 + 0.70 * det))
+                band = sin(zc * 0.55 + wx * 0.22 + f1 * 4.0)
+                col = col * (1.0 + band * 0.075 * on_face * det)
+                foot_dark = (1.0 - smoothstep(0.02, 0.26, face)) * on_face
+                col = mix_v3(col, deep * 0.55, foot_dark * 0.55)
+                // the foam: the crest, whitewater behind the lip, the close-out's wall, the surf line
+                churn = sea_fbm(wx * 0.62 + 4.0, zc * 0.26)
+                back_t = smoothstep(0.0 - 14.2, 0.0 - 18.5, wx)
+                inside = back_t * smoothstep(0.30, 0.62, churn) * 0.88
+                wall_f = (1.0 - smoothstep(wall - 0.055, wall + 0.012, face)) * on_face
+                sl = 0.0 - 26.8 + sin(zc * 0.045 + clock * 0.5) * 1.5 + streak * 1.4
+                q1 = (wx - sl) / 2.9
+                q2 = (wx - sl + 5.2 + streak * 1.8) / 2.1
+                shore = exp(0.0 - q1 * q1) * 1.15 + exp(0.0 - q2 * q2) * 0.55
+                crest = smoothstep(0.86, 1.05, face) * 0.92
+                crest_band = smoothstep(0.80, 0.985, face)
+                lip_edge = smoothstep(0.955, 0.995, face)
+                foam = crest * 0.98 + inside + wall_f * 0.95 + shore
+                col = col * 0.94
+                // the lagoon between the shore break and the sand
+                chan = smoothstep(0.0 - 21.0, 0.0 - 24.5, wx) * (1.0 - smoothstep(0.0 - 27.0, 0.0 - 40.0, wx))
+                col = mix_v3(col, mix_v3(shallow * 1.10, vec3(0.93, 0.84, 0.63), 0.46), chan * 0.82)
+                roll_l = sin(wx * 0.46 + zc * 0.13 - clock * 1.6 + streak * 6.0) * 0.5 + 0.5
+                roll_line = smoothstep(0.62, 0.93, roll_l) * chan
+                foam = foam * (0.40 + 1.15 * streak) + grain * 0.32 - 0.20
+                foam = clamp(smoothstep(0.26, 0.82, foam), 0.0, 1.0)
+                foam = max(foam, crest * 0.6 * smoothstep(0.3, 0.9, streak))
+                foam = max(foam, smoothstep(0.955, 1.0, face))
+                crest_hi = sea_fbm(wx * 3.4 + 9.0, zc * 1.05 - clock * 3.1)
+                crest_lo = sea_fbm(wx * 1.1 - 4.0, zc * 0.30 - clock * 1.2)
+                crest_churn = smoothstep(0.26, 0.46, churn * 0.50 + grain * 0.20 + 0.06) * 0.62
+                crest_churn = crest_churn + smoothstep(0.40, 0.60, crest_hi) * 0.26 + smoothstep(0.44, 0.62, crest_lo) * 0.18
+                foam = max(foam, crest_band * (0.42 + 0.72 * crest_churn))
+                foam = max(foam, lip_edge)
+                foam = max(foam, roll_line * (0.34 + 0.62 * streak))
+                shed = smoothstep(0.55, 0.94, sea_fbm(wx * 1.6 - 5.0, zc * 0.55 - clock * 1.6))
+                shed = shed * smoothstep(0.46, 0.76, face) * (1.0 - smoothstep(0.88, 0.97, face))
+                foam = max(foam, shed * 0.40 * glow)
+                // light through the wave, a bright core between the dark foot and the dark lip
+                thru = smoothstep(0.30, 0.62, face) * (1.0 - smoothstep(0.70, 0.94, face))
+                col = col + mix_v3(mid, shallow, 0.62) * thru * (0.18 + 0.30 * back_sun)
+                col = col * (1.0 + (sea_fbm(wx * 2.1 + 7.0, zc * 0.66 - clock * 1.15) - 0.5) * 0.42 * on_face)
+                // sheets of water sliding down the wall, keyed on height (the face's one unforeshortened axis)
+                wob = sea_fbm(zc * 0.042, face * 2.4) - 0.5
+                sheet = 0.5 + 0.5 * sin((face * 7.0 + wob * 3.4 + sin(zc * 0.048 + face * 1.7) * 1.25) * 6.2831)
+                sheet_top = smoothstep(0.52, 0.99, sheet)
+                sheet_foot = smoothstep(0.40, 0.03, sheet)
+                col = col * (1.0 + sheet_top * 0.26 * on_face * (0.40 + 0.60 * det))
+                col = mix_v3(col, col * 0.58 + deep * 0.10, sheet_foot * 0.42 * on_face)
+                runner = smoothstep(0.88, 1.0, 0.5 + 0.5 * sin((face * 15.0 + wob * 6.0 + sin(zc * 0.085) * 0.9) * 6.2831))
+                run_mask = smoothstep(0.52, 0.94, sea_fbm(zc * 0.26, face * 3.4))
+                col = mix_v3(col, col * 1.55 + vec3(0.03, 0.11, 0.12), runner * run_mask * 0.38 * on_face * det)
+                fold = 0.5 + 0.5 * sin((face * 3.1 + wob * 1.6 + sin(zc * 0.021) * 1.6) * 6.2831)
+                col = col * (1.0 + (fold - 0.5) * 0.22 * on_face)
+                // the back of the wave: hard-edged boils, dark hollows, ridges rolling to the beach
+                outb = 1.0 - smoothstep(0.0 - 17.2, 0.0 - 15.4, wx)
+                slope_t = smoothstep(0.0 - 15.4, 0.0 - 21.5, wx)
+                boil = sea_fbm(wx * 1.15 + 2.0, zc * 0.34 - clock * 1.5)
+                boil2 = sea_fbm(wx * 2.9 - 6.0, zc * 0.95 - clock * 2.8)
+                b_a = smoothstep(0.40, 0.50, boil)
+                b_b = smoothstep(0.48, 0.56, boil2)
+                ridge = sin(wx * 1.35 + zc * 0.30 - clock * 2.2 + boil * 7.0) * 0.5 + 0.5
+                ridge_h = smoothstep(0.45, 0.85, ridge)
+                col = col * (1.0 + (boil - 0.5) * 0.70 * outb + (boil2 - 0.5) * 0.40 * outb)
+                col = col * (1.0 + (ridge_h - 0.5) * 0.30 * outb)
+                col = mix_v3(col, deep * 0.48 + mid * 0.18, outb * (1.0 - b_a) * 0.62)
+                col = mix_v3(col, col * 1.34 + vec3(0.03, 0.11, 0.11), outb * b_b * 0.55)
+                foam = max(foam, outb * clamp(b_a * 0.62 + b_b * 0.42, 0.0, 1.0) * (0.55 + 0.45 * ridge_h))
+                thin = outb * (1.0 - smoothstep(0.0, 0.34, slope_t))
+                col = col + mix_v3(mid, shallow, 0.7) * thin * (0.22 + 0.5 * back_sun)
+                col = mix_v3(col, deep * 0.40, outb * (1.0 - smoothstep(0.0, 0.16, slope_t)) * 0.34)
+                col = mix_v3(col, deep * 0.85 + vec3(0.0, 0.09, 0.07), crest_band * 0.60)
+                lip_shadow = smoothstep(0.845, 0.925, face) * (1.0 - smoothstep(0.940, 0.972, face))
+                col = mix_v3(col, deep * 0.42, lip_shadow * 0.46)
+                col = mix_v3(col, mid * 0.55 + shallow * 0.22, smoothstep(0.70, 0.90, face) * 0.34)
+                foam = max(foam, inside * smoothstep(0.34, 0.66, churn) * 0.7)
+                // the open sea: long swell bands with whitecaps on their crests
+                farx = smoothstep(2.0, 16.0, wx + 1.0)
+                sw_n = sea_fbm(wx * 0.05, zc * 0.030)
+                sw = sin(wx * 0.085 + zc * 0.052 - clock * 0.55 + sw_n * 5.0) * 0.5 + 0.5
+                sw2 = sin(wx * 0.041 + zc * 0.026 - clock * 0.34 + sw_n * 3.0) * 0.5 + 0.5
+                swl = smoothstep(0.10, 1.0, sw) * 0.55 + smoothstep(0.30, 1.0, sw2) * 0.45
+                col = mix_v3(col, col * 1.30 + vec3(0.012, 0.060, 0.070), swl * farx * 0.72 * (1.0 - smoothstep(140.0, 560.0, dist)))
+                cap_line = smoothstep(0.84, 1.0, sw) * smoothstep(0.42, 0.84, streak + grain * 0.40)
+                wl = cap_line * 0.95 * farx * (1.0 - smoothstep(130.0, 440.0, dist))
+                foam = max(foam, wl * 0.52)
+                col = col + vec3(0.02, 0.055, 0.06) * wl
+                // the upper face: lumps climbing it, waterfall stripes, thin runners off the lip
+                upf = smoothstep(0.34, 0.60, face) * (1.0 - smoothstep(0.90, 0.995, face))
+                up_n = sea_fbm(wx * 2.2 + 5.0, zc * 0.30 - clock * 0.9)
+                up_n2 = sea_fbm(wx * 5.5 - 2.0, zc * 0.85 - clock * 2.1)
+                col = col * (1.0 + (up_n - 0.5) * 0.95 * upf + (up_n2 - 0.5) * 0.45 * upf)
+                fallv = sea_fbm(wx, zc * 0.22 - clock * 0.5)
+                pha = wx * 7.5 - zc * 0.35
+                phb = wx * 15.0 - zc * 0.6
+                st_a = sin(wx * 7.5 + fallv * 9.0 + zc * 0.35) * alias_k(abs(dfdx(pha)) + abs(dfdy(pha)))
+                st_b = sin(wx * 15.0 - fallv * 6.0 - zc * 0.6) * alias_k(abs(dfdx(phb)) + abs(dfdy(phb)))
+                stripe = smoothstep(0.0 - 0.25, 0.45, st_a) * 0.7 + smoothstep(0.1, 0.7, st_b) * 0.3
+                col = mix_v3(col, col * 0.50 + deep * 0.20, (1.0 - stripe) * 0.52 * upf * det)
+                col = mix_v3(col, col * 1.42 + vec3(0.02, 0.10, 0.10), stripe * 0.34 * upf * det)
+                runv = smoothstep(0.62, 0.90, sea_fbm(wx * 3.2 + 1.0, zc * 0.8 - clock * 2.6))
+                foam = max(foam, runv * 0.42 * upf * det)
+                col = mix_v3(col, deep * 0.66 + mid * 0.20, smoothstep(0.70, 0.90, face) * 0.30)
+                hn = (up_n2 - 0.5) * 2.4 + (stripe - 0.5) * 1.6
+                nrm = normalize(nrm + vec3(hn * 0.55 * det, 0.0, hn * 0.30 * det))
+                col = col * (0.80 + 0.34 * max(dot(nrm, ll), 0.0))
+                col = col * mix(0.50, 1.0, smoothstep(0.0 - 0.15, 0.45, ng.y))
+                // the sun road: a broad sheen and a hard sparkle where the chop catches it
+                hh = normalize(ll + vv)
+                ndh = max(dot(nrm, hh), 0.0)
+                spec = pow(ndh, mix(26.0, 110.0, det)) * 1.7 + pow(ndh, mix(18.0, 34.0, det)) * 0.60 + pow(ndh, 8.0) * 0.24
+                fres = pow(1.0 - max(dot(nrm, vv), 0.0), 5.0)
+                col = mix_v3(col, mix_v3(sky * 0.62, mid, 0.58), clamp(fres * 0.26, 0.0, 0.14) * (1.0 - foam))
+                gx = wx * 0.62 + clock * 0.6
+                gz = wz * 0.62 + scroll * 0.62 - clock * 0.9
+                gpx = max(abs(dfdx(gx)) + abs(dfdy(gx)), abs(dfdx(gz)) + abs(dfdy(gz)))
+                glit = smoothstep(0.66, 0.99, sea_noise(gx, gz)) * (1.0 - smoothstep(0.20, 0.62, gpx))
+                col = col + vec3(1.0, 0.95, 0.82) * (spec * 0.85 + glit * pow(ndh, 30.0) * 0.34 * det) * (1.0 - foam)
+                sss = pow(max(dot(vv, splat3(0.0) - ll), 0.0), 3.4) * smoothstep(0.45, 1.0, face)
+                col = col + mix_v3(mid, shallow, 0.55) * sss * 0.26
+                col = col * (1.0 - clamp(bar, 0.0, 1.0) * 0.24)
+                // offshore sets: swell lines standing out past the break, peeling one after another
+                seaw = smoothstep(3.0, 20.0, wx)
+                set_win = smoothstep(0.30, 0.78, sea_fbm(zc * 0.0060 + 4.0, clock * 0.035))
+                set_win2 = smoothstep(0.44, 0.86, sea_fbm(zc * 0.0035 - 9.0, clock * 0.022 + 2.0))
+                ridge_sum = 0.0
+                off_foam = 0.0
+                i = 0
+                while i < 4 {
+                    fi = float_of(i)
+                    rxx = 24.0 + fi * fi * 11.0 + fi * 26.0
+                    wdt = 4.5 + fi * 5.5
+                    dd = (wx - rxx - sin(zc * 0.006 + fi) * 6.0) / wdt
+                    rdg = exp(0.0 - dd * dd)
+                    gate = mix(set_win, set_win2, fi * 0.28)
+                    ridge_sum = ridge_sum + rdg * (0.45 + 0.55 * gate)
+                    off_foam = off_foam + rdg * gate * (0.75 - fi * 0.14)
+                    i = i + 1
+                }
+                rs = clamp(ridge_sum, 0.0, 1.0)
+                col = mix_v3(col, mid * 0.50 + deep * 0.52, seaw * rs * 0.42)
+                col = col + vec3(0.035, 0.105, 0.115) * seaw * rs * 0.55
+                wc = smoothstep(0.60, 0.88, sea_fbm(wx * 0.10 + 2.0, zc * 0.045 - clock * 0.10))
+                off_foam = off_foam + wc * set_win * 1.5
+                foam = max(foam, clamp(off_foam, 0.0, 1.0) * seaw * 0.80)
+                brk = clamp(0.10 + b_a * 0.78 + b_b * 0.52 + ridge_h * 0.22, 0.0, 1.0)
+                foam = foam * mix(1.0, brk, outb * smoothstep(0.03, 0.22, slope_t))
+                // foam is never flat white: blue-green in its hollows, bright on its crests
+                bub = sea_fbm(wx * 3.2, zc * 0.85 - clock * 0.3)
+                bub2 = sea_fbm(wx * 0.85, zc * 0.22 - clock * 0.18)
+                churn_hi = smoothstep(0.36, 0.68, bub * 0.46 + bub2 * 0.30 + 0.12)
+                churn_hi = churn_hi * churn_hi * (3.0 - 2.0 * churn_hi)
+                foam_col = mix_v3(vec3(0.10, 0.34, 0.42), vec3(0.97, 1.0, 1.0), churn_hi)
+                foam_col = foam_col * ((0.72 + 0.42 * max(dot(nrm, ll), 0.0)) * mix(0.26, 1.0, glow))
+                col = mix_v3(col, foam_col, clamp(foam, 0.0, 1.0) * 0.96)
+                // aerial haze, harder out to sea
+                hz2 = smoothstep(70.0, 760.0, dist) * (0.30 + 0.36 * seaw)
+                col = mix_v3(col, haze, clamp(hz2, 0.0, 0.88))
+            }
+            if probe > 0.5 {
+                col = nrm * 0.5 + splat3(0.5)
+                if probe > 1.5 {
+                    col = vec3(fract(face * 4.0), bar, kind)
+                }
+                if probe > 2.5 {
+                    col = vec3(s.data.w - 0.5, fract(wz / 50.0), 0.0)
+                }
+            }
+            return HookSurface { albedo: splat3(0.0), normal: nrm, rough: 1.0, metal: 0.0, emissive: col * gain,
+                                 alpha: s.alpha * alpha, position: s.position, uv: s.uv, colour: s.colour, eye: s.eye,
+                                 time: s.time, data: s.data }
+        }
+    }
+}

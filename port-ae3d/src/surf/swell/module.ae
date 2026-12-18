@@ -1,0 +1,130 @@
+// surf.swell: the one long wave, as numbers. Its cross-section is the same
+// everywhere down the line (the shore wash, the whitewater slope behind the
+// lip, the roll over the top, the face from the lip down to the trough, the
+// open sea); only its height changes, as sets and lulls run down the line.
+// The game's rules ask it where the face is (`face_x`, `face_y`), the lit
+// hook that draws the water (surf.wavehooks) does the same sums on the device.
+//
+// The frame is the original's: the rider stays at z = 0 and the world
+// scrolls toward -z; x runs from the beach (-29) over the lip (-15) down the
+// face to the trough (-1) and out to sea; y is up. `fp` is the place on the
+// face: 0 the trough, 1 the lip.
+
+extern sin(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const SHORE_X = -29.0
+const LIP_X = -15.0
+const TROUGH_X = -1.0
+const FACE_W = 14.0
+// The swell's envelope repeats every 3,600 m (its three waves are 300, 144
+// and 720 m long), so the hook is handed the travel modulo that and never
+// jumps (the original wrapped at 600 m, where its envelope did not repeat).
+const PERIOD = 3600.0
+const K1 = 0.0209440
+const K2 = 0.0436332
+const K3 = 0.0087266
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+
+// Where on x the face is at `fp` (0 the trough .. 1 the lip).
+face_x(fp: float) -> float { return LIP_X + pow(1.0 - clampf(fp, 0.0, 1.0), 1.5) * FACE_W }
+
+// The exact inverse of face_x: the place on the face over `x`.
+face_fp_at(x: float) -> float { return 1.0 - pow(clampf((x - LIP_X) / FACE_W, 0.0, 1.0), 2.0 / 3.0) }
+
+// How high the water is at `fp` on a wave `h` metres high.
+face_y(fp: float, h: float) -> float { return h * pow(clampf(fp, 0.0, 1.0), 2.15) - 0.15 }
+
+// The swell's envelope at `z` down the line (0.58 in a lull to about 1.06 in
+// a set): sets and lulls, never a wall four times a lull.
+env(z: float) -> float {
+    a = 0.58 * (0.5 + 0.5 * sin(z * K1 + 0.9))
+    b = 0.42 * (0.5 + 0.5 * sin(z * K2 + 2.4))
+    return 0.58 + 0.48 * (a + b) * (0.82 + 0.18 * sin(z * K3 + 0.3))
+}
+
+// Where the swell stands after `travel` metres: the envelope's offset.
+offset(travel: float) -> float {
+    n = (travel / PERIOD) as int
+    return travel - (n as float) * PERIOD
+}
+
+// The wave's height at `z` for a beach's `wave`, the swell's offset `off`
+// and the set's and section's multiplier `mul`.
+height(wave: float, off: float, mul: float, z: float) -> float { return wave * env(z + off) * mul }
+
+// The roll's radius over the top of a wave `h` high.
+roll(h: float) -> float { return clampf(h * 0.30, 1.6, 4.4) }
+
+// The ocean's rows: `s` 0..1 to z, dense near the rider and stretched out to
+// sea (90 m behind, 300 m ahead at a fifth of the rows, 3.3 km at the end).
+row_z(s: float) -> float {
+    if s < 0.20 { return lerp(-90.0, 300.0, s / 0.20) }
+    return 300.0 + 3000.0 * pow((s - 0.20) / 0.80, 1.28)
+}
+
+// The cross-section at `t` (0 at the beach .. 1 far out to sea) of a wave `h`
+// high: x, y and the place on the face (negative behind the lip). `lump` is
+// the boil's phase down the line. The hook (surf.wavehooks.section) is this.
+section_x(t: float, h: float) -> float {
+    r = roll(h)
+    back_x = LIP_X - r * 0.866
+    if t < 0.020 { return lerp(SHORE_X, -21.5, t / 0.020) }
+    if t < 0.135 { return lerp(-21.5, back_x, pow((t - 0.020) / 0.115, 0.9)) }
+    if t < 0.185 {
+        a = (t - 0.135) / 0.05
+        return LIP_X - r * sinf(lerp(2.09, 0.0, a))
+    }
+    if t < 0.660 {
+        a = (t - 0.185) / 0.475
+        return face_x(1.0 - pow(a, 1.12))
+    }
+    a = (t - 0.660) / 0.340
+    return TROUGH_X + 620.0 * pow(a, 2.6)
+}
+
+section_y(t: float, h: float, lump: float) -> float {
+    r = roll(h)
+    back_y = h - r * 1.5
+    if t < 0.020 { return 0.14 - 0.08 * t / 0.020 }
+    if t < 0.135 {
+        a = (t - 0.020) / 0.115
+        return lerp(0.06, back_y, pow(a, 1.45)) + sin(a * 15.0 + lump) * 0.16 * (1.0 - a * 0.5)
+    }
+    if t < 0.185 {
+        a = (t - 0.135) / 0.05
+        phi = lerp(2.09, 0.0, a)
+        return h - r + r * cosf(phi)
+    }
+    if t < 0.660 { return face_y(section_fp(t), h) }
+    return -0.18 - 0.5 * (t - 0.660) / 0.340
+}
+
+extern cos(x: float) -> float
+cosf(x: float) -> float { return cos(x) }
+
+section_fp(t: float) -> float {
+    if t < 0.020 { return -1.0 }
+    if t < 0.135 { return lerp(-0.85, -0.42, (t - 0.020) / 0.115) }
+    if t < 0.185 { return lerp(0.62, 1.0, pow((t - 0.135) / 0.05, 0.8)) }
+    if t < 0.660 { return 1.0 - pow((t - 0.185) / 0.475, 1.12) }
+    return 0.0
+}
+
+sinf(x: float) -> float { return sin(x) }
+
+// The face's slope at `fp` (metres up per metre across), for the camera and
+// the pilot: steep near the lip.
+slope(fp: float, h: float) -> float {
+    a = face_y(fp + 0.01, h) - face_y(fp - 0.01, h)
+    b = face_x(fp - 0.01) - face_x(fp + 0.01)
+    if b < 0.0001 { return 99.0 }
+    return a / b
+}
