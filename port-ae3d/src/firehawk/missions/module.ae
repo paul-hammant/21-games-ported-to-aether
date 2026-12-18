@@ -1,0 +1,344 @@
+// firehawk.missions: the twenty-two missions and the endless siege, and the
+// eight palettes they are flown under, as two tables written as blocks. The
+// numbers are the original's LEVELS and PAL; what they mean:
+//
+//     grid(cols, rows)        the city's blocks (17 m, with 10 m streets)
+//     heights(lo, hi)         towers' heights before the centre's lift
+//     fires(n) time(s)        blazes at the start; seconds on the clock
+//     grow(r)                 heat a second (times GROW); the difficulty dial
+//     regen(k)                the tank's refill on the wing, a share
+//     heat(h)                 the most a blaze starts at (times a random 0..0.8)
+//     wind(m/s)               the crosswind; rain() halves the refill
+//     spreads() storms()      fire jumps towers; ember storms twice a mission
+//     wrecks civs tanks hazmat drones airships smoke bucket: the threats
+//     endless()               waves until the city is lost
+//
+//     m = missions.at(0)      // Sunset Rooftops
+//     p = missions.palette(m.pal)
+
+import std.list
+import std.string
+
+const GROW = 0.42           // the global burn-rate scale
+const BLOCK = 17.0
+const STREET = 10.0
+const CELL = 27.0
+
+struct Mission {
+    index: int
+    name: string
+    cols: int
+    rows: int
+    h_min: float
+    h_max: float
+    fires: int
+    wrecks: int
+    civs: int
+    tanks: int
+    hazmat: int
+    drones: int
+    airships: int
+    smoke: int
+    bucket: int
+    time: float
+    grow: float
+    regen: float
+    rain: bool
+    wind: float
+    heat: float
+    pal: string
+    spread: bool
+    storm: bool
+    endless: bool
+    tip: string
+}
+
+struct Palette {
+    name: string
+    top: int                // the sky's zenith
+    bot: int                // its horizon
+    fog: int
+    sun: int
+    si: float               // the sun's strength
+    hemi_sky: int
+    hemi_ground: int
+    hi: float               // the sky light's strength
+    night: float            // 0 a golden evening, 1 the dead of night
+}
+
+struct Table {
+    missions: ptr           // list of *Mission
+    palettes: ptr           // list of *Palette
+}
+
+// ── The blocks' vocabulary ─────────────────────────────────────────────
+
+table_new() -> *Table {
+    t = heap.new(Table)
+    t.missions = list.new()
+    t.palettes = list.new()
+    return t
+}
+
+// A mission named `name`, its numbers in its block.
+mission(_ctx: @into ptr, name: string) -> ptr {
+    t = _ctx as *Table
+    m = heap.new(Mission)
+    m.index = list.size(t.missions)
+    m.name = string.copy(name)
+    m.cols = 5
+    m.rows = 4
+    m.h_min = 7.0
+    m.h_max = 13.0
+    m.time = 96.0
+    m.grow = 0.0078
+    m.regen = 1.0
+    m.pal = "sunset"
+    m.tip = ""
+    list.add_raw(t.missions, m as ptr)
+    return m as ptr
+}
+
+grid(_ctx: ptr, cols: int, rows: int) {
+    m = _ctx as *Mission
+    m.cols = cols
+    m.rows = rows
+}
+heights(_ctx: ptr, lo: float, hi: float) {
+    m = _ctx as *Mission
+    m.h_min = lo
+    m.h_max = hi
+}
+fires(_ctx: ptr, n: int) { (_ctx as *Mission).fires = n }
+wrecks(_ctx: ptr, n: int) { (_ctx as *Mission).wrecks = n }
+civs(_ctx: ptr, n: int) { (_ctx as *Mission).civs = n }
+tanks(_ctx: ptr, n: int) { (_ctx as *Mission).tanks = n }
+hazmat(_ctx: ptr, n: int) { (_ctx as *Mission).hazmat = n }
+drones(_ctx: ptr, n: int) { (_ctx as *Mission).drones = n }
+airships(_ctx: ptr, n: int) { (_ctx as *Mission).airships = n }
+smoke(_ctx: ptr, n: int) { (_ctx as *Mission).smoke = n }
+bucket(_ctx: ptr, n: int) { (_ctx as *Mission).bucket = n }
+time(_ctx: ptr, seconds: float) { (_ctx as *Mission).time = seconds }
+grow(_ctx: ptr, rate: float) { (_ctx as *Mission).grow = rate }
+regen(_ctx: ptr, share: float) { (_ctx as *Mission).regen = share }
+rain(_ctx: ptr) { (_ctx as *Mission).rain = true }
+wind(_ctx: ptr, metres: float) { (_ctx as *Mission).wind = metres }
+heat(_ctx: ptr, h: float) { (_ctx as *Mission).heat = h }
+palette_of(_ctx: ptr, name: string) { (_ctx as *Mission).pal = string.copy(name) }
+spreads(_ctx: ptr) { (_ctx as *Mission).spread = true }
+storms(_ctx: ptr) { (_ctx as *Mission).storm = true }
+endless(_ctx: ptr) { (_ctx as *Mission).endless = true }
+tip(_ctx: ptr, words: string) { (_ctx as *Mission).tip = string.copy(words) }
+
+// A palette: the sky (zenith, horizon), the fog, the sun and its strength,
+// the sky light (sky, ground, strength) and how dark the night is.
+tone(_ctx: ptr, name: string, top: int, bot: int, fog: int, sun: int, si: float, hemi_sky: int, hemi_ground: int, hi: float, night: float) {
+    t = _ctx as *Table
+    p = heap.new(Palette)
+    p.name = string.copy(name)
+    p.top = top
+    p.bot = bot
+    p.fog = fog
+    p.sun = sun
+    p.si = si
+    p.hemi_sky = hemi_sky
+    p.hemi_ground = hemi_ground
+    p.hi = hi
+    p.night = night
+    list.add_raw(t.palettes, p as ptr)
+}
+
+// ── The tables ─────────────────────────────────────────────────────────
+
+var g_table: ptr = null
+
+build() -> *Table {
+    return table_new() {
+        // R25's palettes: warm horizons desaturated toward amber, every warm fog a cool slate
+        tone("sunset", 0x14225a, 0xdd7c3e, 0x4f5069, 0xffb277, 2.5, 0x5c74c8, 0x33262c, 1.05, 0.22)
+        tone("evening", 0x0f1745, 0xd06a33, 0x454a64, 0xff8d55, 2.1, 0x4c5aab, 0x281d2a, 1.0, 0.45)
+        tone("golden", 0x1d3d74, 0xe0994a, 0x585866, 0xffc48a, 2.6, 0x7090d8, 0x352a20, 1.1, 0.14)
+        tone("dusk", 0x080c26, 0x9e4a3a, 0x3c3e58, 0xff7a55, 1.8, 0x3a468a, 0x1e1826, 0.92, 0.62)
+        tone("blue", 0x050a1e, 0x33497e, 0x2b3556, 0x9db4ff, 1.15, 0x36437e, 0x16182c, 0.84, 0.92)
+        tone("storm", 0x080d17, 0x2f3d55, 0x2b3446, 0x93aedb, 1.0, 0x38465f, 0x161a24, 0.82, 0.85)
+        tone("firestorm", 0x14061c, 0xd0632c, 0x4a4250, 0xff8b45, 2.0, 0x553a68, 0x281610, 0.96, 0.5)
+        tone("laststand", 0x03050d, 0x63303c, 0x2f3048, 0x8298ff, 0.95, 0x2a3564, 0x14101c, 0.78, 1.0)
+
+        mission("Sunset Rooftops") {
+            grid(5, 4) heights(7.0, 13.0) fires(5) time(96.0) grow(0.0078) regen(1.0) heat(0.04) palette_of("sunset")
+            tip("Follow the orange markers, hover over a blaze and hold F.")
+        }
+        mission("Evening Shift") {
+            grid(5, 5) heights(8.0, 17.0) fires(6) time(101.0) grow(0.0088) regen(0.95) heat(0.12) palette_of("evening")
+            tip("Chain blazes within 18s of each other for a combo bonus.")
+        }
+        mission("Golden Hour") {
+            grid(6, 5) heights(10.0, 21.0) fires(7) time(109.0) grow(0.0096) regen(0.9) heat(0.20) palette_of("golden") spreads()
+            tip("NEW: fire SPREADS. A blaze that hits 100% ignites its neighbour.")
+        }
+        mission("Dusk Alarm") {
+            grid(6, 5) heights(10.0, 23.0) fires(8) time(119.0) grow(0.0104) regen(0.88) wind(2.6) heat(0.26) palette_of("dusk") spreads()
+            tip("NEW: crosswind. The city pushes you sideways.")
+        }
+        mission("Blue Hour") {
+            grid(6, 6) heights(11.0, 24.0) fires(9) time(130.0) grow(0.0112) regen(0.82) wind(1.6) heat(0.32) palette_of("blue") spreads()
+            tip("Night shift. Trust the searchlight and the markers.")
+        }
+        mission("Storm Watch") {
+            grid(6, 6) heights(11.0, 24.0) fires(9) time(150.0) grow(0.0112) regen(0.5) rain() wind(3.2) heat(0.32) palette_of("storm") spreads() smoke(1)
+            tip("NEW: rain halves your tank refill. Spray in short bursts.")
+        }
+        mission("Firestorm") {
+            grid(7, 6) heights(12.0, 26.0) fires(10) time(160.0) grow(0.0128) regen(0.75) wind(3.6) heat(0.40) palette_of("firestorm") spreads()
+            tip("NEW: blazes start half-already-burning. Triage first.")
+        }
+        mission("Last Stand") {
+            grid(7, 7) heights(13.0, 28.0) fires(11) time(170.0) grow(0.0140) regen(0.68) rain() wind(4.2) heat(0.46) palette_of("laststand") spreads()
+            tip("Everything at once. Good luck, Firehawk.")
+        }
+        mission("Ember Rain") {
+            grid(7, 6) heights(10.0, 24.0) fires(8) wrecks(5) time(165.0) grow(0.0118) regen(0.72) wind(5.0) heat(0.32) palette_of("firestorm") spreads() smoke(2)
+            tip("NEW: burning vehicles on the street. Drop low between the towers to kill them.")
+        }
+        mission("Highrise Rescue") {
+            grid(6, 6) heights(16.0, 38.0) fires(8) civs(4) time(180.0) grow(0.0112) regen(0.78) wind(2.4) heat(0.30) palette_of("dusk") spreads()
+            tip("NEW: hover slow over a cyan RESCUE marker to winch people out.")
+        }
+        mission("Chemical Block") {
+            grid(7, 6) heights(12.0, 28.0) fires(8) wrecks(3) civs(2) tanks(3) time(190.0) grow(0.0126) regen(0.7) rain() wind(3.8) heat(0.38) palette_of("laststand") spreads()
+            tip("NEW: red GAS CYLINDERS. Cool the blaze or the roof blows.")
+        }
+        mission("Ember Storm") {
+            grid(7, 6) heights(11.0, 27.0) fires(8) wrecks(4) time(180.0) grow(0.0122) regen(0.74) wind(4.8) heat(0.34) palette_of("firestorm") spreads() storms()
+            tip("NEW: EMBER STORMS. The wind throws spot fires across the city: read the map.")
+        }
+        mission("Inferno") {
+            grid(8, 7) heights(13.0, 30.0) fires(10) wrecks(4) civs(3) tanks(2) time(210.0) grow(0.0128) regen(0.70) rain() wind(5.0) heat(0.34) palette_of("laststand") spreads() storms()
+            tip("Everything at once. Refill at the TENDER, not on the wing.")
+        }
+        mission("Smoke Hell") {
+            grid(7, 6) heights(12.0, 27.0) fires(9) wrecks(3) time(185.0) grow(0.0124) regen(0.66) wind(3.4) heat(0.36) palette_of("dusk") spreads() smoke(4) storms()
+            tip("NEW: SMOKE BANKS. Inside one you are blind: fly the TAC MAP, use G bucket drops.")
+        }
+        mission("Bucket Brigade") {
+            grid(7, 6) heights(13.0, 29.0) fires(11) wrecks(4) civs(2) tanks(2) time(200.0) grow(0.0130) regen(0.42) rain() wind(4.4) heat(0.38) palette_of("laststand") spreads() smoke(3) bucket(3)
+            tip("NEW: the tender refills slowly. Spend BUCKET charges (G) on whole clusters.")
+        }
+        mission("Chemical Ridge") {
+            grid(7, 6) heights(13.0, 30.0) fires(10) wrecks(3) hazmat(2) time(205.0) grow(0.0128) regen(0.68) wind(3.6) heat(0.36) palette_of("dusk") spreads() smoke(2)
+            tip("NEW: HAZMAT PLANTS. Put that blaze out before the green clock hits zero.")
+        }
+        mission("Swarm Alert") {
+            grid(7, 6) heights(12.0, 28.0) fires(10) wrecks(4) drones(3) time(200.0) grow(0.0124) regen(0.72) wind(4.0) heat(0.36) palette_of("firestorm") spreads() storms()
+            tip("NEW: IGNITER DRONES hunt you. Hold F to blow them out of the air with the mist.")
+        }
+        mission("Toxic Sky") {
+            grid(8, 6) heights(13.0, 31.0) fires(11) wrecks(4) civs(2) hazmat(3) drones(2) time(215.0) grow(0.0132) regen(0.62) rain() wind(4.6) heat(0.40) palette_of("laststand") spreads() smoke(3) storms()
+            tip("NEW: chem plants AND drones in the rain. The green countdowns first.")
+        }
+        mission("Meltdown") {
+            grid(8, 7) heights(14.0, 32.0) fires(12) wrecks(5) civs(3) tanks(3) hazmat(3) drones(3) time(230.0) grow(0.0140) regen(0.56) rain() wind(5.4) heat(0.46) palette_of("laststand") spreads() smoke(3) storms() bucket(2)
+            tip("NEW: everything at once in the rain. Charge OVERDRIVE [Q], spend it on the chem plants.")
+        }
+        mission("Hellfire") {
+            grid(8, 7) heights(15.0, 34.0) fires(13) wrecks(5) civs(3) tanks(3) hazmat(3) drones(4) time(245.0) grow(0.0150) regen(0.52) wind(6.0) heat(0.50) palette_of("firestorm") spreads() smoke(4) storms() bucket(3)
+            tip("FINAL MISSION: the city is gone. Chain blazes into OVERDRIVE and hold the skyline.")
+        }
+        mission("Air Alert") {
+            grid(7, 6) heights(13.0, 31.0) fires(9) wrecks(3) airships(1) time(210.0) grow(0.0126) regen(0.68) wind(3.6) heat(0.36) palette_of("dusk") spreads() smoke(2)
+            tip("NEW: a BURNING AIRSHIP. Get above it and hold F before its clock hits zero.")
+        }
+        mission("Zeppelin Fall") {
+            grid(7, 6) heights(13.0, 32.0) fires(10) wrecks(4) civs(2) airships(2) time(225.0) grow(0.0132) regen(0.64) rain() wind(5.0) heat(0.40) palette_of("firestorm") spreads() storms() drones(2)
+            tip("NEW: TWO airships, each bombing the blocks below. Douse one, then the next.")
+        }
+        mission("Night Siege") {
+            grid(7, 6) heights(12.0, 30.0) fires(0) time(0.0) grow(0.0115) regen(0.7) wind(3.0) heat(0.30) palette_of("blue") spreads() endless() smoke(2) hazmat(1) drones(2) airships(99)
+            tip("ENDLESS: survive wave after wave. Every wave is bigger.")
+        }
+    }
+}
+
+the_table() -> *Table {
+    if g_table == null { g_table = build() as ptr }
+    return g_table as *Table
+}
+
+count() -> int { return list.size(the_table().missions) }
+
+at(i: int) -> *Mission {
+    t = the_table()
+    k = i
+    if k < 0 { k = 0 }
+    if k >= list.size(t.missions) { k = list.size(t.missions) - 1 }
+    return list.get_raw(t.missions, k) as *Mission
+}
+
+palette_count() -> int { return list.size(the_table().palettes) }
+
+palette_at(k: int) -> *Palette { return list.get_raw(the_table().palettes, k) as *Palette }
+
+// The palette by name (the first, sunset, when none is).
+palette(name: string) -> *Palette {
+    t = the_table()
+    k = 0
+    while k < list.size(t.palettes) {
+        p = list.get_raw(t.palettes, k) as *Palette
+        if p.name == name { return p }
+        k = k + 1
+    }
+    return list.get_raw(t.palettes, 0) as *Palette
+}
+
+// The city's footprint in metres: cols and rows of 27 m cells.
+city_w(m: *Mission) -> float { return (m.cols as float) * CELL }
+city_d(m: *Mission) -> float { return (m.rows as float) * CELL }
+city_half(m: *Mission) -> float {
+    w = city_w(m)
+    d = city_d(m)
+    if d > w { w = d }
+    return w / 2.0 + 8.0
+}
+
+// The bucket charges a mission gives (two unless it says).
+bucket_max(m: *Mission) -> int {
+    if m.bucket > 0 { return m.bucket }
+    return 2
+}
+
+// What the select card and the HUD's line say about a mission's mechanics.
+mechanics(m: *Mission) -> string {
+    s = ""
+    if m.rain { s = join(s, "RAIN") }
+    if m.tanks > 0 { s = join(s, "GAS CYLINDERS x${m.tanks}") }
+    if m.drones > 0 { s = join(s, "IGNITER DRONES") }
+    if m.airships > 10 { s = join(s, "BURNING AIRSHIPS") } else if m.airships > 0 { s = join(s, "BURNING AIRSHIP x${m.airships}") }
+    if m.smoke > 0 { s = join(s, "SMOKE BANKS") }
+    if m.storm { s = join(s, "EMBER STORMS") }
+    return s
+}
+
+join(a: string, b: string) -> string {
+    if a == "" { return b }
+    return "${a} · ${b}"
+}
+
+// The chips on a select card, most telling first: what is NEW is the pitch.
+chips(m: *Mission) -> ptr {
+    l = list.new()
+    if m.storm { list.add(l, "STORM") }
+    if m.spread { list.add(l, "SPREAD") }
+    if m.smoke > 0 { list.add(l, "SMOKE BANK") }
+    if m.bucket > 0 { list.add(l, "BUCKET x${m.bucket}") }
+    if m.tanks > 0 { list.add(l, "GAS CYL") }
+    if m.hazmat > 0 { list.add(l, "HAZMAT x${m.hazmat}") }
+    if m.drones > 0 { list.add(l, "DRONES") }
+    if m.airships > 0 { list.add(l, "AIRSHIP") }
+    if m.civs > 0 { list.add(l, "RESCUE") }
+    if m.wrecks > 0 { list.add(l, "CAR FIRES") }
+    if m.rain { list.add(l, "RAIN") }
+    if m.wind >= 4.0 { list.add(l, "HIGH WIND") } else if m.wind > 0.0 { list.add(l, "CROSSWIND") }
+    if m.index >= 2 && !m.endless { list.add(l, "SURGES") }
+    if m.endless { list.add(l, "WAVES") }
+    return l
+}

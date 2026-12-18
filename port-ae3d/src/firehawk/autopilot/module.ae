@@ -1,0 +1,125 @@
+// firehawk.autopilot: the AI co-pilot (the original's #bot and WATCH
+// AUTOPILOT): it picks the nearest objective (a chem plant on its last
+// seconds outranks everything, cars wait for the roofs), flies there over
+// the rooftops, settles 5 to 6.6 m above it and sprays; runs home to the
+// tender when dry; spends overdrive over a live blaze and the bucket over a
+// cluster. It writes the sticks, so it flies exactly as a person does.
+//
+//     autopilot.drive(s, sticks)
+
+import std.list
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks, Fire, Civ)
+import firehawk.city
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265358979323846
+
+drive(s: *Sortie, st: *Sticks) {
+    st.turn = 0.0
+    st.thrust = 0.0
+    st.lift = 0.0
+    st.spray = false
+    st.bucket = false
+    st.overdrive = false
+    if s.state != sortie.PLAY { return }
+    found = false
+    tx = 0.0
+    ty = 0.0
+    tz = 0.0
+    bd = 1.0e9
+    roofs = sortie.live_roofs(s) > 0
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out {
+            d = sortie.dist_to(s, f.x, f.z)
+            if f.kind == sortie.WRECK && roofs { d = d + 400.0 }
+            if f.haz != null && !sortie.haz_of(f).safe {
+                h = sortie.haz_of(f)
+                late = 30.0 - h.t
+                if late < 0.0 { late = 0.0 }
+                d = d - 60.0 - late * 8.0
+            }
+            if d < bd {
+                bd = d
+                tx = f.x
+                ty = f.y
+                tz = f.z
+                found = true
+            }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < sortie.civ_count(s) {
+        c = sortie.civ_at(s, k)
+        if !c.done {
+            d = sortie.dist_to(s, c.x, c.z)
+            if d < bd {
+                bd = d
+                tx = c.x
+                ty = c.y
+                tz = c.z
+                found = true
+            }
+        }
+        k = k + 1
+    }
+    // run dry? home to the tender, not a hover over a fire with nothing
+    if s.tank < 22.0 && !half_soaked(s) {
+        d = sortie.dist_to(s, s.tender_x, s.tender_z)
+        if s.tank < 60.0 || d < bd {
+            tx = s.tender_x
+            ty = city.GROUND
+            tz = s.tender_z
+            found = true
+        }
+    }
+    if !found { return }
+    dx = tx - s.x
+    dz = tz - s.z
+    dist = sqrt(dx * dx + dz * dz)
+    dy = atan2(dx, dz) - s.yaw
+    while dy > PI { dy = dy - PI * 2.0 }
+    while dy < 0.0 - PI { dy = dy + PI * 2.0 }
+    if dist > 3.2 {
+        if fabs(dy) > 0.30 {
+            if dy > 0.0 { st.turn = 1.0 } else { st.turn = -1.0 }
+        } else {
+            st.thrust = 1.0
+        }
+        // stay above the rooftops on the way over
+        ahead = sortie.surface(s, s.x + sin(s.yaw) * 8.0, s.z + cos(s.yaw) * 8.0)
+        if s.y < ahead + 6.0 { st.lift = 1.0 }
+    } else {
+        if s.y > ty + 6.6 { st.lift = -1.0 } else if s.y < ty + 5.0 { st.lift = 1.0 }
+        if s.tank > 6.0 && fabs(dy) < 1.4 { st.spray = true }
+        if s.od >= sortie.OD_MAX && s.od_t <= 0.0 && s.tank > 6.0 { st.overdrive = true }
+        if s.bucket > 0 && s.tank > sortie.BUCKET_COST + 14.0 {
+            n = 0
+            k = 0
+            while k < sortie.fire_count(s) {
+                f = sortie.fire_at(s, k)
+                if !f.out && s.y > f.y && sortie.dist_to(s, f.x, f.z) < sortie.BUCKET_R * 0.9 { n = n + 1 }
+                k = k + 1
+            }
+            if n >= 2 { st.bucket = true }
+        }
+    }
+}
+
+half_soaked(s: *Sortie) -> bool {
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out && f.prog > 0.5 { return true }
+        k = k + 1
+    }
+    return false
+}

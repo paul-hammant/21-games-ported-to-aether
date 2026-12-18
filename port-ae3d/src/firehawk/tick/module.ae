@@ -1,0 +1,111 @@
+// firehawk.tick: one frame of a sortie, in the original's order: the
+// presses (bucket, overdrive), the flying, the water, the blazes, the
+// combo's fuse, the winch, the siege's waves, the drones, the airships, the
+// aim, the clock (surges and ember storms on it), the falling towers, the
+// smoke banks.
+//
+//     tick.frame(s, sticks, dt)     // dt already slowed by any hit-stop
+
+import std.list
+import kit.juice
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks)
+import firehawk.blazes
+import firehawk.raiders
+import firehawk.flight
+
+sticks_new() -> *Sticks { return heap.new(Sticks) }
+
+// The sticks let go.
+release(st: *Sticks) {
+    st.turn = 0.0
+    st.thrust = 0.0
+    st.lift = 0.0
+    st.spray = false
+    st.bucket = false
+    st.overdrive = false
+}
+
+// True while a rope is down to a roof (for the screen).
+var g_rope: bool = false
+
+rope_down() -> bool { return g_rope }
+
+frame(s: *Sortie, st: *Sticks, dt: float) {
+    if s.state != sortie.PLAY { return }
+    s.t = s.t + dt
+    m = sortie.mission(s)
+    if st.bucket { _b = blazes.bucket(s) }
+    if s.state != sortie.PLAY { return }
+    if st.overdrive { _o = flight.overdrive(s) }
+    flight.fly(s, st, dt)
+    flight.water(s, st, dt)
+    blazes.frame(s, dt)
+    if s.state != sortie.PLAY { return }
+    if s.combo_t > 0.0 {
+        s.combo_t = s.combo_t - dt
+        if s.combo_t <= 0.0 {
+            s.combo_t = 0.0
+            s.combo = 0
+        }
+    }
+    g_rope = blazes.winch(s, dt)
+    if s.state != sortie.PLAY { return }
+    if s.endless {
+        s.elapsed = s.elapsed + dt
+        s.wave_t = s.wave_t + dt
+        if sortie.live_fires(s) + sortie.civs_left(s) == 0 && s.wave_t > 3.5 { sortie.next_wave(s) }
+    }
+    raiders.drones_frame(s, dt)
+    if s.state != sortie.PLAY { return }
+    raiders.ships_frame(s, dt)
+    if s.state != sortie.PLAY { return }
+    flight.aim(s)
+    if !s.endless {
+        s.time_left = s.time_left - dt
+        sa = s.surge_at as float[]
+        k = 0
+        while k < 2 {
+            if sa[k] > 0.0 && s.time_left <= sa[k] && s.time_left > 40.0 {
+                sa[k] = 0.0
+                blazes.surge(s)
+            }
+            k = k + 1
+        }
+        sm = s.storm_at as float[]
+        k = 0
+        while k < 2 {
+            if sm[k] > 0.0 && s.time_left <= sm[k] && s.time_left > 30.0 {
+                sm[k] = 0.0
+                blazes.ember_storm(s)
+            }
+            k = k + 1
+        }
+        if s.time_left <= 10.5 && s.time_left > 0.0 {
+            sec = (s.time_left + 0.999) as int
+            if sec != s.tick_at {
+                s.tick_at = sec
+                sortie.sound(s, "tick")
+            }
+        }
+        if s.time_left <= 0.0 {
+            sortie.end(s, false, "Time ran out: the fire got the better of the city.")
+            return
+        }
+    }
+    if s.storm_t > 0.0 { s.storm_t = s.storm_t - dt }
+    blazes.collapses(s, dt)
+    flight.banks(s, dt)
+    _m = m
+}
+
+// A sortie paused or resumed (Escape).
+toggle_pause(s: *Sortie) {
+    if s.state == sortie.PLAY {
+        s.state = sortie.PAUSE
+    } else if s.state == sortie.PAUSE {
+        s.state = sortie.PLAY
+    }
+}

@@ -1,0 +1,1116 @@
+// firehawk.sortie: one mission flown, as numbers: the helicopter, the tank,
+// the blazes, the people on the roofs, the cylinders and chem plants, the
+// drones, the airships and their bombs, the smoke banks, the score, the
+// combo, overdrive, the bucket, the clock, the buildings and the airframe
+// left, the bonus objectives, and how it ended. What happened is said to a
+// kit.juice (banners, popups, sounds, bursts, rings, shake, hit-stop) for
+// the screen and the speakers.
+//
+// The things every part of the rules does (a blaze lit or put out, a tower
+// lost, a hit to the airframe, points scored) are here; the frame's order
+// is firehawk.tick's, the fires' life firehawk.blazes', the flying
+// firehawk.flight's and the raiders firehawk.raiders'.
+//
+//     s = sortie.sortie_new(1234)
+//     sortie.launch(s, 0)                // mission 1 on its city
+
+import std.list
+import std.string
+import kit.juice
+import kit.juice (KitJuice)
+import kit.rng
+import kit.rng (KitRng)
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.city
+import firehawk.city (City, Bldg, Spot)
+
+extern sqrt(x: float) -> float
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+
+const PI = 3.14159265358979323846
+const CELL = 27.0
+const GROUND = 0.55
+
+// what the sortie is doing
+const MENU = 0
+const PLAY = 1
+const PAUSE = 2
+const END = 3
+
+// how it ended
+const NONE_YET = 0
+const WON = 1
+const FAILED = 2
+const DOWNED = 3
+
+// a blaze's kind
+const ROOF = 0
+const WRECK = 1
+
+const COMBO_WINDOW = 18.0
+const OD_MAX = 100.0
+const OD_SECONDS = 8.0
+const BUCKET_R = 20.0
+const BUCKET_COST = 35.0
+const DRONE_MAX = 4
+
+// ring colours (sRGB hex)
+const RING_STEAM = 0xbfe8ff
+const RING_WARM = 0xffe0b0
+const RING_FIRE = 0xff5a20
+
+struct Tank {
+    x: float
+    z: float
+    heat: float                 // 1: it blows
+    warned: bool
+    gone: bool
+    turn: float
+}
+
+struct Haz {
+    x: float
+    z: float
+    t: float                    // seconds left
+    max: float
+    safe: bool
+    urgent: bool
+    seed: float
+    turn: float
+}
+
+struct Fire {
+    x: float
+    y: float
+    z: float
+    bi: int                     // the tower it burns, -1 a car in the street
+    kind: int                   // ROOF or WRECK
+    heat: float                 // 0 to 1: at 1 the tower is lost
+    prog: float                 // the soak: at 1 it is out
+    out: bool
+    lost: bool
+    seed: float
+    warned: bool
+    scorched: bool
+    tank: ptr                   // *Tank or null
+    haz: ptr                    // *Haz or null
+    turn: float                 // a car's heading
+    born: float                 // the sortie's clock when it was lit
+}
+
+struct Civ {
+    x: float
+    y: float
+    z: float
+    bi: int
+    prog: float                 // the winch, 0 to 1
+    done: bool
+    seed: float
+}
+
+struct Drone {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    t: float
+    seed: float
+    spd: float
+    beep: float
+    dead: bool
+    yaw: float
+}
+
+struct Ship {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vz: float
+    t: float
+    hp: float                   // 1 burning hard, 0 soaked out
+    life: float                 // seconds before it comes down
+    max: float
+    alt: float
+    alt_lo: float
+    seed: float
+    drop_t: float
+    dead: bool
+    soak: float
+    warned: bool
+    wet: bool
+    yaw: float
+}
+
+struct Bomb {
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    t: float
+}
+
+struct Bank {
+    x: float
+    y: float
+    z: float
+    base_y: float
+    r: float
+    seed: float
+}
+
+struct Bonus {
+    id: string
+    label: string
+    full: string
+    pts: int
+    done: bool
+}
+
+// What the pilot (a person or the autopilot) asks of the craft this frame.
+struct Sticks {
+    turn: float                 // -1 left .. 1 right
+    thrust: float               // -1 back .. 1 forward
+    lift: float                 // -1 sink .. 1 climb
+    spray: bool
+    bucket: bool                // pressed this frame
+    overdrive: bool             // pressed this frame
+}
+
+struct Sortie {
+    fx: ptr                     // *KitJuice
+    rng: ptr                    // *KitRng
+    mission: ptr                // *Mission
+    city: ptr                   // *City
+    level: int
+    state: int
+    result: int
+    reason: string
+    t: float                    // seconds since the launch
+    // the craft
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    yaw: float
+    yaw_rate: float
+    pitch: float
+    bank: float
+    bob: float
+    last_th: float
+    speed: float                // across the ground
+    srf: float                  // the surface under it
+    // the water
+    tank: float                 // 0 to 100
+    spraying: bool
+    spray_was: bool
+    jet_press: float
+    work: int                   // the blaze being soaked, -1
+    best: int                   // the nearest live blaze, -1
+    best_d: float
+    in_range: bool
+    tender_x: float
+    tender_z: float
+    tender_near: bool
+    tender_fill: bool
+    tender_prog: float
+    bucket: int
+    bucket_max: int
+    od: float
+    od_t: float
+    // the clock and the score
+    time_left: float
+    lives: int                  // buildings that may still be lost
+    hull: int
+    score: int
+    combo: int
+    combo_t: float
+    combo_max: int
+    doused: int
+    cars_out: int
+    surge_count: int
+    surge_at: ptr               // float[2], 0 when spent
+    storm_at: ptr               // float[2]
+    storm_t: float
+    tick_at: int
+    // the weather
+    wind_a: float
+    wind_x: float
+    wind_z: float
+    zone_t: float
+    bump_cd: float
+    low_cd: float
+    in_smoke: float
+    smoke_veil: float
+    // endless
+    endless: bool
+    wave: int
+    wave_t: float
+    elapsed: float
+    // the things in the world
+    fires: ptr                  // list of *Fire
+    civs: ptr                   // list of *Civ
+    drones: ptr                 // list of *Drone
+    ships: ptr                  // list of *Ship
+    bombs: ptr                  // list of *Bomb
+    banks: ptr                  // list of *Bank
+    bonus: ptr                  // list of *Bonus
+    drone_t: float
+    drone_wanted: bool
+    ship_t: float
+    ship_wanted: bool
+    ship_left: int
+    // the end
+    stars: int
+    rank: string
+    time_bonus: int
+    survivor_bonus: int
+    bonus_pts: int
+    god: bool                   // FIREHAWK_GOD: nothing hurts the airframe
+    still: bool                 // FIREHAWK_STILL: the blazes neither grow nor spread
+}
+
+// ── Making one ─────────────────────────────────────────────────────────
+
+sortie_new(seed: int) -> *Sortie {
+    s = heap.new(Sortie)
+    s.fx = juice.new() as ptr
+    s.rng = rng.seeded(seed) as ptr
+    s.fires = list.new()
+    s.civs = list.new()
+    s.drones = list.new()
+    s.ships = list.new()
+    s.bombs = list.new()
+    s.banks = list.new()
+    s.bonus = list.new()
+    s.surge_at = calloc(2, 8)
+    s.storm_at = calloc(2, 8)
+    s.reason = ""
+    s.rank = ""
+    s.state = MENU
+    s.work = -1
+    s.best = -1
+    s.mission = missions.at(0) as ptr
+    s.city = city.build(missions.at(0)) as ptr
+    return s
+}
+
+fx(s: *Sortie) -> *KitJuice { return s.fx as *KitJuice }
+mission(s: *Sortie) -> *Mission { return s.mission as *Mission }
+town(s: *Sortie) -> *City { return s.city as *City }
+unit(s: *Sortie) -> float { return rng.unit(s.rng as *KitRng) }
+around(s: *Sortie) -> float { return unit(s) - 0.5 }
+
+fire_at(s: *Sortie, k: int) -> *Fire { return list.get_raw(s.fires, k) as *Fire }
+fire_count(s: *Sortie) -> int { return list.size(s.fires) }
+civ_at(s: *Sortie, k: int) -> *Civ { return list.get_raw(s.civs, k) as *Civ }
+civ_count(s: *Sortie) -> int { return list.size(s.civs) }
+drone_at(s: *Sortie, k: int) -> *Drone { return list.get_raw(s.drones, k) as *Drone }
+ship_at(s: *Sortie, k: int) -> *Ship { return list.get_raw(s.ships, k) as *Ship }
+bomb_at(s: *Sortie, k: int) -> *Bomb { return list.get_raw(s.bombs, k) as *Bomb }
+bank_at(s: *Sortie, k: int) -> *Bank { return list.get_raw(s.banks, k) as *Bank }
+bonus_at(s: *Sortie, k: int) -> *Bonus { return list.get_raw(s.bonus, k) as *Bonus }
+bldg(s: *Sortie, k: int) -> *Bldg { return city.bldg_at(town(s), k) }
+tank_of(f: *Fire) -> *Tank { return f.tank as *Tank }
+haz_of(f: *Fire) -> *Haz { return f.haz as *Haz }
+
+hyp(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+dist_to(s: *Sortie, x: float, z: float) -> float { return hyp(s.x - x, s.z - z) }
+
+surface(s: *Sortie, x: float, z: float) -> float { return city.surface(town(s), x, z) }
+
+// Every list emptied (the things in them freed).
+clear_world(s: *Sortie) {
+    k = 0
+    while k < list.size(s.fires) {
+        f = fire_at(s, k)
+        if f.tank != null { heap.free(f.tank as *Tank) }
+        if f.haz != null { heap.free(f.haz as *Haz) }
+        heap.free(f)
+        k = k + 1
+    }
+    list.clear(s.fires)
+    free_all(s.civs)
+    free_all(s.drones)
+    free_all(s.ships)
+    free_all(s.bombs)
+    free_all(s.banks)
+    free_all(s.bonus)
+}
+
+free_all(l: ptr) {
+    k = 0
+    while k < list.size(l) {
+        free(list.get_raw(l, k))
+        k = k + 1
+    }
+    list.clear(l)
+}
+
+// Mission `i` begun on its city: the craft over the south-west crossing,
+// its nose on the nearest blaze, every number at its start.
+launch(s: *Sortie, i: int) {
+    m = missions.at(i)
+    s.level = m.index
+    s.mission = m as ptr
+    s.city = city.build(m) as ptr
+    c = town(s)
+    clear_world(s)
+    juice.clear(fx(s))
+    s.t = 0.0
+    s.state = PLAY
+    s.result = NONE_YET
+    s.reason = ""
+    s.rank = ""
+    s.stars = 0
+    k = 0
+    while k < list.size(c.fires) {
+        sp = city.spot(c.fires, k)
+        b = city.bldg_at(c, sp.bi)
+        add_fire(s, sp.x, b.h, sp.z, sp.bi, sp.heat, ROOF)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.wrecks) {
+        sp = city.spot(c.wrecks, k)
+        add_fire(s, sp.x, GROUND + 0.1, sp.z, -1, sp.heat, WRECK)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.civs) {
+        sp = city.spot(c.civs, k)
+        add_civ(s, sp.x, sp.heat, sp.z, sp.bi)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.tanks) {
+        add_tank(s, fire_at(s, city.spot(c.tanks, k).bi))
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.hazmat) {
+        add_haz(s, fire_at(s, city.spot(c.hazmat, k).bi), 58.0 + (m.hazmat as float) * 6.0)
+        k = k + 1
+    }
+    s.tender_x = c.tender_x
+    s.tender_z = c.tender_z
+    add_banks(s, m)
+    // over the south-west crossing, the nose on the nearest blaze
+    cx = c.ox + CELL / 2.0
+    cz = c.oz + CELL / 2.0
+    tall = 10.0
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if b.h > tall { tall = b.h }
+        k = k + 1
+    }
+    s.x = cx
+    s.z = cz
+    s.y = tall + 9.0
+    if s.y < 18.0 { s.y = 18.0 }
+    if s.y > 40.0 { s.y = 40.0 }
+    s.vx = 0.0
+    s.vy = 0.0
+    s.vz = 0.0
+    s.yaw = atan2(0.0 - s.x, 0.0 - s.z)
+    bd = 1.0e9
+    k = 0
+    while k < fire_count(s) {
+        f = fire_at(s, k)
+        dd = hyp(f.x - cx, f.z - cz)
+        if dd < bd {
+            bd = dd
+            s.yaw = atan2(f.x - s.x, f.z - s.z)
+        }
+        k = k + 1
+    }
+    s.yaw_rate = 0.0
+    s.pitch = 0.0
+    s.bank = 0.0
+    s.bob = 0.0
+    s.last_th = 0.0
+    s.speed = 0.0
+    s.srf = surface(s, s.x, s.z)
+    s.time_left = m.time
+    s.tank = 100.0
+    s.spraying = false
+    s.spray_was = false
+    s.jet_press = 0.0
+    s.work = -1
+    s.best = -1
+    s.in_range = false
+    s.tender_near = false
+    s.tender_fill = false
+    s.tender_prog = 0.0
+    s.lives = 3
+    s.hull = 3
+    s.score = 0
+    s.combo = 0
+    s.combo_t = 0.0
+    s.combo_max = 0
+    s.doused = 0
+    s.cars_out = 0
+    s.surge_count = 0
+    s.endless = m.endless
+    s.wave = 0
+    s.wave_t = 0.0
+    s.elapsed = 0.0
+    s.bucket_max = missions.bucket_max(m)
+    s.bucket = s.bucket_max
+    s.od = 0.0
+    s.od_t = 0.0
+    sa = s.surge_at as float[]
+    sa[0] = 0.0
+    sa[1] = 0.0
+    if !m.endless && i >= 2 {
+        sa[0] = m.time * 0.60
+        sa[1] = m.time * 0.28
+    }
+    st = s.storm_at as float[]
+    st[0] = 0.0
+    st[1] = 0.0
+    if m.storm && !m.endless {
+        st[0] = m.time * 0.72
+        st[1] = m.time * 0.40
+    }
+    s.storm_t = 0.0
+    s.tick_at = 99
+    s.drone_wanted = m.drones > 0
+    s.drone_t = 0.0
+    if m.drones > 0 { s.drone_t = 6.0 }
+    s.ship_wanted = m.airships > 0
+    s.ship_left = m.airships
+    s.ship_t = 0.0
+    if m.airships > 0 { s.ship_t = 10.0 }
+    s.wind_a = unit(s) * PI * 2.0
+    s.wind_x = 0.0
+    s.wind_z = 0.0
+    s.zone_t = 0.0
+    s.bump_cd = 0.0
+    s.low_cd = 0.0
+    s.in_smoke = 0.0
+    s.smoke_veil = 0.0
+    make_bonus(s, m)
+    juice.sound(fx(s), "alarm", 1.0)
+}
+
+add_banks(s: *Sortie, m: *Mission) {
+    c = town(s)
+    k = 0
+    while k < m.smoke {
+        b = heap.new(Bank)
+        b.r = 15.0 + unit(s) * 9.0
+        a = unit(s) * PI * 2.0
+        d = unit(s) * c.half * 0.85
+        b.x = cos(a) * d
+        b.z = sin(a) * d
+        b.base_y = 9.0 + unit(s) * 16.0
+        b.y = b.base_y
+        b.seed = unit(s) * 10.0
+        list.add_raw(s.banks, b as ptr)
+        k = k + 1
+    }
+}
+
+// ── The things every part of the rules does ────────────────────────────
+
+ring(s: *Sortie, x: float, y: float, z: float, size: float, hex: int) {
+    juice.say(fx(s), juice.BURST, "ring", "", x, y, z, hex, size)
+}
+
+pop(s: *Sortie, words: string, x: float, y: float, z: float, tone: int) {
+    juice.popup(fx(s), words, x, y, z, tone)
+}
+
+sound(s: *Sortie, name: string) { juice.sound(fx(s), name, 1.0) }
+
+burst(s: *Sortie, name: string, x: float, y: float, z: float, n: float) { juice.burst(fx(s), name, x, y, z, n) }
+
+shake(s: *Sortie, amount: float) { juice.shake(fx(s), amount) }
+
+stop(s: *Sortie, seconds: float) { juice.hit_stop(fx(s), seconds) }
+
+flash(s: *Sortie) { juice.flash(fx(s)) }
+
+// A line under the score for a moment: an alert (kit.juice's toast).
+alert(s: *Sortie, words: string, seconds: float) { juice.toast(fx(s), words, seconds) }
+
+// The big hazard banner.
+big_alert(s: *Sortie, title: string, sub: string) {
+    juice.banner(fx(s), title, sub)
+    sound(s, "alarm")
+}
+
+add_fire(s: *Sortie, x: float, y: float, z: float, bi: int, heat: float, kind: int) -> *Fire {
+    f = heap.new(Fire)
+    f.x = x
+    f.y = y
+    f.z = z
+    f.bi = bi
+    f.kind = kind
+    f.heat = heat
+    f.seed = unit(s) * 10.0
+    f.turn = unit(s) * PI * 2.0
+    f.born = s.t
+    list.add_raw(s.fires, f as ptr)
+    if bi >= 0 { bldg(s, bi).burning = true }
+    return f
+}
+
+add_wreck(s: *Sortie, x: float, z: float) -> *Fire {
+    return add_fire(s, x, GROUND + 0.1, z, -1, 0.25 + unit(s) * 0.2, WRECK)
+}
+
+add_civ(s: *Sortie, x: float, y: float, z: float, bi: int) {
+    c = heap.new(Civ)
+    c.x = x
+    c.y = y
+    c.z = z
+    c.bi = bi
+    c.seed = unit(s) * 7.0
+    list.add_raw(s.civs, c as ptr)
+}
+
+add_tank(s: *Sortie, f: *Fire) {
+    if f.tank != null { return }
+    t = heap.new(Tank)
+    a = unit(s) * PI * 2.0
+    t.x = f.x + cos(a) * 2.6
+    t.z = f.z + sin(a) * 2.6
+    f.tank = t as ptr
+}
+
+add_haz(s: *Sortie, f: *Fire, seconds: float) {
+    if f.haz != null { return }
+    h = heap.new(Haz)
+    a = unit(s) * PI * 2.0
+    h.x = f.x + cos(a) * 3.4
+    h.z = f.z + sin(a) * 3.4
+    h.t = seconds
+    h.max = seconds
+    h.seed = unit(s) * 7.0
+    f.haz = h as ptr
+}
+
+// Is a live blaze on tower bi?
+burning_on(s: *Sortie, bi: int) -> bool {
+    k = 0
+    while k < fire_count(s) {
+        f = fire_at(s, k)
+        if !f.out && f.bi == bi { return true }
+        k = k + 1
+    }
+    return false
+}
+
+live_fires(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < fire_count(s) {
+        if !fire_at(s, k).out { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+live_roofs(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < fire_count(s) {
+        f = fire_at(s, k)
+        if !f.out && f.kind == ROOF { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+live_wrecks(s: *Sortie) -> int { return live_fires(s) - live_roofs(s) }
+
+civs_left(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < civ_count(s) {
+        if !civ_at(s, k).done { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+drones_live(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.drones) {
+        if !drone_at(s, k).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// Points scored: times the combo (x1.25 a link, x2 at most).
+add_score(s: *Sortie, n: int, x: float, y: float, z: float, label: string) {
+    c = s.combo
+    if c > 4 { c = 4 }
+    got = ((n as float) * (1.0 + (c as float) * 0.25) + 0.5) as int
+    s.score = s.score + got
+    tone = juice.PLAIN
+    if s.combo >= 2 { tone = juice.GOOD }
+    if label == "" {
+        pop(s, "+${got}", x, y, z, tone)
+    } else {
+        pop(s, "${label} +${got}", x, y, z, tone)
+    }
+}
+
+// The overdrive meter fed (not while the push runs).
+add_od(s: *Sortie, n: float) {
+    if s.od_t > 0.0 { return }
+    before = s.od
+    s.od = s.od + n
+    if s.od > OD_MAX { s.od = OD_MAX }
+    if before < OD_MAX && s.od >= OD_MAX { sound(s, "tick") }
+}
+
+// One more link in the chain (18 s to make the next).
+chain(s: *Sortie) {
+    if s.combo_t > 0.0 { s.combo = s.combo + 1 } else { s.combo = 1 }
+    s.combo_t = COMBO_WINDOW
+    if s.combo > s.combo_max { s.combo_max = s.combo }
+}
+
+bonus_of(s: *Sortie, id: string) -> *Bonus {
+    k = 0
+    while k < list.size(s.bonus) {
+        b = bonus_at(s, k)
+        if b.id == id { return b }
+        k = k + 1
+    }
+    return null
+}
+
+add_bonus(s: *Sortie, id: string, label: string, full: string, pts: int) {
+    b = heap.new(Bonus)
+    b.id = id
+    b.label = label
+    b.full = full
+    b.pts = pts
+    list.add_raw(s.bonus, b as ptr)
+}
+
+// The bonus objectives a mission offers: the reason to fly it again.
+make_bonus(s: *Sortie, m: *Mission) {
+    add_bonus(s, "flawless", "NO LOSSES", "Finish without losing a building", 900)
+    add_bonus(s, "combo", "x3 COMBO", "Chain 3 blazes in a row", 600)
+    if m.time >= 180.0 {
+        add_bonus(s, "fast", "EARLY FINISH", "Finish with 22% of the clock left", 700)
+    } else {
+        add_bonus(s, "fast", "EARLY FINISH", "Finish with 26% of the clock left", 700)
+    }
+    if m.civs > 0 { add_bonus(s, "rescue", "RESCUE ALL", "Winch out every civilian", 800) }
+    if m.airships > 0 { add_bonus(s, "airship", "AIRSHIP SAVED", "Soak a burning airship before it crashes", 1100) }
+    add_bonus(s, "bucket3", "CLEAN SWEEP", "Douse 3 blazes with a single bucket drop", 700)
+    if m.wrecks > 0 { add_bonus(s, "cars", "ALL CARS OUT", "Douse every burning vehicle", 700) }
+}
+
+complete_bonus(s: *Sortie, id: string) {
+    b = bonus_of(s, id)
+    if b == null || b.done { return }
+    b.done = true
+    if s.state != PLAY { return }
+    pop(s, "BONUS · ${b.label}", s.x, s.y + 7.0, s.z, juice.GOOD)
+    sound(s, "saved")
+    flash(s)
+    s.score = s.score + b.pts
+}
+
+bonus_done(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.bonus) {
+        if bonus_at(s, k).done { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// A hit to the airframe: at zero, FIREFIGHTER DOWN.
+damage(s: *Sortie, n: int) {
+    if s.god { return }
+    s.hull = s.hull - n
+    if s.hull < 0 { s.hull = 0 }
+    shake(s, 1.1)
+    flash(s)
+    pop(s, "HULL -${n}", s.x, s.y + 3.0, s.z, juice.BAD)
+    sound(s, "bump")
+    burst(s, "soot", s.x, s.y, s.z, 26.0)
+    if s.hull <= 0 && s.state == PLAY { crash(s) }
+}
+
+// A blast at (x, z) shoves the craft away and up, harder the closer.
+shove(s: *Sortie, x: float, z: float, reach: float, push: float, lift: float, near_k: float) -> float {
+    d = dist_to(s, x, z)
+    if d >= reach { return d }
+    k = reach / maxf(near_k, d)
+    dd = maxf(1.0, d)
+    s.vx = s.vx + (s.x - x) / dd * push * k
+    s.vz = s.vz + (s.z - z) / dd * push * k
+    s.vy = s.vy + lift * k
+    return d
+}
+
+maxf(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+minf(a: float, b: float) -> float {
+    if a < b { return a }
+    return b
+}
+
+clampf(v: float, lo: float, hi: float) -> float {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// ── Blazes put out and towers lost ─────────────────────────────────────
+
+// A blaze soaked out: the chain, the points, the meter, the steam.
+douse(s: *Sortie, f: *Fire) {
+    if f.out { return }
+    f.out = true
+    if f.bi >= 0 { bldg(s, f.bi).burning = false }
+    chain(s)
+    if s.combo >= 3 { complete_bonus(s, "combo") }
+    s.doused = s.doused + 1
+    if f.kind == WRECK {
+        s.cars_out = s.cars_out + 1
+        if live_wrecks(s) == 0 && mission(s).wrecks > 0 { complete_bonus(s, "cars") }
+    }
+    pts = 120
+    if f.kind == WRECK { pts = 200 }
+    label = "FIRE OUT!"
+    if s.combo > 1 { label = "COMBO x${s.combo}" }
+    add_score(s, pts, f.x, f.y + 5.0, f.z, label)
+    shake(s, 0.5)
+    stop(s, 0.055)
+    flash(s)
+    juice.sound(fx(s), "out", s.combo as float)
+    if f.kind == WRECK { add_od(s, 24.0) } else { add_od(s, 18.0) }
+    ring(s, f.x, f.y + 0.3, f.z, 11.0, RING_STEAM)
+    ring(s, f.x, f.y + 0.3, f.z, 19.0, RING_WARM)
+    burst(s, "steam", f.x, f.y + 0.8, f.z, 26.0)
+    burst(s, "soot", f.x, f.y + 1.5, f.z, 14.0)
+    if f.tank != null { tank_of(f).gone = true }
+    if f.haz != null { haz_saved(s, f) }
+    check_win(s)
+}
+
+haz_saved(s: *Sortie, f: *Fire) {
+    h = haz_of(f)
+    if h == null || h.safe { return }
+    h.safe = true
+    add_score(s, 300, f.x, f.y + 8.0, f.z, "CHEM SECURED")
+    pop(s, "CHEM PLANT SECURED", f.x, f.y + 9.0, f.z, juice.GOOD)
+    ring(s, f.x, f.y + 0.5, f.z, 22.0, 0xa8ff40)
+    sound(s, "saved")
+    add_od(s, 30.0)
+    burst(s, "confetti", f.x, f.y + 2.0, f.z, 30.0)
+}
+
+// Every blaze out and every person off the roofs: the mission is won (in
+// the siege, the next wave comes).
+check_win(s: *Sortie) {
+    if s.state != PLAY { return }
+    if live_fires(s) > 0 || civs_left(s) > 0 { return }
+    stop(s, 0.42)
+    shake(s, 0.8)
+    flash(s)
+    pop(s, "ALL CLEAR!", s.x, s.y + 6.0, s.z, juice.GOOD)
+    if s.endless { next_wave(s) } else { end(s, true, "") }
+}
+
+// A blaze's visuals gone with its fire (a cylinder or chem plant on the
+// tower goes with it).
+kill_fire(s: *Sortie, f: *Fire) {
+    f.out = true
+    if f.tank != null { tank_of(f).gone = true }
+    if f.haz != null {
+        h = haz_of(f)
+        h.safe = true
+    }
+}
+
+// The tower under a blaze burned down: it collapses, a building is lost,
+// the fire may jump.
+burns(s: *Sortie, f: *Fire, silent: bool) {
+    f.lost = true
+    kill_fire(s, f)
+    if f.bi >= 0 {
+        b = bldg(s, f.bi)
+        b.burned = true
+        b.burning = false
+        collapse(s, b)
+    }
+    s.lives = s.lives - 1
+    s.combo = 0
+    s.combo_t = 0.0
+    shake(s, 1.5)
+    stop(s, 0.10)
+    flash(s)
+    sound(s, "burn")
+    pop(s, "BUILDING LOST!", f.x, f.y + 7.0, f.z, juice.BAD)
+    ring(s, f.x, f.y + 0.4, f.z, 30.0, 0xff7030)
+    burst(s, "debris", f.x, f.y + 1.0, f.z, 44.0)
+    burst(s, "soot", f.x, f.y + 1.0, f.z, 30.0)
+    if !silent { spread(s, f) }
+    if s.lives <= 0 { end(s, false, "Three buildings burned to the ground. The city needs a steadier hand.") }
+}
+
+// A tower comes down: 1.9 s of falling, then rubble you can fly over. The
+// dust and the falling debris hurt a craft still down beside it.
+collapse(s: *Sortie, b: *Bldg) {
+    if b.col > 0.0 || b.col_done { return }
+    b.col = 1.9
+    top = b.h
+    b.h = 1.9
+    sound(s, "boom")
+    shake(s, 2.0)
+    stop(s, 0.09)
+    flash(s)
+    ring(s, b.x, 1.2, b.z, 34.0 + top * 0.6, 0xd8c0a0)
+    ring(s, b.x, 1.0, b.z, 18.0, 0xff7a30)
+    burst(s, "dust", b.x, 1.0, b.z, 60.0)
+    burst(s, "debris", b.x, 1.0 + top * 0.3, b.z, 44.0)
+    burst(s, "flames", b.x, 2.0, b.z, 26.0)
+    r = maxf(b.hw, b.hd)
+    if s.state == PLAY && dist_to(s, b.x, b.z) < r + 16.0 && s.y < top + 6.0 {
+        d = shove(s, b.x, b.z, r + 16.0, 7.0, 5.0, 3.0)
+        if d < r + 7.0 { damage(s, 2) } else { damage(s, 1) }
+        pop(s, "DEBRIS!", s.x, s.y + 3.0, s.z, juice.BAD)
+    }
+}
+
+// Fire jumps to the nearest tower not already burning (missions that spread).
+spread(s: *Sortie, from: *Fire) {
+    if !mission(s).spread || s.still { return }
+    if fire_count(s) > 22 { return }
+    c = town(s)
+    best = -1
+    bd = 30.0
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if !b.burning && !b.burned && !burning_on(s, k) {
+            d = hyp(b.x - from.x, b.z - from.z)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    if best < 0 { return }
+    b = city.bldg_at(c, best)
+    nf = add_fire(s, b.x + around(s) * 2.0, b.h, b.z + around(s) * 2.0, best, 0.06, ROOF)
+    sound(s, "spread")
+    flash(s)
+    pop(s, "FIRE SPREADS!", nf.x, nf.y + 7.0, nf.z, juice.BAD)
+    ring(s, nf.x, nf.y + 0.4, nf.z, 16.0, RING_FIRE)
+    burst(s, "embers", nf.x, nf.y + 1.0, nf.z, 20.0)
+}
+
+// A new blaze on a tower nobody is fighting (or null when none is left):
+// the surge's, the storm's, a wave's.
+ignite_random(s: *Sortie, heat: float) -> *Fire {
+    c = town(s)
+    n = city.bldg_count(c)
+    pool = calloc(n + 1, 4) as int[]
+    np = 0
+    k = 0
+    while k < n {
+        b = city.bldg_at(c, k)
+        if !b.burned && !b.burning && b.col <= 0.0 && !burning_on(s, k) {
+            pool[np] = k
+            np = np + 1
+        }
+        k = k + 1
+    }
+    if np == 0 {
+        free(pool as ptr)
+        return null
+    }
+    pick = (unit(s) * (np as float)) as int
+    if pick >= np { pick = np - 1 }
+    bi = pool[pick]
+    free(pool as ptr)
+    b = city.bldg_at(c, bi)
+    f = add_fire(s, b.x + around(s) * 2.0, b.h, b.z + around(s) * 2.0, bi, heat, ROOF)
+    ring(s, f.x, f.y + 0.4, f.z, 22.0, 0xff6a20)
+    burst(s, "embers", f.x, f.y + 3.0, f.z, 26.0)
+    return f
+}
+
+// The next wave of the siege: more blazes each time, and the newer threats
+// from waves 2 to 7.
+next_wave(s: *Sortie) {
+    s.wave = s.wave + 1
+    s.wave_t = 0.0
+    m = mission(s)
+    c = town(s)
+    extra = ((s.wave as float) * 0.9) as int
+    if extra > 6 { extra = 6 }
+    n = 2 + extra
+    k = 0
+    while k < n {
+        f = ignite_random(s, 0.05)
+        if f != null {
+            if s.wave >= 3 && unit(s) < 0.35 { _w = add_wreck(s, bldg(s, f.bi).x + CELL * 0.5, bldg(s, f.bi).z + CELL * 0.5) }
+            if s.wave >= 4 && m.tanks > 0 && unit(s) < 0.4 { add_tank(s, f) }
+            if s.wave >= 2 && civ_count(s) < 4 && unit(s) < 0.28 {
+                b = bldg(s, f.bi)
+                add_civ(s, b.x + around(s) * 3.0, b.h, b.z + around(s) * 3.0, f.bi)
+            }
+        }
+        k = k + 1
+    }
+    if m.hazmat > 0 && s.wave >= 5 {
+        hz = 0
+        k = 0
+        while k < fire_count(s) {
+            if fire_at(s, k).haz != null { hz = hz + 1 }
+            k = k + 1
+        }
+        k = 0
+        while k < fire_count(s) && hz < m.hazmat + s.wave / 6 {
+            f = fire_at(s, k)
+            if f.kind == ROOF && f.haz == null && f.tank == null && !f.out && f.bi >= 0 && bldg(s, f.bi).h >= 14.0 {
+                add_haz(s, f, 58.0)
+                hz = hz + 1
+            }
+            k = k + 1
+        }
+    }
+    if m.drones > 0 && s.wave >= 7 {
+        s.drone_wanted = true
+        if s.drone_t > 8.0 { s.drone_t = 8.0 }
+    }
+    if m.airships > 0 && s.wave >= 6 && list.size(s.ships) == 0 {
+        s.ship_wanted = true
+        if s.ship_left < 1 { s.ship_left = 1 }
+        if s.ship_t <= 0.0 || s.ship_t > 6.0 { s.ship_t = 6.0 }
+    }
+    flash(s)
+    sub = "${n} NEW BLAZES"
+    if s.wave >= 6 { sub = "AIRSHIPS AND DRONES INBOUND: HOLD THE SKYLINE" } else if s.wave >= 4 { sub = "GAS CYLINDERS AND RESCUES JOIN THE SIEGE" } else if s.wave >= 2 { sub = "SPOT FIRES ARE JUMPING BUILDINGS: WATCH THE MAP" }
+    big_alert(s, "WAVE ${s.wave}", sub)
+    shake(s, 0.4)
+    pop(s, "WAVE ${s.wave} INCOMING", s.x, s.y + 6.0, s.z, juice.GOOD)
+    _c = c
+}
+
+// ── The end ────────────────────────────────────────────────────────────
+
+// Stars for a win: the clock and the city both count.
+stars_for(m: *Mission, left: float, lives: int, wave: int) -> int {
+    if m.endless {
+        if wave >= 8 { return 3 }
+        if wave >= 5 { return 2 }
+        return 1
+    }
+    share = left / m.time
+    n = 1
+    if share >= 0.30 { n = 3 } else if share >= 0.10 { n = 2 }
+    if lives < 3 && n > 2 { n = 2 }
+    if lives < 2 && n > 1 { n = 1 }
+    return n
+}
+
+// S: three stars and every bonus; A three stars; B two; C one.
+rank_for(stars: int, done: int, offered: int) -> string {
+    if stars == 3 && done >= offered { return "S" }
+    if stars == 3 { return "A" }
+    if stars == 2 { return "B" }
+    return "C"
+}
+
+// The mission over: won (`reason` empty) or failed.
+end(s: *Sortie, won: bool, reason: string) {
+    if s.state != PLAY { return }
+    s.state = END
+    m = mission(s)
+    if won {
+        s.result = WON
+        s.stars = stars_for(m, s.time_left, s.lives, s.wave)
+        s.time_bonus = 0
+        if !s.endless {
+            left = s.time_left
+            if left < 0.0 { left = 0.0 }
+            s.time_bonus = ((left + 0.5) as int) * 10
+        }
+        s.survivor_bonus = s.lives * 250 + s.hull * 200
+        s.score = s.score + s.time_bonus + s.survivor_bonus
+        if s.lives == 3 { complete_quiet(s, "flawless") }
+        need = 0.26
+        if m.time >= 180.0 { need = 0.22 }
+        if !s.endless && s.time_left / m.time >= need { complete_quiet(s, "fast") }
+        if mission(s).civs > 0 && civs_left(s) == 0 { complete_quiet(s, "rescue") }
+        pts = 0
+        k = 0
+        while k < list.size(s.bonus) {
+            b = bonus_at(s, k)
+            if b.done { pts = pts + b.pts }
+            k = k + 1
+        }
+        s.bonus_pts = pts
+        s.rank = rank_for(s.stars, bonus_done(s), list.size(s.bonus))
+        sound(s, "win")
+        burst(s, "confetti", s.x, s.y + 2.0, s.z, 55.0)
+    } else {
+        s.result = FAILED
+        s.reason = reason
+        sound(s, "lose")
+    }
+}
+
+// A bonus met at the finish line (no popup, scored with the rest).
+complete_quiet(s: *Sortie, id: string) {
+    b = bonus_of(s, id)
+    if b == null || b.done { return }
+    b.done = true
+    s.score = s.score + b.pts
+}
+
+// The airframe gone: FIREFIGHTER DOWN.
+crash(s: *Sortie) {
+    s.state = END
+    s.result = DOWNED
+    if s.endless {
+        s.reason = "The Firehawk took too much punishment and went down. Waves survived: ${s.wave}"
+    } else {
+        s.reason = "The Firehawk took too much punishment and went down. Buildings lost: ${3 - s.lives}"
+    }
+    sound(s, "lose")
+    sound(s, "boom")
+    shake(s, 2.5)
+    flash(s)
+    ring(s, s.x, s.y, s.z, 34.0, 0xff8a30)
+    burst(s, "flames", s.x, s.y, s.z, 70.0)
+    burst(s, "soot", s.x, s.y, s.z, 50.0)
+}
+
+won(s: *Sortie) -> bool { return s.result == WON }
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)

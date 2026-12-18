@@ -1,0 +1,307 @@
+// firehawk.flight: the helicopter, a frame at a time: thrust along the
+// nose, yaw eased in, climb and sink, drag that tightens the hover when the
+// stick is let go, the crosswind, a top speed; the ceiling, the roofs under
+// it, the walls it bounces off, the soft wind wall past the city. Then the
+// water (the tank draining, the refill, the mist that shreds drones), the
+// tender, overdrive, the smoke banks, and the aim.
+//
+//     flight.fly(s, sticks, dt)
+//     flight.water(s, sticks, dt)
+
+import std.list
+import kit.juice
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks, Fire, Drone, Bank)
+import firehawk.blazes
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern fabs(x: float) -> float
+
+const ACCEL = 40.0
+const TOP = 17.0
+const CEILING = 52.0
+
+eased(dt: float, rate: float) -> float {
+    k = dt * rate
+    if k > 1.0 { return 1.0 }
+    return k
+}
+
+fly(s: *Sortie, st: *Sticks, dt: float) {
+    m = sortie.mission(s)
+    c = sortie.town(s)
+    s.bump_cd = s.bump_cd - dt
+    s.low_cd = s.low_cd - dt
+    s.yaw_rate = s.yaw_rate + (st.turn * 2.45 - s.yaw_rate) * eased(dt, 11.0)
+    s.yaw = s.yaw + s.yaw_rate * dt
+    fx = sin(s.yaw)
+    fz = cos(s.yaw)
+    th = st.thrust
+    s.vx = s.vx + fx * th * ACCEL * dt
+    s.vz = s.vz + fz * th * ACCEL * dt
+    // the crosswind turns slowly round the compass
+    s.wind_a = s.wind_a + dt * 0.18
+    s.wind_x = cos(s.wind_a) * m.wind
+    s.wind_z = sin(s.wind_a) * m.wind
+    s.vx = s.vx + s.wind_x * dt * 0.55
+    s.vz = s.vz + s.wind_z * dt * 0.55
+    drag = 4.4
+    if th != 0.0 { drag = 3.0 }
+    dr = 1.0 - drag * dt
+    if dr < 0.0 { dr = 0.0 }
+    s.vx = s.vx * dr
+    s.vz = s.vz * dr
+    s.vy = s.vy + (st.lift * 9.5 - s.vy) * eased(dt, 6.5)
+    sp = sqrt(s.vx * s.vx + s.vz * s.vz)
+    if sp > TOP {
+        k = TOP / sp
+        s.vx = s.vx * k
+        s.vz = s.vz * k
+    }
+    s.x = s.x + s.vx * dt
+    s.y = s.y + s.vy * dt
+    s.z = s.z + s.vz * dt
+    s.bob = s.bob + dt
+    // a touch on the stick answers at once: a thump, a blast of downwash
+    if th != s.last_th {
+        if th > 0.0 || s.last_th < 0.0 {
+            sortie.sound(s, "click")
+            sortie.shake(s, 0.10)
+            sortie.burst(s, "wash", s.x, s.y - 1.6, s.z, 14.0)
+            sortie.ring(s, s.x, s.y - 1.4, s.z, 5.5, 0xbfd6ff)
+        }
+        s.last_th = th
+    }
+    // the bounds and the surface
+    lim_x = c.w / 2.0 + 3.0
+    lim_z = c.d / 2.0 + 3.0
+    if fabs(s.x) > lim_x {
+        if s.x > 0.0 { s.x = lim_x } else { s.x = 0.0 - lim_x }
+        s.vx = s.vx * -0.25
+    }
+    if fabs(s.z) > lim_z {
+        if s.z > 0.0 { s.z = lim_z } else { s.z = 0.0 - lim_z }
+        s.vz = s.vz * -0.25
+    }
+    if s.y > CEILING {
+        s.y = CEILING
+        if s.vy > 0.0 { s.vy = 0.0 }
+    }
+    s.srf = city.surface(c, s.x, s.z)
+    if s.y < s.srf + 2.0 {
+        s.y = s.srf + 2.0
+        if s.vy < 0.0 { s.vy = 0.0 }
+    }
+    walls(s, c, sp, dt)
+    s.speed = sqrt(s.vx * s.vx + s.vz * s.vz)
+    // the heli's own look: pitch into the motion, bank into the turn
+    local_f = s.vx * fx + s.vz * fz
+    local_r = s.vx * fz - s.vz * fx
+    s.pitch = s.pitch + ((0.0 - local_f * 0.030) - s.pitch) * eased(dt, 7.0)
+    s.bank = s.bank + ((s.yaw_rate * 0.30 + local_r * 0.012) - s.bank) * eased(dt, 7.0)
+}
+
+// Over a roof, never through a wall: pushed out the short way, a bump.
+walls(s: *Sortie, c: *City, sp: float, dt: float) {
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if s.y <= b.h + 0.6 {
+            dx = s.x - b.x
+            dz = s.z - b.z
+            px = b.hw + 1.4 - fabs(dx)
+            pz = b.hd + 1.4 - fabs(dz)
+            if px > 0.0 && pz > 0.0 {
+                if px < pz {
+                    if dx < 0.0 { s.x = b.x - (b.hw + 1.4) } else { s.x = b.x + b.hw + 1.4 }
+                    s.vx = s.vx * -0.15
+                } else {
+                    if dz < 0.0 { s.z = b.z - (b.hd + 1.4) } else { s.z = b.z + b.hd + 1.4 }
+                    s.vz = s.vz * -0.15
+                }
+                if s.bump_cd <= 0.0 && sp > 2.5 {
+                    s.bump_cd = 0.22
+                    sortie.shake(s, 0.28)
+                    sortie.sound(s, "bump")
+                    sortie.burst(s, "sparks", s.x, s.y, s.z, 7.0)
+                }
+            }
+        }
+        k = k + 1
+    }
+    // the fire zone's edge: a soft wall of wind and a warning, never a stop
+    lim = c.w
+    if c.d > lim { lim = c.d }
+    lim = lim / 2.0 + 26.0
+    ox = fabs(s.x) - lim
+    oz = fabs(s.z) - lim
+    if ox < 0.0 { ox = 0.0 }
+    if oz < 0.0 { oz = 0.0 }
+    out = ox
+    if oz > out { out = oz }
+    if out > 0.0 {
+        push = out / 22.0
+        if push > 1.0 { push = 1.0 }
+        if ox > 0.0 {
+            if s.x > 0.0 { s.vx = s.vx - push * 26.0 * dt } else { s.vx = s.vx + push * 26.0 * dt }
+        }
+        if oz > 0.0 {
+            if s.z > 0.0 { s.vz = s.vz - push * 26.0 * dt } else { s.vz = s.vz + push * 26.0 * dt }
+        }
+        s.zone_t = s.zone_t + dt
+        if s.zone_t > 1.4 { s.zone_t = 1.4 }
+        if s.bump_cd <= 0.0 {
+            s.bump_cd = 1.2
+            sortie.sound(s, "alarm")
+        }
+    } else {
+        s.zone_t = s.zone_t - dt * 2.0
+        if s.zone_t < 0.0 { s.zone_t = 0.0 }
+    }
+}
+
+// Q: eight seconds of supercharged water, when the meter is full.
+overdrive(s: *Sortie) -> bool {
+    if s.state != sortie.PLAY { return false }
+    if s.od < sortie.OD_MAX || s.od_t > 0.0 {
+        sortie.sound(s, "deny")
+        sortie.pop(s, "OVERDRIVE NOT READY", s.x, s.y + 4.0, s.z, juice.BAD)
+        return false
+    }
+    s.od = 0.0
+    s.od_t = sortie.OD_SECONDS
+    sortie.sound(s, "overdrive")
+    sortie.flash(s)
+    sortie.shake(s, 0.55)
+    sortie.stop(s, 0.06)
+    sortie.ring(s, s.x, s.y - 1.5, s.z, 26.0, 0x9ff0ff)
+    sortie.ring(s, s.x, s.y - 1.5, s.z, 15.0, 0xffffff)
+    sortie.burst(s, "splash", s.x, s.y - 1.6, s.z, 44.0)
+    juice.banner(sortie.fx(s), "OVERDRIVE", "8 SECONDS OF SUPERCHARGED WATER")
+    s.tank = 100.0
+    return true
+}
+
+// The water: the overdrive's clock, the spray, the refill, the tender.
+water(s: *Sortie, st: *Sticks, dt: float) {
+    m = sortie.mission(s)
+    if s.od_t > 0.0 {
+        s.od_t = s.od_t - dt
+        if s.od_t <= 0.0 {
+            s.od_t = 0.0
+            sortie.pop(s, "OVERDRIVE OVER", s.x, s.y + 4.0, s.z, juice.PLAIN)
+        }
+    }
+    od_on = s.od_t > 0.0
+    s.spraying = st.spray && (od_on || s.tank > 0.0)
+    want = 0.0
+    if s.spraying { want = 1.0 }
+    s.jet_press = s.jet_press + (want - s.jet_press) * eased(dt, 14.0)
+    if s.spraying {
+        before = s.tank
+        // 8 %/s: a tank covers about three blazes
+        if !od_on {
+            s.tank = s.tank - 8.0 * dt
+            if s.tank < 0.0 { s.tank = 0.0 }
+        }
+        if !s.spray_was { sortie.sound(s, "hiss") }
+        // the water mist is a weapon: drones inside the cone are shredded
+        reach = 12.0
+        if od_on { reach = 21.0 }
+        k = 0
+        while k < list.size(s.drones) {
+            d = sortie.drone_at(s, k)
+            if !d.dead && sortie.hyp(d.x - s.x, d.z - s.z) < reach && d.y < s.y + 3.0 && d.y > s.srf - 2.0 { blazes.kill_drone(s, d, true) }
+            k = k + 1
+        }
+        if before > 25.0 && s.tank <= 25.0 { sortie.sound(s, "low") }
+    } else if s.tank < 99.5 {
+        // slower than the drain on purpose: when you let go of F is a decision
+        s.tank = s.tank + 6.2 * m.regen * dt
+        if s.tank > 100.0 { s.tank = 100.0 }
+    }
+    tender(s, dt)
+    s.spray_was = s.spraying
+    if s.tank <= 0.5 && s.low_cd <= 0.0 {
+        s.low_cd = 0.6
+        sortie.sound(s, "low")
+    }
+}
+
+// Dive low over the engine: the tank fills fast, and a full tank reloads
+// the bucket.
+tender(s: *Sortie, dt: float) {
+    td = sortie.dist_to(s, s.tender_x, s.tender_z)
+    s.tender_near = td < 9.5 && s.y < 16.0
+    if s.tender_near && s.tank < 99.5 && s.y < 14.0 {
+        if !s.tender_fill {
+            sortie.sound(s, "refill")
+            s.tender_fill = true
+        }
+        s.tank = s.tank + 34.0 * dt
+        if s.tank > 100.0 { s.tank = 100.0 }
+        s.tender_prog = s.tender_prog + dt * 0.9
+        if s.tender_prog > 1.0 { s.tender_prog = 1.0 }
+        if s.tank >= 99.5 {
+            s.tender_fill = false
+            s.tender_prog = 0.0
+            sortie.pop(s, "TANK FULL", s.tender_x, 6.0, s.tender_z, juice.GOOD)
+            if s.bucket < s.bucket_max {
+                s.bucket = s.bucket_max
+                sortie.pop(s, "BUCKET RELOADED", s.tender_x, 11.0, s.tender_z, juice.GOOD)
+                sortie.sound(s, "refill")
+            }
+        }
+    } else {
+        s.tender_fill = false
+        s.tender_prog = s.tender_prog - dt * 0.5
+        if s.tender_prog < 0.0 { s.tender_prog = 0.0 }
+    }
+}
+
+// The smoke banks drift with the wind and wrap round the city; inside one
+// the craft is blind.
+banks(s: *Sortie, dt: float) {
+    c = sortie.town(s)
+    s.in_smoke = 0.0
+    k = 0
+    while k < list.size(s.banks) {
+        b = sortie.bank_at(s, k)
+        b.x = b.x + s.wind_x * dt * 0.55
+        b.z = b.z + s.wind_z * dt * 0.55
+        lim = c.half + b.r
+        if b.x > lim { b.x = 0.0 - lim }
+        if b.x < 0.0 - lim { b.x = lim }
+        if b.z > lim { b.z = 0.0 - lim }
+        if b.z < 0.0 - lim { b.z = lim }
+        b.y = b.base_y + sin(s.t * 0.35 + b.seed) * 1.6
+        d = sortie.hyp(s.x - b.x, s.z - b.z)
+        if d < b.r * 0.92 && fabs(s.y - b.y) < b.r * 0.8 {
+            v = 1.0 - d / (b.r * 0.92)
+            if v > s.in_smoke { s.in_smoke = v }
+        }
+        k = k + 1
+    }
+    want = 0.0
+    if s.in_smoke > 0.0 { want = 0.40 + 0.34 * s.in_smoke }
+    rate = 1.4
+    if s.in_smoke > 0.0 { rate = 2.6 }
+    s.smoke_veil = s.smoke_veil + (want - s.smoke_veil) * eased(dt, rate)
+}
+
+// Is the nearest blaze inside the soak window below? (The reticle turns.)
+aim(s: *Sortie) {
+    was = s.in_range
+    s.in_range = false
+    if s.best >= 0 {
+        f = sortie.fire_at(s, s.best)
+        s.in_range = s.best_d < 8.0 && s.y > f.y + 1.2 && s.y < f.y + 34.0
+    }
+    if s.in_range && !was { sortie.sound(s, "click") }
+}

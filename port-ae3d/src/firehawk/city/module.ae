@@ -1,0 +1,558 @@
+// firehawk.city: a mission's city as numbers: the grid of 17 m blocks and
+// 10 m streets, a tower (or two slabs) on each block or a park, each tower's
+// height, tone, roof, setback, crown, spire and rooftop clutter; then where
+// the mission's blazes, burning cars, trapped people, gas cylinders, chem
+// plants and the water tender start. Seeded from the grid's size, as the
+// original's, so the same mission is always the same city.
+//
+//     c = city.build(missions.at(0))
+//     city.surface(c, x, z)       // the roof (or the street) under a point
+//
+// No engine: the rules and the suites use it as it is, and firehawk.town
+// draws it.
+
+import std.list
+import firehawk.missions
+import firehawk.missions (Mission)
+
+extern sqrt(x: float) -> float
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+extern fabs(x: float) -> float
+
+const BLOCK = 17.0
+const CELL = 27.0
+const GROUND = 0.55              // the street's top: the surface under no roof
+const PI = 3.14159265358979323846
+
+const TONES = 9
+const ROOFS = 6
+const LOTS = 6
+
+struct Clutter {
+    x: float
+    z: float
+    tank: bool                  // a water tank on a ring, else an AC unit
+    turn: float
+}
+
+struct Bldg {
+    x: float
+    z: float
+    w: float                    // the body's footprint
+    d: float
+    body: float                 // the body's height above the lot (0.34)
+    h: float                    // the top a craft or a fire stands on
+    hw: float                   // the half sizes walls are hit at
+    hd: float
+    rr: float                   // the radius a blaze may sit in from the middle
+    tone: int                   // facade colour, sRGB hex
+    facade: int                 // which of four window patterns
+    tier: int                   // how many windows are lit, 0 to 2
+    roof: int                   // roof membrane, sRGB hex
+    line: bool                  // a painted line across the deck
+    line_z: float
+    line_turn: bool
+    setback: bool               // a smaller box stacked on the roof
+    sb_x: float
+    sb_z: float
+    sb_w: float
+    sb_d: float
+    sb_h: float
+    spire: bool
+    spire_h: float
+    crown: bool                 // a four-sided sloped crown
+    crown_h: float
+    antenna: bool
+    ant_x: float
+    ant_z: float
+    clutter: ptr                // list of *Clutter
+    block: int
+    // what the fire does to it
+    burning: bool
+    burned: bool
+    col: float                  // seconds of the collapse left
+    col_done: bool
+}
+
+struct Block {
+    x: float
+    z: float
+    lot: int                    // the lot's tone
+    park: bool
+    trees: ptr                  // float[10]: five trees' x, z
+}
+
+struct Spot {
+    x: float
+    z: float
+    bi: int                     // the building, -1 the street
+    heat: float
+}
+
+struct City {
+    cols: int
+    rows: int
+    w: float
+    d: float
+    half: float
+    ox: float                   // the first block's middle
+    oz: float
+    blocks: ptr                 // list of *Block
+    bldgs: ptr                  // list of *Bldg
+    fires: ptr                  // list of *Spot: the blazes the mission opens with
+    wrecks: ptr                 // list of *Spot: burning cars
+    civs: ptr                   // list of *Spot: people on roofs (y in heat's place: the roof)
+    tanks: ptr                  // list of *Spot: which opening blaze has a gas cylinder (bi = the fire's index)
+    hazmat: ptr                 // list of *Spot: which opening blaze has a chem plant
+    tender_x: float
+    tender_z: float
+    seed: long
+}
+
+// ── The generator: the original's Park-Miller, so a grid is one city ───
+
+rnd(c: *City) -> float {
+    c.seed = (c.seed * 16807) % 2147483647
+    return ((c.seed - 1) as float) / 2147483646.0
+}
+
+tone_at(k: int) -> int {
+    match k {
+        0 -> { return 0xdcd6ca }
+        1 -> { return 0xc2c7cd }
+        2 -> { return 0xa7afb8 }
+        3 -> { return 0xb47a62 }
+        4 -> { return 0xcbb083 }
+        5 -> { return 0x6d7b89 }
+        6 -> { return 0x8397ad }
+        7 -> { return 0x8a827a }
+        _ -> { return 0xe6e1d7 }
+    }
+}
+
+roof_at(k: int) -> int {
+    match k {
+        0 -> { return 0x565c66 }
+        1 -> { return 0x414650 }
+        2 -> { return 0x4a5058 }
+        3 -> { return 0x525862 }
+        4 -> { return 0x363a41 }
+        _ -> { return 0x5e646d }
+    }
+}
+
+lot_at(k: int) -> int {
+    match k {
+        0 -> { return 0x55565c }
+        1 -> { return 0x464b54 }
+        2 -> { return 0x4e4a48 }
+        3 -> { return 0x514f4c }
+        4 -> { return 0x3a3c41 }
+        _ -> { return 0x484a50 }
+    }
+}
+
+hyp(x: float, z: float) -> float { return sqrt(x * x + z * z) }
+
+bldg_at(c: *City, k: int) -> *Bldg { return list.get_raw(c.bldgs, k) as *Bldg }
+bldg_count(c: *City) -> int { return list.size(c.bldgs) }
+block_at(c: *City, k: int) -> *Block { return list.get_raw(c.blocks, k) as *Block }
+spot(l: ptr, k: int) -> *Spot { return list.get_raw(l, k) as *Spot }
+
+add_spot(l: ptr, x: float, z: float, bi: int, heat: float) {
+    s = heap.new(Spot)
+    s.x = x
+    s.z = z
+    s.bi = bi
+    s.heat = heat
+    list.add_raw(l, s as ptr)
+}
+
+// ── The city ───────────────────────────────────────────────────────────
+
+build(m: *Mission) -> *City {
+    c = heap.new(City)
+    c.cols = m.cols
+    c.rows = m.rows
+    c.w = (m.cols as float) * CELL
+    c.d = (m.rows as float) * CELL
+    c.half = missions.city_half(m)
+    c.ox = 0.0 - ((m.cols - 1) as float) * CELL / 2.0
+    c.oz = 0.0 - ((m.rows - 1) as float) * CELL / 2.0
+    c.blocks = list.new()
+    c.bldgs = list.new()
+    c.fires = list.new()
+    c.wrecks = list.new()
+    c.civs = list.new()
+    c.tanks = list.new()
+    c.hazmat = list.new()
+    c.seed = (m.cols * 131 + m.rows * 17 + 7) as long
+    lay_blocks(c, m)
+    place_fires(c, m)
+    place_wrecks(c, m)
+    place_civs(c, m)
+    place_bolted(c, m)
+    place_tender(c)
+    return c
+}
+
+lay_blocks(c: *City, m: *Mission) {
+    span = c.w
+    if c.d > span { span = c.d }
+    cx = 0
+    while cx < m.cols {
+        cz = 0
+        while cz < m.rows {
+            x = c.ox + (cx as float) * CELL
+            z = c.oz + (cz as float) * CELL
+            b = heap.new(Block)
+            b.x = x
+            b.z = z
+            b.lot = (rnd(c) * (LOTS as float)) as int
+            b.park = rnd(c) < 0.11 && !(cx == 0 && cz == 0)
+            list.add_raw(c.blocks, b as ptr)
+            bk = list.size(c.blocks) - 1
+            if b.park {
+                b.trees = calloc(10, 8)
+                t = 0
+                while t < 5 {
+                    (b.trees as float[])[t * 2] = x + (rnd(c) - 0.5) * 11.0
+                    (b.trees as float[])[t * 2 + 1] = z + (rnd(c) - 0.5) * 11.0
+                    t = t + 1
+                }
+            } else {
+                // usually one tower filling the block, sometimes two slabs
+                if rnd(c) < 0.3 {
+                    w1 = 7.4 + rnd(c) * 1.6
+                    d1 = BLOCK - 2.0 - rnd(c) * 2.0
+                    w2 = 6.4 + rnd(c) * 1.4
+                    d2 = BLOCK - 6.0 - rnd(c) * 2.0
+                    tower(c, m, bk, x - 3.6, z, w1, d1, 1.0, span)
+                    tower(c, m, bk, x + 4.4, z + 1.5, w2, d2, 0.55, span)
+                } else {
+                    ox = (rnd(c) - 0.5) * 1.6
+                    oz = (rnd(c) - 0.5) * 1.6
+                    w = BLOCK - 3.4 - rnd(c) * 2.6
+                    d = BLOCK - 3.4 - rnd(c) * 2.6
+                    tower(c, m, bk, x + ox, z + oz, w, d, 1.0, span)
+                }
+            }
+            cz = cz + 1
+        }
+        cx = cx + 1
+    }
+}
+
+// One tower on block `bk`: taller toward the middle of the grid, so the
+// skyline has a core.
+tower(c: *City, m: *Mission, bk: int, bx: float, bz: float, w: float, d: float, hs: float, span: float) {
+    cen = 1.0 - hyp(bx, bz) / (span * 0.55)
+    if cen < 0.0 { cen = 0.0 }
+    body = (m.h_min * 0.75 + rnd(c) * (m.h_max - m.h_min * 0.75)) * hs * (0.72 + cen * 0.55)
+    if body < 4.0 { body = 4.0 }
+    b = heap.new(Bldg)
+    b.x = bx
+    b.z = bz
+    b.w = w
+    b.d = d
+    b.body = body
+    b.block = bk
+    b.facade = (rnd(c) * 4.0) as int
+    b.tier = (rnd(c) * 3.0) as int
+    b.tone = tone_at((rnd(c) * (TONES as float)) as int)
+    b.roof = roof_at((rnd(c) * (ROOFS as float)) as int)
+    top = body + 0.34
+    b.clutter = list.new()
+    if w - 1.5 > 6.0 && d - 1.5 > 6.0 && rnd(c) < 0.45 {
+        b.line = true
+        b.line_z = bz + (rnd(c) - 0.5) * (d - 1.5) * 0.5
+        b.line_turn = rnd(c) < 0.5
+    }
+    tall_k = (body - m.h_min * 0.7) / (m.h_max - m.h_min * 0.7)
+    if tall_k > 0.45 && rnd(c) < 0.75 {
+        b.setback = true
+        b.sb_w = w * (0.48 + rnd(c) * 0.22)
+        b.sb_d = d * (0.48 + rnd(c) * 0.22)
+        b.sb_h = 2.2 + rnd(c) * (body * 0.16)
+        b.sb_x = bx + (rnd(c) - 0.5) * (w - b.sb_w) * 0.5
+        b.sb_z = bz + (rnd(c) - 0.5) * (d - b.sb_d) * 0.5
+        add_clutter(b, b.sb_x, b.sb_z, false, 0.0, true)
+        if rnd(c) < 0.45 {
+            b.spire = true
+            b.spire_h = 4.0 + rnd(c) * 7.0
+        }
+    } else if tall_k > 0.2 && rnd(c) < 0.4 {
+        b.crown = true
+        b.crown_h = 2.4 + rnd(c) * 3.0
+    }
+    n = 1 + (rnd(c) * 3.0) as int
+    k = 0
+    while k < n {
+        px = bx + (rnd(c) - 0.5) * (w - 3.0)
+        pz = bz + (rnd(c) - 0.5) * (d - 3.0)
+        if rnd(c) < 0.4 {
+            add_clutter(b, px, pz, true, 0.0, false)
+        } else {
+            add_clutter(b, px, pz, false, rnd(c) * 3.0, false)
+        }
+        k = k + 1
+    }
+    if body > m.h_max * 0.72 && rnd(c) < 0.7 {
+        b.antenna = true
+        b.ant_x = bx + (rnd(c) - 0.5) * 2.0
+        b.ant_z = bz + (rnd(c) - 0.5) * 2.0
+    }
+    b.hw = w / 2.0 + 0.25
+    b.hd = d / 2.0 + 0.25
+    b.h = top + 0.75
+    least = w
+    if d < least { least = d }
+    b.rr = least / 2.0 - 1.6
+    if b.rr < 0.0 { b.rr = 0.0 }
+    list.add_raw(c.bldgs, b as ptr)
+}
+
+// A thing on a roof a blaze keeps clear of (the setback's footprint is noted
+// as one, drawn by the tower).
+add_clutter(b: *Bldg, x: float, z: float, tank: bool, turn: float, hidden: bool) {
+    k = heap.new(Clutter)
+    k.x = x
+    k.z = z
+    k.tank = tank
+    k.turn = turn
+    if hidden { k.turn = 0.0 - 1.0 }
+    list.add_raw(b.clutter, k as ptr)
+}
+
+clutter_at(b: *Bldg, k: int) -> *Clutter { return list.get_raw(b.clutter, k) as *Clutter }
+
+// The opening blazes: spread over the map (no two closer than a share of
+// the city), each on its roof where the clutter is not.
+place_fires(c: *City, m: *Mission) {
+    n = bldg_count(c)
+    if n == 0 || m.fires <= 0 { return }
+    order = calloc(n, 4) as int[]
+    k = 0
+    while k < n {
+        order[k] = k
+        k = k + 1
+    }
+    k = n - 1
+    while k > 0 {
+        j = (rnd(c) * ((k + 1) as float)) as int
+        t = order[k]
+        order[k] = order[j]
+        order[j] = t
+        k = k - 1
+    }
+    chosen = calloc(n, 4) as int[]
+    picked = calloc(n, 4) as int[]
+    nc = 0
+    sep = sqrt(c.w * c.d / (m.fires as float)) * 0.75
+    if sep < 14.0 { sep = 14.0 }
+    if sep > CELL * 1.2 { sep = CELL * 1.2 }
+    k = 0
+    while k < n && nc < m.fires {
+        bi = order[k]
+        b = bldg_at(c, bi)
+        ok = true
+        j = 0
+        while j < nc {
+            o = bldg_at(c, chosen[j])
+            if hyp(o.x - b.x, o.z - b.z) < sep { ok = false }
+            j = j + 1
+        }
+        if ok {
+            chosen[nc] = bi
+            picked[bi] = 1
+            nc = nc + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < n && nc < m.fires {
+        bi = order[k]
+        if picked[bi] == 0 {
+            chosen[nc] = bi
+            picked[bi] = 1
+            nc = nc + 1
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < nc {
+        bi = chosen[k]
+        b = bldg_at(c, bi)
+        fx = b.x
+        fz = b.z
+        best = 0.0 - 1.0
+        tries = 0
+        while tries < 10 {
+            a = rnd(c) * PI * 2.0
+            r = rnd(c) * b.rr * 0.55
+            px = b.x + cos(a) * r
+            pz = b.z + sin(a) * r
+            clr = 99.0
+            q = 0
+            while q < list.size(b.clutter) {
+                cl = clutter_at(b, q)
+                dd = hyp(px - cl.x, pz - cl.z)
+                if dd < clr { clr = dd }
+                q = q + 1
+            }
+            if clr > best {
+                best = clr
+                fx = px
+                fz = pz
+            }
+            if clr > 3.0 { tries = 10 }
+            tries = tries + 1
+        }
+        add_spot(c.fires, fx, fz, bi, m.heat * rnd(c) * 0.8)
+        k = k + 1
+    }
+    free(order as ptr)
+    free(chosen as ptr)
+    free(picked as ptr)
+}
+
+near_spot(l: ptr, x: float, z: float, within: float) -> bool {
+    k = 0
+    while k < list.size(l) {
+        s = spot(l, k)
+        if hyp(s.x - x, s.z - z) < within { return true }
+        k = k + 1
+    }
+    return false
+}
+
+// Burning cars at the kerb, down a street arm, clear of the blazes.
+place_wrecks(c: *City, m: *Mission) {
+    placed = 0
+    tries = 0
+    while placed < m.wrecks && tries < 400 {
+        tries = tries + 1
+        ci = (rnd(c) * (m.cols as float)) as int
+        cj = (rnd(c) * (m.rows as float)) as int
+        cx = c.ox + (ci as float) * CELL
+        cz = c.oz + (cj as float) * CELL
+        along = rnd(c) < 0.5
+        side = 1.0
+        if rnd(c) < 0.5 { side = -1.0 }
+        dd = 7.0 + rnd(c) * 4.0
+        wx = cx + side * 2.9
+        wz = cz + dd
+        if along {
+            wx = cx + dd
+            wz = cz + side * 2.9
+        }
+        if fabs(wx) > c.w / 2.0 || fabs(wz) > c.d / 2.0 { continue }
+        if near_spot(c.fires, wx, wz, 16.0) || near_spot(c.wrecks, wx, wz, 16.0) { continue }
+        add_spot(c.wrecks, wx, wz, -1, 0.25 + rnd(c) * 0.2)
+        placed = placed + 1
+    }
+}
+
+// People on roofs, away from the blazes and from each other.
+place_civs(c: *City, m: *Mission) {
+    n = bldg_count(c)
+    placed = 0
+    tries = 0
+    while placed < m.civs && tries < 400 && n > 0 {
+        tries = tries + 1
+        bi = (rnd(c) * (n as float)) as int
+        if bi >= n { bi = n - 1 }
+        b = bldg_at(c, bi)
+        if near_spot(c.fires, b.x, b.z, 12.0) { continue }
+        if near_spot(c.civs, b.x, b.z, 20.0) { continue }
+        sx = b.hw - 1.6
+        if sx < 0.0 { sx = 0.0 }
+        sz = b.hd - 1.6
+        if sz < 0.0 { sz = 0.0 }
+        px = b.x + (rnd(c) - 0.5) * sx
+        pz = b.z + (rnd(c) - 0.5) * sz
+        add_spot(c.civs, px, pz, bi, b.h)
+        placed = placed + 1
+    }
+}
+
+// Gas cylinders on the first blazes; chem plants on the first tall ones
+// without a cylinder.
+place_bolted(c: *City, m: *Mission) {
+    k = 0
+    while k < list.size(c.fires) && list.size(c.tanks) < m.tanks {
+        add_spot(c.tanks, 0.0, 0.0, k, 0.0)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(c.fires) && list.size(c.hazmat) < m.hazmat {
+        f = spot(c.fires, k)
+        if k >= list.size(c.tanks) && bldg_at(c, f.bi).h >= 14.0 {
+            add_spot(c.hazmat, 0.0, 0.0, k, 0.0)
+        }
+        k = k + 1
+    }
+}
+
+// The water tender: at the crossing furthest from the blazes, not at the
+// extreme corner.
+place_tender(c: *City) {
+    best = 0.0 - 1.0e9
+    cx = 0
+    while cx <= c.cols {
+        cz = 0
+        while cz <= c.rows {
+            jx = c.ox - CELL / 2.0 + (cx as float) * CELL
+            jz = c.oz - CELL / 2.0 + (cz as float) * CELL
+            md = 1.0e9
+            k = 0
+            while k < list.size(c.fires) {
+                f = spot(c.fires, k)
+                dd = hyp(f.x - jx, f.z - jz)
+                if dd < md { md = dd }
+                k = k + 1
+            }
+            ex = fabs(jx) / (c.w / 2.0)
+            ez = fabs(jz) / (c.d / 2.0)
+            if ez > ex { ex = ez }
+            score = md - ex * 22.0
+            if score > best {
+                best = score
+                c.tender_x = jx
+                c.tender_z = jz
+            }
+            cz = cz + 1
+        }
+        cx = cx + 1
+    }
+}
+
+// ── Questions the rules ask ────────────────────────────────────────────
+
+// The roof under (x, z), or the street.
+surface(c: *City, x: float, z: float) -> float {
+    top = GROUND
+    k = 0
+    while k < list.size(c.bldgs) {
+        b = bldg_at(c, k)
+        if x > b.x - b.w / 2.0 - 0.25 && x < b.x + b.w / 2.0 + 0.25 && z > b.z - b.d / 2.0 - 0.25 && z < b.z + b.d / 2.0 + 0.25 && b.h > top { top = b.h }
+        k = k + 1
+    }
+    return top
+}
+
+// The tallest tower standing (10 at least).
+tallest(c: *City) -> float {
+    t = 10.0
+    k = 0
+    while k < list.size(c.bldgs) {
+        b = bldg_at(c, k)
+        if !b.burned && b.h > t { t = b.h }
+        k = k + 1
+    }
+    return t
+}
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)

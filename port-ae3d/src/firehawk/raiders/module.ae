@@ -1,0 +1,438 @@
+// firehawk.raiders: what comes at the city from the air. Igniter drones
+// (launched ahead of the nose, holding 28 m off for six seconds, then
+// diving at the craft; the water mist under it shreds them; contact costs a
+// hull point and lights a car in the street). The burning airship (drifting
+// over the roofline on the wind, sinking as its clock runs, bombing the
+// blocks below; soak it from above to save it, or it comes down on three
+// towers).
+//
+//     raiders.drones_frame(s, dt)
+//     raiders.ships_frame(s, dt)
+
+import std.list
+import kit.juice
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire, Drone, Ship, Bomb)
+import firehawk.blazes
+
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern fabs(x: float) -> float
+extern pow(x: float, y: float) -> float
+
+const PI = 3.14159265358979323846
+
+flight_ceiling() -> float { return 52.0 }
+
+// ── Drones ─────────────────────────────────────────────────────────────
+
+spawn_drone(s: *Sortie) {
+    if sortie.drones_live(s) >= sortie.DRONE_MAX { return }
+    c = sortie.town(s)
+    d = heap.new(Drone)
+    // inbound from the front: inside 100 degrees of the nose, where the mist
+    // and the markers can deal with it
+    a = s.yaw + sortie.around(s) * 1.05
+    r = c.w
+    if c.d > r { r = c.d }
+    r = r * 0.40
+    if r < 62.0 { r = 62.0 }
+    d.x = s.x + sin(a) * r
+    d.y = s.y + 4.0 + sortie.unit(s) * 6.0
+    d.z = s.z + cos(a) * r
+    d.seed = sortie.unit(s) * 9.0
+    w = (s.wave as float) * 0.35
+    if w > 4.0 { w = 4.0 }
+    d.spd = 8.5 + sortie.unit(s) * 3.0 + w
+    list.add_raw(s.drones, d as ptr)
+    sortie.sound(s, "spread")
+    sortie.alert(s, "IGNITER DRONE INBOUND", 2.0)
+}
+
+// It reached the craft: a hull point, a shove, and the street under it lit.
+drone_blast(s: *Sortie, d: *Drone) {
+    sortie.shake(s, 1.5)
+    sortie.stop(s, 0.08)
+    sortie.flash(s)
+    sortie.sound(s, "boom")
+    sortie.ring(s, d.x, d.y, d.z, 20.0, 0xff6a30)
+    sortie.burst(s, "flames", d.x, d.y, d.z, 50.0)
+    sortie.burst(s, "debris", d.x, d.y, d.z, 18.0)
+    s.vx = s.vx + (s.x - d.x) * 0.55
+    s.vz = s.vz + (s.z - d.z) * 0.55
+    s.vy = s.vy - 3.5
+    d.dead = true
+    sortie.damage(s, 1)
+    if s.state != sortie.PLAY { return }
+    sx = s.x + sortie.around(s) * 6.0
+    sz = s.z + sortie.around(s) * 6.0
+    if sortie.surface(s, sx, sz) <= city.GROUND + 0.6 && !wreck_near(s, sx, sz, 10.0) {
+        _w = sortie.add_wreck(s, sx, sz)
+        sortie.pop(s, "NEW CAR FIRE", sx, city.GROUND + 5.0, sz, juice.BAD)
+    }
+}
+
+wreck_near(s: *Sortie, x: float, z: float, within: float) -> bool {
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out && f.kind == sortie.WRECK && sortie.hyp(f.x - x, f.z - z) < within { return true }
+        k = k + 1
+    }
+    return false
+}
+
+drones_frame(s: *Sortie, dt: float) {
+    if list.size(s.drones) == 0 && !s.drone_wanted { return }
+    s.drone_t = s.drone_t - dt
+    if s.drone_t <= 0.0 && sortie.drones_live(s) < sortie.DRONE_MAX && s.drone_wanted {
+        spawn_drone(s)
+        s.drone_t = 16.0 + sortie.unit(s) * 12.0
+    }
+    k = list.size(s.drones) - 1
+    while k >= 0 {
+        d = sortie.drone_at(s, k)
+        if d.dead {
+            list.remove(s.drones, k)
+            heap.free(d)
+        } else {
+            fly_drone(s, d, dt)
+            if s.state != sortie.PLAY { return }
+        }
+        k = k - 1
+    }
+}
+
+fly_drone(s: *Sortie, d: *Drone, dt: float) {
+    d.t = d.t + dt
+    dx = s.x - d.x
+    dy = (s.y - 1.4) - d.y
+    dz = s.z - d.z
+    dist = sqrt(dx * dx + dy * dy + dz * dz)
+    if dist < 0.001 { dist = 0.001 }
+    grow = d.t * 0.02
+    if grow > 0.6 { grow = 0.6 }
+    spd = d.spd * (1.0 + grow)
+    wob = sin(d.t * 3.1 + d.seed) * 2.2
+    hx = 0.0
+    hz = 0.0
+    // stand off 28 m for six seconds (the window the mist exists for), then dive
+    if d.t < 6.0 {
+        spd = spd * 0.34
+        if dist < 28.0 {
+            want = (28.0 - dist) * 1.25
+            hx = 0.0 - dx / dist * want
+            hz = 0.0 - dz / dist * want
+        }
+    }
+    tx = dx / dist * spd + (0.0 - dz / dist) * wob * 0.35 + hx
+    tz = dz / dist * spd + (dx / dist) * wob * 0.35 + hz
+    ty = dy / dist * spd + sin(d.t * 2.3 + d.seed) * 0.9
+    k = dt * 2.2
+    if k > 1.0 { k = 1.0 }
+    d.vx = d.vx + (tx - d.vx) * k
+    d.vy = d.vy + (ty - d.vy) * k
+    d.vz = d.vz + (tz - d.vz) * k
+    d.x = d.x + d.vx * dt
+    d.y = d.y + d.vy * dt
+    d.z = d.z + d.vz * dt
+    if d.y < sortie.surface(s, d.x, d.z) + 2.5 { d.y = d.y + dt * 4.0 }
+    d.yaw = atan2(d.vx, d.vz)
+    d.beep = d.beep - dt
+    if dist < 26.0 && d.beep <= 0.0 {
+        d.beep = 0.28 + dist * 0.014
+        sortie.sound(s, "beep")
+    }
+    if dist < 3.4 { drone_blast(s, d) }
+}
+
+// ── The airship ────────────────────────────────────────────────────────
+
+spawn_ship(s: *Sortie) {
+    if list.size(s.ships) >= 1 || s.state != sortie.PLAY { return }
+    c = sortie.town(s)
+    tall = 14.0
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if !b.burned && b.h > tall { tall = b.h }
+        k = k + 1
+    }
+    r = c.half * 1.30
+    if r < 96.0 { r = 96.0 }
+    a = sortie.unit(s) * PI * 2.0
+    sx = cos(a) * r
+    sz = sin(a) * r
+    // across the middle of the city, so it always passes over blocks
+    tx = sortie.around(s) * c.half * 0.9
+    tz = sortie.around(s) * c.half * 0.9
+    dl = sortie.hyp(tx - sx, tz - sz)
+    if dl < 1.0 { dl = 1.0 }
+    gust = fabs(s.wind_x) * 0.3
+    if gust > 2.2 { gust = 2.2 }
+    spd = 4.2 + gust
+    life = 48.0
+    if s.wave < 8 { life = life + ((8 - s.wave) as float) }
+    p = heap.new(Ship)
+    p.x = sx
+    p.z = sz
+    p.vx = (tx - sx) / dl * spd
+    p.vz = (tz - sz) / dl * spd
+    p.hp = 1.0
+    p.life = life
+    p.max = life
+    // just over the roofline, and under the craft's ceiling so it can be
+    // soaked from above (the original's could start out of reach)
+    p.alt = tall + 17.0
+    if p.alt > flight_ceiling() - 8.0 { p.alt = flight_ceiling() - 8.0 }
+    p.alt_lo = tall + 7.0
+    if p.alt_lo > p.alt - 4.0 { p.alt_lo = p.alt - 4.0 }
+    p.y = p.alt
+    p.seed = sortie.unit(s) * 9.0
+    p.drop_t = 7.5
+    p.yaw = atan2(p.vx, p.vz)
+    list.add_raw(s.ships, p as ptr)
+    sortie.alert(s, "BURNING AIRSHIP OVER THE CITY", 3.0)
+    sortie.big_alert(s, "BURNING AIRSHIP", "GET ABOVE THE ENVELOPE AND HOLD F: DOUSE IT BEFORE THE CLOCK RUNS OUT")
+    sortie.flash(s)
+    sortie.shake(s, 0.55)
+    sortie.pop(s, "AIRSHIP ON FIRE", sx, p.alt + 9.0, sz, juice.BAD)
+}
+
+drop_bomb(s: *Sortie, p: *Ship) {
+    b = heap.new(Bomb)
+    b.x = p.x
+    b.y = p.y - 4.4
+    b.z = p.z
+    b.vx = p.vx * 0.5
+    b.vz = p.vz * 0.5
+    b.vy = -1.5
+    list.add_raw(s.bombs, b as ptr)
+    sortie.sound(s, "spread")
+    sortie.pop(s, "INCOMING!", p.x, p.y - 9.0, p.z, juice.BAD)
+}
+
+// A bomb landed: on the nearest tower not burning, or the street.
+bomb_impact(s: *Sortie, b: *Bomb) {
+    sortie.shake(s, 0.55)
+    sortie.flash(s)
+    sortie.sound(s, "bump")
+    sortie.ring(s, b.x, b.y + 0.4, b.z, 15.0, 0xff6a20)
+    sortie.burst(s, "flames", b.x, b.y + 0.4, b.z, 26.0)
+    sortie.burst(s, "embers", b.x, b.y + 0.4, b.z, 26.0)
+    c = sortie.town(s)
+    best = -1
+    bd = 17.0
+    k = 0
+    while k < city.bldg_count(c) {
+        t = city.bldg_at(c, k)
+        if !t.burned && !t.burning && !sortie.burning_on(s, k) {
+            d = sortie.hyp(t.x - b.x, t.z - b.z)
+            if d < bd {
+                bd = d
+                best = k
+            }
+        }
+        k = k + 1
+    }
+    if best >= 0 {
+        t = city.bldg_at(c, best)
+        _f = sortie.add_fire(s, t.x + sortie.around(s) * 2.0, t.h, t.z + sortie.around(s) * 2.0, best, 0.12, sortie.ROOF)
+        sortie.pop(s, "BOMBING!", b.x, t.h + 7.0, b.z, juice.BAD)
+    } else {
+        _w = sortie.add_wreck(s, b.x, b.z)
+        sortie.pop(s, "STREET FIRE!", b.x, b.y + 5.0, b.z, juice.BAD)
+    }
+}
+
+ship_saved(s: *Sortie, p: *Ship) {
+    p.dead = true
+    sortie.shake(s, 0.7)
+    sortie.stop(s, 0.07)
+    sortie.flash(s)
+    sortie.sound(s, "saved")
+    juice.sound(sortie.fx(s), "out", 3.0)
+    sortie.ring(s, p.x, p.y, p.z, 26.0, 0x9fe4ff)
+    sortie.burst(s, "steam", p.x, p.y, p.z, 80.0)
+    sortie.burst(s, "confetti", p.x, p.y, p.z, 30.0)
+    sortie.add_score(s, 900, p.x, p.y + 7.0, p.z, "AIRSHIP SAVED")
+    sortie.complete_bonus(s, "airship")
+    sortie.add_od(s, 42.0)
+    resolve(s)
+}
+
+// Its clock ran out: it comes down, three towers go up, the blast reaches
+// the craft.
+ship_crash(s: *Sortie, p: *Ship) {
+    p.dead = true
+    sortie.shake(s, 2.3)
+    sortie.stop(s, 0.11)
+    sortie.flash(s)
+    sortie.sound(s, "boom")
+    sortie.sound(s, "burn")
+    sortie.ring(s, p.x, p.y, p.z, 46.0, 0xff7a28)
+    sortie.ring(s, p.x, p.y, p.z, 24.0, 0xffd090)
+    sortie.burst(s, "flames", p.x, p.y, p.z, 120.0)
+    sortie.burst(s, "debris", p.x, p.y, p.z, 40.0)
+    sortie.burst(s, "soot", p.x, p.y, p.z, 34.0)
+    c = sortie.town(s)
+    lit = 0
+    while lit < 3 {
+        best = -1
+        bd = 1.0e9
+        k = 0
+        while k < city.bldg_count(c) {
+            t = city.bldg_at(c, k)
+            if !t.burned && !t.burning && !sortie.burning_on(s, k) {
+                d = sortie.hyp(t.x - p.x, t.z - p.z)
+                if d < bd {
+                    bd = d
+                    best = k
+                }
+            }
+            k = k + 1
+        }
+        if best >= 0 {
+            t = city.bldg_at(c, best)
+            _f = sortie.add_fire(s, t.x + sortie.around(s) * 2.0, t.h, t.z + sortie.around(s) * 2.0, best, 0.30, sortie.ROOF)
+        }
+        lit = lit + 1
+    }
+    sortie.pop(s, "AIRSHIP DOWN!", p.x, p.y + 9.0, p.z, juice.BAD)
+    sortie.alert(s, "AIRSHIP DOWN: THREE BLAZES", 3.0)
+    sortie.damage(s, 2)
+    resolve(s)
+}
+
+resolve(s: *Sortie) {
+    s.ship_left = s.ship_left - 1
+    if s.ship_left <= 0 {
+        s.ship_left = 0
+        s.ship_wanted = false
+    }
+    s.ship_t = 30.0 + sortie.unit(s) * 18.0
+}
+
+ships_frame(s: *Sortie, dt: float) {
+    c = sortie.town(s)
+    if list.size(s.ships) == 0 && s.ship_wanted && s.ship_left > 0 && s.state == sortie.PLAY {
+        s.ship_t = s.ship_t - dt
+        if s.ship_t <= 0.0 { spawn_ship(s) }
+    }
+    k = list.size(s.bombs) - 1
+    while k >= 0 {
+        b = sortie.bomb_at(s, k)
+        b.t = b.t + dt
+        b.vy = b.vy - 20.0 * dt
+        b.x = b.x + b.vx * dt
+        b.y = b.y + b.vy * dt
+        b.z = b.z + b.vz * dt
+        if b.y <= sortie.surface(s, b.x, b.z) + 0.6 {
+            bomb_impact(s, b)
+            list.remove(s.bombs, k)
+            heap.free(b)
+        }
+        k = k - 1
+    }
+    k = list.size(s.ships) - 1
+    while k >= 0 {
+        p = sortie.ship_at(s, k)
+        if p.dead {
+            list.remove(s.ships, k)
+            heap.free(p)
+        } else {
+            fly_ship(s, c, p, dt)
+            if s.state != sortie.PLAY { return }
+        }
+        k = k - 1
+    }
+}
+
+// How far down it has sunk: 0 at the start, 1 when its clock is out.
+sink(p: *Ship) -> float {
+    q = 1.0 - p.life / p.max
+    if q < 0.0 { q = 0.0 }
+    if q > 1.0 { q = 1.0 }
+    return pow(q, 0.7)
+}
+
+fly_ship(s: *Sortie, c: *City, p: *Ship, dt: float) {
+    p.t = p.t + dt
+    p.x = p.x + p.vx * dt
+    p.z = p.z + p.vz * dt
+    alt = p.alt + (p.alt_lo - p.alt) * sink(p) + sin(p.t * 0.6 + p.seed) * 1.4 - (1.0 - p.hp) * 5.0
+    k = dt * 0.9
+    if k > 1.0 { k = 1.0 }
+    p.y = p.y + (alt - p.y) * k
+    p.yaw = atan2(p.vx, p.vz)
+    // incendiaries over the city
+    p.drop_t = p.drop_t - dt
+    if p.drop_t <= 0.0 && fabs(p.x) < c.half && fabs(p.z) < c.half && s.state == sortie.PLAY {
+        p.drop_t = 5.5 + sortie.unit(s) * 3.5
+        drop_bomb(s, p)
+    }
+    // soak it: above the envelope, holding F
+    soaking = false
+    if s.spraying && s.state == sortie.PLAY {
+        hd = sortie.hyp(p.x - s.x, p.z - s.z)
+        vy = s.y - p.y
+        reach = 25.0
+        rate = 0.17
+        if s.od_t > 0.0 {
+            reach = 34.0
+            rate = 0.30
+        }
+        if hd < reach && vy > 1.5 && vy < 40.0 {
+            soaking = true
+            p.hp = p.hp - dt * rate
+            p.soak = p.soak + dt * 2.0
+            if p.soak > 1.0 { p.soak = 1.0 }
+            if !p.wet {
+                p.wet = true
+                sortie.pop(s, "SOAKING THE ENVELOPE", p.x, p.y + 9.0, p.z, juice.GOOD)
+            }
+            if p.hp <= 0.0 {
+                p.hp = 0.0
+                ship_saved(s, p)
+                return
+            }
+        }
+    }
+    if !soaking {
+        p.soak = p.soak - dt * 0.6
+        if p.soak < 0.0 { p.soak = 0.0 }
+    }
+    p.life = p.life - dt
+    if p.life < 12.0 && !p.warned {
+        p.warned = true
+        sortie.sound(s, "alarm")
+        sortie.flash(s)
+        sortie.pop(s, "AIRSHIP IS GOING DOWN!", p.x, p.y + 8.0, p.z, juice.BAD)
+    }
+    if p.life <= 0.0 {
+        ship_crash(s, p)
+        return
+    }
+    // it made it across on its own: no bonus, no disaster
+    if fabs(p.x) > c.half * 1.7 || fabs(p.z) > c.half * 1.7 {
+        p.dead = true
+        sortie.pop(s, "AIRSHIP LOST", p.x, p.y + 8.0, p.z, juice.BAD)
+        resolve(s)
+    }
+}
+
+ships_live(s: *Sortie) -> int {
+    n = 0
+    k = 0
+    while k < list.size(s.ships) {
+        if !sortie.ship_at(s, k).dead { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}

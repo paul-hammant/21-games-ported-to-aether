@@ -1,0 +1,441 @@
+// firehawk.blazes: the fires' life, a frame at a time: heat growing (slow,
+// then racing), a blaze soaked by the water under the craft and cooling as
+// it is, a tower lost at full heat, a burning car's fuel burst, a gas
+// cylinder cooking on a burning roof, a chem plant's countdown; the fire
+// surges and ember storms on the clock, the bucket drop, a tower's fall,
+// and the winch for the people on the roofs.
+//
+//     blazes.frame(s, dt)         // every live blaze
+//     blazes.bucket(s)            // G: the tank dumped on what is under
+
+import std.list
+import kit.juice
+import firehawk.missions
+import firehawk.missions (Mission)
+import firehawk.city
+import firehawk.city (City, Bldg)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Fire, Tank, Haz, Civ, Drone)
+
+extern sin(x: float) -> float
+extern fabs(x: float) -> float
+
+const CRITICAL = 0.72
+
+// Every live blaze stepped. Stops at once if the mission ended.
+frame(s: *Sortie, dt: float) {
+    m = sortie.mission(s)
+    s.work = -1
+    s.best = -1
+    s.best_d = 1.0e9
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out {
+            one(s, m, f, k, dt)
+            if s.state != sortie.PLAY { return }
+        }
+        k = k + 1
+    }
+}
+
+// How fast a blaze's heat climbs now: the mission's rate, accelerating with
+// the heat, flickering a little.
+growth(m: *Mission, f: *Fire, t: float) -> float {
+    return m.grow * missions.GROW * (1.0 + f.heat * 1.6) * (0.88 + 0.24 * fabs(sin(t * 0.7 + f.seed)))
+}
+
+one(s: *Sortie, m: *Mission, f: *Fire, k: int, dt: float) {
+    if !s.still {
+        f.heat = f.heat + growth(m, f, s.t) * dt
+        if f.heat > 1.0 { f.heat = 1.0 }
+    }
+    if f.heat >= 1.0 {
+        if f.bi >= 0 { sortie.burns(s, f, false) } else { wreck_burst(s, f) }
+        return
+    }
+    if f.haz != null && !sortie.haz_of(f).safe {
+        if !haz_step(s, f, dt) { return }
+    }
+    if f.tank != null && !sortie.tank_of(f).gone {
+        if !tank_step(s, f, dt) { return }
+    }
+    // the water: several seconds dead centre, cooling it as it works
+    if s.spraying {
+        d = sortie.dist_to(s, f.x, f.z)
+        reach = 5.6
+        if s.od_t > 0.0 { reach = 8.6 }
+        if d < reach && s.y > f.y + 1.2 && s.y < f.y + 34.0 {
+            eff = 1.0 - (d / reach) * 0.62
+            od = 1.0
+            if s.od_t > 0.0 { od = 2.15 }
+            f.prog = f.prog + dt * 0.52 * eff * od * (0.75 + 0.25 * (1.0 - f.prog))
+            if f.prog > 1.0 { f.prog = 1.0 }
+            f.heat = f.heat - dt * 0.085 * eff
+            if f.heat < 0.0 { f.heat = 0.0 }
+            s.work = k
+            if f.prog >= 1.0 {
+                sortie.douse(s, f)
+                return
+            }
+        }
+    } else if f.prog > 0.0 {
+        f.prog = f.prog - dt * 0.035
+        if f.prog < 0.0 { f.prog = 0.0 }
+    }
+    dc = sortie.dist_to(s, f.x, f.z)
+    if dc < s.best_d {
+        s.best_d = dc
+        s.best = k
+    }
+    if !f.scorched && f.heat > 0.5 { f.scorched = true }
+    if !f.warned && f.heat > CRITICAL {
+        f.warned = true
+        sortie.sound(s, "alarm")
+        sortie.flash(s)
+        sortie.pop(s, "BUILDING CRITICAL!", f.x, f.y + 8.0, f.z, juice.BAD)
+        sortie.ring(s, f.x, f.y + 0.4, f.z, 22.0, 0xff3a10)
+    }
+}
+
+// The chem plant's countdown; false when it went up.
+haz_step(s: *Sortie, f: *Fire, dt: float) -> bool {
+    h = sortie.haz_of(f)
+    h.t = h.t - dt
+    h.turn = h.turn + dt * 0.25
+    if h.t < 20.0 && !h.urgent {
+        h.urgent = true
+        sortie.sound(s, "alarm")
+        sortie.flash(s)
+        sortie.pop(s, "CHEM PLANT CRITICAL!", f.x, f.y + 10.0, f.z, juice.BAD)
+    }
+    if h.t <= 0.0 {
+        chem_explode(s, f)
+        return false
+    }
+    return true
+}
+
+// The gas cylinder cooking (cooling while the blaze is a quarter soaked);
+// false when it blew.
+tank_step(s: *Sortie, f: *Fire, dt: float) -> bool {
+    tk = sortie.tank_of(f)
+    if f.prog > 0.25 {
+        tk.heat = tk.heat - dt * 0.16
+        if tk.heat < 0.0 { tk.heat = 0.0 }
+    } else if f.heat > 0.45 {
+        tk.heat = tk.heat + dt * (0.035 + f.heat * 0.075)
+    } else {
+        tk.heat = tk.heat + dt * 0.008
+    }
+    if tk.heat > 1.2 { tk.heat = 1.2 }
+    tk.turn = tk.turn + dt * 0.4
+    if tk.heat > 0.55 && !tk.warned {
+        tk.warned = true
+        sortie.sound(s, "alarm")
+        sortie.pop(s, "GAS CYLINDER COOKING!", f.x, f.y + 6.0, f.z, juice.BAD)
+    }
+    if tk.heat >= 1.0 {
+        tank_explode(s, f)
+        return false
+    }
+    return true
+}
+
+// A burning car cooked through: a fuel burst, no building lost, but it
+// hurts a craft close by.
+wreck_burst(s: *Sortie, f: *Fire) {
+    sortie.kill_fire(s, f)
+    sortie.shake(s, 1.3)
+    sortie.flash(s)
+    sortie.sound(s, "boom")
+    sortie.ring(s, f.x, f.y + 0.4, f.z, 22.0, 0xffb040)
+    sortie.burst(s, "flames", f.x, f.y + 0.6, f.z, 40.0)
+    d = sortie.dist_to(s, f.x, f.z)
+    if d < 14.0 {
+        dd = d
+        if dd < 1.0 { dd = 1.0 }
+        s.vx = s.vx + (s.x - f.x) / dd * 6.0
+        s.vz = s.vz + (s.z - f.z) / dd * 6.0
+        sortie.damage(s, 1)
+    }
+    sortie.check_win(s)
+}
+
+// The cylinder goes up and takes the roof with it.
+tank_explode(s: *Sortie, f: *Fire) {
+    tk = sortie.tank_of(f)
+    tk.gone = true
+    sortie.shake(s, 2.2)
+    sortie.stop(s, 0.12)
+    sortie.flash(s)
+    sortie.sound(s, "boom")
+    sortie.ring(s, tk.x, f.y + 0.5, tk.z, 46.0, 0xffd070)
+    sortie.ring(s, tk.x, f.y + 0.5, tk.z, 26.0, 0xff5a18)
+    sortie.burst(s, "flames", tk.x, f.y + 1.0, tk.z, 90.0)
+    sortie.burst(s, "debris", tk.x, f.y + 1.0, tk.z, 50.0)
+    sortie.burst(s, "soot", tk.x, f.y + 3.0, tk.z, 40.0)
+    if sortie.dist_to(s, tk.x, tk.z) < 26.0 {
+        d = sortie.shove(s, tk.x, tk.z, 26.0, 9.0, 6.0, 4.0)
+        if d < 14.0 { sortie.damage(s, 2) } else { sortie.damage(s, 1) }
+    }
+    if s.state != sortie.PLAY { return }
+    if f.bi >= 0 && !sortie.bldg(s, f.bi).burned {
+        sortie.burns(s, f, true)
+    } else {
+        sortie.kill_fire(s, f)
+    }
+    if s.state != sortie.PLAY { return }
+    sortie.spread(s, f)
+    if sortie.live_fires(s) == 0 && sortie.civs_left(s) == 0 { sortie.end(s, true, "") }
+}
+
+// The chem plant's clock ran out: the block detonates, two hull points if
+// close, the tower lost, the fire jumping twice.
+chem_explode(s: *Sortie, f: *Fire) {
+    h = sortie.haz_of(f)
+    h.safe = true
+    sortie.shake(s, 2.6)
+    sortie.stop(s, 0.14)
+    sortie.flash(s)
+    sortie.sound(s, "boom")
+    sortie.ring(s, h.x, f.y + 0.6, h.z, 54.0, 0xd8ff60)
+    sortie.ring(s, h.x, f.y + 0.6, h.z, 30.0, 0xffb040)
+    sortie.pop(s, "CHEMICAL EXPLOSION!", f.x, f.y + 12.0, f.z, juice.BAD)
+    sortie.burst(s, "chem", h.x, f.y + 1.0, h.z, 110.0)
+    sortie.burst(s, "debris", h.x, f.y + 1.0, h.z, 60.0)
+    sortie.burst(s, "soot", h.x, f.y + 3.0, h.z, 50.0)
+    sortie.burst(s, "embers", h.x, f.y + 1.0, h.z, 40.0)
+    if sortie.dist_to(s, h.x, h.z) < 32.0 {
+        d = sortie.shove(s, h.x, h.z, 32.0, 11.0, 7.0, 4.0)
+        if d < 17.0 { sortie.damage(s, 2) } else { sortie.damage(s, 1) }
+    }
+    if s.state != sortie.PLAY { return }
+    if f.bi >= 0 && !sortie.bldg(s, f.bi).burned {
+        sortie.burns(s, f, true)
+    } else {
+        sortie.kill_fire(s, f)
+    }
+    if s.state != sortie.PLAY { return }
+    sortie.spread(s, f)
+    sortie.spread(s, f)
+    sortie.alert(s, "CHEMICAL EXPLOSION", 2.6)
+    if sortie.live_fires(s) == 0 && sortie.civs_left(s) == 0 { sortie.end(s, true, "") }
+}
+
+// A fresh blaze mid-mission (missions that spread): the clock stops being a
+// formality.
+surge(s: *Sortie) {
+    if !sortie.mission(s).spread { return }
+    f = sortie.ignite_random(s, 0.12)
+    if f == null { return }
+    s.surge_count = s.surge_count + 1
+    sortie.sound(s, "alarm")
+    sortie.flash(s)
+    sortie.shake(s, 0.5)
+    sortie.pop(s, "FIRE SURGE: NEW BLAZE!", f.x, f.y + 9.0, f.z, juice.BAD)
+    sortie.ring(s, f.x, f.y + 0.4, f.z, 20.0, 0xff5a20)
+}
+
+// The wind throws burning embers over the city: three spot fires at once.
+ember_storm(s: *Sortie) {
+    n = 0
+    k = 0
+    while k < 3 {
+        if sortie.ignite_random(s, 0.10) != null { n = n + 1 }
+        k = k + 1
+    }
+    if n == 0 { return }
+    s.storm_t = 6.0
+    sortie.sound(s, "spread")
+    sortie.sound(s, "alarm")
+    sortie.flash(s)
+    sortie.shake(s, 0.7)
+    sortie.pop(s, "EMBER STORM: ${n} SPOT FIRES!", s.x, s.y + 8.0, s.z, juice.BAD)
+    sortie.alert(s, "EMBER STORM", 2.6)
+}
+
+// G: a charge and 35 % of the tank dumped on everything within 20 m below.
+// False (and why, said) when it cannot.
+bucket(s: *Sortie) -> bool {
+    if s.state != sortie.PLAY { return false }
+    if s.bucket <= 0 {
+        sortie.pop(s, "NO BUCKET CHARGES", s.x, s.y + 5.0, s.z, juice.BAD)
+        sortie.sound(s, "deny")
+        return false
+    }
+    if s.tank < sortie.BUCKET_COST {
+        sortie.pop(s, "TANK TOO LOW FOR A DROP", s.x, s.y + 5.0, s.z, juice.BAD)
+        sortie.sound(s, "low")
+        return false
+    }
+    s.bucket = s.bucket - 1
+    s.tank = s.tank - sortie.BUCKET_COST
+    if s.tank < 0.0 { s.tank = 0.0 }
+    bx = s.x
+    bz = s.z
+    by = s.y
+    srf = sortie.surface(s, bx, bz)
+    sortie.sound(s, "drop")
+    sortie.shake(s, 1.0)
+    sortie.stop(s, 0.10)
+    sortie.flash(s)
+    sortie.ring(s, bx, srf + 0.3, bz, 13.0, 0xbfe8ff)
+    sortie.pop(s, "BUCKET DROP!", bx, by + 6.0, bz, juice.GOOD)
+    sortie.burst(s, "load", bx, by - 1.6, bz, 150.0)
+    sortie.burst(s, "splash", bx, srf + 0.4, bz, 90.0)
+    sortie.burst(s, "steam", bx, srf + 0.8, bz, 80.0)
+    // the drones in the air smothered, the chem plants bought time
+    k = 0
+    while k < list.size(s.drones) {
+        dr = sortie.drone_at(s, k)
+        if !dr.dead && sortie.hyp(dr.x - bx, dr.z - bz) < sortie.BUCKET_R + 4.0 { kill_drone(s, dr, false) }
+        k = k + 1
+    }
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if f.haz != null && !f.out {
+            h = sortie.haz_of(f)
+            if !h.safe && h.t > 0.0 && sortie.hyp(f.x - bx, f.z - bz) < sortie.BUCKET_R + 6.0 {
+                h.t = h.t + 14.0
+                if h.t > h.max { h.t = h.max }
+                sortie.pop(s, "CHEM COOLED +14s", f.x, f.y + 10.0, f.z, juice.GOOD)
+            }
+        }
+        k = k + 1
+    }
+    hits = 0
+    kills = 0
+    k = 0
+    while k < sortie.fire_count(s) {
+        f = sortie.fire_at(s, k)
+        if !f.out {
+            d = sortie.hyp(f.x - bx, f.z - bz)
+            if d <= sortie.BUCKET_R && s.y >= f.y {
+                eff = 1.0 - (d / sortie.BUCKET_R) * 0.55
+                f.prog = f.prog + 0.80 * eff
+                if f.prog > 1.0 { f.prog = 1.0 }
+                f.heat = f.heat - 0.26 * eff
+                if f.heat < 0.0 { f.heat = 0.0 }
+                hits = hits + 1
+                sortie.burst(s, "steam", f.x, f.y + 0.6, f.z, 14.0)
+                if f.prog >= 1.0 {
+                    kills = kills + 1
+                    sortie.douse(s, f)
+                    if s.state != sortie.PLAY { return true }
+                }
+            }
+        }
+        k = k + 1
+    }
+    if hits > 0 {
+        label = "SPLASH!"
+        if hits > 1 { label = "${hits} BLAZES HIT" }
+        sortie.add_score(s, 60 * hits + 240 * kills, bx, by + 3.0, bz, label)
+        if hits >= 3 { sortie.complete_bonus(s, "bucket3") }
+        if hits > 1 { sortie.alert(s, "${hits} BLAZES DROPPED ON", 2.0) } else { sortie.alert(s, "1 BLAZE DROPPED ON", 2.0) }
+    } else {
+        sortie.pop(s, "MISSED: NOTHING UNDERNEATH", bx, by + 4.0, bz, juice.BAD)
+    }
+    return true
+}
+
+// A drone downed: by the water (the meter fed) or by a bucket.
+kill_drone(s: *Sortie, d: *Drone, water: bool) {
+    if d.dead { return }
+    d.dead = true
+    if water {
+        sortie.burst(s, "splash", d.x, d.y, d.z, 26.0)
+        sortie.ring(s, d.x, d.y, d.z, 7.0, 0x9fd8ff)
+    } else {
+        sortie.burst(s, "embers", d.x, d.y, d.z, 26.0)
+        sortie.ring(s, d.x, d.y, d.z, 7.0, 0xff6040)
+    }
+    sortie.burst(s, "debris", d.x, d.y, d.z, 26.0)
+    sortie.burst(s, "soot", d.x, d.y, d.z, 10.0)
+    sortie.sound(s, "bump")
+    sortie.sound(s, "click")
+    if water {
+        sortie.add_score(s, 180, d.x, d.y + 3.0, d.z, "DRONE DOWNED")
+        sortie.add_od(s, 12.0)
+    } else {
+        sortie.add_score(s, 180, d.x, d.y + 3.0, d.z, "DRONE KILLED")
+    }
+    sortie.shake(s, 0.35)
+}
+
+// The towers coming down: 1.9 s each, then rubble.
+collapses(s: *Sortie, dt: float) {
+    c = sortie.town(s)
+    k = 0
+    while k < city.bldg_count(c) {
+        b = city.bldg_at(c, k)
+        if b.col > 0.0 && !b.col_done {
+            b.col = b.col - dt
+            if b.col <= 0.0 {
+                b.col = 0.0
+                b.col_done = true
+                sortie.burst(s, "dust", b.x, 1.0, b.z, 26.0)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// How far a falling tower has come down: 1 standing, 0 rubble (an ease-in
+// fall that stops dead).
+standing(b: *Bldg) -> float {
+    if b.col_done { return 0.0 }
+    if b.col <= 0.0 {
+        if b.burned { return 0.0 }
+        return 1.0
+    }
+    q = b.col / 1.9
+    if q > 1.0 { q = 1.0 }
+    return q * q * (3.0 - 2.0 * q)
+}
+
+// The winch: hover slow over a person for 2.4 s. True when a rope is down.
+winch(s: *Sortie, dt: float) -> bool {
+    rope = false
+    k = 0
+    while k < sortie.civ_count(s) {
+        c = sortie.civ_at(s, k)
+        if !c.done {
+            d = sortie.dist_to(s, c.x, c.z)
+            ok = d < 6.0 && s.y > c.y + 2.5 && s.y < c.y + 16.0 && s.speed < 7.5
+            if ok {
+                c.prog = c.prog + dt / 2.4
+                if c.prog > 1.0 { c.prog = 1.0 }
+                rope = true
+                if c.prog >= 1.0 {
+                    rescue(s, c)
+                    if s.state != sortie.PLAY { return rope }
+                }
+            } else {
+                c.prog = c.prog - dt * 0.25
+                if c.prog < 0.0 { c.prog = 0.0 }
+            }
+        }
+        k = k + 1
+    }
+    return rope
+}
+
+rescue(s: *Sortie, c: *Civ) {
+    c.done = true
+    sortie.chain(s)
+    label = "RESCUED!"
+    if s.combo > 1 { label = "COMBO x${s.combo}" }
+    sortie.add_score(s, 300, c.x, c.y + 4.0, c.z, label)
+    sortie.pop(s, "CIVILIAN SAFE", c.x, c.y + 7.0, c.z, juice.GOOD)
+    sortie.shake(s, 0.4)
+    sortie.sound(s, "saved")
+    sortie.add_od(s, 34.0)
+    sortie.ring(s, c.x, c.y + 0.3, c.z, 14.0, 0x7ff0ff)
+    sortie.burst(s, "steam", c.x, c.y + 1.0, c.z, 36.0)
+    sortie.burst(s, "confetti", c.x, c.y + 2.0, c.z, 18.0)
+    if sortie.civs_left(s) == 0 { sortie.complete_bonus(s, "rescue") }
+    sortie.check_win(s)
+}

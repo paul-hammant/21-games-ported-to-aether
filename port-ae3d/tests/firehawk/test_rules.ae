@@ -1,0 +1,768 @@
+// Firehawk's rules as numbers (firehawk.city, sortie, blazes, flight,
+// raiders, tick, autopilot): the city, the flying, the water, the blazes,
+// the threats, the score and the end. No window.
+//
+//     ./run_tests.sh firehawk
+
+import std.spec
+import std.list
+import kit.juice
+import firehawk.missions
+import firehawk.city
+import firehawk.city (City, Bldg, Spot)
+import firehawk.sortie
+import firehawk.sortie (Sortie, Sticks, Fire, Civ, Drone, Ship, Tank, Haz)
+import firehawk.blazes
+import firehawk.flight
+import firehawk.raiders
+import firehawk.tick
+import firehawk.autopilot
+
+extern fabs(x: float) -> float
+extern sqrt(x: float) -> float
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+near(a: float, b: float, eps: float) -> bool { return fabs(a - b) <= eps }
+
+// Mission `i` launched, its opening alarm forgotten.
+fresh(i: int) -> *Sortie {
+    s = sortie.sortie_new(7)
+    sortie.launch(s, i)
+    juice.clear(sortie.fx(s))
+    return s
+}
+
+// The sortie with every blaze but the first put out of the way (still
+// burning, far from the craft and cooled) so one blaze can be studied.
+frames(s: *Sortie, st: *Sticks, n: int) {
+    k = 0
+    while k < n {
+        tick.frame(s, st, 1.0 / 60.0)
+        k = k + 1
+    }
+}
+
+// The craft parked over blaze `k`, 7 m up, still.
+over(s: *Sortie, k: int) {
+    f = sortie.fire_at(s, k)
+    s.x = f.x
+    s.z = f.z
+    s.y = f.y + 7.0
+    s.vx = 0.0
+    s.vy = 0.0
+    s.vz = 0.0
+}
+
+heard(s: *Sortie, kind: int, words: string) -> int { return juice.heard(sortie.fx(s), kind, words) }
+
+the_city(fw: @keep ptr) {
+    spec.describe(fw, "the city") {
+        spec.it("every mission's city builds with its blazes, cars, people and tender") callback {
+            k = 0
+            while k < missions.count() {
+                m = missions.at(k)
+                c = city.build(m)
+                spec.assert_true(city.bldg_count(c) >= m.cols * m.rows / 2)
+                spec.assert_eq(list.size(c.fires), m.fires)
+                spec.assert_eq(list.size(c.wrecks), m.wrecks)
+                spec.assert_true(list.size(c.civs) <= m.civs)
+                spec.assert_eq(list.size(c.tanks), m.tanks)
+                spec.assert_true(list.size(c.hazmat) <= m.hazmat)
+                k = k + 1
+            }
+        }
+        spec.it("the same grid is the same city") callback {
+            a = city.build(missions.at(3))
+            b = city.build(missions.at(3))
+            spec.assert_eq(city.bldg_count(a), city.bldg_count(b))
+            spec.assert_true(near(city.bldg_at(a, 5).h, city.bldg_at(b, 5).h, 0.0001))
+            spec.assert_true(near(city.spot(a.fires, 2).x, city.spot(b.fires, 2).x, 0.0001))
+        }
+        spec.it("towers stand 4 m or more, inside their block, taller toward the middle") callback {
+            c = city.build(missions.at(7))
+            k = 0
+            while k < city.bldg_count(c) {
+                b = city.bldg_at(c, k)
+                spec.assert_true(b.body >= 4.0)
+                spec.assert_true(b.w < 17.0 && b.d < 17.0)
+                k = k + 1
+            }
+        }
+        spec.it("the surface is a roof's top or the street's") callback {
+            c = city.build(missions.at(0))
+            b = city.bldg_at(c, 0)
+            spec.assert_true(near(city.surface(c, b.x, b.z), b.h, 0.0001))
+            spec.assert_true(near(city.surface(c, c.ox - 13.5, c.oz - 13.5), city.GROUND, 0.0001))
+        }
+        spec.it("an opening blaze is on its tower's roof") callback {
+            c = city.build(missions.at(4))
+            k = 0
+            while k < list.size(c.fires) {
+                f = city.spot(c.fires, k)
+                b = city.bldg_at(c, f.bi)
+                spec.assert_true(fabs(f.x - b.x) <= b.hw && fabs(f.z - b.z) <= b.hd)
+                spec.assert_true(f.heat >= 0.0 && f.heat <= missions.at(4).heat * 0.8)
+                k = k + 1
+            }
+        }
+    }
+}
+
+flying(fw: @keep ptr) {
+    spec.describe(fw, "the flying") {
+        spec.it("a launch puts the craft over the south-west crossing, nose on a blaze") callback {
+            s = fresh(0)
+            c = sortie.town(s)
+            spec.assert_true(near(s.x, c.ox + 13.5, 0.001))
+            spec.assert_true(s.y >= 18.0 && s.y <= 40.0)
+            spec.assert_eq(s.lives, 3)
+            spec.assert_eq(s.hull, 3)
+            spec.assert_true(near(s.tank, 100.0, 0.001))
+            spec.assert_true(near(s.time_left, 96.0, 0.001))
+        }
+        spec.it("full thrust settles at 13 m/s (40 against a drag of 3), 17 the most") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.thrust = 1.0
+            s.y = 50.0
+            frames(s, st, 120)
+            spec.assert_true(s.speed > 12.5 && s.speed < 13.5)
+            s.vx = 30.0
+            frames(s, st, 1)
+            spec.assert_true(s.speed <= 17.01)
+        }
+        spec.it("let go, the hover tightens: under 1 m/s within a second and a half") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.y = 50.0
+            s.vx = 12.0
+            frames(s, st, 90)
+            spec.assert_true(s.speed < 1.0)
+        }
+        spec.it("climbs at 9.5 m/s and stops at the 52 m ceiling") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.lift = 1.0
+            frames(s, st, 60)
+            spec.assert_true(s.vy > 9.0 || near(s.y, 52.0, 0.01))
+            frames(s, st, 400)
+            spec.assert_true(near(s.y, 52.0, 0.01))
+        }
+        spec.it("never below a roof plus 2 m") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            b = sortie.bldg(s, 0)
+            s.x = b.x
+            s.z = b.z
+            s.y = b.h + 4.0
+            st.lift = -1.0
+            frames(s, st, 120)
+            spec.assert_true(near(s.y, b.h + 2.0, 0.05))
+        }
+        spec.it("a wall pushes the craft out the short way") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            b = sortie.bldg(s, 0)
+            s.x = b.x + b.hw + 0.5
+            s.z = b.z
+            s.y = 3.0
+            frames(s, st, 1)
+            spec.assert_true(s.x >= b.x + b.hw + 1.39)
+        }
+        spec.it("yaw turns at 2.45 rad/s once eased in") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.turn = 1.0
+            frames(s, st, 60)
+            spec.assert_true(near(s.yaw_rate, 2.45, 0.01))
+        }
+        spec.it("the crosswind drifts a craft at rest (mission 4)") callback {
+            s = fresh(3)
+            st = tick.sticks_new()
+            s.y = 50.0
+            x0 = s.x
+            z0 = s.z
+            frames(s, st, 120)
+            spec.assert_true(sortie.hyp(s.x - x0, s.z - z0) > 0.3)
+        }
+    }
+}
+
+the_water(fw: @keep ptr) {
+    spec.describe(fw, "the water") {
+        spec.it("spraying drains 8 %/s; letting go refills 6.2 x regen") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.y = 50.0
+            st.spray = true
+            frames(s, st, 60)
+            spec.assert_true(near(s.tank, 92.0, 0.2))
+            st.spray = false
+            frames(s, st, 60)
+            spec.assert_true(near(s.tank, 98.2, 0.2))
+        }
+        spec.it("an empty tank sprays nothing") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.tank = 0.0
+            st.spray = true
+            frames(s, st, 1)
+            spec.assert_true(!s.spraying)
+        }
+        spec.it("hovering over a blaze and spraying puts it out in a few seconds, for 120") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            over(s, 0)
+            st.spray = true
+            f = sortie.fire_at(s, 0)
+            k = 0
+            while k < 60 * 8 && !f.out {
+                over(s, 0)
+                tick.frame(s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(f.out)
+            spec.assert_true(k > 60 * 2 && k < 60 * 4)
+            spec.assert_eq(s.score, 150)
+            spec.assert_eq(s.combo, 1)
+            spec.assert_true(near(s.od, 18.0, 0.001))
+        }
+        spec.it("the water soaks a blaze up to 5.6 m off-centre (8.6 in overdrive), weaker at the rim") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.spray = true
+            f = sortie.fire_at(s, 0)
+            s.x = f.x + 5.3
+            s.z = f.z
+            s.y = f.y + 7.0
+            s.spraying = true
+            blazes.frame(s, 1.0)
+            near_rim = f.prog
+            spec.assert_true(near_rim > 0.0 && near_rim < 0.52 * 0.45)
+            f.prog = 0.0
+            s.x = f.x + 6.0
+            blazes.frame(s, 1.0)
+            spec.assert_true(near(f.prog, 0.0, 0.0001))
+            s.od_t = 4.0
+            blazes.frame(s, 1.0)
+            spec.assert_true(f.prog > 0.0)
+        }
+        spec.it("too high above a blaze (34 m or more), the water does not reach") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.spray = true
+            f = sortie.fire_at(s, 0)
+            s.x = f.x
+            s.z = f.z
+            s.y = f.y + 35.0
+            frames(s, st, 30)
+            spec.assert_true(near(f.prog, 0.0, 0.0001))
+        }
+        spec.it("a soak left alone ebbs at 3.5 %/s") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            f = sortie.fire_at(s, 0)
+            f.prog = 0.5
+            s.y = 50.0
+            frames(s, st, 60)
+            spec.assert_true(near(f.prog, 0.465, 0.002))
+        }
+        spec.it("the tender fills 34 %/s low over it and reloads the bucket") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.tank = 10.0
+            s.bucket = 0
+            s.x = s.tender_x
+            s.z = s.tender_z
+            s.y = 6.0
+            frames(s, st, 60)
+            spec.assert_true(s.tank > 40.0)
+            spec.assert_true(s.tender_near)
+            frames(s, st, 120)
+            spec.assert_eq(s.bucket, s.bucket_max)
+        }
+        spec.it("overdrive needs a full meter, then gives 8 s of free water and a full tank") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            st.overdrive = true
+            frames(s, st, 1)
+            spec.assert_true(near(s.od_t, 0.0, 0.0001))
+            spec.assert_eq(heard(s, juice.POPUP, "NOT READY"), 1)
+            s.od = 100.0
+            s.tank = 40.0
+            frames(s, st, 1)
+            spec.assert_true(s.od_t > 7.9)
+            spec.assert_true(near(s.tank, 100.0, 0.001))
+            st.overdrive = false
+            st.spray = true
+            s.y = 50.0
+            frames(s, st, 120)
+            spec.assert_true(near(s.tank, 100.0, 0.001))
+        }
+        spec.it("the bucket hits every blaze within 20 m below: 0.8 of a soak each") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            over(s, 0)
+            f = sortie.fire_at(s, 0)
+            f.prog = 0.0
+            st.bucket = true
+            frames(s, st, 1)
+            spec.assert_eq(s.bucket, 1)
+            spec.assert_true(near(s.tank, 65.0, 0.2))
+            spec.assert_true(f.prog >= 0.44)
+        }
+        spec.it("a bucket over a soaked blaze puts it out; three at once is a CLEAN SWEEP") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            over(s, 0)
+            f0 = sortie.fire_at(s, 0)
+            f0.prog = 0.5
+            a = sortie.add_fire(s, f0.x + 3.0, f0.y, f0.z, f0.bi, 0.1, sortie.ROOF)
+            b = sortie.add_fire(s, f0.x - 3.0, f0.y, f0.z, f0.bi, 0.1, sortie.ROOF)
+            st.bucket = true
+            frames(s, st, 1)
+            spec.assert_true(f0.out)
+            spec.assert_true(sortie.bonus_of(s, "bucket3").done)
+            spec.assert_true(a.prog > 0.5 && b.prog > 0.5)
+        }
+        spec.it("no charges left: the bucket is refused") callback {
+            s = fresh(0)
+            s.bucket = 0
+            spec.assert_true(!blazes.bucket(s))
+        }
+    }
+}
+
+the_fires(fw: @keep ptr) {
+    spec.describe(fw, "the blazes") {
+        spec.it("heat grows by the mission's rate times 0.42, faster as it burns") callback {
+            m = missions.at(0)
+            f = heap.new(Fire)
+            f.heat = 0.0
+            g0 = blazes.growth(m, f, 0.0)
+            f.heat = 1.0
+            g1 = blazes.growth(m, f, 0.0)
+            spec.assert_true(near(g1 / g0, 2.6, 0.001))
+            spec.assert_true(g0 > 0.0078 * 0.42 * 0.87 && g0 < 0.0078 * 0.42 * 1.13)
+        }
+        spec.it("a blaze nobody visits takes its tower in 165 to 190 s on mission 1") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.time_left = 9999.0
+            s.lives = 99
+            f = sortie.fire_at(s, 0)
+            f.heat = 0.0
+            k = 0
+            while k < 60 * 300 && !f.out {
+                s.x = sortie.town(s).ox - 30.0
+                s.y = 50.0
+                tick.frame(s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(f.lost)
+            spec.assert_true(k > 60 * 165 && k < 60 * 190)
+        }
+        spec.it("a tower burned down: a building lost, the chain broken, the tower falls") callback {
+            s = fresh(0)
+            f = sortie.fire_at(s, 0)
+            s.combo = 2
+            s.combo_t = 5.0
+            sortie.burns(s, f, true)
+            spec.assert_eq(s.lives, 2)
+            spec.assert_eq(s.combo, 0)
+            b = sortie.bldg(s, f.bi)
+            spec.assert_true(b.burned)
+            spec.assert_true(near(b.h, 1.9, 0.001))
+            spec.assert_true(b.col > 0.0)
+            spec.assert_eq(heard(s, juice.POPUP, "BUILDING LOST"), 1)
+        }
+        spec.it("three towers lost and the mission fails") callback {
+            s = fresh(0)
+            sortie.burns(s, sortie.fire_at(s, 0), true)
+            sortie.burns(s, sortie.fire_at(s, 1), true)
+            spec.assert_eq(s.state, sortie.PLAY)
+            sortie.burns(s, sortie.fire_at(s, 2), true)
+            spec.assert_eq(s.state, sortie.END)
+            spec.assert_eq(s.result, sortie.FAILED)
+        }
+        spec.it("fire spreads to the nearest tower on missions that spread, not on mission 1") callback {
+            s = fresh(0)
+            n = sortie.fire_count(s)
+            sortie.spread(s, sortie.fire_at(s, 0))
+            spec.assert_eq(sortie.fire_count(s), n)
+            s = fresh(2)
+            n = sortie.fire_count(s)
+            sortie.spread(s, sortie.fire_at(s, 0))
+            spec.assert_eq(sortie.fire_count(s), n + 1)
+            spec.assert_true(near(sortie.fire_at(s, n).heat, 0.06, 0.0001))
+        }
+        spec.it("a critical blaze (0.72) warns once") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.y = 50.0
+            sortie.fire_at(s, 0).heat = 0.73
+            frames(s, st, 1)
+            spec.assert_eq(heard(s, juice.POPUP, "CRITICAL"), 1)
+            juice.clear(sortie.fx(s))
+            frames(s, st, 1)
+            spec.assert_eq(heard(s, juice.POPUP, "CRITICAL"), 0)
+        }
+        spec.it("the chain: a second blaze within 18 s is a x2 combo, worth 1.5 times") callback {
+            s = fresh(0)
+            sortie.douse(s, sortie.fire_at(s, 0))
+            spec.assert_eq(s.score, 150)
+            sortie.douse(s, sortie.fire_at(s, 1))
+            spec.assert_eq(s.combo, 2)
+            spec.assert_eq(s.score, 150 + 180)
+            s.combo_t = 0.0
+            sortie.douse(s, sortie.fire_at(s, 2))
+            spec.assert_eq(s.combo, 1)
+        }
+        spec.it("every blaze out wins the mission") callback {
+            s = fresh(0)
+            k = 0
+            while k < sortie.fire_count(s) {
+                sortie.douse(s, sortie.fire_at(s, k))
+                k = k + 1
+            }
+            spec.assert_eq(s.state, sortie.END)
+            spec.assert_true(sortie.won(s))
+            spec.assert_eq(s.stars, 3)
+            spec.assert_true(sortie.bonus_of(s, "flawless").done)
+            spec.assert_true(sortie.bonus_of(s, "fast").done)
+            spec.assert_true(sortie.bonus_of(s, "combo").done)
+        }
+        spec.it("the clock running out fails the mission") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            s.time_left = 0.01
+            s.y = 50.0
+            frames(s, st, 2)
+            spec.assert_eq(s.result, sortie.FAILED)
+        }
+        spec.it("a fire surge at 60 % of the clock from mission 3 on") callback {
+            s = fresh(2)
+            st = tick.sticks_new()
+            s.y = 50.0
+            n = sortie.fire_count(s)
+            s.time_left = s.time_left * 0.60 + 0.01
+            frames(s, st, 2)
+            spec.assert_eq(sortie.fire_count(s), n + 1)
+            spec.assert_eq(s.surge_count, 1)
+        }
+        spec.it("an ember storm lights three spot fires on storm missions") callback {
+            s = fresh(11)
+            st = tick.sticks_new()
+            s.y = 50.0
+            n = sortie.fire_count(s)
+            s.time_left = s.time_left * 0.72 + 0.01
+            frames(s, st, 2)
+            spec.assert_eq(sortie.fire_count(s), n + 3)
+            spec.assert_true(s.storm_t > 5.0)
+        }
+        spec.it("a burning car cooks through: a fuel burst, no building lost, hull hit up close") callback {
+            s = fresh(8)
+            st = tick.sticks_new()
+            k = 0
+            car = null as *Fire
+            while k < sortie.fire_count(s) {
+                if sortie.fire_at(s, k).kind == sortie.WRECK { car = sortie.fire_at(s, k) }
+                k = k + 1
+            }
+            spec.assert_true(car != null)
+            car.heat = 0.9999
+            s.x = car.x + 5.0
+            s.z = car.z
+            s.y = 3.0
+            frames(s, st, 2)
+            spec.assert_true(car.out && !car.lost)
+            spec.assert_eq(s.lives, 3)
+            spec.assert_eq(s.hull, 2)
+        }
+    }
+}
+
+the_threats(fw: @keep ptr) {
+    spec.describe(fw, "people, cylinders, chem plants") {
+        spec.it("hover slow over a person for 2.4 s and they are winched out, for 300") callback {
+            s = fresh(9)
+            st = tick.sticks_new()
+            spec.assert_true(sortie.civ_count(s) > 0)
+            c = sortie.civ_at(s, 0)
+            k = 0
+            while k < 60 * 4 && !c.done {
+                s.x = c.x
+                s.z = c.z
+                s.y = c.y + 6.0
+                s.vx = 0.0
+                s.vz = 0.0
+                tick.frame(s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(c.done)
+            spec.assert_true(k >= 140 && k <= 150)
+            spec.assert_true(s.score >= 300)
+        }
+        spec.it("too fast over a person and the winch slips") callback {
+            s = fresh(9)
+            c = sortie.civ_at(s, 0)
+            s.x = c.x
+            s.z = c.z
+            s.y = c.y + 6.0
+            s.speed = 9.0
+            c.prog = 0.5
+            _r = blazes.winch(s, 1.0)
+            spec.assert_true(near(c.prog, 0.25, 0.001))
+        }
+        spec.it("a gas cylinder cooks on a raging blaze and blows: the tower and a hull point") callback {
+            s = fresh(10)
+            st = tick.sticks_new()
+            f = sortie.fire_at(s, 0)
+            spec.assert_true(f.tank != null)
+            sortie.tank_of(f).heat = 0.999
+            f.heat = 0.6
+            tk = sortie.tank_of(f)
+            s.x = tk.x + 18.0
+            s.z = tk.z
+            s.y = 50.0
+            frames(s, st, 2)
+            spec.assert_true(tk.gone)
+            spec.assert_true(f.lost)
+            spec.assert_eq(s.lives, 2)
+            spec.assert_eq(s.hull, 2)
+        }
+        spec.it("a cylinder cools while its blaze is a quarter soaked") callback {
+            s = fresh(10)
+            f = sortie.fire_at(s, 0)
+            tk = sortie.tank_of(f)
+            tk.heat = 0.5
+            f.prog = 0.3
+            _ok = blazes.tank_step(s, f, 1.0)
+            spec.assert_true(near(tk.heat, 0.34, 0.001))
+        }
+        spec.it("a chem plant's clock is 58 + 6 x its count, and putting the blaze out secures it") callback {
+            s = fresh(15)
+            k = 0
+            hf = null as *Fire
+            while k < sortie.fire_count(s) {
+                if sortie.fire_at(s, k).haz != null && hf == null { hf = sortie.fire_at(s, k) }
+                k = k + 1
+            }
+            spec.assert_true(hf != null)
+            spec.assert_true(near(sortie.haz_of(hf).t, 70.0, 0.001))
+            sortie.douse(s, hf)
+            spec.assert_true(sortie.haz_of(hf).safe)
+            spec.assert_eq(heard(s, juice.POPUP, "CHEM PLANT SECURED"), 1)
+        }
+        spec.it("a chem plant at zero detonates: the tower lost and the fire jumps twice") callback {
+            s = fresh(15)
+            st = tick.sticks_new()
+            k = 0
+            hf = null as *Fire
+            while k < sortie.fire_count(s) {
+                if sortie.fire_at(s, k).haz != null && hf == null { hf = sortie.fire_at(s, k) }
+                k = k + 1
+            }
+            n = sortie.fire_count(s)
+            sortie.haz_of(hf).t = 0.001
+            s.x = sortie.town(s).ox - 60.0
+            s.y = 50.0
+            frames(s, st, 1)
+            spec.assert_true(hf.lost)
+            spec.assert_eq(sortie.fire_count(s), n + 2)
+            spec.assert_eq(heard(s, juice.POPUP, "CHEMICAL EXPLOSION"), 1)
+        }
+        spec.it("a bucket buys a chem plant 14 s") callback {
+            s = fresh(15)
+            k = 0
+            hf = null as *Fire
+            while k < sortie.fire_count(s) {
+                if sortie.fire_at(s, k).haz != null && hf == null { hf = sortie.fire_at(s, k) }
+                k = k + 1
+            }
+            sortie.haz_of(hf).t = 20.0
+            s.x = hf.x
+            s.z = hf.z
+            s.y = hf.y + 30.0
+            _b = blazes.bucket(s)
+            spec.assert_true(near(sortie.haz_of(hf).t, 34.0, 0.001))
+        }
+    }
+    spec.describe(fw, "drones and airships") {
+        spec.it("a drone launches ahead of the nose, 0.4 of the city off (62 m at least)") callback {
+            s = fresh(16)
+            raiders.spawn_drone(s)
+            d = sortie.drone_at(s, 0)
+            spec.assert_true(near(sortie.hyp(d.x - s.x, d.z - s.z), 189.0 * 0.4, 0.01))
+            ahead = (d.x - s.x) * sin(s.yaw) + (d.z - s.z) * cos(s.yaw)
+            spec.assert_true(ahead > 189.0 * 0.4 * 0.85)
+            s = fresh(16)
+            sortie.town(s).w = 100.0
+            sortie.town(s).d = 100.0
+            raiders.spawn_drone(s)
+            d = sortie.drone_at(s, 0)
+            spec.assert_true(near(sortie.hyp(d.x - s.x, d.z - s.z), 62.0, 0.01))
+        }
+        spec.it("the mist under a spraying craft downs a drone within 12 m") callback {
+            s = fresh(16)
+            st = tick.sticks_new()
+            raiders.spawn_drone(s)
+            d = sortie.drone_at(s, 0)
+            s.y = 30.0
+            d.x = s.x + 8.0
+            d.z = s.z
+            d.y = s.y - 2.0
+            st.spray = true
+            frames(s, st, 1)
+            spec.assert_true(d.dead || sortie.drones_live(s) == 0)
+            spec.assert_true(s.score >= 180)
+        }
+        spec.it("a drone that reaches the craft costs a hull point") callback {
+            s = fresh(16)
+            st = tick.sticks_new()
+            raiders.spawn_drone(s)
+            d = sortie.drone_at(s, 0)
+            s.y = 30.0
+            d.x = s.x + 1.0
+            d.z = s.z
+            d.y = s.y - 1.4
+            d.t = 7.0
+            frames(s, st, 1)
+            spec.assert_eq(s.hull, 2)
+        }
+        spec.it("the first airship arrives 10 s in on Air Alert, bombing and sinking") callback {
+            s = fresh(20)
+            st = tick.sticks_new()
+            s.y = 50.0
+            frames(s, st, 60 * 9)
+            spec.assert_eq(list.size(s.ships), 0)
+            frames(s, st, 60 * 2)
+            spec.assert_eq(list.size(s.ships), 1)
+            p = sortie.ship_at(s, 0)
+            spec.assert_true(p.life > 47.0)
+        }
+        spec.it("soaked from above it is saved: +900 and the bonus") callback {
+            s = fresh(20)
+            st = tick.sticks_new()
+            raiders.spawn_ship(s)
+            p = sortie.ship_at(s, 0)
+            p.vx = 0.0
+            p.vz = 0.0
+            p.x = 0.0
+            p.z = 0.0
+            p.alt = 30.0
+            p.alt_lo = 30.0
+            p.y = 30.0
+            st.spray = true
+            k = 0
+            while k < 60 * 8 && !p.dead {
+                s.x = p.x
+                s.z = p.z
+                s.y = p.y + 10.0
+                s.tank = 100.0
+                tick.frame(s, st, 1.0 / 60.0)
+                k = k + 1
+            }
+            spec.assert_true(sortie.bonus_of(s, "airship").done)
+            spec.assert_true(s.score >= 900)
+        }
+        spec.it("its clock out, it comes down: three blazes and two hull points") callback {
+            s = fresh(20)
+            st = tick.sticks_new()
+            raiders.spawn_ship(s)
+            p = sortie.ship_at(s, 0)
+            p.life = 0.001
+            n = sortie.fire_count(s)
+            s.y = 50.0
+            frames(s, st, 1)
+            spec.assert_eq(sortie.fire_count(s), n + 3)
+            spec.assert_eq(s.hull, 1)
+        }
+        spec.it("three hull points gone: FIREFIGHTER DOWN") callback {
+            s = fresh(0)
+            sortie.damage(s, 2)
+            spec.assert_eq(s.state, sortie.PLAY)
+            sortie.damage(s, 1)
+            spec.assert_eq(s.result, sortie.DOWNED)
+        }
+    }
+}
+
+the_end(fw: @keep ptr) {
+    spec.describe(fw, "stars, ranks, the siege") {
+        spec.it("3 stars at 30 % of the clock, 2 at 10 %, capped by the buildings lost") callback {
+            m = missions.at(0)
+            spec.assert_eq(sortie.stars_for(m, 30.0, 3, 0), 3)
+            spec.assert_eq(sortie.stars_for(m, 20.0, 3, 0), 2)
+            spec.assert_eq(sortie.stars_for(m, 5.0, 3, 0), 1)
+            spec.assert_eq(sortie.stars_for(m, 60.0, 2, 0), 2)
+            spec.assert_eq(sortie.stars_for(m, 60.0, 1, 0), 1)
+            e = missions.at(22)
+            spec.assert_eq(sortie.stars_for(e, 0.0, 3, 8), 3)
+            spec.assert_eq(sortie.stars_for(e, 0.0, 3, 5), 2)
+        }
+        spec.it("rank S needs three stars and every bonus") callback {
+            spec.assert_str_eq(sortie.rank_for(3, 5, 5), "S")
+            spec.assert_str_eq(sortie.rank_for(3, 4, 5), "A")
+            spec.assert_str_eq(sortie.rank_for(2, 5, 5), "B")
+            spec.assert_str_eq(sortie.rank_for(1, 5, 5), "C")
+        }
+        spec.it("the win adds 10 a second left and 250 a building, 200 a hull point") callback {
+            s = fresh(0)
+            s.time_left = 50.0
+            s.score = 0
+            sortie.end(s, true, "")
+            spec.assert_eq(s.time_bonus, 500)
+            spec.assert_eq(s.survivor_bonus, 750 + 600)
+        }
+        spec.it("the siege opens with wave 1 and the next comes when the city is clear") callback {
+            s = fresh(22)
+            spec.assert_eq(s.wave, 0)
+            st = tick.sticks_new()
+            s.y = 50.0
+            frames(s, st, 60 * 4)
+            spec.assert_eq(s.wave, 1)
+            spec.assert_true(sortie.live_fires(s) >= 1)
+            n = sortie.fire_count(s)
+            k = 0
+            while k < n {
+                f = sortie.fire_at(s, k)
+                if !f.out { sortie.douse(s, f) }
+                k = k + 1
+            }
+            spec.assert_eq(s.wave, 2)
+        }
+    }
+}
+
+piloting(fw: @keep ptr) {
+    spec.describe(fw, "the autopilot") {
+        spec.it("clears Sunset Rooftops without losing a tower") callback {
+            s = fresh(0)
+            st = tick.sticks_new()
+            k = 0
+            while k < 60 * 96 && s.state == sortie.PLAY {
+                autopilot.drive(s, st)
+                tick.frame(s, st, 1.0 / 60.0)
+                juice.clear(sortie.fx(s))
+                k = k + 1
+            }
+            spec.assert_true(sortie.won(s))
+            spec.assert_eq(s.lives, 3)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("Firehawk's rules (firehawk.city, sortie, blazes, flight, raiders, tick, autopilot)")
+    the_city(fw)
+    flying(fw)
+    the_water(fw)
+    the_fires(fw)
+    the_threats(fw)
+    the_end(fw)
+    piloting(fw)
+    return spec.run_summary(fw)
+}
