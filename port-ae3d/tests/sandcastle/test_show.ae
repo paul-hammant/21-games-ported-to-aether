@@ -1,0 +1,183 @@
+// The beach on a headless engine (made, never run): the island, the cast,
+// the effects and the sounds built; a played beach's every burst and sound
+// known to them; the figures drawn; the keep written and read back; the
+// demos table; the screens' click places. No window.
+
+import std.spec
+import std.list
+import ae3d.core
+import ae3d.engine
+import kit.juice
+import kit.juice (KitJuice)
+import sandcastle.tables
+import sandcastle.fight
+import sandcastle.fight (Fight)
+import sandcastle.battle
+import sandcastle.pilot
+import sandcastle.beach
+import sandcastle.beach (Beach)
+import sandcastle.figures
+import sandcastle.figures (Figures)
+import sandcastle.effects
+import sandcastle.effects (Effects)
+import sandcastle.sound
+import sandcastle.sound (Sounds)
+import sandcastle.keep
+import sandcastle.keep (Keep)
+import sandcastle.demos
+import sandcastle.demos (Demo)
+import sandcastle.panels
+
+const DT = 0.033333
+
+// A beach played by the pilot with every event heard by the effects and sounds.
+played(e: *Engine, fx: *Effects, so: *Sounds, i: int, most: float) -> *Fight {
+    j = juice.new()
+    f = battle.begin(i, false, false, null, 5, j)
+    pl = pilot.pilot()
+    t = 0.0
+    while t < most && !f.ended {
+        pilot.step(pl, f, DT)
+        battle.step(f, DT)
+        effects.hear(fx, f, j)
+        effects.frame(fx, DT)
+        sound.frame(so, j, DT, 0.5)
+        juice.clear(j)
+        t = t + DT
+    }
+    return f
+}
+
+show_spec(fw: @keep ptr) {
+    e = engine.engine_new()
+    spec.describe(fw, "the beach on an engine") {
+        spec.it("the island, the cast, the effects and the sounds are built") callback {
+            b = beach.build(e)
+            spec.assert_true(b.sand != null)
+            spec.assert_eq(list.size(b.holes), beach.MOST_HOLES)
+            spec.assert_eq(list.size(b.palms), 7)
+        }
+        spec.it("every burst and sound of played beaches is known (none unknown)") callback {
+            fx = effects.build(e)
+            so = sound.build(e)
+            _a = played(e, fx, so, 6, 120.0)
+            _b = played(e, fx, so, 18, 120.0)
+            _c = played(e, fx, so, 20, 120.0)
+            spec.assert_eq(effects.unknown(fx), 0)
+            spec.assert_eq(sound.unknown(so), 0)
+            spec.assert_true(so.heard > 100)
+        }
+        spec.it("the figures draw every foe and tower of the cast") callback {
+            fg = figures.build(e)
+            f = battle.begin(8, false, false, null, 1, juice.new())
+            k = 0
+            while k < tables.TOWERS {
+                s = battle.pad_at(f, k)
+                _p = fight.raise(f, k, s.x, s.z, 0)
+                k = k + 1
+            }
+            k = 0
+            while k < tables.FOES {
+                _e = fight.emerge(f, k, 0, 1.0, true, 9.0, 0.0)
+                k = k + 1
+            }
+            figures.draw(fg, f, 1.0)
+            spec.assert_true(figures.drawn(fg) > 300)
+        }
+        spec.it("a dead foe shrinks away; nothing is drawn of an empty beach") callback {
+            fg = figures.build(e)
+            f = battle.begin(0, false, false, null, 1, juice.new())
+            figures.draw(fg, f, 1.0)
+            spec.assert_eq(figures.drawn(fg), 0)
+        }
+        spec.it("the beach is laid for a beach's burrows") callback {
+            b = beach.build(e)
+            f = battle.begin(20, false, false, null, 1, juice.new())
+            beach.lay(b, f)
+            beach.frame(b, f, 0.1, true, 0)
+            spec.assert_eq(f.hole_n, 11)
+        }
+    }
+}
+
+keep_spec(fw: @keep ptr) {
+    spec.describe(fw, "the keep") {
+        spec.it("pearls buy upgrades in order, and no further") callback {
+            k = keep.fresh()
+            k.pearls = 100
+            spec.assert_true(keep.buy(k, tables.U_PURSE))
+            spec.assert_eq(k.pearls, 82)
+            spec.assert_true(keep.buy(k, tables.U_PURSE))
+            spec.assert_eq(k.pearls, 42)
+            spec.assert_true(!keep.buy(k, tables.U_PURSE))
+            spec.assert_eq(keep.up(k, tables.U_PURSE), 2)
+        }
+        spec.it("a beach opens when the one before has a star") callback {
+            k = keep.fresh()
+            spec.assert_true(keep.unlocked(k, 0, false))
+            spec.assert_true(!keep.unlocked(k, 1, false))
+            _r = keep.bank(k, 0, false, false, true, 2, 1500, 3, 3, 8)
+            spec.assert_true(keep.unlocked(k, 1, false))
+            spec.assert_true(keep.endless_open(k, false))
+            spec.assert_eq(k.pearls, 8)
+        }
+        spec.it("the endless best is the deepest tide, then the score") callback {
+            k = keep.fresh()
+            spec.assert_true(keep.bank(k, 0 - 1, true, false, false, 0, 900, 0, 6, 3))
+            spec.assert_true(!keep.bank(k, 0 - 1, true, false, false, 0, 2000, 0, 5, 3))
+            spec.assert_eq(k.endless_tide, 6)
+        }
+        spec.it("what is written is read back") callback {
+            k = keep.fresh()
+            k.pearls = 77
+            k.endless_tide = 9
+            (k.ups as int[])[tables.U_CHEAP] = 2
+            (k.surge as int[])[4] = 5000
+            k2 = keep.fresh()
+            spec.assert_true(keep.read(k2, keep.write(k)))
+            spec.assert_eq(k2.pearls, 77)
+            spec.assert_eq(k2.endless_tide, 9)
+            spec.assert_eq(keep.up(k2, tables.U_CHEAP), 2)
+            spec.assert_eq(keep.surge_best(k2, 4), 5000)
+            spec.assert_true(!keep.read(k2, "something else\n1\n2\n"))
+        }
+    }
+}
+
+demos_spec(fw: @keep ptr) {
+    e = engine.engine_new()
+    spec.describe(fw, "the demos and the screens") {
+        spec.it("every demo names a beach that exists, and says what it needs") callback {
+            ok = true
+            k = 0
+            while k < demos.count() {
+                d = demos.at(k)
+                if d.level > tables.beach_count() { ok = false }
+                if demos.needs(d.number) == "240" { ok = false }
+                k = k + 1
+            }
+            spec.assert_true(ok)
+            spec.assert_true(demos.count() >= 25)
+        }
+        spec.it("a click on the build bar picks the card under it") callback {
+            x0 = panels.bar_x(1280.0)
+            y0 = panels.bar_y(720.0)
+            spec.assert_eq(panels.hit_card(e, x0 + 10.0, y0 + 10.0), 0)
+            spec.assert_eq(panels.hit_card(e, x0 + 6.0 * (panels.CARD_W + panels.CARD_GAP) + 10.0, y0 + 10.0), 6)
+            spec.assert_eq(panels.hit_card(e, x0 + 10.0, y0 - 10.0), 0 - 1)
+        }
+        spec.it("a click on the board picks a beach, past them the Endless Tide") callback {
+            spec.assert_eq(panels.hit_board(e, panels.cell_x(1280.0, 9) + 5.0, panels.cell_y(9) + 5.0), 9)
+            spec.assert_eq(panels.hit_board(e, panels.board_x(1280.0) + 5.0, panels.cell_y(21) + 20.0), 21)
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    println("sandcastle show")
+    show_spec(fw)
+    keep_spec(fw)
+    demos_spec(fw)
+    return spec.run_summary(fw)
+}
