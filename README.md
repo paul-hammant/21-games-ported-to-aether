@@ -17,7 +17,7 @@ Measured on one machine (Apple M6, 32 GB, macOS 27.4).
 | Game code | 134,993 lines in 21 files | 171,211 hand-written lines in 426 files, plus a 3,986-line shared kit |
 | Generated code | none | 64,447 lines: two games' shader SPIR-V as tables |
 | Tests | none | 122 suites, 2,172 cases, about 29,000 lines |
-| Engine underneath | three.js r187, vendored (3.6 MB) | ae3d at 50256be3 (a submodule) |
+| Engine underneath | three.js r187, vendored (3.6 MB) | ae3d at 940dca81 (a submodule) |
 | Build | none: serve the folder | `./build.sh <game>`, about 25-35 s from clean |
 | What ships | one HTML file a game, plus three.js | one 8.5-10.5 MB binary a game, plus ae3d's `resources/` folder |
 | Memory | not measured | 165-221 MB resident a game (600 frames, hidden, Vulkan) |
@@ -69,7 +69,7 @@ The ports were written to Aether's [closures and builder DSL](https://github.com
 
 ## Build and run a port
 
-You need Aether v0.989.0 or later on your `PATH`, and on macOS `brew install glfw molten-vk vulkan-loader`. Then:
+You need Aether v0.989.0 or later on your `PATH` (last verified on Aether 0.1010.0, ae3d 940dca81), and on macOS `brew install glfw molten-vk vulkan-loader`. Then:
 
 ```bash
 git submodule update --init --recursive

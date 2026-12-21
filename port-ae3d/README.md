@@ -12,7 +12,7 @@ nothing is pushed, no pull requests, no issues.
 port-ae3d/
   aether.toml  aether.sh        the package; the Aether to use and the patched aephysics
   build.sh  shoot.sh  run_tests.sh  coverage.sh
-  ext/ae3d/                     the engine, a submodule pinned at 50256be3 (not moved, not edited)
+  ext/ae3d/                     the engine, a submodule pinned at 940dca81 (not moved, not edited)
   src/kit/<module>/module.ae    shared by every game: import kit.<module>
   src/<game>/main.ae            one program a game: build/<game>
   src/<game>/<module>/module.ae that game's own modules: import <game>.<module>
