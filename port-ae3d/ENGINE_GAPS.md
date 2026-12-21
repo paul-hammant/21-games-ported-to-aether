@@ -9,8 +9,9 @@ name.
 
 ## 7 (Amberwick's). aephysics defines articulation_dof_count twice
 
-Still so at this pin. `aether.sh` builds against a patched copy under
-`build/deps/aephysics`, made once.
+Resolved (2026-12-21): the aephysics ae3d 940dca81 pins (73bc59bf) defines
+it once. The patched copy under `build/deps/aephysics` and its `[patch]` are
+gone; aephysics is read from `ext/ae3d/deps/aephysics` as it stands.
 
 ## marble: an instanced model does not follow its parent
 
