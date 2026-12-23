@@ -3,7 +3,7 @@
 Changes to Aether itself (the language, `std`, the `ae` tool) that these
 ports would use, each worked around here for now. The lead keeps this file;
 a game's agent appends a section headed with the game's name. Built with
-Aether v0.989.0; last verified on Aether 0.1010.0 (ae3d 940dca81).
+Aether v0.989.0; last verified on Aether 0.1020.0 (ae3d 940dca81).
 
 ## 1. A builder's factory cannot see the builder's arguments
 
