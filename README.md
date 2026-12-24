@@ -69,7 +69,7 @@ The ports were written to Aether's [closures and builder DSL](https://github.com
 
 ## Build and run a port
 
-You need Aether v0.989.0 or later on your `PATH` (last verified on Aether 0.1020.0, ae3d 940dca81), and on macOS `brew install glfw molten-vk vulkan-loader`. Then:
+You need Aether v0.989.0 or later on your `PATH` (last verified on Aether 0.1023.0, ae3d 940dca81), and on macOS `brew install glfw molten-vk vulkan-loader`. Then:
 
 ```bash
 git submodule update --init --recursive
